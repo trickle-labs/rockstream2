@@ -28,6 +28,21 @@ class Metrics(unittest.TestCase):
             "success": 0, "failed": 0, "lost": 1,
         })
 
+    def test_upstream_exception_counts_lost(self):
+        bucket = Bucket.__new__(Bucket)
+        bucket.lock = threading.Lock()
+        bucket.operations = {}
+
+        def fail(*_):
+            raise ConnectionError("upstream lost")
+
+        bucket._exchange = fail
+        with self.assertRaises(ConnectionError):
+            bucket.exchange("GET", "/bucket/key", {}, b"")
+        self.assertEqual(bucket.operations["GET"]["lost"], 1)
+        self.assertEqual(bucket.operations["GET"]["success"], 0)
+        self.assertEqual(bucket.operations["GET"]["failed"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
