@@ -17,7 +17,7 @@ The inherited process script SHA-256 was `2a249e2f36a75378e567a258a9e80e5247b837
 
 - [Inherited MS-105 raw log](ms105-final-5bee66e.log), SHA-256 `e9daca86cce79a01e232afadceac90862a2a02b24a66e2d3a9b8bbffd54772d2`.
 - [Capacity raw log](capacity-final-5bee66e.log), SHA-256 `4336455e5a609d33375dcdf4ad44110e933dc4b76a7e0e6d25a84b981e6ebf8e`. The 128 escaped-region pinned read, cold inspection and next update passed. Peak worker RSS was 34,832,384 bytes.
-- [MS-106 fault raw log](fault-final-5bee66e.log), SHA-256 `981fca61472936d2bd86deb2618e5801210b4876055afdfa288ac49109c205e9`. It covers interrupted commits, real duplicate feedback, delayed and lost uploads, all five SQL results at recovered cuts, both R3 overflow signs, initial failure, wrong mode and failed-delete recovery.
+- [MS-106 fault raw log](fault-final-5bee66e.log), SHA-256 `981fca61472936d2bd86deb2618e5801210b4876055afdfa288ac49109c205e9`. It covers interrupted commits, actual duplicate UPDATE redelivery and requested feedback at the prior durable cut, delayed and lost uploads, all five SQL results at recovered cuts, both R3 overflow signs, initial failure, wrong mode and failed-delete recovery.
 - [Trace raw log](trace-final-5bee66e.log), SHA-256 `32406b44bf5d57dacd95787965d72dbbfe8aa59c3d5aaaf924cb7a3b30d7178f`. It covers deterministic receiver saturation, full stderr, object-only recovery, missing and disappearing receivers, the durability gate and duplicate suppression.
 
 These observations apply to the named implementation and local configuration. They do not qualify a cloud provider, cross-host ownership or production deployment.
