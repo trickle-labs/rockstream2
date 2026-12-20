@@ -439,8 +439,9 @@ if __name__ == "__main__":
                       "compaction_decoder_sha256": hashlib.sha256(decoder.read_bytes()).hexdigest() if decoder else None,
                       "compaction_capture_scope": "whole arm, including startup and cold handoff; phase attribution unavailable"
                       if decoder else None,
-                      "note": "Latency is transaction-start through receipt of the post-commit publication event, "
-                      "including event queue, datagram and reader scheduling. The producer runs independently at "
+                      "note": "Latency is transaction-start through receipt of the post-durability and feedback "
+                      "event, an upper bound on commit-to-durable selection. It is not client read-response latency. "
+                      "It includes event queue, datagram, trace and reader scheduling overhead. The producer runs independently at "
                       "5/s; every cut must have one event. Snapshots independently sample complete cuts. "
                        "At 10 snapshots/s, each issues five result reads; smaller arms repeat sales. "
                       "Steady operations include continuous maintenance "
