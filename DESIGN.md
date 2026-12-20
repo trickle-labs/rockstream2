@@ -2,6 +2,8 @@
 
 **Status:** Proposed architecture, updated 2026-12-11. **Implementation:** G0 is complete and G1 is accepted for its declared semantic envelope at the [recorded baseline](VERIFICATION.md#g1-maintainer-acceptance-and-baseline). No production engine or qualified deployment profile. G1 acceptance and scoped G0 observations do not establish later-gate guarantees.
 
+**Current development profile.** [MS-105](docs/planning/implementation-plan.md#ms-105--continuous-local-postgresql-view) applies [ADR 0023](docs/adr/0023-embedded-preview.md) to local W1-G. The object-authority, separate input log, per-view defaults, retained version history, automatic quarantine reads and cloud deployment assumptions below describe other profiles. All ten invariants apply within the declared operations and failure model. A single SQLite commit checks the expected parent and exposes the complete group outcomes. No restore or transferable tokens are offered.
+
 **Baseline:** Rockstream `0.72.0`, commit [`d3f973a84f4263bedd6505039d7f469d4708c478`](https://github.com/trickle-labs/rockstream/commit/d3f973a84f4263bedd6505039d7f469d4708c478).
 
 ## 1. Thesis and architectural recommendation

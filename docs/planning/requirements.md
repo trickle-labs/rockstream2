@@ -2,6 +2,8 @@
 
 **Status:** Proposed, updated 2026-12-12. All targets are qualification goals; none are measured Rockstream 2 results. Read with the [design](../../DESIGN.md), [SQL contract](../reference/sql-and-apis.md), and [qualification plan](qualification.md).
 
+**Development scope.** [MS-105](implementation-plan.md#ms-105--continuous-local-postgresql-view) applies [ADR 0023](../adr/0023-embedded-preview.md) to continuous local PostgreSQL read models. The P0 object-only deployment, direct writes, durable history and delivery, online lifecycle, suspension and production platform requirements below remain with their existing profiles and gates. The embedded milestone uses bounded active snapshots and process recovery on intact local storage.
+
 ## 1. Users and workloads
 
 The external product is a **SQL-first streaming database**: users define tables and maintained views, then choose freshness, consistency and retention. Internally, a workload-centric incremental engine shares compatible computation and state across those views. Users should not need to operate a general computation graph or a separate coordination service to obtain the database guarantees.

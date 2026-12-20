@@ -49,6 +49,10 @@ These are targets for the [system invariants](DESIGN.md#3-invariants-that-organi
 
 Review changes to assumptions, action sets, parameter domains and expected outcomes alongside proof changes. Challenge the guards with mutations and inspect which production path actually runs. A passing solver result for a weaker property cannot close the original obligation.
 
+### Embedded preview obligations
+
+The [MS-105 evidence table](docs/planning/implementation-plan.md#ms-105--continuous-local-postgresql-view) owns the required positive and negative cases. All remain open for the composed binary. The [embedded authority](docs/design/consistency-and-storage.md#embedded-authority) owner maps INV-01–05 and INV-08 to exact SQL, source, group, replay and ownership guards and INV-06/07/09 to [reader](docs/reference/sql-and-apis.md#embedded-reads), [resource](docs/design/runtime-and-operations.md#embedded-operation) and reclamation boundaries. Reject foreign incarnations. Restore and transferable tokens (INV-10) are excluded. Check actual SQLite transactions, restart and PostgreSQL wire feedback independently. Prior object-CAS models and local prototype results cannot certify these transitions.
+
 ## 3. Production architecture for deterministic verification
 
 - Keep semantic kernels and metadata transition functions pure where practical. Separate state transition decisions from side effects; keep one implementation of production semantics and one independently implemented oracle.
