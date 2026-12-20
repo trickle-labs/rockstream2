@@ -1,0 +1,190 @@
+"""Shared helpers for the bounded native overlap comparison."""
+import argparse
+import importlib.util
+import json
+import math
+import os
+import platform
+import signal
+import subprocess
+import tempfile
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+from native_silo import silo
+
+MODULE = importlib.util.spec_from_file_location("native_checks", Path(__file__).with_name("check-native.py"))
+checks = importlib.util.module_from_spec(MODULE)
+MODULE.loader.exec_module(checks)
+
+JOINS = "FROM customers c JOIN orders o ON c.customer_id=o.customer_id"
+RESULTS = (
+    f"SELECT c.region, COUNT(*), SUM(o.amount) {JOINS} GROUP BY c.region",
+    f"SELECT c.region, COUNT(*) {JOINS} GROUP BY c.region",
+    f"SELECT c.region, CAST(SUM(o.amount) AS numeric(4,2)) {JOINS} GROUP BY c.region",
+    f"SELECT c.region, COUNT(*) {JOINS} WHERE o.amount > 0 GROUP BY c.region",
+    f"SELECT c.region, SUM(o.amount) {JOINS} WHERE o.amount > 0 GROUP BY c.region",
+)
+
+
+def expected(sql, index):
+    """Execute the independent SQL definition and return sorted typed rows."""
+    query = RESULTS[index]
+    fields = ("region, n, (amount * 100)::numeric(30,0)::text",
+              "region, n", "region, (amount * 100)::numeric(30,0)::text",
+              "region, n", "region, (amount * 100)::numeric(30,0)::text")[index]
+    aliases = ("region,n,amount", "region,n", "region,amount", "region,n", "region,amount")[index]
+    return json.loads(sql(f"""
+        SELECT coalesce(json_agg(json_build_array({fields}) ORDER BY region), '[]')
+        FROM ({query}) AS expected({aliases})
+    """))
+
+
+def delta(before, after):
+    """Subtract operation snapshots without treating a missing operation as a failure."""
+    result = {}
+    for operation, counters in after.items():
+        previous = before.get(operation, {})
+        result[operation] = {name: value - previous.get(name, 0) for name, value in counters.items()}
+        if any(value < 0 for value in result[operation].values()):
+            raise ValueError("operation counters regressed")
+    if set(before) - set(after):
+        raise ValueError("operation disappeared")
+    return result
+
+
+def percentile(samples, probability):
+    if not samples or not 0 < probability <= 1:
+        raise ValueError("invalid percentile")
+    return sorted(samples)[math.ceil(len(samples) * probability) - 1]
+
+
+@contextmanager
+def worker(binary, root, bucket, count, mode):
+    with tempfile.TemporaryDirectory(dir="/private/tmp") as scratch:
+        environment = {"HOME": scratch, "TMPDIR": scratch, "ROCKSTREAM_PG_SOCKET": str(root),
+                       "ROCKSTREAM_NATIVE_EXCLUSIVE": "confirmed",
+                       "ROCKSTREAM_NATIVE_RESULTS": str(count)}
+        with subprocess.Popen([str(binary), "native", mode, str(bucket.port), bucket.name],
+                              cwd=scratch, env=environment, text=True, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+            def ask(command=None):
+                if command is not None:
+                    print(command, file=process.stdin, flush=True)
+                return json.loads(checks.line(process.stdout))
+
+            try:
+                yield process, ask
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=5)
+
+
+def verify(sql, ask, count, cut):
+    for index in range(count):
+        actual = ask("sales" if index == 0 else f"r{index + 1}")
+        if actual["cut"] != cut or actual["status"] != "active":
+            raise AssertionError(f"wrong publication boundary {actual}")
+        checks.equal(actual["rows"], expected(sql, index))
+    checks.equal(ask("orders"), checks.oracle(sql, cut)[1])
+
+
+def run_arm(binary, store, count, repetition):
+    with (store.bucket() as bucket, tempfile.TemporaryDirectory(dir="/private/tmp") as name,
+          checks.postgres(Path(name)) as (sql, _)):
+        root = Path(name)
+        sql("INSERT INTO orders VALUES (105,8,-1);")
+        with worker(binary, root, bucket, count, "init") as (process, ask):
+            start = ask()["ready"]
+            verify(sql, ask, count, start)
+            baseline = ask("stats")
+            prior = bucket.stats()
+            latencies = []
+            begin = time.monotonic()
+            cut = start
+            for index in range(96):
+                time.sleep(max(0, begin + index / 5 - time.monotonic()))
+                transaction_start = time.monotonic()
+                amount = (-100, 0, 100)[index % 3]
+                cut = checks.commit(sql, f"""
+                    UPDATE customers SET region=CASE region WHEN 'North' THEN 'West' ELSE 'North' END
+                    WHERE customer_id=1;
+                    UPDATE orders SET amount={amount}/100.0 WHERE order_id=102;
+                    DELETE FROM orders WHERE order_id=103;
+                    INSERT INTO orders VALUES (103,2,7);
+                """)
+                while True:
+                    published = ask("sales")
+                    if published["cut"] == cut:
+                        break
+                    if published["cut"] > cut or time.monotonic() - transaction_start > 20:
+                        raise AssertionError("publication cut missed")
+                    time.sleep(0.01)
+                latencies.append(time.monotonic() - transaction_start)
+                verify(sql, ask, count, cut)
+            elapsed = time.monotonic() - begin
+            after = ask("stats")
+            steady = bucket.stats()
+            ask("maintain")
+            time.sleep(4)
+            settled = ask("collect")
+            collected = bucket.stats()
+            print("quit", file=process.stdin, flush=True)
+            _, status, usage = os.wait4(process.pid, 0)
+            process.returncode = os.waitstatus_to_exitcode(status)
+            checks.equal(process.returncode, 0)
+        bucket.drain()
+        cold_before = bucket.stats()
+        cold_start = time.monotonic()
+        with worker(binary, root, bucket, count, "resume") as (process, ask):
+            checks.equal(ask()["ready"], cut)
+            cold_ready = time.monotonic() - cold_start
+            cold_recovered = bucket.stats()
+            verify(sql, ask, count, cut)
+            next_cut = checks.commit(sql, """
+                INSERT INTO customers VALUES (8,'New');
+                UPDATE orders SET amount=1 WHERE order_id=105;
+            """)
+            checks.drain(sql, next_cut)
+            verify(sql, ask, count, next_cut)
+            print("quit", file=process.stdin, flush=True)
+            checks.equal(process.wait(timeout=20), 0)
+        bucket.drain()
+        cold_after = bucket.stats()
+        return {
+            "results": count, "repetition": repetition, "transactions": 96,
+            "elapsed_seconds": elapsed, "transactions_per_second": 96 / elapsed,
+            "latency_upper_seconds": {"p50": percentile(latencies, .5), "p99": percentile(latencies, .99),
+                                      "max": max(latencies)},
+            "worker_cpu_seconds": usage.ru_utime + usage.ru_stime,
+            "peak_rss_bytes_darwin": usage.ru_maxrss,
+            "state_counters_start": baseline, "state_counters_end": after,
+            "steady_operations": delta(prior["operations"], steady["operations"]),
+            "admin_operations": delta(steady["operations"], collected["operations"]),
+            "cold_recovery_operations": delta(cold_before["operations"], cold_recovered["operations"]),
+            "cold_check_and_update_operations": delta(cold_recovered["operations"], cold_after["operations"]),
+            "cold_ready_seconds": cold_ready, "settled_state": settled,
+            "peak_objects": collected["peak_count"], "peak_bytes": collected["peak_bytes"],
+            "settled_objects": collected["live_count"], "settled_bytes": collected["live_bytes"],
+        }
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path, required=True)
+    args = parser.parse_args()
+    binary = args.binary.resolve(strict=True)
+    signal.signal(signal.SIGALRM, checks.timeout)
+    print(json.dumps({"binary": str(binary), "platform": platform.platform(),
+                      "note": "Latency is transaction-start to readable cut, including PostgreSQL "
+                       "COMMIT lookup and polling. Steady operations include continuous maintenance "
+                       "and result reads. Admin phase includes maintenance. Counters cover complete "
+                       "proxy requests and delivered response bodies. No HTTP header bytes. "
+                       "Requests include retries but do not identify them. CPU and RSS cover the "
+                       "entire first worker lifetime, including checks and collection."}))
+    with silo() as store:
+        for repetition in range(3):
+            for count in (1, 2, 5):
+                print(json.dumps(run_arm(binary, store, count, repetition)), flush=True)
