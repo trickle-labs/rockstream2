@@ -5,6 +5,7 @@ from unittest.mock import patch
 from benchmark_native_overlap import (
     access_delta,
     check_snapshot_lateness,
+    check_diagnostic_lateness,
     class_delta,
     delta,
     measured_reads,
@@ -13,6 +14,7 @@ from benchmark_native_overlap import (
     receive_datagram,
     retry_sample,
     retry_cold_samples,
+    timed_request,
     require_commit_bracket,
     require_event_cuts,
     require_latency_samples,
@@ -23,6 +25,17 @@ from benchmark_native_overlap import (
 
 
 class MeasurementTests(unittest.TestCase):
+    def test_diagnostic_schedule_keeps_gate_and_original_failure(self):
+        check_diagnostic_lateness(1, 1.099, lambda: {})
+        with self.assertRaisesRegex(AssertionError, "snapshot read schedule missed"):
+            check_diagnostic_lateness(1, 1.1, lambda: 1 / 0)
+        timings = []
+        with self.assertRaisesRegex(ValueError, "injected"):
+            timed_request(lambda _: (_ for _ in ()).throw(ValueError("injected")), "sales", timings)
+        self.assertEqual(len(timings), 1)
+        self.assertEqual(timings[0][0], "sales")
+        self.assertLessEqual(timings[0][1], timings[0][2])
+
     def test_retry_samples_require_both_nonnegative_counters(self):
         value = {"scheduled_object": 1, "scheduled_multipart": 0}
         self.assertEqual(retry_sample({"retry_notifications": value}), value)

@@ -82,6 +82,38 @@ def check_snapshot_lateness(target, now):
         raise AssertionError("snapshot read schedule missed")
 
 
+def diagnostic_result(action):
+    try:
+        return action()
+    except Exception as error:  # noqa: BLE001 - diagnostics cannot mask the original failure
+        return {"diagnostic_error": type(error).__name__}
+
+
+def timed_request(ask, command, timings):
+    start = time.monotonic_ns()
+    try:
+        return ask(command)
+    finally:
+        timings.append((command, start, time.monotonic_ns()))
+
+
+def process_cpu_diagnostic(pid):
+    result = subprocess.run(["ps", "-p", str(pid), "-o", "%cpu=,time=,state="],
+                            capture_output=True, text=True, timeout=1, check=False)
+    if result.returncode:
+        raise RuntimeError("process CPU sample unavailable")
+    return result.stdout.strip()[:512]
+
+
+def check_diagnostic_lateness(target, now, context):
+    try:
+        check_snapshot_lateness(target, now)
+    except AssertionError as error:
+        detail = diagnostic_result(context)
+        raise AssertionError(f"{error}: " + json.dumps({"target": target, "actual": now,
+                             "lateness": now - target, "context": detail})) from error
+
+
 def require_snapshot_schedule(begin, rate, samples):
     period = snapshot_period(rate)
     if not samples or len(samples) > 1024:
@@ -390,6 +422,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                 cut = start
                 lock = threading.Lock()
                 boundaries = {}
+                producer_metrics = {}
                 clock_offsets = []
                 clock_brackets = []
                 read_responses = []
@@ -404,6 +437,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                         late.append(transaction_start - target)
                         position, xid = source_commit(sql, change(index))
                         with lock:
+                            producer_metrics["last_commit_and_wal_lookup_seconds"] = time.monotonic() - transaction_start
                             if position in boundaries or any(item[2] == xid for item in boundaries.values()):
                                 raise AssertionError("duplicate source transaction")
                             boundaries[position] = (index, transaction_start, xid, start_mono, start_wall, start_bracket)
@@ -414,24 +448,46 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                 seen = set()
                 snapshot_schedule = []
                 next_read = begin
+                previous_stages = {}
                 with ThreadPoolExecutor(1) as pool:
                     producer = pool.submit(produce)
                     while True:
                         time.sleep(max(0, next_read - time.monotonic()))
                         actual_start = time.monotonic()
-                        check_snapshot_lateness(next_read, actual_start)
+                        def context():
+                            source = {"error": "producer lock deadline"}
+                            if lock.acquire(timeout=.25):
+                                try:
+                                    source = {"boundaries": len(boundaries), "producer_metrics": dict(producer_metrics)}
+                                finally:
+                                    lock.release()
+                            proxy = {"error": "proxy lock deadline"}
+                            if bucket.lock.acquire(timeout=.25):
+                                try:
+                                    proxy = {"operations_inflight": bucket.operations_inflight,
+                                             "handler_iterations": bucket.wire_handler_iterations}
+                                finally:
+                                    bucket.lock.release()
+                            return {"window": window, "wall_time_ns": time.time_ns(), "completed_reads": len(read_responses),
+                                    "worker_status": process.poll(), "producer_done": producer.done(),
+                                    "source": source, "proxy": proxy, "previous_stages": previous_stages,
+                                    "worker_ps_after_failure": diagnostic_result(lambda: process_cpu_diagnostic(process.pid))}
+                        check_diagnostic_lateness(next_read, actual_start, context)
                         if len(snapshot_schedule) == 1024:
                             raise AssertionError("snapshot schedule sample capacity")
                         snapshot_schedule.append((next_read, actual_start))
                         next_read = begin + len(snapshot_schedule) * read_period
-                        checks.equal(ask("begin"), {"ok": True})
-                        values = [ask("sales" if i == 0 else f"r{i + 1}") for i in range(count)]
-                        padding = [ask("sales") for _ in range(5 - count)]
+                        snapshot_started = time.monotonic()
+                        commands = []
+                        checks.equal(timed_request(ask, "begin", commands), {"ok": True})
+                        values = [timed_request(ask, "sales" if i == 0 else f"r{i + 1}", commands) for i in range(count)]
+                        padding = [timed_request(ask, "sales", commands) for _ in range(5 - count)]
                         for value in padding:
                             checks.equal(value, values[0])
-                        orders = ask("orders")
-                        checks.equal(ask("end"), {"ok": True})
+                        orders = timed_request(ask, "orders", commands)
+                        checks.equal(timed_request(ask, "end", commands), {"ok": True})
                         response_mono, response_wall, response_bracket = clock_pair()
+                        previous_stages = {"snapshot": time.monotonic() - snapshot_started, "commands_ns": commands}
                         clock_offsets.append(response_wall - response_mono)
                         clock_brackets.append(response_bracket)
                         published = values[0]["cut"]
@@ -439,6 +495,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                             raise AssertionError("snapshot cut regressed")
                         read_responses.append((published, response_wall, response_mono, response_bracket))
                         if published != start and published not in seen:
+                            boundary_started = time.monotonic()
                             deadline = time.monotonic() + 20
                             while True:
                                 with lock:
@@ -448,6 +505,8 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                                 if producer.done() or time.monotonic() > deadline:
                                     raise AssertionError("no source transaction for cut")
                                 time.sleep(.001)
+                            previous_stages["boundary_wait"] = time.monotonic() - boundary_started
+                            oracle_started = time.monotonic()
                             index, _, _, _, _, _ = entry
                             rows, order_rows = oracle[index]
                             for i, value in enumerate(values):
@@ -457,6 +516,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                             checks.equal(orders["cut"], published)
                             checks.equal(orders["rows"], order_rows)
                             seen.add(published)
+                            previous_stages["oracle"] = time.monotonic() - oracle_started
                         if producer.done():
                             cut, offer_lateness = producer.result()
                             if published == cut:
