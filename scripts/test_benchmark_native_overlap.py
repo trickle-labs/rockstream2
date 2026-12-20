@@ -8,10 +8,18 @@ from benchmark_native_overlap import (
     percentile,
     receive_datagram,
     require_event_cuts,
+    require_latency_samples,
 )
 
 
 class MeasurementTests(unittest.TestCase):
+    def test_latency_samples_reject_missing_duplicate_and_invalid(self):
+        require_latency_samples({10, 20}, [(10, .1), (20, .2)])
+        for samples in ([(10, .1)], [(10, .1), (10, .2)], [(10, .1), (20, float("nan"))],
+                        [(10, -.1), (20, .2)]):
+            with self.assertRaises(AssertionError):
+                require_latency_samples({10, 20}, samples)
+
     def test_datagram_timeout_does_not_end_reader(self):
         receiver, sender = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
         with receiver, sender:

@@ -82,6 +82,14 @@ def require_event_cuts(expected, actual):
         raise AssertionError(f"publication event cut mismatch: expected {sorted(expected)}, got {sorted(actual)}")
 
 
+def require_latency_samples(expected, samples):
+    cuts = [cut for cut, _ in samples]
+    if len(cuts) != len(set(cuts)) or set(cuts) != set(expected):
+        raise AssertionError("latency sample cut mismatch")
+    if any(not math.isfinite(value) or value < 0 for _, value in samples):
+        raise AssertionError("invalid latency sample")
+
+
 def receive_datagram(receiver):
     try:
         return receiver.recv(129)
@@ -235,6 +243,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                 before = ask("stats")
                 prior = bucket.stats()
                 latencies = []
+                raw_latencies = []
                 begin = time.monotonic()
                 cut = start
                 lock = threading.Lock()
@@ -309,8 +318,10 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                     if event_time < transaction_start:
                         raise AssertionError("publication event precedes source transaction")
                     latencies.append(event_time - transaction_start)
+                    raw_latencies.append((position, event_time - transaction_start))
                 if len(latencies) != 96:
                     raise AssertionError(f"missing source boundaries: {len(latencies)}/96")
+                require_latency_samples(boundaries, raw_latencies)
                 expected_event_cuts.update(boundaries)
                 if offer_lateness >= .2:
                     raise AssertionError(f"producer missed offer schedule by {offer_lateness}s")
@@ -332,6 +343,8 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                                 "latency_p50": percentile(latencies, .5),
                                 "latency_p99": percentile(latencies, .99),
                                 "latency_max": max(latencies),
+                                "event_latency_samples": raw_latencies,
+                                "sampled_snapshot_cut_ids": sorted(seen),
                                 "sampled_snapshot_cuts": len(seen),
                                 "access": access_delta(before["access"], after["access"]),
                                 "operations": delta(prior["operations"], steady["operations"]),
