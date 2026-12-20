@@ -68,9 +68,11 @@ def access_delta(before, after):
     if before["instrumented"] != after["instrumented"]:
         raise ValueError("instrumentation changed")
     result = {"instrumented": before["instrumented"]}
-    result["source_map_accesses"] = after["source_map_accesses"] - before["source_map_accesses"]
-    if result["source_map_accesses"] < 0:
-        raise ValueError("access counter regressed")
+    for name in ("source_map_accesses", "read_state_rows", "read_copied_rows", "recovery_source_rows",
+                 "recovery_result_rows", "head_serialized_bytes"):
+        result[name] = after[name] - before[name]
+        if result[name] < 0:
+            raise ValueError("access counter regressed")
     name = "result_map_accesses"
     result[name] = delta({name: before[name]}, {name: after[name]})[name]
     for name in ("unfiltered", "filtered"):
@@ -258,6 +260,7 @@ def run_arm(binary, store, count, repetition, unrelated):
         with worker(binary, root, bucket, count, "resume") as (process, ask):
             checks.equal(ask()["ready"], cut)
             cold_ready = time.monotonic() - cold_start
+            cold_stats = ask("stats")
             cold_recovered = bucket.stats()
             verify(sql, ask, count, cut)
             next_cut = checks.commit(sql, """
@@ -287,7 +290,7 @@ def run_arm(binary, store, count, repetition, unrelated):
             "phase_boundary_inflight": [prior["operations_inflight"], steady["operations_inflight"],
                                         collected["operations_inflight"], cold_before["operations_inflight"],
                                         cold_recovered["operations_inflight"], cold_after["operations_inflight"]],
-            "cold_ready_seconds": cold_ready, "settled_state": settled,
+            "cold_ready_seconds": cold_ready, "cold_access": cold_stats["access"], "settled_state": settled,
             "peak_objects": collected["peak_count"], "peak_bytes": collected["peak_bytes"],
             "settled_objects": collected["live_count"], "settled_bytes": collected["live_bytes"],
         }
@@ -307,7 +310,8 @@ if __name__ == "__main__":
                       "polling. The producer runs independently at 5/s; all cuts must be observed. "
                        "At 10 snapshots/s, each issues five result reads; smaller arms repeat sales. "
                       "Steady operations include continuous maintenance "
-                       "and result reads. Admin phase includes maintenance. Counters cover complete "
+                       "and result reads. Admin phase includes maintenance. Cold recovery phase "
+                       "includes one stats request. Counters cover complete "
                        "proxy requests and upstream response bodies, including responses whose "
                        "client may have disconnected. No HTTP header bytes. "
                        "Completed operations are charged to their completion phase; concurrent "

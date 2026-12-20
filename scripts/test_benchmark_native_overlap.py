@@ -9,6 +9,9 @@ class MeasurementTests(unittest.TestCase):
                   "unfiltered": {"probes": 4}, "filtered": {"probes": 2}}
         after = {"instrumented": True, "source_map_accesses": 4, "result_map_accesses": {"sales": 10},
                  "unfiltered": {"probes": 7}, "filtered": {"probes": 3}}
+        for name in ("read_state_rows", "read_copied_rows", "recovery_source_rows",
+                     "recovery_result_rows", "head_serialized_bytes"):
+            before[name], after[name] = 0, 1
         self.assertEqual(access_delta(before, after)["unfiltered"]["probes"], 3)
         with self.assertRaises(ValueError):
             access_delta(after, before)
