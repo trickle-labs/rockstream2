@@ -7,7 +7,9 @@ offline with the example at commit `1de4e259ea9dcfaaf944cdd91ec9abc2bc78c6b6`.
 
 The debug Rockstream binary SHA-256 was
 `903e481f7be0b4c55baccbb6d309f13258f889432d5df43f482422dacd848e64`.
-Its exact source revision has not yet been mapped. The decoder SHA-256 was
+It came from an uncommitted working tree based on `cc442412` with an
+additional blocked-stderr trace draft. It cannot establish final-candidate
+behavior. The decoder SHA-256 was
 `895d9b5eb67fc9c360033b06bd9a1a4b2d3d4e3c145232cc5e1ea2ec0a8938cb`.
 The host used disposable PostgreSQL 18.7 and the pinned local Silo fixture.
 
