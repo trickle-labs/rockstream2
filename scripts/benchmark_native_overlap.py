@@ -117,6 +117,12 @@ def retry_sample(stats):
     return value
 
 
+def retry_cold_samples(ready, final):
+    first, last = retry_sample(ready), retry_sample(final)
+    delta(first, last)
+    return {"ready": first, "final": last}
+
+
 def require_latency_samples(expected, samples):
     cuts = [cut for cut, _ in samples]
     if len(cuts) != len(set(cuts)) or set(cuts) != set(expected):
@@ -579,9 +585,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
             verify(sql, ask, count, cut)
             cold_update = measure_first_cold_update(sql, ask, count)
             next_cut = cold_update["cut"]
-            cold_final_retry = retry_sample(ask("stats")) if retry_enabled else None
-            if retry_enabled:
-                delta(retry_sample(cold_stats), cold_final_retry)
+            cold_retry = retry_cold_samples(cold_stats, ask("stats")) if retry_enabled else None
             print("quit", file=process.stdin, flush=True)
             checks.equal(process.wait(timeout=20), 0)
         require_event_cuts({next_cut}, process.commit_events)
@@ -636,7 +640,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                                              cold_recovered["wire_handler_iterations"], cold_after["wire_handler_iterations"]],
             "cold_ready_seconds": cold_ready, "cold_access": cold_stats["access"],
             "first_cold_update": cold_update, "settled_state": settled,
-            "retry_notification_cold_final": cold_final_retry,
+            "retry_notification_cold_samples": cold_retry,
             "compactions_capture": capture_result,
             "transport_failures": cold_after["transport_failures"],
             "peak_objects": collected["peak_count"], "peak_bytes": collected["peak_bytes"],
@@ -708,6 +712,8 @@ if __name__ == "__main__":
                        "attempts and independent maintenance reschedules are not generally attributable. "
                        "Optional cumulative notification samples count scheduled SlateDB retries, "
                        "not completed retries, and do not cover other retry layers or unsampled shutdown events. "
+                       "Counter snapshots are separate relaxed atomic reads while background tasks continue, "
+                       "not an atomic cross-counter or exact phase cut. "
                        "A prior initial LIST 503 negative control observed no retry on that path. CPU and RSS cover the "
                        "entire first worker lifetime, including checks and collection."}))
     with silo() as store:

@@ -15,7 +15,7 @@ struct Counter {
     object: AtomicU64,
     multipart: AtomicU64,
     unknown: AtomicBool,
-    overflow: AtomicBool,
+    incomplete: AtomicBool,
 }
 
 impl Counter {
@@ -24,18 +24,35 @@ impl Counter {
             object: AtomicU64::new(0),
             multipart: AtomicU64::new(0),
             unknown: AtomicBool::new(false),
-            overflow: AtomicBool::new(false),
+            incomplete: AtomicBool::new(false),
         }
     }
 
     fn snapshot(&self) -> Result<Value, &'static str> {
-        if self.unknown.load(Ordering::Relaxed) || self.overflow.load(Ordering::Relaxed) {
+        if self.unknown.load(Ordering::Relaxed) || self.incomplete.load(Ordering::Relaxed) {
             return Err("retry notification accounting incomplete");
         }
         Ok(
             json!({"scheduled_object": self.object.load(Ordering::Relaxed),
                   "scheduled_multipart": self.multipart.load(Ordering::Relaxed)}),
         )
+    }
+
+    fn increment(&self, count: &AtomicU64, attempts: usize) {
+        for _ in 0..attempts {
+            let current = count.load(Ordering::Relaxed);
+            let Some(next) = current.checked_add(1) else {
+                self.incomplete.store(true, Ordering::Relaxed);
+                return;
+            };
+            if count
+                .compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                return;
+            }
+        }
+        self.incomplete.store(true, Ordering::Relaxed);
     }
 }
 
@@ -56,12 +73,7 @@ impl Log for Counter {
                 return;
             }
         };
-        if count
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .is_err()
-        {
-            self.overflow.store(true, Ordering::Relaxed);
-        }
+        self.increment(count, 16);
     }
 
     fn flush(&self) {}
@@ -183,5 +195,29 @@ mod tests {
             install(),
             Err("retry notification logger already installed")
         );
+    }
+
+    #[test]
+    fn contention_is_bounded_and_loss_is_not_reported_as_complete() {
+        let counter = std::sync::Arc::new(Counter::new());
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let counter = counter.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..1_000 {
+                        counter.increment(&counter.object, 16);
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        if let Ok(snapshot) = counter.snapshot() {
+            assert_eq!(snapshot["scheduled_object"], 8_000);
+        }
+        let exhausted = Counter::new();
+        exhausted.increment(&exhausted.object, 0);
+        assert!(exhausted.snapshot().is_err());
     }
 }
