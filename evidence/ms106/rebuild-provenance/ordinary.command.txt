@@ -1,0 +1,5 @@
+Working directory: /private/tmp/ms106-provenance.5iTJDTDB/ordinary
+CARGO_TARGET_DIR=/private/tmp/ms106-provenance.5iTJDTDB/targets/ordinary
+RUSTFLAGS=
+unset RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS
+cargo build -p rock-cli --release --locked --offline
