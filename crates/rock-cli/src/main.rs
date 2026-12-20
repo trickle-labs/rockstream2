@@ -35,6 +35,8 @@ use std::{
 };
 use tokio::{net::TcpListener, runtime::Builder};
 
+#[cfg(unix)]
+mod embedded;
 mod postgres_source;
 
 const PRINCIPAL: &str = "rockstream_local";
@@ -255,6 +257,16 @@ fn print_help() {
 }
 
 fn main() -> ExitCode {
+    #[cfg(unix)]
+    if env::args_os().nth(1).as_deref() == Some(OsStr::new("embedded")) {
+        return match embedded::run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("embedded: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let mut arguments = env::args_os().skip(1);
     if arguments.next().as_deref() == Some(OsStr::new("probe")) {
         return match parse_probe_port(arguments) {

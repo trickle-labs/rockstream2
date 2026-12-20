@@ -26,6 +26,9 @@ rock-meta = { path = "../rock-meta" }
 rock-runtime = { path = "../rock-runtime" }
 rock-server = { path = "../rock-server" }
 rock-sql = { path = "../rock-sql" }
+rusqlite = { version = "=0.41.0", features = ["bundled", "fallible_uint"] }
+rustix = { version = "=1.1.6", features = ["fs"] }
+serde_json = "=1.0.157"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-postgres = "=0.7.19"
 
