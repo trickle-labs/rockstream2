@@ -128,3 +128,30 @@ PostgreSQL directory remains available for manual removal.
   stage timeout. Confirmed remote creation and accurate, durable presence of
   the latest prefix are required. A silently removed terminal WAL object
   could resemble an older valid database.
+
+## Overlapping results
+
+The [MS-106 fixture](../design/native-overlap.md) is an opt-in development
+path. Set `ROCKSTREAM_NATIVE_RESULTS` to `1`, `2` or `5` for init,
+resume and inspection. Use a new private bucket. The count and definitions
+are checked on reopen. Read `sales` and, when enabled, `r2` through `r5`.
+The original `orders` group remains present in every mode. If R3 fails,
+`r3` refuses and `r3 stale` reports its prior result and failure. An
+initial failure has no prior result.
+
+Five-result mode uses two independently bounded kernels. Each admits at most
+32 MiB of logical kernel state and 100 million work units per application.
+The combined kernel limits are therefore 64 MiB and 200 million work units,
+in addition to source maps, result maps, serialization and the reader copy.
+The source remains limited to 256 rows, the overlap head to 512 KiB encoded,
+and a reader copy to 2 MiB encoded. Exceeding a bound stops the affected
+operation. These are logical bounds, not a process memory limit. Use the
+existing RSS containment measurement and report observed peaks.
+
+For the comparison harness, `ROCKSTREAM_NATIVE_TRACE` may name a private
+Unix datagram receiver. After durable commitment and feedback, the worker
+sends the source cut using a nonblocking datagram. A full or unavailable
+receiver stops the worker. Trace errors use the exit status rather than
+writing to a potentially blocked diagnostic pipe. The harness must verify
+that it received every expected cut. Receiver timestamps include scheduling,
+feedback and tracing overhead.
