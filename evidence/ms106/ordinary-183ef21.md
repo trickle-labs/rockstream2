@@ -1,6 +1,6 @@
 # Ordinary comparison with unresolved source provenance
 
-The synthetic local comparison exited 0. [Raw JSONL](ordinary-183ef21.jsonl) contains metadata and all 18 arms. [Stderr](ordinary-183ef21.stderr) is empty. SHA-256 values are `d5d52787173984c94d16a4b0303ab9b37600e3b251db629606f2d92eb545d1bd` and `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`, respectively.
+The synthetic local comparison's [raw JSONL](ordinary-183ef21.jsonl) contains metadata and all 18 arms. [Stderr](ordinary-183ef21.stderr) is empty. The prior report stated that the process exited 0, but the retained JSONL and stderr do not independently establish its exit status. SHA-256 values are `d5d52787173984c94d16a4b0303ab9b37600e3b251db629606f2d92eb545d1bd` and `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`, respectively.
 
 Ordinary release binary SHA-256 was `07fe52390554c34b40b83b21171fc2675990e7d4e2cfa773c30a0b3d3084b84e`, but its exact source checkout is unresolved. The original evidence note attributed it to clean merged source `183ef21b6c4ae0c9b14582019e2576d2390a0b46`, while contemporaneous progress associated the run with `5bee66e8565719e3927050ac88342be74e286642`. The output filename below also contains `5bee`. Neither claim has been independently established. A later rebuild cannot prove the provenance of the binary used for this run.
 
