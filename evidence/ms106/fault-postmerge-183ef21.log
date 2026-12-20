@@ -1,0 +1,32 @@
+exit init normal peak_rss_bytes 31571968 cpu_s 0.063 elapsed_s 0.407
+exit resume before peak_rss_bytes 31490048 cpu_s 0.066 elapsed_s 0.383
+exit resume normal peak_rss_bytes 31784960 cpu_s 0.08 elapsed_s 0.488
+exit resume after peak_rss_bytes 32374784 cpu_s 0.107 elapsed_s 0.423
+suppressed PostgreSQL redelivery 25269752
+exit resume redeliver peak_rss_bytes 32014336 cpu_s 0.107 elapsed_s 0.572
+requested reply pid sent write flush apply time_us 40981|25270072|25269904|25269904|25269904|1797781407225530
+requested reply pid sent write flush apply time_us 40981|25270072|25269904|25269904|25269904|1797781409226252
+exit resume pending peak_rss_bytes 32325632 cpu_s 0.263 elapsed_s 4.278
+exit resume normal peak_rss_bytes 31948800 cpu_s 0.089 elapsed_s 0.489
+exit resume normal peak_rss_bytes 32227328 cpu_s 0.1 elapsed_s 0.611
+exit resume normal peak_rss_bytes 32407552 cpu_s 0.215 elapsed_s 1.407
+exit resume normal peak_rss_bytes 32505856 cpu_s 0.12 elapsed_s 0.624
+exit resume normal peak_rss_bytes 32325632 cpu_s 0.089 elapsed_s 0.281
+exit resume normal peak_rss_bytes 32309248 cpu_s 0.107 elapsed_s 0.605
+exit resume normal peak_rss_bytes 31850496 cpu_s 0.07 elapsed_s 0.235
+Interrupted writes and delayed upload recovery passed
+exit init normal peak_rss_bytes 31571968 cpu_s 0.08 elapsed_s 0.688
+exit resume normal peak_rss_bytes 31637504 cpu_s 0.074 elapsed_s 0.394
+R3 overflow, reversal, restart and sign change passed 25269304 25269648 25269816
+exit init normal peak_rss_bytes 31719424 cpu_s 0.084 elapsed_s 0.697
+exit resume normal peak_rss_bytes 31752192 cpu_s 0.086 elapsed_s 0.432
+R3 overflow, reversal, restart and sign change passed 25269304 25269648 25269816
+exit init normal peak_rss_bytes 31752192 cpu_s 0.067 elapsed_s 0.409
+initial R3 failure, healthy siblings, cold reopen and wrong-mode refusal passed 25269304 25269592
+exit init storage pressure peak_rss_bytes 33882112 cpu_s 6.204 elapsed_s 52.647
+exit resume pending peak_rss_bytes 32686080 cpu_s 0.179 elapsed_s 0.315
+exit resume storage pressure peak_rss_bytes 33292288 cpu_s 0.341 elapsed_s 0.481
+pressure {'access': {'filtered': None, 'head_serialized_bytes': 338, 'instrumented': False, 'read_copied_rows': 5, 'read_state_rows': 5, 'recovery_result_rows': 51, 'recovery_source_rows': 17, 'result_map_accesses': {'head_serialization_visits': 8, 'orders': 1, 'r2': 2, 'r3': 2, 'r4': 2, 'r5': 2, 'sales': 2}, 'source_map_accesses': 3, 'unfiltered': None}, 'bytes': 5463, 'cut': 25302096, 'epoch': 6, 'floor': 25302096, 'last_compacted': '01MAA20QHKP4PN7G5EV67YBEE8', 'objects': 9, 'peak_queued': 1, 'queued': 0, 'receipts': 1, 'replay_after': 205, 'sequence': 194, 'source_restart_lag': 4256, 'wal': 1} {'requests': 11049, 'peak_count': 299, 'peak_bytes': 208571, 'peak_inflight': 8, 'fences_created': 6, 'fences_deleted': 6, 'sst_created': 24, 'sst_deleted': 20, 'compaction_records': 39, 'wal_reads': 1, 'wal_bytes_read': 657, 'deletions': 310, 'failed_deletes': 6301, 'failed_reads': 0, 'live_bytes': 5463, 'live_count': 9, 'wal_count': 1, 'wal_bytes': 657, 'fences': 0, 'sst_count': 4, 'operations': {'LIST': {'requests': 680, 'request_bytes': 0, 'response_bytes': 13374081, 'success': 680, 'failed': 0, 'lost': 0}, 'PUT': {'requests': 356, 'request_bytes': 230267, 'response_bytes': 1192, 'success': 354, 'failed': 2, 'lost': 0}, 'GET': {'requests': 3345, 'request_bytes': 0, 'response_bytes': 1035748, 'success': 514, 'failed': 2831, 'lost': 0}, 'HEAD': {'requests': 57, 'request_bytes': 0, 'response_bytes': 0, 'success': 10, 'failed': 47, 'lost': 0}, 'MULTI_DELETE': {'requests': 6611, 'request_bytes': 1142330, 'response_bytes': 70458, 'success': 310, 'failed': 6301, 'lost': 0}}, 'operations_by_class': {'shared': {'LIST': {'requests': 680, 'request_bytes': 0, 'response_bytes': 13374081, 'success': 680, 'failed': 0, 'lost': 0}}, 'manifest': {'PUT': {'requests': 51, 'request_bytes': 57478, 'response_bytes': 1192, 'success': 49, 'failed': 2, 'lost': 0}, 'GET': {'requests': 1061, 'request_bytes': 0, 'response_bytes': 672797, 'success': 158, 'failed': 903, 'lost': 0}, 'MULTI_DELETE': {'requests': 714, 'request_bytes': 128520, 'response_bytes': 11184, 'success': 48, 'failed': 666, 'lost': 0}, 'HEAD': {'requests': 2, 'request_bytes': 0, 'response_bytes': 0, 'success': 2, 'failed': 0, 'lost': 0}}, 'other/mixed': {'GET': {'requests': 1610, 'request_bytes': 0, 'response_bytes': 23403, 'success': 168, 'failed': 1442, 'lost': 0}, 'PUT': {'requests': 37, 'request_bytes': 65, 'response_bytes': 0, 'success': 37, 'failed': 0, 'lost': 0}}, 'wal': {'HEAD': {'requests': 55, 'request_bytes': 0, 'response_bytes': 0, 'success': 8, 'failed': 47, 'lost': 0}, 'PUT': {'requests': 205, 'request_bytes': 129838, 'response_bytes': 0, 'success': 205, 'failed': 0, 'lost': 0}, 'MULTI_DELETE': {'requests': 5119, 'request_bytes': 870230, 'response_bytes': 45492, 'success': 204, 'failed': 4915, 'lost': 0}, 'GET': {'requests': 1, 'request_bytes': 0, 'response_bytes': 657, 'success': 1, 'failed': 0, 'lost': 0}}, 'compaction_metadata': {'PUT': {'requests': 39, 'request_bytes': 22702, 'response_bytes': 0, 'success': 39, 'failed': 0, 'lost': 0}, 'GET': {'requests': 549, 'request_bytes': 0, 'response_bytes': 303432, 'success': 63, 'failed': 486, 'lost': 0}, 'MULTI_DELETE': {'requests': 496, 'request_bytes': 92256, 'response_bytes': 9082, 'success': 38, 'failed': 458, 'lost': 0}}, 'sst': {'PUT': {'requests': 24, 'request_bytes': 20184, 'response_bytes': 0, 'success': 24, 'failed': 0, 'lost': 0}, 'GET': {'requests': 124, 'request_bytes': 0, 'response_bytes': 35459, 'success': 124, 'failed': 0, 'lost': 0}, 'MULTI_DELETE': {'requests': 282, 'request_bytes': 51324, 'response_bytes': 4700, 'success': 20, 'failed': 262, 'lost': 0}}}, 'compactions_capture_incomplete': False, 'operations_inflight': 0}
+exit resume normal peak_rss_bytes 32325632 cpu_s 0.496 elapsed_s 4.758
+Deletion pressure and recovery passed
+MS-106 focused process checks passed

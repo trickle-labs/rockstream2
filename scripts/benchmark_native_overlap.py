@@ -1,0 +1,473 @@
+"""Shared helpers for the bounded native overlap comparison."""
+import argparse
+import hashlib
+import importlib.util
+import json
+import math
+import os
+import platform
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from pathlib import Path
+
+from compactions_capture import CompactionsCapture
+from native_silo import silo
+
+MODULE = importlib.util.spec_from_file_location("native_checks", Path(__file__).with_name("check-native.py"))
+checks = importlib.util.module_from_spec(MODULE)
+MODULE.loader.exec_module(checks)
+
+JOINS = "FROM customers c JOIN orders o ON c.customer_id=o.customer_id"
+RESULTS = (
+    f"SELECT c.region, COUNT(*), SUM(o.amount) {JOINS} GROUP BY c.region",
+    f"SELECT c.region, COUNT(*) {JOINS} GROUP BY c.region",
+    f"SELECT c.region, CAST(SUM(o.amount) AS numeric(4,2)) {JOINS} GROUP BY c.region",
+    f"SELECT c.region, COUNT(*) {JOINS} WHERE o.amount > 0 GROUP BY c.region",
+    f"SELECT c.region, SUM(o.amount) {JOINS} WHERE o.amount > 0 GROUP BY c.region",
+)
+
+
+def expected(sql, index):
+    """Execute the independent SQL definition and return sorted typed rows."""
+    query = RESULTS[index]
+    fields = ("region, n, (amount * 100)::numeric(30,0)::text",
+              "region, n", "region, (amount * 100)::numeric(30,0)::text",
+              "region, n", "region, (amount * 100)::numeric(30,0)::text")[index]
+    aliases = ("region,n,amount", "region,n", "region,amount", "region,n", "region,amount")[index]
+    return json.loads(sql(f"""
+        SELECT coalesce(json_agg(json_build_array({fields}) ORDER BY region), '[]')
+        FROM ({query}) AS expected({aliases})
+    """))
+
+
+def delta(before, after):
+    """Subtract operation snapshots without treating a missing operation as a failure."""
+    if set(before) - set(after):
+        raise ValueError("counter disappeared")
+    result = {}
+    for name, value in after.items():
+        previous = before.get(name, {} if isinstance(value, dict) else 0)
+        if isinstance(value, dict):
+            if not isinstance(previous, dict):
+                raise TypeError("counter type changed")
+            result[name] = delta(previous, value)
+        else:
+            if not isinstance(previous, int) or value < previous:
+                raise ValueError("operation counters regressed")
+            result[name] = value - previous
+    return result
+
+
+def percentile(samples, probability):
+    if not samples or not 0 < probability <= 1:
+        raise ValueError("invalid percentile")
+    return sorted(samples)[math.ceil(len(samples) * probability) - 1]
+
+
+def class_delta(before, after):
+    if set(before) - set(after):
+        raise ValueError("object class disappeared")
+    return {name: delta(before.get(name, {}), operations) for name, operations in after.items()}
+
+
+def require_event_cuts(expected, actual):
+    if set(expected) != set(actual):
+        raise AssertionError(f"publication event cut mismatch: expected {sorted(expected)}, got {sorted(actual)}")
+
+
+def receive_datagram(receiver):
+    try:
+        return receiver.recv(129)
+    except socket.timeout:  # noqa: UP041 - Python 3.9 uses a distinct timeout type.
+        return None
+
+
+def access_delta(before, after):
+    if before["instrumented"] != after["instrumented"]:
+        raise ValueError("instrumentation changed")
+    result = {"instrumented": before["instrumented"]}
+    for name in ("source_map_accesses", "read_state_rows", "read_copied_rows", "recovery_source_rows",
+                 "recovery_result_rows", "head_serialized_bytes"):
+        result[name] = after[name] - before[name]
+        if result[name] < 0:
+            raise ValueError("access counter regressed")
+    name = "result_map_accesses"
+    result[name] = delta({name: before[name]}, {name: after[name]})[name]
+    for name in ("unfiltered", "filtered"):
+        if (before[name] is None) != (after[name] is None):
+            raise ValueError("engine counter presence changed")
+        result[name] = None if before[name] is None else delta({name: before[name]}, {name: after[name]})[name]
+    return result
+
+
+@contextmanager
+def worker(binary, root, bucket, count, mode):
+    with tempfile.TemporaryDirectory(dir="/private/tmp") as scratch, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver:
+        socket_path = str(Path(scratch) / "trace")
+        receiver.bind(socket_path)
+        receiver.settimeout(.2)
+        environment = {"HOME": scratch, "TMPDIR": scratch, "ROCKSTREAM_PG_SOCKET": str(root),
+                       "ROCKSTREAM_NATIVE_EXCLUSIVE": "confirmed",
+                       "ROCKSTREAM_NATIVE_TRACE": socket_path,
+                       "ROCKSTREAM_NATIVE_RESULTS": str(count)}
+        with subprocess.Popen([str(binary), "native", mode, str(bucket.port), bucket.name],
+                              cwd=scratch, env=environment, text=True, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+            process.commit_events = {}
+            process.event_lock = threading.Lock()
+            process.event_error = []
+            process.diagnostics = []
+
+            def read_events():
+                while True:
+                    payload = receive_datagram(receiver)
+                    if payload is None:
+                        if process.poll() is not None:
+                            return
+                        continue
+                    timestamp = time.monotonic()
+                    try:
+                        if len(payload) > 128 or not payload.startswith(b"MS106_COMMIT "):
+                            raise ValueError("invalid publication event")
+                        cut = int(payload.removeprefix(b"MS106_COMMIT ").strip())
+                        with process.event_lock:
+                            if cut in process.commit_events or len(process.commit_events) >= 1024:
+                                raise ValueError("duplicate event or event capacity")
+                            process.commit_events[cut] = timestamp
+                    except ValueError as error:
+                        if not process.event_error:
+                            process.event_error.append(str(error))
+
+            def read_diagnostics():
+                while line := process.stderr.readline(65537):
+                    if len(line) > 65536 or not line.endswith("\n"):
+                        if not process.event_error:
+                            process.event_error.append("oversized or unterminated stderr line")
+                        continue
+                    remaining = 65536 - sum(map(len, process.diagnostics))
+                    if remaining:
+                        process.diagnostics.append(line[:remaining])
+
+            reader = threading.Thread(target=read_events, daemon=True)
+            diagnostics = threading.Thread(target=read_diagnostics, daemon=True)
+            reader.start()
+            diagnostics.start()
+
+            def ask(command=None):
+                if command is not None:
+                    print(command, file=process.stdin, flush=True)
+                return json.loads(checks.line(process.stdout))
+
+            try:
+                yield process, ask
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=5)
+                reader.join(timeout=5)
+                diagnostics.join(timeout=5)
+                if reader.is_alive() or diagnostics.is_alive():
+                    raise RuntimeError("reader did not stop")
+                if process.event_error:
+                    raise RuntimeError(process.event_error[0])
+                if process.returncode and process.diagnostics:
+                    print("".join(process.diagnostics), file=sys.stderr)
+
+
+def verify(sql, ask, count, cut):
+    for index in range(count):
+        actual = ask("sales" if index == 0 else f"r{index + 1}")
+        if actual["cut"] != cut or actual["status"] != "active":
+            raise AssertionError(f"wrong publication boundary {actual}")
+        checks.equal(actual["rows"], expected(sql, index))
+    checks.equal(ask("orders"), checks.oracle(sql, cut)[1])
+
+def change(index):
+    amount = (-100, 0, 100)[index % 3]
+    return f"""
+        UPDATE customers SET region=CASE region WHEN 'North' THEN 'West' ELSE 'North' END
+        WHERE customer_id=1;
+        UPDATE orders SET amount={amount}/100.0 WHERE order_id=102;
+        DELETE FROM orders WHERE order_id=103;
+        INSERT INTO orders VALUES (103,2,7);
+    """
+
+
+def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_root=None,
+            decoder_source=None, decoder_build=None):
+    with (store.bucket() as bucket, tempfile.TemporaryDirectory(dir="/private/tmp") as name,
+          checks.postgres(Path(name)) as (sql, _)):
+        root = Path(name)
+        capture_dir = capture_root / f"rep-{repetition}-unrelated-{unrelated}-results-{count}" if decoder else None
+        capture = CompactionsCapture(capture_dir) if decoder else None
+        bucket.compactions_capture = capture
+        sql("INSERT INTO orders VALUES (105,8,-1);")
+        extras = f"""
+            INSERT INTO customers SELECT n, 'Unrelated' FROM generate_series(200, {199 + unrelated}) n;
+            INSERT INTO orders SELECT n, n, 1 FROM generate_series(200, {199 + unrelated}) n;
+        """
+        sql(extras)
+        oracle = []
+        for index in range(96):
+            sql("BEGIN;" + change(index) + "COMMIT;")
+            oracle.append(([expected(sql, i) for i in range(count)],
+                           checks.oracle(sql, 1)[1]["rows"]))
+        sql("""
+            TRUNCATE customers,orders;
+            INSERT INTO customers VALUES (1,'North'),(2,'South');
+            INSERT INTO orders VALUES (101,1,10),(102,1,20),(103,2,7),(105,8,-1);
+        """)
+        sql(extras)
+        expected_event_cuts = set()
+        with worker(binary, root, bucket, count, "init") as (process, ask):
+            start = ask()["ready"]
+            verify(sql, ask, count, start)
+            baseline = ask("stats")
+            windows = []
+            for window in range(3):
+                before = ask("stats")
+                prior = bucket.stats()
+                latencies = []
+                begin = time.monotonic()
+                cut = start
+                lock = threading.Lock()
+                boundaries = {}
+                def produce(begin=begin, lock=lock, boundaries=boundaries):
+                    late = []
+                    for index in range(96):
+                        target = begin + index / 5
+                        time.sleep(max(0, target - time.monotonic()))
+                        transaction_start = time.monotonic()
+                        late.append(transaction_start - target)
+                        position = checks.commit(sql, change(index))
+                        with lock:
+                            boundaries[position] = (index, transaction_start)
+                    return position, max(late)
+
+                seen = set()
+                next_read = begin
+                with ThreadPoolExecutor(1) as pool:
+                    producer = pool.submit(produce)
+                    while True:
+                        time.sleep(max(0, next_read - time.monotonic()))
+                        if time.monotonic() - next_read >= .1:
+                            raise AssertionError("snapshot read schedule missed")
+                        next_read += .1
+                        checks.equal(ask("begin"), {"ok": True})
+                        values = [ask("sales" if i == 0 else f"r{i + 1}") for i in range(count)]
+                        padding = [ask("sales") for _ in range(5 - count)]
+                        for value in padding:
+                            checks.equal(value, values[0])
+                        orders = ask("orders")
+                        checks.equal(ask("end"), {"ok": True})
+                        published = values[0]["cut"]
+                        if published != start and published not in seen:
+                            deadline = time.monotonic() + 20
+                            while True:
+                                with lock:
+                                    entry = boundaries.get(published)
+                                if entry is not None:
+                                    break
+                                if producer.done() or time.monotonic() > deadline:
+                                    raise AssertionError("no source transaction for cut")
+                                time.sleep(.001)
+                            index, _ = entry
+                            rows, order_rows = oracle[index]
+                            for i, value in enumerate(values):
+                                if value["cut"] != published or value["status"] != "active":
+                                    raise AssertionError("unmatched snapshot")
+                                checks.equal(value["rows"], rows[i])
+                            checks.equal(orders["cut"], published)
+                            checks.equal(orders["rows"], order_rows)
+                            seen.add(published)
+                        if producer.done():
+                            cut, offer_lateness = producer.result()
+                            if published == cut:
+                                break
+                        if time.monotonic() - begin > 60:
+                            raise TimeoutError("producer or publication failed to drain")
+                    cut, offer_lateness = producer.result()
+                deadline = time.monotonic() + 20
+                for position, (_, transaction_start) in boundaries.items():
+                    while True:
+                        with process.event_lock:
+                            event_time = process.commit_events.get(position)
+                        if process.event_error:
+                            raise AssertionError(process.event_error[0])
+                        if event_time is not None:
+                            break
+                        if time.monotonic() >= deadline:
+                            raise AssertionError(f"missing durable publication event {position}")
+                        time.sleep(.001)
+                    if event_time < transaction_start:
+                        raise AssertionError("publication event precedes source transaction")
+                    latencies.append(event_time - transaction_start)
+                if len(latencies) != 96:
+                    raise AssertionError(f"missing source boundaries: {len(latencies)}/96")
+                expected_event_cuts.update(boundaries)
+                if offer_lateness >= .2:
+                    raise AssertionError(f"producer missed offer schedule by {offer_lateness}s")
+                elapsed = time.monotonic() - begin
+                after = ask("stats")
+                steady = bucket.stats()
+                ask("maintain")
+                time.sleep(4)
+                settled = ask("collect")
+                collected = bucket.stats()
+                if (settled["last_compacted"] == before["last_compacted"]
+                        or settled["replay_after"] <= before["replay_after"]
+                        or collected["sst_deleted"] <= prior["sst_deleted"]):
+                    raise AssertionError("missing compaction or physical deletion")
+                if settled["objects"] > 32 or settled["bytes"] > 256 * 1024:
+                    raise AssertionError("post-drain storage budget")
+                windows.append({"window": window, "elapsed_seconds": elapsed,
+                                "transactions_per_second": 96 / elapsed,
+                                "latency_p50": percentile(latencies, .5),
+                                "latency_p99": percentile(latencies, .99),
+                                "latency_max": max(latencies),
+                                "sampled_snapshot_cuts": len(seen),
+                                "access": access_delta(before["access"], after["access"]),
+                                "operations": delta(prior["operations"], steady["operations"]),
+                                "operations_by_class": class_delta(prior["operations_by_class"],
+                                                                   steady["operations_by_class"]),
+                                "admin_operations": delta(steady["operations"], collected["operations"]),
+                                "admin_operations_by_class": class_delta(steady["operations_by_class"],
+                                                                         collected["operations_by_class"]),
+                                "phase_boundary_inflight": [prior["operations_inflight"],
+                                                            steady["operations_inflight"],
+                                                            collected["operations_inflight"]],
+                                "settled": settled, "peak_queued": after.get("peak_queued")})
+                start = cut
+            for field, allowance in (("objects", 8), ("bytes", 65536)):
+                values = [window["settled"][field] for window in windows]
+                if max(values) - min(values) > allowance:
+                    raise AssertionError(f"growing settled {field}: {values}")
+            print("quit", file=process.stdin, flush=True)
+            _, status, usage = os.wait4(process.pid, 0)
+            process.returncode = os.waitstatus_to_exitcode(status)
+            checks.equal(process.returncode, 0)
+        require_event_cuts(expected_event_cuts, process.commit_events)
+        bucket.drain()
+        cold_before = bucket.stats()
+        cold_start = time.monotonic()
+        with worker(binary, root, bucket, count, "resume") as (process, ask):
+            checks.equal(ask()["ready"], cut)
+            cold_ready = time.monotonic() - cold_start
+            cold_stats = ask("stats")
+            cold_recovered = bucket.stats()
+            verify(sql, ask, count, cut)
+            next_cut = checks.commit(sql, """
+                INSERT INTO customers VALUES (8,'New');
+                UPDATE orders SET amount=1 WHERE order_id=105;
+            """)
+            checks.drain(sql, next_cut)
+            verify(sql, ask, count, next_cut)
+            print("quit", file=process.stdin, flush=True)
+            checks.equal(process.wait(timeout=20), 0)
+        require_event_cuts({next_cut}, process.commit_events)
+        bucket.drain()
+        cold_after = bucket.stats()
+        if cold_after["transport_failures"]:
+            raise AssertionError(f"incomplete proxy transfer: {cold_after['transport_failures']}")
+        capture_result = None
+        if capture:
+            capture_result = capture.result()
+            if (not capture_result["complete"] or capture_result["records"] == 0
+                    or cold_after["compactions_capture_incomplete"]):
+                raise AssertionError(f"incomplete compaction capture: {capture_result}")
+            capture_result["transitions"] = json.loads(subprocess.check_output(
+                [str(decoder), str(capture_dir), str(capture_result["last"])], text=True, timeout=60))
+            capture_result["directory"] = str(capture_dir)
+            capture_result["proxy_incomplete"] = cold_after["compactions_capture_incomplete"]
+            capture_result["binary_sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
+            capture_result["decoder_sha256"] = hashlib.sha256(decoder.read_bytes()).hexdigest()
+            capture_result["reported_decoder_source_commit_unverified"] = decoder_source
+            capture_result["reported_decoder_build_command_unverified"] = decoder_build
+            (capture_dir / "metadata.json").write_text(json.dumps(capture_result, indent=2) + "\n")
+        return {
+            "results": count, "repetition": repetition, "unrelated_pairs": unrelated,
+            "transactions": 288, "windows": windows,
+            "final_window_elapsed_seconds": elapsed, "final_window_transactions_per_second": 96 / elapsed,
+            "maximum_offer_lateness_seconds": offer_lateness,
+            "event_latency_upper_seconds": {"p50": percentile(latencies, .5), "p99": percentile(latencies, .99),
+                                      "max": max(latencies)},
+            "worker_cpu_seconds": usage.ru_utime + usage.ru_stime,
+            "peak_rss_bytes_darwin": usage.ru_maxrss,
+            "state_counters_start": baseline, "state_counters_end": after,
+            "final_window_steady_operations": delta(prior["operations"], steady["operations"]),
+            "final_window_admin_operations": delta(steady["operations"], collected["operations"]),
+            "cold_recovery_operations": delta(cold_before["operations"], cold_recovered["operations"]),
+            "cold_recovery_operations_by_class": class_delta(cold_before["operations_by_class"],
+                                                              cold_recovered["operations_by_class"]),
+            "cold_check_and_update_operations": delta(cold_recovered["operations"], cold_after["operations"]),
+            "cold_check_and_update_operations_by_class": class_delta(cold_recovered["operations_by_class"],
+                                                                      cold_after["operations_by_class"]),
+            "phase_boundary_inflight": [prior["operations_inflight"], steady["operations_inflight"],
+                                        collected["operations_inflight"], cold_before["operations_inflight"],
+                                        cold_recovered["operations_inflight"], cold_after["operations_inflight"]],
+            "cold_ready_seconds": cold_ready, "cold_access": cold_stats["access"], "settled_state": settled,
+            "compactions_capture": capture_result,
+            "transport_failures": cold_after["transport_failures"],
+            "peak_objects": collected["peak_count"], "peak_bytes": collected["peak_bytes"],
+            "settled_objects": collected["live_count"], "settled_bytes": collected["live_bytes"],
+        }
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument("--compaction-decoder", type=Path,
+                        help="enable bounded synchronous capture in a separate instrumented run")
+    parser.add_argument("--capture-output", type=Path, help="new directory for persistent per-arm captures")
+    parser.add_argument("--decoder-source-commit", help="caller-reported decoder source commit, not verified")
+    parser.add_argument("--decoder-build-command", help="caller-reported decoder build command, not verified")
+    args = parser.parse_args()
+    binary = args.binary.resolve(strict=True)
+    decoder = args.compaction_decoder.resolve(strict=True) if args.compaction_decoder else None
+    if bool(decoder) != bool(args.capture_output):
+        parser.error("--compaction-decoder and --capture-output must be supplied together")
+    if bool(decoder) != bool(args.decoder_source_commit and args.decoder_build_command):
+        parser.error("capture requires decoder source and build provenance")
+    capture_output = args.capture_output.resolve() if args.capture_output else None
+    if capture_output:
+        capture_output.mkdir(parents=True, exist_ok=False)
+    signal.signal(signal.SIGALRM, checks.timeout)
+    print(json.dumps({"binary": str(binary), "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+                      "platform": platform.platform(), "python": platform.python_version(),
+                      "postgresql": subprocess.check_output(["pg_config", "--version"], text=True).strip(),
+                      "fixture": "3 repetitions, 0/8 unrelated pairs, 1/2/5 results, 3 windows of 96 at 5/s",
+                      "compaction_decoder": str(decoder) if decoder else None,
+                      "compaction_decoder_sha256": hashlib.sha256(decoder.read_bytes()).hexdigest() if decoder else None,
+                      "compaction_capture_scope": "whole arm, including startup and cold handoff; phase attribution unavailable"
+                      if decoder else None,
+                      "note": "Latency is transaction-start through receipt of the post-durability and feedback "
+                      "event, an upper bound on commit-to-durable selection. It is not client read-response latency. "
+                      "It includes event queue, datagram, trace and reader scheduling overhead. The producer runs independently at "
+                      "5/s; every cut must have one event. Snapshots independently sample complete cuts. "
+                       "At 10 snapshots/s, each issues five result reads; smaller arms repeat sales. "
+                      "Steady operations include continuous maintenance "
+                       "and result reads. Admin phase includes maintenance. Cold recovery phase "
+                       "includes one stats request. Counters cover complete "
+                       "proxy requests and upstream response bodies, including responses whose "
+                       "client may have disconnected. No HTTP header or physical TCP bytes. "
+                       "Completed operations are charged to their completion phase; concurrent "
+                       "operations may cross phase boundaries. Partial uploads are excluded. "
+                       "Object classes reflect paths, not causal task identity; lists and mixed "
+                       "deletes remain shared or unclassified. "
+                       "Object-store retries are configured to zero at client and SlateDB layers. "
+                       "One initial LIST 503 negative control observed no retry; other calls "
+                       "and maintenance reschedules are not independently classified. CPU and RSS cover the "
+                       "entire first worker lifetime, including checks and collection."}))
+    with silo() as store:
+        for repetition in range(3):
+            for unrelated in (0, 8):
+                for count in (1, 2, 5):
+                    print(json.dumps(run_arm(binary, store, count, repetition, unrelated, decoder, capture_output,
+                                             args.decoder_source_commit, args.decoder_build_command)), flush=True)

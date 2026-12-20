@@ -1,0 +1,12 @@
+exit init normal peak_rss_bytes 31244288 cpu_s 0.098 elapsed_s 1.246
+native: missing redelivery window
+Traceback (most recent call last):
+  File "/private/tmp/rs-overlap-metrics/scripts/check-native-overlap.py", line 342, in <module>
+    main()
+  File "/private/tmp/rs-overlap-metrics/scripts/check-native-overlap.py", line 307, in main
+    publication_trace(run, receiver)
+  File "/private/tmp/rs-overlap-metrics/scripts/check-native-overlap.py", line 238, in publication_trace
+    base.equal(json.loads(base.line(child.stdout)), {"ready": new})
+  File "/private/tmp/rs-overlap-metrics/scripts/check-native.py", line 143, in line
+    raise RuntimeError(f"missing or truncated response {message!r}")
+RuntimeError: missing or truncated response ''

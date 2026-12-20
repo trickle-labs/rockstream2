@@ -1,0 +1,35 @@
+Exception in thread Thread-2:
+Traceback (most recent call last):
+  File "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/threading.py", line 973, in _bootstrap_inner
+    self.run()
+  File "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/threading.py", line 910, in run
+    self._target(*self._args, **self._kwargs)
+  File "/private/tmp/rs-overlap-instrument/scripts/benchmark_native_overlap.py", line 119, in read_events
+    payload = receiver.recv(129)
+socket.timeout: timed out
+Traceback (most recent call last):
+  File "/private/tmp/rs-overlap-instrument/scripts/benchmark_native_overlap.py", line 158, in worker
+    yield process, ask
+  File "/private/tmp/rs-overlap-instrument/scripts/benchmark_native_overlap.py", line 252, in run_arm
+    checks.equal(ask("begin"), {"ok": True})
+  File "/private/tmp/rs-overlap-instrument/scripts/benchmark_native_overlap.py", line 154, in ask
+    print(command, file=process.stdin, flush=True)
+BrokenPipeError: [Errno 32] Broken pipe
+
+During handling of the above exception, another exception occurred:
+
+BrokenPipeError: [Errno 32] Broken pipe
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+  File "/private/tmp/rs-overlap-instrument/scripts/benchmark_native_overlap.py", line 344, in run_arm
+    checks.equal(process.returncode, 0)
+  File "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/contextlib.py", line 135, in __exit__
+    self.gen.throw(type, value, traceback)
+  File "/private/tmp/rs-overlap-instrument/scripts/benchmark_native_overlap.py", line 170, in worker
+    print("".join(process.diagnostics), file=sys.stderr)
+  File "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/subprocess.py", line 1024, in __exit__
+    self.stdin.close()
+BrokenPipeError: [Errno 32] Broken pipe

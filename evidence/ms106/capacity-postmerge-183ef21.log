@@ -1,0 +1,3 @@
+exit init normal peak_rss_bytes 34766848 cpu_s 0.36 elapsed_s 3.873
+exit resume normal peak_rss_bytes 33832960 cpu_s 0.146 elapsed_s 0.671
+128 escaped regions, pinned read, cold update passed 25322504

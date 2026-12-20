@@ -1,0 +1,98 @@
+scenario live
+S A B C D 25269016 25269432 25269848 25270264 25270432
+exit init snapshot peak_rss_bytes 31752192 cpu_s 0.251 elapsed_s 1.888
+exit resume before peak_rss_bytes 32096256 cpu_s 0.2 elapsed_s 1.223
+cold 25270432 seconds_to_result 1.219
+exit resume normal peak_rss_bytes 32178176 cpu_s 0.26 elapsed_s 1.838
+cold 25290416 seconds_to_result 0.982
+exit resume after peak_rss_bytes 32014336 cpu_s 0.186 elapsed_s 1.2
+cold 25290584 seconds_to_result 1.67
+suppressed PostgreSQL redelivery 25290584
+exit resume redeliver peak_rss_bytes 32047104 cpu_s 0.226 elapsed_s 1.243
+cold 25290736 seconds_to_result 1.015
+requested reply pid sent write flush apply time_us 25162|25290960|25290736|25290736|25290736|1797781216129108
+requested reply pid sent write flush apply time_us 25162|25290960|25290736|25290736|25290736|1797781218138788
+exit resume pending peak_rss_bytes 31948800 cpu_s 0.413 elapsed_s 5.139
+cold 25290736 seconds_to_result 0.52
+exit resume normal peak_rss_bytes 31866880 cpu_s 0.1 elapsed_s 0.38
+cold 25291112 seconds_to_result 0.22
+exit resume normal peak_rss_bytes 31883264 cpu_s 0.102 elapsed_s 0.483
+cold 25291112 seconds_to_result 0.262
+exit resume normal peak_rss_bytes 32604160 cpu_s 0.225 elapsed_s 1.525
+exit resume normal peak_rss_bytes 32227328 cpu_s 0.121 elapsed_s 0.464
+cold 25291448 seconds_to_result 0.285
+exit resume normal peak_rss_bytes 31916032 cpu_s 0.1 elapsed_s 0.295
+exit resume normal peak_rss_bytes 32227328 cpu_s 0.112 elapsed_s 0.456
+cold 25291616 seconds_to_result 0.286
+exit resume normal peak_rss_bytes 31801344 cpu_s 0.078 elapsed_s 0.245
+cold 25291616 seconds_to_result 0.211
+cold 25291616 seconds_to_result 0.246
+cold 25291616 seconds_to_result 0.225
+cold 25291616 seconds_to_result 0.241
+idle {'access': {'filtered': None, 'head_serialized_bytes': 0, 'instrumented': False, 'read_copied_rows': 0, 'read_state_rows': 0, 'recovery_result_rows': 16, 'recovery_source_rows': 20, 'result_map_accesses': {'head_serialization_visits': 0, 'orders': 0, 'r2': 0, 'r3': 0, 'r4': 0, 'r5': 0, 'sales': 0}, 'source_map_accesses': 0, 'unfiltered': None}, 'bytes': 5373, 'cut': 25291616, 'epoch': 28, 'floor': 25291616, 'last_compacted': '01MAA1S1DKNC2XB95X0357FSC9', 'objects': 10, 'peak_queued': 1, 'queued': 0, 'receipts': 1, 'replay_after': 68, 'sequence': 14, 'source_restart_lag': 56, 'wal': 1} {'requests': 4082, 'peak_count': 68, 'peak_bytes': 66725, 'peak_inflight': 10, 'fences_created': 28, 'fences_deleted': 28, 'sst_created': 37, 'sst_deleted': 32, 'compaction_records': 107, 'wal_reads': 8, 'wal_bytes_read': 3742, 'deletions': 329, 'failed_deletes': 0, 'failed_reads': 0, 'live_bytes': 5373, 'live_count': 10, 'wal_count': 1, 'wal_bytes': 246, 'fences': 0, 'sst_count': 5}
+exit resume normal peak_rss_bytes 32522240 cpu_s 0.526 elapsed_s 4.935
+cold 25291840 seconds_to_result 0.212
+exit resume normal peak_rss_bytes 32751616 cpu_s 0.475 elapsed_s 3.263
+cold 25292800 seconds_to_result 0.211
+cold 25292800 seconds_to_result 0.201
+window 0 offered_seconds 19.063 reads 96 including_drain_seconds 23.372 restart_lag 11256 peak_queued 1 sampled_peak_lag 13432 {'access': {'filtered': None, 'head_serialized_bytes': 19985, 'instrumented': False, 'read_copied_rows': 1164, 'read_state_rows': 588, 'recovery_result_rows': 12, 'recovery_source_rows': 20, 'result_map_accesses': {'head_serialization_visits': 0, 'orders': 0, 'r2': 0, 'r3': 0, 'r4': 0, 'r5': 0, 'sales': 192}, 'source_map_accesses': 384, 'unfiltered': None}, 'bytes': 4475, 'cut': 25330056, 'epoch': 34, 'floor': 25330056, 'last_compacted': '01MAA1SXRQ30W3WB6622HVNFV3', 'objects': 8, 'peak_queued': 1, 'queued': 0, 'receipts': 1, 'replay_after': 182, 'sequence': 116, 'source_restart_lag': 11256, 'wal': 1} {'requests': 7112, 'peak_count': 68, 'peak_bytes': 66725, 'peak_inflight': 10, 'fences_created': 34, 'fences_deleted': 34, 'sst_created': 60, 'sst_deleted': 57, 'compaction_records': 150, 'wal_reads': 9, 'wal_bytes_read': 4180, 'deletions': 562, 'failed_deletes': 0, 'failed_reads': 0, 'live_bytes': 4475, 'live_count': 8, 'wal_count': 1, 'wal_bytes': 558, 'fences': 0, 'sst_count': 3}
+window 1 offered_seconds 19.054 reads 96 including_drain_seconds 23.348 restart_lag 6808 peak_queued 1 sampled_peak_lag 20696 {'access': {'filtered': None, 'head_serialized_bytes': 40049, 'instrumented': False, 'read_copied_rows': 2322, 'read_state_rows': 1170, 'recovery_result_rows': 12, 'recovery_source_rows': 20, 'result_map_accesses': {'head_serialization_visits': 0, 'orders': 0, 'r2': 0, 'r3': 0, 'r4': 0, 'r5': 0, 'sales': 384}, 'source_map_accesses': 768, 'unfiltered': None}, 'bytes': 7249, 'cut': 25363656, 'epoch': 34, 'floor': 25363656, 'last_compacted': '01MAA1TDFSW5913HFY3433GEJJ', 'objects': 11, 'peak_queued': 1, 'queued': 0, 'receipts': 1, 'replay_after': 278, 'sequence': 212, 'source_restart_lag': 6808, 'wal': 1} {'requests': 8946, 'peak_count': 68, 'peak_bytes': 66725, 'peak_inflight': 10, 'fences_created': 34, 'fences_deleted': 34, 'sst_created': 68, 'sst_deleted': 62, 'compaction_records': 155, 'wal_reads': 9, 'wal_bytes_read': 4180, 'deletions': 678, 'failed_deletes': 0, 'failed_reads': 0, 'live_bytes': 7249, 'live_count': 11, 'wal_count': 1, 'wal_bytes': 558, 'fences': 0, 'sst_count': 6}
+window 2 offered_seconds 19.066 reads 96 including_drain_seconds 23.339 restart_lag 56 peak_queued 1 sampled_peak_lag 16216 {'access': {'filtered': None, 'head_serialized_bytes': 60179, 'instrumented': False, 'read_copied_rows': 3480, 'read_state_rows': 1752, 'recovery_result_rows': 12, 'recovery_source_rows': 20, 'result_map_accesses': {'head_serialization_visits': 0, 'orders': 0, 'r2': 0, 'r3': 0, 'r4': 0, 'r5': 0, 'sales': 576}, 'source_map_accesses': 1152, 'unfiltered': None}, 'bytes': 5538, 'cut': 25398688, 'epoch': 34, 'floor': 25398688, 'last_compacted': '01MAA1V7ENGPVX4BTAFG3299V6', 'objects': 9, 'peak_queued': 1, 'queued': 0, 'receipts': 1, 'replay_after': 374, 'sequence': 308, 'source_restart_lag': 56, 'wal': 1} {'requests': 10924, 'peak_count': 68, 'peak_bytes': 66725, 'peak_inflight': 10, 'fences_created': 34, 'fences_deleted': 34, 'sst_created': 78, 'sst_deleted': 74, 'compaction_records': 170, 'wal_reads': 9, 'wal_bytes_read': 4180, 'deletions': 816, 'failed_deletes': 0, 'failed_reads': 0, 'live_bytes': 5538, 'live_count': 9, 'wal_count': 1, 'wal_bytes': 559, 'fences': 0, 'sst_count': 4}
+exit resume normal peak_rss_bytes 33177600 cpu_s 5.75 elapsed_s 70.415
+cold 25398688 seconds_to_result 0.195
+cold 25398688 seconds_to_result 0.181
+exit resume normal peak_rss_bytes 32210944 cpu_s 0.096 elapsed_s 0.287
+inventory live {'requests': 11331, 'peak_count': 68, 'peak_bytes': 66725, 'peak_inflight': 10, 'fences_created': 38, 'fences_deleted': 34, 'sst_created': 84, 'sst_deleted': 74, 'compaction_records': 183, 'wal_reads': 9, 'wal_bytes_read': 4180, 'deletions': 819, 'failed_deletes': 0, 'failed_reads': 0, 'live_bytes': 40808, 'live_count': 51, 'wal_count': 9, 'wal_bytes': 1381, 'fences': 4, 'sst_count': 10}
+scenario ('twins', False, 0)
+exit init normal peak_rss_bytes 31948800 cpu_s 0.167 elapsed_s 1.798
+cold 25269600 seconds_to_result 0.193
+cold update False 0 seconds 0.256
+exit resume normal peak_rss_bytes 31817728 cpu_s 0.077 elapsed_s 0.285
+inventory ('twins', False, 0) {'requests': 409, 'peak_count': 27, 'peak_bytes': 13743, 'peak_inflight': 8, 'fences_created': 3, 'fences_deleted': 1, 'sst_created': 5, 'sst_deleted': 0, 'compaction_records': 7, 'wal_reads': 2, 'wal_bytes_read': 946, 'deletions': 11, 'failed_deletes': 0, 'failed_reads': 0, 'live_bytes': 13743, 'live_count': 27, 'wal_count': 7, 'wal_bytes': 1846, 'fences': 2, 'sst_count': 5}
+scenario ('twins', False, 1)
+exit init normal peak_rss_bytes 31735808 cpu_s 0.171 elapsed_s 1.806
+cold 25269600 seconds_to_result 0.19
+cold update False 1 seconds 0.242
+exit resume normal peak_rss_bytes 31768576 cpu_s 0.072 elapsed_s 0.276
+exit resume normal peak_rss_bytes 31981568 cpu_s 0.097 elapsed_s 0.291
+exit resume transaction mutation limit peak_rss_bytes 32112640 cpu_s 0.088 elapsed_s 0.225
+cold 25269952 seconds_to_result 0.226
+cold 25269952 seconds_to_result 0.22
+exit resume transaction mutation limit peak_rss_bytes 32112640 cpu_s 0.083 elapsed_s 0.24
+cold 25269952 seconds_to_result 0.257
+cold 25269952 seconds_to_result 0.311
+rejection barrier and slot-ahead refusal passed
+inventory ('twins', False, 1) {'requests': 1426, 'peak_count': 69, 'peak_bytes': 62621, 'peak_inflight': 8, 'fences_created': 11, 'fences_deleted': 9, 'sst_created': 17, 'sst_deleted': 5, 'compaction_records': 42, 'wal_reads': 2, 'wal_bytes_read': 946, 'deletions': 94, 'failed_deletes': 0, 'failed_reads': 0, 'live_bytes': 40286, 'live_count': 45, 'wal_count': 4, 'wal_bytes': 492, 'fences': 2, 'sst_count': 12}
+scenario ('twins', True, 0)
+exit init normal peak_rss_bytes 31719424 cpu_s 0.214 elapsed_s 1.886
+cold 25269912 seconds_to_result 0.23
+cold update True 0 seconds 0.286
+exit resume normal peak_rss_bytes 31571968 cpu_s 0.08 elapsed_s 0.323
+inventory ('twins', True, 0) {'requests': 415, 'peak_count': 27, 'peak_bytes': 14002, 'peak_inflight': 8, 'fences_created': 3, 'fences_deleted': 1, 'sst_created': 5, 'sst_deleted': 0, 'compaction_records': 7, 'wal_reads': 2, 'wal_bytes_read': 946, 'deletions': 11, 'failed_deletes': 0, 'failed_reads': 0, 'live_bytes': 14002, 'live_count': 27, 'wal_count': 7, 'wal_bytes': 1900, 'fences': 2, 'sst_count': 5}
+scenario ('twins', True, 1)
+exit init normal peak_rss_bytes 31784960 cpu_s 0.234 elapsed_s 1.892
+cold 25269912 seconds_to_result 0.199
+cold update True 1 seconds 0.257
+exit resume normal peak_rss_bytes 31866880 cpu_s 0.074 elapsed_s 0.289
+inventory ('twins', True, 1) {'requests': 415, 'peak_count': 27, 'peak_bytes': 14004, 'peak_inflight': 8, 'fences_created': 3, 'fences_deleted': 1, 'sst_created': 5, 'sst_deleted': 0, 'compaction_records': 7, 'wal_reads': 2, 'wal_bytes_read': 946, 'deletions': 11, 'failed_deletes': 0, 'failed_reads': 0, 'live_bytes': 14004, 'live_count': 27, 'wal_count': 7, 'wal_bytes': 1901, 'fences': 2, 'sst_count': 5}
+scenario full
+exit init normal peak_rss_bytes 32276480 cpu_s 0.183 elapsed_s 1.544
+cold 25322336 seconds_to_result 0.248
+exit resume normal peak_rss_bytes 32210944 cpu_s 0.089 elapsed_s 0.331
+inventory full {'requests': 389, 'peak_count': 32, 'peak_bytes': 70495, 'peak_inflight': 8, 'fences_created': 3, 'fences_deleted': 1, 'sst_created': 5, 'sst_deleted': 0, 'compaction_records': 7, 'wal_reads': 1, 'wal_bytes_read': 2581, 'deletions': 21, 'failed_deletes': 0, 'failed_reads': 0, 'live_bytes': 47162, 'live_count': 30, 'wal_count': 9, 'wal_bytes': 11306, 'fences': 2, 'sst_count': 5}
+scenario idle compaction failure
+exit init compaction stalled peak_rss_bytes 32522240 cpu_s 0.774 elapsed_s 6.761
+stalled compaction {'requests': 1165, 'peak_count': 73, 'peak_bytes': 26035, 'peak_inflight': 8, 'fences_created': 1, 'fences_deleted': 0, 'sst_created': 5, 'sst_deleted': 0, 'compaction_records': 52, 'wal_reads': 0, 'wal_bytes_read': 0, 'deletions': 0, 'failed_deletes': 207, 'failed_reads': 92, 'live_bytes': 26035, 'live_count': 73, 'wal_count': 6, 'wal_bytes': 3130, 'fences': 1, 'sst_count': 5}
+cold 25269728 seconds_to_result 0.311
+exit resume normal peak_rss_bytes 32243712 cpu_s 0.324 elapsed_s 4.411
+inventory idle compaction failure {'requests': 1783, 'peak_count': 82, 'peak_bytes': 31245, 'peak_inflight': 8, 'fences_created': 3, 'fences_deleted': 3, 'sst_created': 9, 'sst_deleted': 4, 'compaction_records': 63, 'wal_reads': 0, 'wal_bytes_read': 0, 'deletions': 92, 'failed_deletes': 207, 'failed_reads': 92, 'live_bytes': 6619, 'live_count': 11, 'wal_count': 1, 'wal_bytes': 245, 'fences': 0, 'sst_count': 5}
+scenario deletion failure
+exit init storage pressure peak_rss_bytes 33570816 cpu_s 3.866 elapsed_s 26.491
+cold 25301816 seconds_to_result 0.308
+exit resume pending peak_rss_bytes 32686080 cpu_s 0.18 elapsed_s 0.319
+exit resume storage pressure peak_rss_bytes 33144832 cpu_s 0.36 elapsed_s 0.497
+cold 25301816 seconds_to_result 0.504
+pressure {'access': {'filtered': None, 'head_serialized_bytes': 156, 'instrumented': False, 'read_copied_rows': 5, 'read_state_rows': 5, 'recovery_result_rows': 13, 'recovery_source_rows': 17, 'result_map_accesses': {'head_serialization_visits': 0, 'orders': 1, 'r2': 0, 'r3': 0, 'r4': 0, 'r5': 0, 'sales': 2}, 'source_map_accesses': 3, 'unfiltered': None}, 'bytes': 4448, 'cut': 25301984, 'epoch': 6, 'floor': 25301984, 'last_compacted': '01MAA1XCATKWY3D71QQ32ZJVQQ', 'objects': 9, 'peak_queued': 1, 'queued': 0, 'receipts': 1, 'replay_after': 205, 'sequence': 194, 'source_restart_lag': 56, 'wal': 1} {'requests': 6974, 'peak_count': 299, 'peak_bytes': 169282, 'peak_inflight': 9, 'fences_created': 6, 'fences_deleted': 6, 'sst_created': 24, 'sst_deleted': 20, 'compaction_records': 40, 'wal_reads': 1, 'wal_bytes_read': 475, 'deletions': 311, 'failed_deletes': 3688, 'failed_reads': 0, 'live_bytes': 4448, 'live_count': 9, 'wal_count': 1, 'wal_bytes': 475, 'fences': 0, 'sst_count': 4}
+exit resume normal peak_rss_bytes 32358400 cpu_s 0.426 elapsed_s 4.707
+inventory deletion failure {'requests': 7014, 'peak_count': 299, 'peak_bytes': 169282, 'peak_inflight': 9, 'fences_created': 6, 'fences_deleted': 6, 'sst_created': 25, 'sst_deleted': 20, 'compaction_records': 40, 'wal_reads': 1, 'wal_bytes_read': 475, 'deletions': 311, 'failed_deletes': 3688, 'failed_reads': 0, 'live_bytes': 8030, 'live_count': 13, 'wal_count': 2, 'wal_bytes': 950, 'fences': 0, 'sst_count': 5}
+MS-105 process checks passed

@@ -5,6 +5,7 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 from contextlib import closing, contextmanager
+from copy import deepcopy
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -13,6 +14,38 @@ from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "probes/g0-2"))
 from silo_smoke import IMAGE, PASSWORD, USER, expect, request
+
+
+def object_class(method, key, body):
+    """Classify object paths, retaining lists and mixed deletes as shared."""
+    if not key and method != "POST":
+        return "shared"
+    if method == "POST":
+        try:
+            root = ET.fromstring(body)
+        except ET.ParseError:
+            return "other/mixed"
+        if root.tag.split("}")[-1] != "Delete":
+            return "other/mixed"
+        targets = []
+        for node in root:
+            tag = node.tag.split("}")[-1]
+            if tag == "Quiet":
+                continue
+            if tag != "Object" or len(node) != 1 or node[0].tag.split("}")[-1] != "Key" or not node[0].text:
+                return "other/mixed"
+            targets.append(node[0].text)
+        classes = {object_class("DELETE", target, b"") for target in targets}
+        return classes.pop() if len(classes) == 1 else "other/mixed"
+    if "/wal/" in f"/{key}":
+        return "wal"
+    if "/compacted/" in f"/{key}":
+        return "sst"
+    if key.endswith(".manifest"):
+        return "manifest"
+    if key.endswith(".compactions"):
+        return "compaction_metadata"
+    return "other/mixed"
 
 
 @contextmanager
@@ -105,9 +138,11 @@ class Handler(BaseHTTPRequestHandler):
                 raise AssertionError("unexpected request size or encoding")
             try:
                 body = self.rfile.read(length)
-            except ConnectionError:
+            except OSError:
+                b.transport_failure("incomplete_request", self.command)
                 return
             if len(body) != length:  # death during upload, nothing forwarded
+                b.transport_failure("incomplete_request", self.command)
                 return
             response = b.exchange(self.command, self.path, dict(self.headers), body)
         except Exception as error:  # noqa: BLE001 - relay handler failures to the test thread
@@ -123,8 +158,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_header(name, value)
             self.end_headers()
             self.wfile.write(data)
-        except ConnectionError:
-            pass  # A killed worker can no longer receive this response.
+        except OSError:
+            b.transport_failure("delivery_failure", self.command)
 
     do_GET = do_HEAD = do_DELETE = do_POST = do_PUT = forward
 
@@ -144,6 +179,12 @@ class Bucket:
             "wal_reads", "wal_bytes_read", "deletions", "failed_deletes", "failed_reads",
         ), 0)
         self.inflight = 0
+        self.operations = {}
+        self.operations_by_class = {}
+        self.transport_failures = {}
+        self.compactions_capture = None
+        self.compactions_capture_incomplete = False
+        self.operations_inflight = 0
         self.error = None
         self.start()
 
@@ -195,7 +236,7 @@ class Bucket:
     def arm(self, fault):
         with self.lock:
             expect(self.fault, None, "fault already armed")
-            if fault not in ("deny", "stall", "deletes", "compact"):
+            if fault not in ("deny", "stall", "deletes", "compact", "list503"):
                 raise ValueError(fault)
             self.hit.clear()
             self.done.clear()
@@ -220,6 +261,55 @@ class Bucket:
 
     def exchange(self, method, path, headers, body):
         url = urlsplit(path)
+        key = unquote(url.path).lstrip("/").partition("/")[2]
+        operation = ("LIST" if method == "GET" and not key else
+                     "MULTI_DELETE" if method == "POST" else method)
+        category = object_class(method, key, body)
+        with self.lock:
+            counters = self.operations.setdefault(operation, {
+                "requests": 0, "request_bytes": 0, "response_bytes": 0,
+                "success": 0, "failed": 0, "lost": 0, "statuses": {},
+            })
+            self.operations_inflight += 1
+            by_class = self.operations_by_class.setdefault(category, {}).setdefault(operation, {
+                "requests": 0, "request_bytes": 0, "response_bytes": 0,
+                "success": 0, "failed": 0, "lost": 0, "statuses": {},
+            })
+        result = None
+        try:
+            result = self._exchange(method, path, headers, body)
+            return result
+        finally:
+            with self.lock:
+                self.operations_inflight -= 1
+                counters["requests"] += 1
+                counters["request_bytes"] += len(body)
+                by_class["requests"] += 1
+                by_class["request_bytes"] += len(body)
+                if result is None:
+                    counters["lost"] += 1
+                    by_class["lost"] += 1
+                    if method == "PUT" and key.endswith(".compactions") and self.compactions_capture:
+                        self.compactions_capture_incomplete = True
+                else:
+                    status, _, data = result
+                    if not 100 <= status <= 599:
+                        raise ValueError("invalid HTTP status")
+                    status_key = str(status)
+                    counters["statuses"][status_key] = counters["statuses"].get(status_key, 0) + 1
+                    by_class["statuses"][status_key] = by_class["statuses"].get(status_key, 0) + 1
+                    counters["response_bytes"] += len(data)
+                    counters["success" if 200 <= status < 300 else "failed"] += 1
+                    by_class["response_bytes"] += len(data)
+                    by_class["success" if 200 <= status < 300 else "failed"] += 1
+
+    def transport_failure(self, kind, method):
+        with self.lock:
+            counts = self.transport_failures.setdefault(kind, {})
+            counts[method] = counts.get(method, 0) + 1
+
+    def _exchange(self, method, path, headers, body):
+        url = urlsplit(path)
         bucket, _, key = unquote(url.path).lstrip("/").partition("/")
         expect(bucket, self.name, "wrong Silo bucket")
         if method == "POST":
@@ -230,6 +320,10 @@ class Bucket:
             self.counts["requests"] += 1
             self.counts["peak_inflight"] = max(self.counts["peak_inflight"], self.inflight)
             fault = self.fault
+            list503 = fault == "list503" and method == "GET" and not key
+            if list503:
+                self.fault = None
+                self.hit.set()
             stalled = fault == "stall" and wal
             retry = stalled and self.hit.is_set()
             denied = fault == "deny" and method == "GET" and key.endswith(".sst") and self.objects.get(key)
@@ -242,6 +336,8 @@ class Bucket:
             if failed:
                 self.counts["failed_deletes"] += 1
         try:
+            if list503:
+                return 503, [], b""
             if denied or failed:
                 return 403, [], b""
             if retry:
@@ -263,6 +359,12 @@ class Bucket:
             if 200 <= status < 300:
                 with self.lock:
                     self.observe(method, key, body, data)
+                if method == "PUT" and key.endswith(".compactions") and self.compactions_capture:
+                    try:
+                        self.compactions_capture(key, body)
+                    except Exception:  # noqa: BLE001 - diagnostics must not affect object I/O
+                        with self.lock:
+                            self.compactions_capture_incomplete = True
             if stalled:
                 expect(status, 200, "real WAL PUT")
                 self.done.set()
@@ -306,4 +408,9 @@ class Bucket:
             wal = [n for key, n in self.objects.items() if "/wal/" in key]
             return dict(self.counts, live_bytes=sum(self.objects.values()),
                         live_count=len(self.objects), wal_count=len(wal), wal_bytes=sum(wal),
-                        fences=wal.count(0), sst_count=sum("/compacted/" in k for k in self.objects))
+                        fences=wal.count(0), sst_count=sum("/compacted/" in k for k in self.objects),
+                        operations=deepcopy(self.operations),
+                        operations_by_class=deepcopy(self.operations_by_class),
+                        transport_failures=deepcopy(self.transport_failures),
+                        compactions_capture_incomplete=self.compactions_capture_incomplete,
+                        operations_inflight=self.operations_inflight)
