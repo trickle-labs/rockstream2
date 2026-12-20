@@ -3,6 +3,7 @@ import unittest
 
 from benchmark_native_overlap import (
     access_delta,
+    check_snapshot_lateness,
     class_delta,
     delta,
     measured_reads,
@@ -10,11 +11,33 @@ from benchmark_native_overlap import (
     receive_datagram,
     require_event_cuts,
     require_latency_samples,
+    require_snapshot_schedule,
+    snapshot_period,
     workload_and_trace_time,
 )
 
 
 class MeasurementTests(unittest.TestCase):
+    def test_snapshot_profiles_keep_fixed_lateness_gate(self):
+        self.assertEqual(snapshot_period(5), .2)
+        self.assertEqual(snapshot_period(10), .1)
+        for invalid in (0, 6, 20):
+            with self.assertRaises(ValueError):
+                snapshot_period(invalid)
+        check_snapshot_lateness(0, .099)
+        with self.assertRaises(AssertionError):
+            check_snapshot_lateness(0, .1)
+
+    def test_snapshot_schedule_rejects_missing_regression_and_wrong_cadence(self):
+        require_snapshot_schedule(10, 5, [(10, 10.001), (10.2, 10.201)])
+        long_uptime = 100_000_000.0
+        require_snapshot_schedule(long_uptime, 10,
+                                  [(long_uptime + i * .1, long_uptime + i * .1) for i in range(200)])
+        for samples in ([], [(10, 10.001), (10.1, 10.101)],
+                        [(10, 10.001), (10.2, 10.199)], [(10, 10.101)]):
+            with self.assertRaises(AssertionError):
+                require_snapshot_schedule(10, 5, samples)
+
     def test_delayed_trace_does_not_inflate_workload_duration(self):
         self.assertEqual(workload_and_trace_time(1, 3, 12), (2, 9))
         with self.assertRaises(AssertionError):

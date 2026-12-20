@@ -71,6 +71,31 @@ def percentile(samples, probability):
     return sorted(samples)[math.ceil(len(samples) * probability) - 1]
 
 
+def snapshot_period(rate):
+    if rate not in (5, 10):
+        raise ValueError("snapshot rate must be 5 or 10 per second")
+    return 1 / rate
+
+
+def check_snapshot_lateness(target, now):
+    if now - target >= .1:
+        raise AssertionError("snapshot read schedule missed")
+
+
+def require_snapshot_schedule(begin, rate, samples):
+    period = snapshot_period(rate)
+    if not samples or len(samples) > 1024:
+        raise AssertionError("snapshot schedule sample capacity")
+    previous = None
+    for index, (target, actual) in enumerate(samples):
+        if (not math.isfinite(target) or not math.isfinite(actual)
+                or abs(target - (begin + index * period)) > .000001
+                or actual < target or (previous is not None and actual < previous)):
+            raise AssertionError("invalid snapshot schedule sample")
+        check_snapshot_lateness(target, actual)
+        previous = actual
+
+
 def class_delta(before, after):
     if set(before) - set(after):
         raise ValueError("object class disappeared")
@@ -261,7 +286,8 @@ def change(index):
 
 
 def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_root=None,
-            decoder_source=None, decoder_build=None):
+            decoder_source=None, decoder_build=None, snapshot_rate=10):
+    read_period = snapshot_period(snapshot_rate)
     with (store.bucket() as bucket, tempfile.TemporaryDirectory(dir="/private/tmp") as name,
           checks.postgres(Path(name)) as (sql, restart)):
         root = Path(name)
@@ -325,14 +351,18 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                     return position, max(late)
 
                 seen = set()
+                snapshot_schedule = []
                 next_read = begin
                 with ThreadPoolExecutor(1) as pool:
                     producer = pool.submit(produce)
                     while True:
                         time.sleep(max(0, next_read - time.monotonic()))
-                        if time.monotonic() - next_read >= .1:
-                            raise AssertionError("snapshot read schedule missed")
-                        next_read += .1
+                        actual_start = time.monotonic()
+                        check_snapshot_lateness(next_read, actual_start)
+                        if len(snapshot_schedule) == 1024:
+                            raise AssertionError("snapshot schedule sample capacity")
+                        snapshot_schedule.append((next_read, actual_start))
+                        next_read = begin + len(snapshot_schedule) * read_period
                         checks.equal(ask("begin"), {"ok": True})
                         values = [ask("sales" if i == 0 else f"r{i + 1}") for i in range(count)]
                         padding = [ask("sales") for _ in range(5 - count)]
@@ -398,6 +428,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                 if len(latencies) != 96:
                     raise AssertionError(f"missing source boundaries: {len(latencies)}/96")
                 require_latency_samples(boundaries, raw_latencies)
+                require_snapshot_schedule(begin, snapshot_rate, snapshot_schedule)
                 elapsed, trace_collection_seconds = workload_and_trace_time(begin, workload_finished, time.monotonic())
                 postprocess_start = time.monotonic()
                 xids = [item[2] for item in boundaries.values()]
@@ -435,6 +466,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                                 "event_latency_samples": raw_latencies,
                                 "event_receipt_monotonic_ns": event_receipts,
                                 "sampled_snapshot_cut_ids": sorted(seen),
+                                "snapshot_schedule": snapshot_schedule,
                                 "read_responses": read_responses,
                                 "source_clock_samples": [(cut, item[2], item[3], item[4], item[5])
                                                          for cut, item in boundaries.items()],
@@ -508,6 +540,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
             (capture_dir / "metadata.json").write_text(json.dumps(capture_result, indent=2) + "\n")
         return {
             "results": count, "repetition": repetition, "unrelated_pairs": unrelated,
+            "snapshot_rate_per_second": snapshot_rate,
             "transactions": 288, "windows": windows,
             "final_window_elapsed_seconds": elapsed, "final_window_transactions_per_second": 96 / elapsed,
             "maximum_offer_lateness_seconds": offer_lateness,
@@ -538,6 +571,8 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument("--snapshot-rate", type=int, choices=(5, 10), default=10,
+                        help="fixed snapshot batches per second (default 10)")
     parser.add_argument("--compaction-decoder", type=Path,
                         help="enable bounded synchronous capture in a separate instrumented run")
     parser.add_argument("--capture-output", type=Path, help="new directory for persistent per-arm captures")
@@ -558,6 +593,7 @@ if __name__ == "__main__":
                       "platform": platform.platform(), "python": platform.python_version(),
                       "postgresql": subprocess.check_output(["pg_config", "--version"], text=True).strip(),
                       "fixture": "3 repetitions, 0/8 unrelated pairs, 1/2/5 results, 3 windows of 96 at 5/s",
+                      "snapshot_rate_per_second": args.snapshot_rate,
                       "compaction_decoder": str(decoder) if decoder else None,
                       "compaction_decoder_sha256": hashlib.sha256(decoder.read_bytes()).hexdigest() if decoder else None,
                       "compaction_capture_scope": "whole arm, including startup and cold handoff; phase attribution unavailable"
@@ -573,7 +609,9 @@ if __name__ == "__main__":
                       "microsecond precision; first observed response is not earliest possible visibility. "
                       "Trace-collection duration starts at the last sampled response and includes subsequent "
                       "oracle checks and one stats call. "
-                       "At 10 snapshots/s, each issues five result reads; smaller arms repeat sales. "
+                       f"At {args.snapshot_rate} snapshots/s, each issues five result reads; smaller arms repeat sales. "
+                       "Snapshot and source schedules share the same initial target; starts and targets are "
+                       "retained, each start must be less than 100 ms late. Equal rates may coalesce cuts. "
                       "Steady operations include continuous maintenance "
                        "and result reads. Admin phase includes maintenance. Cold recovery phase "
                        "includes one stats request. Counters cover complete "
@@ -592,4 +630,5 @@ if __name__ == "__main__":
             for unrelated in (0, 8):
                 for count in (1, 2, 5):
                     print(json.dumps(run_arm(binary, store, count, repetition, unrelated, decoder, capture_output,
-                                             args.decoder_source_commit, args.decoder_build_command)), flush=True)
+                                             args.decoder_source_commit, args.decoder_build_command,
+                                             args.snapshot_rate)), flush=True)
