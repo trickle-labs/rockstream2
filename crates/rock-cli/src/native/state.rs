@@ -532,7 +532,10 @@ impl State {
                     .and_then(|n| n.checked_add(o.r4.len()))
                     .and_then(|n| n.checked_add(o.r5.len()))
                     .ok_or("counter overflow")?;
-            engine.counters.recovery(0, result_rows)?;
+            // Decode and canonical re-encoding each traverse the stored maps.
+            engine
+                .counters
+                .recovery(0, result_rows.checked_mul(2).ok_or("counter overflow")?)?;
         }
         if state.overlap.is_none() && head.value.len() > MAX_HEAD {
             return Err("invalid head capacity".into());
@@ -916,7 +919,7 @@ mod tests {
         cold.filtered = Some(JoinCountEngine::new(&plan, LIMITS).map_err(|_| "filtered plan")?);
         let restored = State::restore_overlap(&db, &mut cold, 5).await?;
         assert_eq!(cold.counters.json()["recovery_source_rows"], 770);
-        assert_eq!(cold.counters.json()["recovery_result_rows"], 2560);
+        assert_eq!(cold.counters.json()["recovery_result_rows"], 3072);
         assert_eq!(restored.read("r5")["rows"].as_array().unwrap().len(), 128);
         let mut pin = super::super::Pin::None;
         assert_eq!(pin.read(&restored, "begin"), json!({"ok":true}));

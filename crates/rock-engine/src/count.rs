@@ -597,6 +597,7 @@ impl<'a> CountEngine<'a> {
             let mut rows = Vec::new();
             budget.reserve(&mut rows, self.results.len())?;
             for (row, stored) in &self.results {
+                observe!(visits, 1);
                 charge_result_probe(&mut budget, row)?;
                 rows.push((budget.copy_row(row)?, stored.count));
             }
@@ -610,10 +611,12 @@ impl<'a> CountEngine<'a> {
         budget.reserve(&mut rows, self.groups.len())?;
         let mut bytes = 0usize;
         for (key, group) in &self.groups {
+            observe!(visits, 1);
             charge_group(&mut budget, key)?;
             if !self.indices.is_empty() && group.total == i256::ZERO {
                 continue;
             }
+            observe!(probes, 1);
             let (count, value) = if let Some(wide) = self.wide_groups.get(key) {
                 let count = self.output_values(group.total, group.count, group.sum)?.0;
                 (
@@ -2355,6 +2358,46 @@ fn contains_slot_avg(plan: &Plan) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn current_results_counts_visited_groups() {
+        use super::*;
+        use rock_core::{Field, LogicalType};
+        let schema = Schema::new(vec![Field {
+            id: FieldId(1),
+            name: "g".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        }])
+        .unwrap();
+        let plan = Plan::count(
+            Plan::source(RelationId(1), schema.clone()),
+            vec![FieldId(1)],
+            None,
+            FieldId(2),
+            "n".into(),
+        )
+        .unwrap();
+        let limits = Limits {
+            input_rows: 8,
+            state_rows: 16,
+            output_rows: 8,
+            bytes: 1_000_000,
+            work: 10_000_000,
+        };
+        let mut engine = CountEngine::new(&plan, limits).unwrap();
+        for (epoch, expected) in [(0, 0), (1, 1), (2, 2)] {
+            crate::w1_observe::reset();
+            assert_eq!(engine.current_results().unwrap().len(), expected);
+            assert_eq!(crate::w1_observe::snapshot().visits, expected);
+            if epoch < 2 {
+                let row = Row::new(&schema, vec![Value::BigInt(epoch)]).unwrap();
+                engine
+                    .apply(Epoch(epoch as u64), RelationId(1), &vec![(row, 1)])
+                    .unwrap();
+            }
+        }
+    }
+
     #[test]
     fn avg_representation_probe_requires_additional_work() {
         use super::*;
