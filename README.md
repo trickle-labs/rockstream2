@@ -82,6 +82,14 @@ The project uses the [Apache-2.0 license](LICENSE). See [NOTICE](NOTICE), [contr
 
 **Reactive application direction (planned):** separate maintained relations from delivery subscriptions. P3.4 provides bounded resumable consumption of committed results; optional equality-key routing over existing views and workload-driven shared-result maintenance may let many consumers reuse a small number of computations. Neither is required for the first production profile. See the [implementation plan](docs/planning/implementation-plan.md#6-g3a-real-world-single-node-sql-and-live-connectors) and [subscription contract](docs/reference/sql-and-apis.md#5-subscriptions-and-external-delivery).
 
+### Two-group PostgreSQL development profile
+
+[Run MS-105 on a Mac](docs/reference/native.md) with PostgreSQL 18.7 and
+local Silo. The opt-in `rockstream native` command continuously maintains
+the W1-G join and two coupled order projections. The process regression
+discards the worker, verifies results using object storage alone and
+continues at the next source transaction. v11 stays the default.
+
 ### Developer feedback commands
 
 After installing the pinned Rust toolchain and fetching locked dependencies

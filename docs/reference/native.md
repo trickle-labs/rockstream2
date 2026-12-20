@@ -1,0 +1,123 @@
+# Run the two-group object-native developer profile
+
+[MS-105](../planning/implementation-plan.md#ms-105--continuous-object-native-postgresql-view)
+uses one Unix binary, PostgreSQL 18.7 and an isolated local Silo endpoint.
+The [v11 path](../../README.md) stays the default. Neither profile is qualified
+for production. Use only disposable fixtures on a trusted, single-user Mac.
+The local services use public test credentials.
+
+## Run the regression
+
+Install the repository's pinned Rust toolchain, Python 3.11+, curl with
+`--aws-sigv4`, Docker and native PostgreSQL **18.7** including `pg_walinspect`.
+Put `initdb`, `pg_ctl` and `psql` on PATH. From the repository root run
+
+```sh
+pg_config --version
+cargo build --locked -p rock-cli --features test-publication-gate
+python3 -Bu scripts/check-native.py --binary target/debug/rockstream
+```
+
+The [driver](../../scripts/check-native.py) creates private PostgreSQL
+clusters and a [disposable Silo](../../scripts/native_silo.py), compares
+real commits to PostgreSQL SQL and exercises interruption and replacement.
+It destroys its fixtures on exit. Fault gates require the debug test build.
+The Apple RSS check compares peak usage to 384 MiB, leaving 128 MiB of
+512 MiB. This measures headroom without enforcing a process memory limit.
+
+## Try live changes
+
+Use an unused port 19021. Each run needs a new directory, bucket and
+cluster. Keep this shell open. All data here is temporary.
+
+```sh
+cargo build --locked -p rock-cli
+export ROCKSTREAM_PG_SOCKET="$(mktemp -d /private/tmp/rs.XXXXXXXX)"
+export PGHOST="$ROCKSTREAM_PG_SOCKET" PGUSER=postgres PGDATABASE=postgres PGPORT=5432
+export PGDATA="$PGHOST/pg"
+initdb -D "$PGDATA" -U postgres -A trust --locale=C -E UTF8
+pg_ctl -w -l "$PGHOST/log" -o "-k $PGHOST -p 5432 -c listen_addresses='' -c wal_level=logical -c max_slot_wal_keep_size=64MB" start
+psql -X -v ON_ERROR_STOP=1 <<'SQL'
+CREATE TABLE customers(customer_id bigint PRIMARY KEY, region text COLLATE "C" NOT NULL);
+CREATE TABLE orders(order_id bigint PRIMARY KEY, customer_id bigint NOT NULL, amount numeric(18,2) NOT NULL);
+ALTER TABLE customers REPLICA IDENTITY FULL;
+ALTER TABLE orders REPLICA IDENTITY FULL;
+CREATE PUBLICATION wfpub FOR TABLE customers, orders;
+INSERT INTO customers VALUES (1,'North');
+INSERT INTO orders VALUES (101,1,10);
+SQL
+bucket="native-$(uuidgen | tr A-Z a-z)"
+docker run -d --rm --name "$bucket" -p 127.0.0.1:19021:9000 \
+  -e MINIO_ROOT_USER=rockstream-local -e MINIO_ROOT_PASSWORD=rockstream-local-test-only \
+  pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329 server /data
+curl --retry 10 --retry-connrefused -fsS --aws-sigv4 aws:amz:us-east-1:s3 \
+  -u rockstream-local:rockstream-local-test-only -X PUT "http://127.0.0.1:19021/$bucket"
+echo "$PGHOST"
+ROCKSTREAM_NATIVE_EXCLUSIVE=confirmed target/debug/rockstream native init 19021 "$bucket"
+```
+
+After `ready`, enter `sales` and `orders` on separate lines. In a second
+terminal replace PATH_FROM_ECHO with the printed directory and run
+
+```sh
+psql -X -h PATH_FROM_ECHO -p 5432 -U postgres -d postgres -v ON_ERROR_STOP=1 \
+  -c "BEGIN; UPDATE customers SET region='West'; INSERT INTO orders VALUES (102,1,20); COMMIT;"
+```
+
+Poll `sales` until West has count 2 and revenue `"3000"` in cents.
+`orders` returns ID, amount cents and checked numeric(4,2) cents. Set order
+102 to 100.00 to freeze both projections with 22003. Only `orders stale`
+can now return the preceding result. Reversal leaves this group frozen.
+`begin` holds a copied snapshot until `end`, two seconds or a new group
+failure. After expiry use `end` before reading again. `stats`, `maintain`
+(flush and collect) and `collect` report current administrative state
+outside the read snapshot. `quit` stops the worker.
+
+## Handoff and limits
+
+**Confirm exclusion for every launch.** The operator owns uninterrupted
+custody of this bucket, source, slot, publication and launch rights. Stop the
+old process, close its clients, verify its PostgreSQL sessions are gone and
+drain all endpoint requests, including delayed uploads. The regression
+closes and joins the old proxy and verifies session exit. A shell flag,
+a free host port or a timeout cannot establish those facts. If uncertain,
+remain stopped. Only after exclusion, with the original bucket still running,
+use either command. Each claims a fresh epoch. `inspect` recovers and prints
+both heads, sequence, cut and source without connecting to PostgreSQL.
+
+```sh
+ROCKSTREAM_NATIVE_EXCLUSIVE=confirmed target/debug/rockstream native inspect 19021 "$bucket"
+ROCKSTREAM_NATIVE_EXCLUSIVE=confirmed target/debug/rockstream native resume 19021 "$bucket"
+```
+
+One native process may hold loopback TCP 45483. No cross-host failover,
+DDL, slot manipulation, bucket reuse, versioning, external deletion, rollback,
+migration, source resnapshot or automatic repair. Keep source WAL available
+through downtime. A failed bootstrap can leave a slot and a partial database.
+Preserve them for diagnosis and use a new fixture. Stopping this disposable
+Silo **destroys the authority**. To retire this example after stopping the worker,
+run `pg_ctl -m fast -w stop` and `docker stop "$bucket"`. The private
+PostgreSQL directory remains available for manual removal.
+
+* The [decoder](../../crates/rock-cli/src/native/cdc.rs) admits up to 32
+  mutations and 16 KiB per transaction including bootstrap, fixed keys,
+  32-byte regions and at most 32 MiB sampled source restart lag. A large
+  or invalid transaction stops the stream at its parent even across restart.
+* [Execution](../../crates/rock-cli/src/native/state.rs) keeps up to 256
+  current source rows and bounded results, one receipt and one reader.
+  Recovery rebuilds from those images. The 32 MiB and 100 million work
+  kernel limits can reject smaller inputs, including 16 distinct new
+  customer/order pairs together. Use eight pairs per transaction for
+  the 128-region fixture.
+* [Storage](../../crates/rock-cli/src/native/db.rs) lists the dedicated
+  bucket before admission, charges undeleted objects and stops at 256
+  objects or 16 MiB if collection cannot relieve pressure. Reserve 1,024
+  objects and 64 MiB total for this fixture, including one interrupted
+  operation, compaction, fencing and recovery. Above 768 objects, 48 MiB
+  or 64 replay files, halt before writable reopen. Stop failed launch loops
+  and correct the underlying condition before using the reserve again.
+  Recovery targets 20 seconds under the [declared local envelope](https://github.com/trickle-labs/rockstream2/issues/683#issuecomment-7887027700).
+  The harness supervises worker deadlines. Object operations have a 12-second
+  stage timeout. Confirmed remote creation and accurate, durable presence of
+  the latest prefix are required. A silently removed terminal WAL object
+  could resemble an older valid database.

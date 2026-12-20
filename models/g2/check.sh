@@ -28,6 +28,14 @@ trap 'rm -rf "$work"' EXIT
     diff -u "$models/pending.traces" pending.traces
     "$quint" verify "$models/pending.qnt" --inductive-invariant inductive --invariant safety \
         --apalache-version 0.63.0
+    "$quint" test "$models/native.qnt" --backend typescript --seed 557 --out-itf 'native-{test}.json'
+    for control in late lost dropped freeze earlyAck earlyRead torn thaw double lostPin earlyGc staleCreate; do
+        test -s "native-${control}Test.json" || { echo "missing native case: $control" >&2; exit 1; }
+    done
+    python3 "$models/native.py" > native.traces
+    diff -u "$models/native.traces" native.traces
+    "$quint" verify "$models/native.qnt" --max-steps 14 --invariant safe \
+        --apalache-version 0.63.0
     "$quint" test "$models/branch.qnt" --backend typescript --seed 557 --out-itf '{test}.json'
     test -s ambiguousDivergenceTest.json || { echo "missing B0 ambiguous divergence trace" >&2; exit 1; }
     test -s ambiguousDivergenceBeforeCasTest.json || { echo "missing B0 pre-CAS divergence retry trace" >&2; exit 1; }
