@@ -369,7 +369,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                         if producer.done():
                             cut, offer_lateness = producer.result()
                             if published == cut:
-                                workload_finished = time.monotonic()
+                                workload_finished = response_mono / 1_000_000_000
                                 break
                         if time.monotonic() - begin > 60:
                             raise TimeoutError("producer or publication failed to drain")
