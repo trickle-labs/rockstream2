@@ -1,0 +1,163 @@
+{
+  "records_sha256": "08e0211ceb051e111717a3874d347f20461a06636cb68476ec1ec0fd13364c05",
+  "attempts": 1116,
+  "compaction_puts": [
+    14,
+    15
+  ],
+  "drains": [
+    [
+      12,
+      3771
+    ],
+    [
+      12,
+      3859
+    ],
+    [
+      13,
+      5004
+    ],
+    [
+      22,
+      10147
+    ],
+    [
+      8,
+      3479
+    ],
+    [
+      17,
+      8241
+    ],
+    [
+      14,
+      7223
+    ],
+    [
+      17,
+      9413
+    ],
+    [
+      9,
+      4264
+    ]
+  ],
+  "resources": {
+    "kind": "resources",
+    "ns": 1863474113557,
+    "peak": 323186688,
+    "events": {
+      "low": "0",
+      "high": "0",
+      "max": "0",
+      "oom": "0",
+      "oom_kill": "0",
+      "oom_group_kill": "0",
+      "sock_throttled": "0"
+    },
+    "pids": "max 0"
+  },
+  "denied_then_deleted": {
+    "ms110-v1/native-019bac2941394314a615157d7fce3da6/manifest/00000000000000000023.manifest": [
+      [
+        653
+      ],
+      [
+        7,
+        751
+      ]
+    ],
+    "ms110-v1/native-019bac2941394314a615157d7fce3da6/manifest/00000000000000000024.manifest": [
+      [
+        654
+      ],
+      [
+        7,
+        750
+      ]
+    ],
+    "ms110-v1/native-019bac2941394314a615157d7fce3da6/wal/00000000000000000011.sst": [
+      [
+        660
+      ],
+      [
+        7,
+        762
+      ]
+    ],
+    "ms110-v1/native-019bac2941394314a615157d7fce3da6/compactions/00000000000000000016.compactions": [
+      [
+        678
+      ],
+      [
+        7,
+        781
+      ]
+    ]
+  },
+  "cycles": [
+    {
+      "phase": 5,
+      "checkpoint": 17,
+      "adoption": 19,
+      "latest": 24,
+      "jobs": 16,
+      "barriers": {
+        "min_age_ms": 1797857618865,
+        "oldest_job_ms": 1797857614350,
+        "newest_l0_ms": 1797857618654
+      },
+      "deleted": {
+        "01MACAM2181F9104SKFEYSZRVJ": 571,
+        "01MACAM4VFWH9DK544W4D98CGE": 573,
+        "01MACAM691GXXKYWNFAJ222WP4": 574,
+        "01MACAM3DTP0E29VCGMM93GBH3": 572
+      },
+      "selected_ssts": [
+        2,
+        1344
+      ],
+      "close_residual": [
+        1,
+        698
+      ],
+      "total": [
+        8,
+        3479
+      ]
+    },
+    {
+      "phase": 9,
+      "checkpoint": 36,
+      "adoption": 38,
+      "latest": 43,
+      "jobs": 29,
+      "barriers": {
+        "min_age_ms": 1797857629261,
+        "oldest_job_ms": 1797857624522,
+        "newest_l0_ms": 1797857629053
+      },
+      "deleted": {
+        "01MACAMAPYSSAW3GC69ZEJ3BKE": 1101,
+        "01MACAMDBJZC7A6PR59SBQVV2P": 1102,
+        "01MACAMES9M4BVY0WCC1F66FYB": 1103,
+        "01MACAMG6YB3CEMR6C8YDPWVW1": 1104
+      },
+      "selected_ssts": [
+        3,
+        1689
+      ],
+      "close_residual": [
+        1,
+        914
+      ],
+      "total": [
+        9,
+        4264
+      ]
+    }
+  ],
+  "non_increasing_total": false,
+  "non_increasing_close_residual": false
+}
