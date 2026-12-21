@@ -270,18 +270,28 @@ async fn prepare(
         epoch
     };
     let budget = if let Some(control) = budget {
+        let available = Budget::credits(total.cost, remaining);
+        let required = if drain { 3 } else { 4 };
+        let terminal = match std::env::var("ROCKSTREAM_NATIVE_TERMINAL") {
+            Err(std::env::VarError::NotPresent) => false,
+            Ok(v) if v == "confirmed" && available < required && !fresh => true,
+            _ => return Err("invalid terminal recovery".into()),
+        };
         match control
             .clone()
-            .activate(total.cost, last_wal, drain, remaining, files)
+            .activate(total.cost, last_wal, drain, remaining, files, terminal)
         {
             Ok(writer) => Some(writer),
-            Err(error) if total.cost.pressure() => {
+            Err(error)
+                if total.cost.pressure()
+                    && Budget::credits(Cost::default(), remaining) > available =>
+            {
                 // Excluded predecessors, validated authority and no writer. A
                 // cleanup-only invocation can discharge failed-delete debt
                 // without another epoch, fence or owner. Reopen only on a new
                 // invocation after the supervisor drains outstanding I/O.
                 control.cleanup(total.cost, remaining)?;
-                collect_once(&path, store.clone(), false).await;
+                collect_once(&path, store.clone()).await;
                 control.check()?;
                 let after = inventory(store.as_ref(), &path).await?;
                 return Err(format!(
@@ -290,7 +300,9 @@ async fn prepare(
                 )
                 .into());
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                return Err(format!("{error}, {available} recovery attempts available").into());
+            }
         }
     } else {
         None
@@ -332,7 +344,7 @@ pub(super) async fn drain(
     prepared.budget.ok_or("missing drain budget")?.check()
 }
 
-async fn collect_once(path: &str, store: Arc<dyn ObjectStore>, fences: bool) {
+async fn collect_once(path: &str, store: Arc<dyn ObjectStore>) {
     // INV-04/09. No GC during replay, uncertain writes or takeover.
     // Fence deletion requires exclusion of even delayed predecessor I/O.
     let directory = Some(GarbageCollectorDirectoryOptions {
@@ -343,7 +355,7 @@ async fn collect_once(path: &str, store: Arc<dyn ObjectStore>, fences: bool) {
     GarbageCollectorBuilder::new(path, store)
         .with_options(GarbageCollectorOptions {
             wal_options: directory,
-            wal_fence_options: if fences { directory } else { None },
+            wal_fence_options: directory,
             manifest_options: directory,
             compacted_options: directory,
             compactions_options: directory,
@@ -470,7 +482,7 @@ impl Authority {
 
     pub async fn collect(&self) -> Outcome<()> {
         self.check()?;
-        collect_once(&self.path, self.store.clone(), true).await;
+        collect_once(&self.path, self.store.clone()).await;
         self.check()
     }
 
@@ -541,5 +553,58 @@ impl Authority {
             "replay_after":manifest.replay_after_wal_id(),
             "last_compacted":manifest.last_compacted_l0_sst_view_id().map(|id|id.to_string())}),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use object_store::memory::InMemory;
+    use slatedb::config::CloseOptions;
+
+    #[tokio::test]
+    async fn excluded_cleanup_releases_old_fences_but_preserves_replay() -> Outcome<()> {
+        let path = "ms110-v1/cleanup";
+        let store = Arc::new(InMemory::new());
+        for i in 1..=3 {
+            let db = Db::builder(path, store.clone())
+                .with_settings(settings(true))
+                .build()
+                .await?;
+            if i < 3 {
+                db.put(b"owner", format!("{path}:{i}")).await?;
+                db.flush().await?;
+                db.flush_with_options(FlushOptions {
+                    flush_type: FlushType::MemTable,
+                })
+                .await?;
+            }
+            db.close_with_options(CloseOptions { flush_type: None })
+                .await?;
+        }
+        let admin = Admin::builder(path, store.clone()).build();
+        let mark = admin
+            .read_manifest(None)
+            .await?
+            .unwrap()
+            .replay_after_wal_id();
+        assert_eq!(mark, 4);
+        assert_eq!(inventory(store.as_ref(), path).await?.wal, 5);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        collect_once(path, store.clone()).await;
+        let mut ids: Vec<_> = store
+            .list(Some(&format!("{path}/wal").into()))
+            .map_ok(|o| o.location.to_string())
+            .try_collect()
+            .await?;
+        ids.sort();
+        assert_eq!(
+            ids,
+            [
+                format!("{path}/wal/{mark:020}.sst"),
+                format!("{path}/wal/{:020}.sst", mark + 1)
+            ]
+        );
+        Ok(())
     }
 }

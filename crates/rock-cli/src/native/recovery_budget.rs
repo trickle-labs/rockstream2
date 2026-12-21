@@ -15,6 +15,10 @@ const CLEANUP: Cost = Cost {
     objects: 4,
     bytes: MIB / 2,
 };
+const CLEANUP_RESERVE: Cost = Cost {
+    objects: 2 * CLEANUP.objects,
+    bytes: 2 * CLEANUP.bytes,
+};
 const PRESSURE: Cost = Cost {
     objects: 256,
     bytes: 16 * MIB,
@@ -26,8 +30,8 @@ const STOP: Cost = Cost {
 
 // INV-07. Strictly below pressure leaves the ordinary work, six recoveries and two cleanup attempts.
 const HEADROOM: Cost = Cost {
-    objects: ORDINARY.objects + 6 * RECOVERY.objects + 2 * CLEANUP.objects,
-    bytes: ORDINARY.bytes + 6 * RECOVERY.bytes + 2 * CLEANUP.bytes,
+    objects: ORDINARY.objects + 6 * RECOVERY.objects + CLEANUP_RESERVE.objects,
+    bytes: ORDINARY.bytes + 6 * RECOVERY.bytes + CLEANUP_RESERVE.bytes,
 };
 const _: () = assert!(
     PRESSURE.objects + HEADROOM.objects <= STOP.objects
@@ -53,6 +57,13 @@ impl Cost {
             objects: self.objects.checked_sub(other.objects)?,
             bytes: self.bytes.checked_sub(other.bytes)?,
         })
+    }
+
+    fn fits(self, reserve: Cost, remaining: u64) -> bool {
+        u64::try_from(reserve.objects).is_ok_and(|n| n <= remaining)
+            && self
+                .add(reserve)
+                .is_some_and(|bound| bound.objects < STOP.objects && bound.bytes < STOP.bytes)
     }
 
     pub fn pressure(self) -> bool {
@@ -189,19 +200,21 @@ impl Budget {
         Ok(())
     }
 
-    fn preflight(
-        &self,
-        inventory: Cost,
-        reserve: Cost,
-        remaining: u64,
-    ) -> Outcome<MutexGuard<'_, Ledger>> {
-        let bound = inventory.add(reserve).ok_or("recovery reserve")?;
-        if bound.objects >= STOP.objects
-            || bound.bytes >= STOP.bytes
-            || remaining < u64::try_from(reserve.objects)?
-        {
-            return Err("recovery reserve".into());
+    pub fn credits(inventory: Cost, remaining: u64) -> usize {
+        let mut reserve = CLEANUP_RESERVE;
+        for count in 0..6 {
+            let Some(next) = reserve.add(RECOVERY) else {
+                return count;
+            };
+            if !inventory.fits(next, remaining) {
+                return count;
+            }
+            reserve = next;
         }
+        6
+    }
+
+    fn preflight(&self) -> Outcome<MutexGuard<'_, Ledger>> {
         let ledger = self.ledger.lock().map_err(|_| "storage accounting")?;
         if ledger.work_denied || !self.control || !matches!(ledger.phase, Phase::Preflight) {
             return Err("invalid activation".into());
@@ -210,7 +223,10 @@ impl Budget {
     }
 
     pub fn cleanup(&self, inventory: Cost, remaining: u64) -> Outcome<()> {
-        let mut ledger = self.preflight(inventory, CLEANUP, remaining)?;
+        if !inventory.fits(CLEANUP, remaining) {
+            return Err("recovery reserve".into());
+        }
+        let mut ledger = self.preflight()?;
         ledger.phase = Phase::Cleanup;
         ledger.control = Pool::new(CLEANUP.objects, CLEANUP.bytes);
         Ok(())
@@ -223,22 +239,21 @@ impl Budget {
         maintenance: bool,
         remaining: u64,
         files: usize,
+        terminal: bool,
     ) -> Outcome<Self> {
-        // Allow interrupted fences through 66, an interrupted drain, drain and reopen.
-        let grants = match (files, maintenance) {
-            (0, false) => 1,
-            (1..=64, false) => 6,
-            (65, false) => 5,
-            (66, false) => 4,
-            (67..=68, true) => 2,
+        // A stock open above 64 can cross the drain threshold even on its last attempt.
+        let required = match (files, maintenance, terminal) {
+            (0..=66, false, false) => 4,
+            (0..=64, false, true) => 1,
+            (65..=66, false, true) | (67..=68, true, false) => 3,
+            (67..=68, true, true) => 2,
             _ => return Err("invalid recovery suffix".into()),
         };
-        let mut reserve = CLEANUP.add(CLEANUP).ok_or("cleanup reserve")?;
-        for _ in 0..grants {
-            reserve = reserve.add(RECOVERY).ok_or("recovery reserve")?;
+        if Self::credits(inventory, remaining) < required {
+            return Err("recovery reserve".into());
         }
         {
-            let mut ledger = self.preflight(inventory, reserve, remaining)?;
+            let mut ledger = self.preflight()?;
             ledger.phase = if maintenance {
                 Phase::Maintenance
             } else {
@@ -342,56 +357,101 @@ mod tests {
             objects: 575,
             bytes: 0,
         };
-        assert!(
-            Budget::new(PATH)
-                .activate(inventory, 66, false, u64::MAX, 66)
-                .is_err()
+        assert_eq!(Budget::credits(inventory, u64::MAX), 2);
+        for terminal in [false, true] {
+            assert!(
+                Budget::new(PATH)
+                    .activate(inventory, 66, false, u64::MAX, 66, terminal)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn exact_credits_use_the_tightest_resource() {
+        for k in 1..=6 {
+            let ids = 8 + 64 * u64::try_from(k).unwrap();
+            let exact = Cost {
+                objects: 767 - (8 + 64 * k),
+                bytes: (47 - 4 * u64::try_from(k).unwrap()) * MIB - 1,
+            };
+            assert_eq!(Budget::credits(exact, ids), k);
+            assert_eq!(Budget::credits(exact, ids - 1), k - 1);
+            assert_eq!(
+                Budget::credits(
+                    Cost {
+                        objects: exact.objects + 1,
+                        ..exact
+                    },
+                    ids
+                ),
+                k - 1
+            );
+            assert_eq!(
+                Budget::credits(
+                    Cost {
+                        bytes: exact.bytes + 1,
+                        ..exact
+                    },
+                    ids
+                ),
+                k - 1
+            );
+        }
+        assert_eq!(Budget::credits(Cost::default(), u64::MAX), 6);
+        assert_eq!(
+            Budget::credits(
+                Cost {
+                    objects: usize::MAX,
+                    bytes: 0
+                },
+                u64::MAX
+            ),
+            0
+        );
+        assert_eq!(
+            Budget::credits(
+                Cost {
+                    objects: 0,
+                    bytes: u64::MAX
+                },
+                u64::MAX
+            ),
+            0
         );
     }
 
     #[test]
-    fn suffix_selects_exact_recovery_and_successor_reserves() {
-        for (files, slots, mib) in [
-            (0, 72, 5),
-            (1, 392, 25),
-            (63, 392, 25),
-            (64, 392, 25),
-            (65, 328, 21),
-            (66, 264, 17),
-            (67, 136, 9),
-            (68, 136, 9),
-        ] {
-            let activate = |objects, bytes, remaining| {
-                Budget::new(PATH).activate(
-                    Cost { objects, bytes },
-                    68,
-                    files > 66,
-                    remaining,
-                    files,
-                )
-            };
-            let objects = 768 - slots;
-            let bytes = (48 - mib) * MIB;
-            let ids = u64::try_from(slots).unwrap();
-            assert!(activate(objects - 1, bytes - 1, ids).is_ok());
-            assert!(activate(objects, 0, ids).is_err());
-            assert!(activate(0, bytes, ids).is_err());
-            assert!(activate(0, 0, ids - 1).is_err());
-            assert!(activate(usize::MAX, 0, ids).is_err());
-            assert!(activate(0, u64::MAX, ids).is_err());
-            assert!(
-                Budget::new(PATH)
-                    .activate(Cost::default(), 68, files <= 66, ids, files)
-                    .is_err()
-            );
-        }
-        for files in [69, usize::MAX] {
-            for maintenance in [true, false] {
-                assert!(
-                    Budget::new(PATH)
-                        .activate(Cost::default(), 68, maintenance, u64::MAX, files)
-                        .is_err()
-                );
+    fn suffix_and_supervision_select_minimum_credits() {
+        for files in (0..=69).chain([usize::MAX]) {
+            for terminal in [false, true] {
+                for maintenance in [false, true] {
+                    let activate = |remaining| {
+                        Budget::new(PATH).activate(
+                            Cost::default(),
+                            68,
+                            maintenance,
+                            remaining,
+                            files,
+                            terminal,
+                        )
+                    };
+                    if files > 68 || maintenance != (files > 66) {
+                        assert!(activate(u64::MAX).is_err());
+                        continue;
+                    }
+                    let minimum = if maintenance {
+                        if terminal { 136 } else { 200 }
+                    } else if !terminal {
+                        264
+                    } else if files <= 64 {
+                        72
+                    } else {
+                        200
+                    };
+                    assert!(activate(minimum).is_ok());
+                    assert!(activate(minimum - 1).is_err());
+                }
             }
         }
     }
@@ -401,12 +461,12 @@ mod tests {
         let control = Budget::new(PATH);
         let writer = control
             .clone()
-            .activate(Cost::default(), 64, false, u64::MAX, 64)
+            .activate(Cost::default(), 64, false, u64::MAX, 64, false)
             .unwrap();
         assert!(
             control
                 .clone()
-                .activate(Cost::default(), 64, false, u64::MAX, 64)
+                .activate(Cost::default(), 64, false, u64::MAX, 64, false)
                 .is_err()
         );
         for _ in 0..54 {
@@ -427,7 +487,7 @@ mod tests {
         let control = Budget::new(PATH);
         let writer = control
             .clone()
-            .activate(Cost::default(), 64, false, u64::MAX, 64)
+            .activate(Cost::default(), 64, false, u64::MAX, 64, false)
             .unwrap();
         let before = writer.before_list().unwrap();
         assert!(writer.charge(Some((META, 100))));
@@ -463,7 +523,7 @@ mod tests {
     #[test]
     fn maintenance_leaves_a_writer_grant_and_cannot_append_or_refresh() {
         let maintenance = Budget::new(PATH)
-            .activate(Cost::default(), 68, true, u64::MAX, 68)
+            .activate(Cost::default(), 68, true, u64::MAX, 68, false)
             .unwrap();
         assert!(maintenance.charge(Some((META, 1))));
         for next in [None, Some(65)] {
@@ -480,8 +540,9 @@ mod tests {
     #[test]
     fn confirmed_writes_never_restore_id_headroom() {
         let empty = Cost::default();
-        let activate = |remaining| Budget::new(PATH).activate(empty, 64, false, remaining, 64);
-        assert!(activate(391).is_err());
+        let activate =
+            |remaining| Budget::new(PATH).activate(empty, 64, false, remaining, 64, false);
+        assert!(activate(263).is_err());
         for remaining in [512, 513] {
             let writer = activate(remaining).unwrap();
             assert!(writer.charge(Some((META, 1))));
@@ -499,7 +560,10 @@ mod tests {
         let empty = Cost::default();
         for (ordinary, limit) in [(false, MIB / 2), (true, MIB)] {
             let control = Budget::new(PATH);
-            let work = control.clone().activate(empty, 64, false, 512, 64).unwrap();
+            let work = control
+                .clone()
+                .activate(empty, 64, false, 512, 64, false)
+                .unwrap();
             if ordinary {
                 work.refresh(empty, empty, None).unwrap();
             }
@@ -516,7 +580,10 @@ mod tests {
             assert!(!control.charge(None));
         }
         let control = Budget::new(PATH);
-        let work = control.clone().activate(empty, 64, false, 512, 64).unwrap();
+        let work = control
+            .clone()
+            .activate(empty, 64, false, 512, 64, false)
+            .unwrap();
         control.deny();
         assert!(work.check().is_err());
         assert!(!work.charge(None));
@@ -528,7 +595,10 @@ mod tests {
         for (ordinary, objects, work_mib, limit) in [(false, 54, 3, MIB / 2), (true, 111, 3, MIB)] {
             for (count, size) in [(objects, 1), (work_mib, MIB)] {
                 let control = Budget::new(PATH);
-                let work = control.clone().activate(empty, 64, false, 512, 64).unwrap();
+                let work = control
+                    .clone()
+                    .activate(empty, 64, false, 512, 64, false)
+                    .unwrap();
                 if ordinary {
                     work.refresh(empty, empty, None).unwrap();
                 }
@@ -545,7 +615,7 @@ mod tests {
     #[test]
     fn owner_wal_cannot_spend_the_ordinary_allowance() {
         let writer = Budget::new(PATH)
-            .activate(Cost::default(), 64, false, 392, 64)
+            .activate(Cost::default(), 64, false, 392, 64, false)
             .unwrap();
         assert!(writer.charge(Some((FENCE, 0))));
         assert!(!writer.charge(Some((OWNER, MIB / 2 + 1))));
@@ -572,6 +642,65 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_stock_spends_at_most_one_credit_even_if_the_watermark_moves() {
+        let inventory = Cost {
+            objects: 503,
+            bytes: 31 * MIB - 1,
+        };
+        for start in 0..=64 {
+            for appended in 0..=2 {
+                let control = Budget::new(PATH);
+                let writer = control
+                    .clone()
+                    .activate(inventory, 64, false, 264, start, false)
+                    .unwrap();
+                spend_metadata(&writer, &control, false);
+                if appended >= 1 {
+                    assert!(writer.charge(Some((FENCE, 0))));
+                }
+                if appended == 2 {
+                    assert!(writer.charge(Some((OWNER, MIB / 2))));
+                }
+                let spent = writer.ledger.lock().unwrap().dispatched;
+                assert_eq!(spent.objects, 62 + appended);
+                let after = inventory.add(spent).unwrap();
+                let ids = 264 - u64::try_from(spent.objects).unwrap();
+                assert_eq!(Budget::credits(after, ids), 3);
+                for files in [start + appended, start / 2] {
+                    let retry = |terminal| {
+                        Budget::new(PATH).activate(
+                            after,
+                            64 + u64::try_from(appended).unwrap(),
+                            false,
+                            ids,
+                            files,
+                            terminal,
+                        )
+                    };
+                    assert!(retry(false).is_err());
+                    assert!(retry(true).is_ok());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_stock_requires_a_full_refresh_before_ordinary_work() {
+        let empty = Cost::default();
+        let high = Cost {
+            objects: 695,
+            bytes: 0,
+        };
+        for ids in [72, 511, 512] {
+            let writer = Budget::new(PATH)
+                .activate(high, 64, false, ids, 64, true)
+                .unwrap();
+            assert!(writer.refresh(empty, high, Some(65)).is_err());
+            assert_eq!(writer.refresh(empty, empty, Some(65)).is_ok(), ids == 512);
+        }
+    }
+
+    #[test]
     fn interrupted_fences_and_drain_leave_room_to_reopen_without_deletes() {
         let wal = |id: u64| format!("{PATH}/wal/{id:020}.sst");
         for schedule in [
@@ -580,6 +709,9 @@ mod tests {
             &[64, 66, 68, 68, 0, 2],
             &[64, 65, 66, 67, 67, 0, 2],
             &[64, 65, 66, 68, 68, 0, 2],
+            // Two manifest-only interruptions leave exactly three credits at 65 or 66.
+            &[64, 64, 64, 65, 67, 0, 2],
+            &[64, 64, 64, 66, 68, 0, 2],
         ] {
             let almost = Cost {
                 objects: 255,
@@ -588,7 +720,7 @@ mod tests {
             let control = Budget::new(PATH);
             let writer = control
                 .clone()
-                .activate(almost, 63, false, 512, 63)
+                .activate(almost, 63, false, 512, 63, false)
                 .unwrap();
             writer.refresh(Cost::default(), almost, Some(64)).unwrap();
             spend_metadata(&writer, &control, true);
@@ -604,20 +736,29 @@ mod tests {
             let mut inventory = almost.add(spent).unwrap();
             let mut remaining = 392;
             let mut last = 64;
-            for pair in schedule.windows(2) {
+            for (step, pair) in schedule.windows(2).enumerate() {
+                let credits = 6 - step;
+                assert_eq!(Budget::credits(inventory, remaining), credits);
                 let (files, next) = (pair[0], pair[1]);
                 let maintenance = files > 66;
                 let control = Budget::new(PATH);
                 let work = control
                     .clone()
-                    .activate(inventory, last, maintenance, remaining, files)
+                    .activate(
+                        inventory,
+                        last,
+                        maintenance,
+                        remaining,
+                        files,
+                        credits < if maintenance { 3 } else { 4 },
+                    )
                     .unwrap();
                 spend_metadata(&work, &control, false);
                 let mut expected = Cost {
                     objects: 62,
                     bytes: 3 * MIB + MIB / 2,
                 };
-                if !maintenance {
+                if !maintenance && next != files {
                     last += 1;
                     assert!(work.charge(Some((&wal(last), 0))));
                     expected.objects += 1;
@@ -632,12 +773,13 @@ mod tests {
                 assert_eq!(work.ledger.lock().unwrap().dispatched, expected);
                 inventory = inventory.add(expected).unwrap();
                 remaining -= u64::try_from(expected.objects).unwrap();
+                assert_eq!(Budget::credits(inventory, remaining), credits - 1);
                 assert!(inventory.objects < 768 && inventory.bytes < 48 * MIB);
                 assert!(!work.charge(Some((META, 1))));
             }
             assert!(
                 Budget::new(PATH)
-                    .activate(inventory, last, false, u64::MAX, 2)
+                    .activate(inventory, last, false, u64::MAX, 2, false)
                     .is_err()
             );
             for _ in 0..2 {
@@ -661,7 +803,11 @@ mod tests {
             bytes: 48 * MIB - MIB / 2 - 1,
         };
         let b = Budget::new(PATH);
-        assert!(b.clone().activate(inventory, 66, false, 4, 66).is_err());
+        assert!(
+            b.clone()
+                .activate(inventory, 66, false, 4, 66, false)
+                .is_err()
+        );
         assert!(
             b.cleanup(
                 Cost {
@@ -687,7 +833,7 @@ mod tests {
         assert!(b.cleanup(inventory, 4).is_err());
         assert!(
             b.clone()
-                .activate(Cost::default(), 64, false, 512, 64)
+                .activate(Cost::default(), 64, false, 512, 64, false)
                 .is_err()
         );
         assert!(b.refresh(Cost::default(), Cost::default(), None).is_err());
@@ -703,7 +849,7 @@ mod tests {
         let b = Budget::new(PATH);
         let writer = b
             .clone()
-            .activate(Cost::default(), 64, false, 512, 64)
+            .activate(Cost::default(), 64, false, 512, 64, false)
             .unwrap();
         assert!(writer.cleanup(inventory, 4).is_err());
         assert!(b.cleanup(inventory, 4).is_err());
@@ -720,7 +866,7 @@ mod tests {
     #[test]
     fn exactly_one_fence_can_win() {
         let writer = Budget::new(PATH)
-            .activate(Cost::default(), 64, false, u64::MAX, 64)
+            .activate(Cost::default(), 64, false, u64::MAX, 64, false)
             .unwrap();
         std::thread::scope(|scope| {
             let calls: Vec<_> = (0..8)
