@@ -98,7 +98,7 @@ def start_postgres():
     try:
         for _ in range(30):
             ready = subprocess.run(
-                ["docker", "exec", name, "pg_isready", "-U", "postgres"],
+                ["docker", "exec", name, "pg_isready", "-h", "127.0.0.1", "-U", "postgres"],
                 capture_output=True, env=silo_environment(),
             )
             if ready.returncode == 0:
@@ -793,6 +793,13 @@ def main():
                           "scope": "local smoke only; not G0.2 qualification",
                           "sample_ms": {"create": first[3], "matching_update": second[3],
                                         "concurrent_updates": [r[3] for r in writes], "read": current[3]}}, indent=2))
+    except BaseException:
+        if postgres_name is not None:
+            logs = subprocess.run(["docker", "logs", postgres_name], capture_output=True,
+                                  env=silo_environment())
+            print("PostgreSQL fixture logs:", (logs.stdout + logs.stderr).decode(
+                "utf-8", errors="replace")[-8192:], file=sys.stderr, flush=True)
+        raise
     finally:
         if postgres_name is not None:
             subprocess.run(["docker", "stop", postgres_name], check=True,
