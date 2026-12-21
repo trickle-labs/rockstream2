@@ -33,7 +33,7 @@ pub(super) struct Engine<'a> {
     pub counters: super::counters::Counters,
 }
 
-fn amount(cents: i64) -> Outcome<Decimal> {
+pub(super) fn amount(cents: i64) -> Outcome<Decimal> {
     let ty = DecimalType::new(18, 2).map_err(|_| "amount type")?;
     Ok(Decimal::new(ty, cents.into()).map_err(|_| "amount overflow")?)
 }
@@ -167,7 +167,7 @@ fn key(table: u8, id: i64) -> [u8; 9] {
 }
 
 impl Row {
-    fn key(&self) -> [u8; 9] {
+    pub(super) fn key(&self) -> [u8; 9] {
         match self {
             Self::C(id, _) => key(b'C', *id),
             Self::O(id, _, _) => key(b'O', *id),
@@ -518,6 +518,10 @@ impl State {
     }
 
     pub async fn restore(db: &Db, engine: &mut Engine<'_>) -> Outcome<Self> {
+        Self::restore_mode(db, engine, None).await
+    }
+
+    pub async fn restore_mode(db: &Db, engine: &mut Engine<'_>, mode: Option<u8>) -> Outcome<Self> {
         // The head sorts first. Admit only a complete bounded image of this format.
         let mut scan = db.scan(..).await?;
         let head = scan.next().await?.ok_or("missing head")?;
@@ -525,6 +529,9 @@ impl State {
             return Err("invalid head".into());
         }
         let (mut state, counts): (Self, [usize; 3]) = from_slice(&head.value)?;
+        if state.overlap.as_ref().map(|o| o.mode) != mode {
+            return Err("incompatible result mode".into());
+        }
         if let Some(o) = &state.overlap {
             let result_rows =
                 o.r2.len()
@@ -599,11 +606,7 @@ impl State {
     }
 
     pub async fn restore_overlap(db: &Db, engine: &mut Engine<'_>, mode: u8) -> Outcome<Self> {
-        let state = Self::restore(db, engine).await?;
-        if state.overlap.as_ref().map(|o| o.mode) != Some(mode) {
-            return Err("incompatible result mode".into());
-        }
-        Ok(state)
+        Self::restore_mode(db, engine, Some(mode)).await
     }
 
     fn verify(&self, engine: &mut Engine<'_>) -> Outcome<()> {
