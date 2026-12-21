@@ -36,6 +36,22 @@ trap 'rm -rf "$work"' EXIT
     diff -u "$models/native.traces" native.traces
     "$quint" verify "$models/native.qnt" --max-steps 14 --invariant safe \
         --apalache-version 0.63.0
+    for model in replacement maintenance; do
+        "$quint" test "$models/$model.qnt" --backend typescript --seed 557 --out-itf "${model}-{test}.json"
+        "$quint" run "$models/$model.qnt" --backend typescript --invariant safe \
+            --max-samples 1000 --max-steps 20 --seed 557 --verbosity 1
+    done
+    for case in committed retry absent late lostReply selectedSlotLoss lostSlot \
+        failedCandidate staleEpoch foreignStore staleParent foreignOperation conflictingOperation \
+        reseed replay expired conflict oldIncarnation foreignInput bypassLineage wrongPayload \
+        wrongParent wrongOperation missingGap torn thaw wrongFrozen wrongHealthy \
+        earlyFeedback earlyRead duplicate omitted; do
+        test -s "replacement-${case}Test.json" || { echo "missing replacement case: $case" >&2; exit 1; }
+    done
+    for case in drain67 drain68 interruptedDrain staleEpoch wrongReplay staleCreate \
+        ordinaryOverflow unconfirmed oldOwner newWal; do
+        test -s "maintenance-${case}Test.json" || { echo "missing maintenance case: $case" >&2; exit 1; }
+    done
     "$quint" test "$models/branch.qnt" --backend typescript --seed 557 --out-itf '{test}.json'
     test -s ambiguousDivergenceTest.json || { echo "missing B0 ambiguous divergence trace" >&2; exit 1; }
     test -s ambiguousDivergenceBeforeCasTest.json || { echo "missing B0 pre-CAS divergence retry trace" >&2; exit 1; }
