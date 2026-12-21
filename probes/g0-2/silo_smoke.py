@@ -137,20 +137,28 @@ def report_postgres_logs(name):
         data = logs.stdout[-8192:]
         if truncated:
             data = data.partition(b"\n")[2]
-        print(f"PostgreSQL fixture log (redacted, truncated={truncated}):", file=sys.stderr)
+        records = []
         for line in data.splitlines():
             prefix = re.match(rb"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)? (?:UTC|GMT)) "
                               rb"\[(\d+)\] ([0-9A-Z]{5}) "
                               rb"(LOG|FATAL|PANIC|ERROR|WARNING|DETAIL|STATEMENT):\s*", line)
             if prefix is None:
-                print("[unparsed record redacted]", file=sys.stderr)
+                records.append("[unparsed record redacted]")
                 continue
             stamp, pid, sqlstate, severity = prefix.groups()
             message = line[prefix.end():].lower()
             event = next((item.decode() for item in events if message.startswith(item)), "[redacted]") \
                 if severity in (b"LOG", b"FATAL", b"ERROR", b"PANIC", b"WARNING") else "[redacted]"
-            print(f"{stamp.decode()} [{pid.decode()}] {sqlstate.decode()} {severity.decode()} {event}",
-                  file=sys.stderr)
+            records.append(f"{stamp.decode()} [{pid.decode()}] {sqlstate.decode()} {severity.decode()} {event}")
+        grammar = (r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)? (?:UTC|GMT) "
+                   r"\[\d+\] [0-9A-Z]{5} (?:LOG|FATAL|PANIC|ERROR|WARNING|DETAIL|STATEMENT) "
+                   r"(?:" + "|".join(re.escape(item.decode()) for item in events) + r"|\[redacted\])")
+        if any(record != "[unparsed record redacted]" and re.fullmatch(grammar, record) is None
+               for record in records):
+            raise RuntimeError("unsafe fixture diagnostic")
+        print(f"PostgreSQL fixture log (redacted, truncated={truncated}):", file=sys.stderr)
+        for record in records:
+            print(record, file=sys.stderr)
         print("PostgreSQL fixture log end (latest at most 8192 bytes)", file=sys.stderr, flush=True)
     except Exception:
         print("PostgreSQL fixture log summary unavailable", file=sys.stderr, flush=True)

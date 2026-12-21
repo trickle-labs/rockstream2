@@ -63,6 +63,17 @@ class PostgresReadinessTests(unittest.TestCase):
         self.assertIn("28P01 FATAL password authentication failed", text)
         self.assertNotIn("secret", text)
 
+    def test_invalid_sanitized_record_fails_before_output(self):
+        output = io.StringIO()
+        process = MagicMock()
+        process.wait.return_value = 0
+        result = SimpleNamespace(stdout=b"2026-01-01 00:00:00 UTC [4] 00000 LOG: connection received\n", returncode=0)
+        with patch("silo_smoke.subprocess.Popen", return_value=process), \
+             patch("silo_smoke.subprocess.run", return_value=result), \
+             patch("silo_smoke.re.fullmatch", return_value=None), contextlib.redirect_stderr(output):
+            report_postgres_logs("fixture")
+        self.assertEqual(output.getvalue(), "PostgreSQL fixture log summary unavailable\n")
+
     def test_waits_for_tcp_not_temporary_socket_server(self):
         probes = []
 
