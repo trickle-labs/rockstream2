@@ -7,11 +7,14 @@ use slatedb::{PathResolver, RowEntry, SstReader, ValueDeletable, VersionedManife
 use std::{collections::BTreeSet, sync::Arc};
 
 const ORDINARY: usize = 64;
+const MAX_IN_FLIGHT: usize = ORDINARY + 4;
+const MAX_OBJECTS: usize = 768;
+const MAX_BYTES: u64 = 48 << 20;
 const MAX_WAL_BYTES: u64 = 1 << 20;
 // Three indexed maps, the head, catalog and owner.
 const MAX_BATCH_ROWS: usize = 3 * MAX_ROWS + 3;
 
-#[derive(Clone, Copy, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 struct Epoch(u64);
 
 fn owner(path: &str, row: &RowEntry) -> Outcome<Epoch> {
@@ -22,7 +25,12 @@ fn owner(path: &str, row: &RowEntry) -> Outcome<Epoch> {
         .rsplit_once(':')
         .ok_or("invalid owner")?;
     let epoch = value.parse::<u64>()?;
-    if installation != path || value != epoch.to_string() || epoch == 0 || row.expire_ts.is_some() {
+    if installation != path
+        || value != epoch.to_string()
+        || epoch == 0
+        || row.create_ts.is_none()
+        || row.expire_ts.is_some()
+    {
         return Err("invalid owner identity".into());
     }
     Ok(Epoch(epoch))
@@ -58,14 +66,17 @@ async fn selected(
     path: &str,
     manifest: &VersionedManifest,
     remaining: &mut u64,
+    tables_left: usize,
 ) -> Outcome<(Epoch, Vec<RowEntry>)> {
     let paths = PathResolver::new(path, manifest);
-    let mut seen = BTreeSet::new();
+    let mut tables = BTreeSet::new();
+    let mut views = BTreeSet::new();
     let mut newest = (0, Epoch(0));
     let mut batch = Vec::new();
     for view in manifest.all_sst_views() {
-        if seen.len() >= 768
-            || !seen.insert(view.sst.id.value())
+        if tables.len() >= tables_left
+            || !tables.insert(view.sst.id.value())
+            || !views.insert(view.id)
             || view.visible_range().is_some()
             || view.sst.info.compression_codec.is_some()
         {
@@ -85,10 +96,7 @@ async fn selected(
                 }
                 if row.key == b"owner"[..] {
                     let epoch = owner(path, &row)?;
-                    if (row.seq > newest.0) != (epoch > newest.1)
-                        || row.seq == newest.0
-                        || epoch == newest.1
-                    {
+                    if row.seq == newest.0 || row.seq.cmp(&newest.0) != epoch.cmp(&newest.1) {
                         return Err("conflicting selected owner".into());
                     }
                     if row.seq > newest.0 {
@@ -113,7 +121,7 @@ async fn selected(
 
 enum Body {
     Fence,
-    Seed(Epoch),
+    Seed,
     Owner(Epoch),
     Data,
 }
@@ -136,6 +144,7 @@ fn classify(path: &str, rows: &[RowEntry]) -> Outcome<Body> {
             || row.create_ts != first.create_ts
             || row.expire_ts.is_some()
             || matches!(row.value, ValueDeletable::Merge(_))
+            || (row.key != b"0head"[..] && row.value.len() > 1024)
         {
             return Err("mixed WAL batch".into());
         }
@@ -145,16 +154,26 @@ fn classify(path: &str, rows: &[RowEntry]) -> Outcome<Body> {
                 let ValueDeletable::Value(value) = &row.value else {
                     return Err("missing WAL head".into());
                 };
+                if value.len() > 512 << 10 {
+                    return Err("oversized WAL head".into());
+                }
                 let (state, sizes): (State, [usize; 3]) = serde_json::from_slice(value)?;
                 if sizes.iter().any(|&n| n > MAX_ROWS)
                     || state.sequence.0 == 0
+                    || state.sequence.0 > first.seq
                     || (state.sequence.0 == 1) != (first.seq == 1)
                 {
                     return Err("invalid WAL head".into());
                 }
                 head = Some(sizes);
             }
-            b"catalog" if !row.value.is_tombstone() => catalog = true,
+            b"catalog" => {
+                let ValueDeletable::Value(value) = &row.value else {
+                    return Err("missing WAL catalog".into());
+                };
+                let _: (String, String, String) = serde_json::from_slice(value)?;
+                catalog = true;
+            }
             [b'C' | b'O', ..] if row.key.len() == 9 => counts[0] += 1,
             [b'S', region @ ..] if region.len() <= 32 => counts[1] += 1,
             [b'P', ..] if row.key.len() == 9 => counts[2] += 1,
@@ -168,19 +187,15 @@ fn classify(path: &str, rows: &[RowEntry]) -> Outcome<Body> {
                 && catalog
                 && !rows.iter().any(|r| r.value.is_tombstone()) =>
         {
-            Ok(Body::Seed(Epoch(1)))
+            Ok(Body::Seed)
         }
         Some(e) if rows.len() == 1 && first.seq > 1 => Ok(Body::Owner(e)),
-        None if head.is_some() && !catalog && first.seq > 1 => Ok(Body::Data),
+        None if head.is_some() && counts[0] > 0 && !catalog && first.seq > 1 => Ok(Body::Data),
         _ => Err("invalid WAL contents".into()),
     }
 }
 
-pub(super) async fn verify(
-    store: Arc<dyn ObjectStore>,
-    path: &str,
-    manifest: &VersionedManifest,
-) -> Outcome<usize> {
+fn identity(path: &str, manifest: &VersionedManifest) -> Outcome<()> {
     if !path
         .strip_prefix("ms110-v1/")
         .is_some_and(|s| !s.is_empty() && !s.contains('/'))
@@ -192,11 +207,45 @@ pub(super) async fn verify(
     {
         return Err("wrong store identity".into());
     }
+    Ok(())
+}
+
+// The maintenance flush must have selected exactly its own owner marker.
+pub(super) async fn verify_drain(
+    store: &dyn ObjectStore,
+    path: &str,
+    manifest: &VersionedManifest,
+) -> Outcome<()> {
+    identity(path, manifest)?;
+    let mut remaining = MAX_BYTES;
+    let (epoch, batch) = selected(store, path, manifest, &mut remaining, MAX_OBJECTS).await?;
+    if epoch.0 != manifest.writer_epoch() || !matches!(classify(path, &batch)?, Body::Owner(_)) {
+        return Err("missing maintenance owner".into());
+    }
+    Ok(())
+}
+
+// Evidence only. Above 66, only maintenance may consume the verified suffix.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Verified {
+    pub files: usize,
+    pub seq: u64,
+}
+
+pub(super) async fn verify(
+    store: Arc<dyn ObjectStore>,
+    path: &str,
+    manifest: &VersionedManifest,
+) -> Outcome<Verified> {
+    identity(path, manifest)?;
     // WalReader::list ignores unexpected names. Check every key directly.
     let prefix = Path::from(format!("{path}/wal"));
     let mut list = store.list(Some(&prefix));
     let mut files = Vec::new();
+    let mut tables_left = MAX_OBJECTS;
+    let mut boundary_fence = false;
     while let Some(item) = list.try_next().await? {
+        tables_left = tables_left.checked_sub(1).ok_or("recovery object count")?;
         let id = item
             .location
             .filename()
@@ -206,8 +255,11 @@ pub(super) async fn verify(
         if id == 0 || item.location.as_ref() != format!("{prefix}/{id:020}.sst") {
             return Err("invalid WAL path".into());
         }
+        if id == manifest.replay_after_wal_id() {
+            boundary_fence = item.size == 0;
+        }
         if id > manifest.replay_after_wal_id() {
-            if files.len() == ORDINARY + 2 || item.size > MAX_WAL_BYTES {
+            if files.len() == MAX_IN_FLIGHT || item.size > MAX_WAL_BYTES {
                 return Err("replay reserve".into());
             }
             files.push((id, item.size));
@@ -228,10 +280,12 @@ pub(super) async fn verify(
     }
     let writer = Epoch(manifest.writer_epoch());
     writer.0.checked_add(1).ok_or("writer epoch exhausted")?;
-    let mut remaining = 48 << 20;
-    let (mut epoch, selected) = selected(store.as_ref(), path, manifest, &mut remaining).await?;
+    let mut remaining = MAX_BYTES;
+    let (mut epoch, selected) =
+        selected(store.as_ref(), path, manifest, &mut remaining, tables_left).await?;
     let mut seq = manifest.last_l0_seq();
     let mut fence = false;
+    let mut recovering = false;
     for (index, &(id, size)) in files.iter().enumerate() {
         let key = prefix.clone().join(format!("{id:020}.sst"));
         let buffer = fetch(store.as_ref(), &key, Some(size), &mut remaining).await?;
@@ -260,14 +314,26 @@ pub(super) async fn verify(
             }
         }
         match body {
-            Body::Fence if index <= ORDINARY => {
+            // The last writable open starts with at most 66 active files.
+            Body::Fence if index <= MAX_IN_FLIGHT - 2 => {
+                recovering = true;
                 epoch = Epoch(epoch.0.checked_add(1).ok_or("fence epoch exhausted")?);
             }
-            Body::Seed(e) if index == 1 && fence && epoch == e => {}
-            Body::Owner(e) if fence && e >= epoch && (index < ORDINARY || e == writer) => {
+            Body::Seed if index == 1 && fence && epoch == Epoch(1) => {}
+            // A size-triggered freeze may place the preceding fence exactly
+            // at the replay watermark. Require its canonical object and EOF.
+            Body::Owner(e) if index == 0 && boundary_fence && e > epoch => {
+                let id = manifest.replay_after_wal_id();
+                let key = prefix.clone().join(format!("{id:020}.sst"));
+                fetch(store.as_ref(), &key, Some(0), &mut remaining).await?;
                 epoch = e;
+                recovering = true;
             }
-            Body::Data if index < ORDINARY && !fence && manifest.last_l0_seq() != 0 => {}
+            // Under exclusive custody a manifest-only interruption advances
+            // writer_epoch with no WAL. Every actual fence consumes an epoch.
+            Body::Owner(e) if fence && e >= epoch => epoch = e,
+            // A recovered owner flushes before any new ordinary work.
+            Body::Data if index < ORDINARY && !recovering && manifest.last_l0_seq() != 0 => {}
             _ => return Err("unverified recovery WAL".into()),
         }
         fence = rows.is_empty();
@@ -276,11 +342,14 @@ pub(super) async fn verify(
         return Err("missing seed or inconsistent writer epoch".into());
     }
     seq.checked_add(1).ok_or("WAL sequence exhausted")?;
-    Ok(files.len())
+    Ok(Verified {
+        files: files.len(),
+        seq,
+    })
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::{Change, Engine, LIMITS, Row, SourceEnd, Tx};
     use super::*;
     use slatedb::{
@@ -313,7 +382,7 @@ mod tests {
         format!("{PATH}/wal/{id:020}.sst").into()
     }
 
-    fn batches(n: u64, region: &str) -> Outcome<Vec<WriteBatch>> {
+    pub(in crate::native) fn batches(n: u64, region: &str) -> Outcome<Vec<WriteBatch>> {
         let (plan, schemas) = crate::w1g_profile()?;
         let mut engine = Engine {
             sales: rock_engine::JoinCountEngine::new(&plan, LIMITS).unwrap(),
@@ -342,6 +411,36 @@ mod tests {
         Ok(batches)
     }
 
+    #[test]
+    fn owner_is_exactly_one_canonical_put() {
+        let owner = RowEntry {
+            key: "owner".into(),
+            value: ValueDeletable::Value("ms110-v1/test:2".into()),
+            seq: 2,
+            create_ts: Some(1),
+            expire_ts: None,
+        };
+        let one = std::slice::from_ref(&owner);
+        assert!(matches!(classify(PATH, one), Ok(Body::Owner(Epoch(2)))));
+        assert!(classify("ms110-v1/foreign", one).is_err());
+        assert!(classify(PATH, &[owner.clone(), owner.clone()]).is_err());
+        let mut bad = owner.clone();
+        bad.expire_ts = Some(2);
+        assert!(classify(PATH, &[bad]).is_err());
+        for value in [
+            ValueDeletable::Value("ms110-v1/test:02".into()),
+            ValueDeletable::Value("ms110-v1/test:0".into()),
+            ValueDeletable::Merge("ms110-v1/test:2".into()),
+            ValueDeletable::Tombstone,
+        ] {
+            let bad = RowEntry {
+                value,
+                ..owner.clone()
+            };
+            assert!(classify(PATH, &[bad]).is_err());
+        }
+    }
+
     #[tokio::test]
     async fn only_verified_recovery_files_fit_above_64() -> Outcome<()> {
         for ordinary in [63, 64, 65] {
@@ -351,12 +450,12 @@ mod tests {
             let mut transactions = batches(ordinary + 1, "N")?.into_iter();
             let seed = transactions.next().unwrap();
             append(&db, seed).await?;
-            assert_eq!(verify(store.clone(), PATH, &db.manifest()).await?, 2);
+            assert_eq!(verify(store.clone(), PATH, &db.manifest()).await?.files, 2);
             db.flush_with_options(FlushOptions {
                 flush_type: FlushType::MemTable,
             })
             .await?;
-            assert_eq!(verify(store.clone(), PATH, &db.manifest()).await?, 0);
+            assert_eq!(verify(store.clone(), PATH, &db.manifest()).await?.files, 0);
             for batch in transactions {
                 append(&db, batch).await?;
             }
@@ -372,13 +471,21 @@ mod tests {
                 continue;
             }
             assert_eq!(
-                verify(store.clone(), PATH, &initial).await?,
+                verify(store.clone(), PATH, &initial).await?.files,
                 ordinary as usize
             );
             let db = open(store.clone()).await?;
             let manifest = db.manifest();
+            // A manifest-only interruption has no new WAL to replay.
+            let barrier = wal(ordinary + 3);
+            store.delete(&barrier).await?;
             assert_eq!(
-                verify(store.clone(), PATH, &manifest).await?,
+                verify(store.clone(), PATH, &manifest).await?.files,
+                ordinary as usize
+            );
+            store.put(&barrier, vec![].into()).await?;
+            assert_eq!(
+                verify(store.clone(), PATH, &manifest).await?.files,
                 ordinary as usize + 1
             );
             let mut marker = WriteBatch::new();
@@ -387,20 +494,106 @@ mod tests {
             db.close_with_options(CloseOptions { flush_type: None })
                 .await?;
             assert_eq!(
-                verify(store.clone(), PATH, &manifest).await?,
+                verify(store.clone(), PATH, &manifest).await?.files,
                 ordinary as usize + 2
             );
             let last = wal(ordinary + 4);
             let original = store.get(&last).await?.bytes().await?;
+            store.put(&last, vec![0; (1 << 20) + 1].into()).await?;
+            assert_eq!(
+                verify(store.clone(), PATH, &manifest)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                "replay reserve"
+            );
             store.put(&last, vec![1, 2, 3].into()).await?;
             assert!(verify(store.clone(), PATH, &manifest).await.is_err());
             store.put(&last, original.into()).await?;
-            store.put(&wal(ordinary + 5), vec![].into()).await?;
+            let interrupted = open(store.clone()).await?;
+            let bumped = interrupted.manifest();
+            let second_fence = wal(ordinary + 5);
+            let second_owner = wal(ordinary + 6);
+            let n = usize::try_from(ordinary)?;
+            assert_eq!(
+                verify(store.clone(), PATH, &bumped).await?,
+                Verified {
+                    files: n + 3,
+                    seq: ordinary + 2
+                }
+            );
+            let mut marker = WriteBatch::new();
+            marker.put(b"owner", format!("{PATH}:3"));
+            append(&interrupted, marker).await?;
+            interrupted
+                .close_with_options(CloseOptions { flush_type: None })
+                .await?;
+            assert_eq!(
+                verify(store.clone(), PATH, &bumped).await?,
+                Verified {
+                    files: n + 4,
+                    seq: ordinary + 3
+                }
+            );
+            // A prior manifest cannot explain the next epoch.
             assert!(verify(store.clone(), PATH, &manifest).await.is_err());
-            store.delete(&wal(ordinary + 5)).await?;
+            store.put(&wal(ordinary + 7), vec![].into()).await?;
+            assert!(verify(store.clone(), PATH, &bumped).await.is_err());
+            store.delete(&wal(ordinary + 7)).await?;
+            store.put(&second_owner, vec![].into()).await?;
+            assert!(verify(store.clone(), PATH, &bumped).await.is_err());
+            store.delete(&second_owner).await?;
+            store.delete(&second_fence).await?;
+            // A manifest-only interruption leaves epoch 2's intact owner.
+            assert_eq!(verify(store.clone(), PATH, &bumped).await?.files, n + 2);
+            // The two consecutive fences each require an epoch.
+            store.put(&last, vec![].into()).await?;
+            assert_eq!(verify(store.clone(), PATH, &bumped).await?.files, n + 2);
+            assert!(verify(store.clone(), PATH, &manifest).await.is_err());
             store.delete(&wal(5)).await?;
             assert!(verify(store, PATH, &manifest).await.is_err());
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn first_owner_needs_the_exact_fence_at_the_watermark() -> Outcome<()> {
+        let store = Arc::new(InMemory::new());
+        let db = open(store.clone()).await?;
+        let mut transactions = batches(2, "N")?.into_iter();
+        append(&db, transactions.next().unwrap()).await?;
+        db.flush_with_options(FlushOptions {
+            flush_type: FlushType::MemTable,
+        })
+        .await?;
+        append(&db, transactions.next().unwrap()).await?;
+        db.close_with_options(CloseOptions { flush_type: None })
+            .await?;
+        let db = open(store.clone()).await?;
+        db.flush_with_options(FlushOptions {
+            flush_type: FlushType::MemTable,
+        })
+        .await?;
+        let manifest = db.manifest();
+        assert_eq!(manifest.replay_after_wal_id(), 4);
+        assert!(verify_drain(store.as_ref(), PATH, &manifest).await.is_err());
+        let mut marker = WriteBatch::new();
+        marker.put(b"owner", format!("{PATH}:2"));
+        append(&db, marker).await?;
+        assert_eq!(
+            verify(store.clone(), PATH, &manifest).await?,
+            Verified { files: 1, seq: 3 }
+        );
+        db.flush_with_options(FlushOptions {
+            flush_type: FlushType::MemTable,
+        })
+        .await?;
+        verify_drain(store.as_ref(), PATH, &db.manifest()).await?;
+        db.close().await?;
+        store.put(&wal(4), vec![1].into()).await?;
+        assert!(verify(store.clone(), PATH, &manifest).await.is_err());
+        store.delete(&wal(4)).await?;
+        assert!(verify(store, PATH, &manifest).await.is_err());
         Ok(())
     }
 
@@ -419,7 +612,7 @@ mod tests {
             .unwrap();
         let selected = store.get(&wal(3)).await?.bytes().await?;
         store.put(&wal(4), selected.clone().into()).await?;
-        assert_eq!(verify(store.clone(), PATH, &manifest).await?, 1);
+        assert_eq!(verify(store.clone(), PATH, &manifest).await?.files, 1);
         store.put(&wal(5), selected.into()).await?;
         assert!(verify(store.clone(), PATH, &manifest).await.is_err());
         store.delete(&wal(5)).await?;
@@ -478,7 +671,7 @@ mod tests {
         })
         .await?;
         db.close().await?;
-        assert_eq!(verify(store.clone(), PATH, &manifest).await?, 0);
+        assert_eq!(verify(store.clone(), PATH, &manifest).await?.files, 0);
         let selected = &manifest.compacted()[0].sst_views()[0].sst.id;
         store
             .delete(&PathResolver::new(PATH, &manifest).sst_path(selected))

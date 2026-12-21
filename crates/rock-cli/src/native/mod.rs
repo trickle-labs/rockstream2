@@ -7,6 +7,7 @@ mod db;
 mod overlap_tests;
 mod recovery_budget;
 mod recovery_dispatch;
+mod recovery_drain;
 mod recovery_tail;
 #[cfg(feature = "test-retry-notifications")]
 mod retry_notifications;
@@ -252,9 +253,9 @@ pub(super) fn run() -> Outcome<()> {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         || args.next().is_some()
-        || (mode != "init" && mode != "resume" && inspection.is_none())
+        || (mode != "init" && mode != "resume" && mode != "drain" && inspection.is_none())
     {
-        return Err("expected native init|resume|inspect|inspect-stale PORT BUCKET".into());
+        return Err("expected native init|resume|inspect|inspect-stale|drain PORT BUCKET".into());
     }
     if env::var("ROCKSTREAM_NATIVE_EXCLUSIVE").as_deref() != Ok("confirmed") {
         return Err("exclusion required".into());
@@ -269,7 +270,14 @@ pub(super) fn run() -> Outcome<()> {
         .max_blocking_threads(2)
         .enable_all()
         .build()?
-        .block_on(start(port, bucket, mode == "init", inspection, overlap))
+        .block_on(start(
+            port,
+            bucket,
+            mode == "init",
+            mode == "drain",
+            inspection,
+            overlap,
+        ))
 }
 
 async fn bounded<T>(stage: &'static str, op: impl Future<Output = Outcome<T>>) -> Outcome<T> {
@@ -283,6 +291,7 @@ async fn start(
     port: u16,
     bucket: &str,
     fresh: bool,
+    drain: bool,
     inspection: Option<&str>,
     overlap: Option<u8>,
 ) -> Outcome<()> {
@@ -298,6 +307,11 @@ async fn start(
         },
         schemas,
     };
+    if drain {
+        bounded("drain", db::drain(port, bucket, &mut engine, overlap)).await?;
+        writeln!(io::stdout(), "{}", json!({"drained":true}))?;
+        return Ok(());
+    }
     let authority = bounded(
         "Authority::open",
         Authority::open(port, bucket, fresh, overlap.is_some()),
@@ -336,7 +350,7 @@ async fn start(
     // Advance the native replay watermark even on idle replacement. The
     // owner record never changes the source sequence, cut or receipt.
     bounded("authority.commit", authority.commit(seed, true)).await?;
-    bounded("authority.flush", authority.flush()).await?;
+    bounded("authority.activate", authority.activate()).await?;
     bounded("authority.collect", authority.collect()).await?;
     if started.elapsed() >= Duration::from_secs(20) {
         return Err("activation deadline".into());
