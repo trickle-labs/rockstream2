@@ -316,6 +316,23 @@ fn catalog(sql: &mut Connection) -> Result<(String, [u32; 2])> {
 }
 
 fn slot(sql: &mut Connection, base: u64, durable: u64, pid: u32) -> Result<u64> {
+    let [status] = sql.one(
+        "SELECT coalesce((SELECT CASE \
+         WHEN invalidation_reason='idle_timeout' THEN 'idle_timeout' \
+         WHEN invalidation_reason='wal_removed' THEN 'wal_removed' \
+         WHEN invalidation_reason IS NOT NULL THEN 'invalid' \
+         WHEN active THEN 'active' ELSE 'present' END FROM pg_replication_slots \
+         WHERE slot_name='wfslot'), 'missing')",
+    )?;
+    match status.as_str() {
+        "missing" => return Err("replication slot missing".into()),
+        "idle_timeout" => return Err("replication slot invalid: idle_timeout".into()),
+        "wal_removed" => return Err("replication slot invalid: wal_removed".into()),
+        "invalid" => return Err("replication slot invalid".into()),
+        "active" if pid == 0 => return Err("replication slot active".into()),
+        "active" | "present" => (),
+        _ => return Err("replication slot status".into()),
+    }
     let [confirmed, restart, actual] = sql.one(
         "
         SELECT confirmed_flush_lsn,restart_lsn,coalesce(active_pid,0)
