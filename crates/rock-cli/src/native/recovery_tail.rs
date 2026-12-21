@@ -147,6 +147,13 @@ async fn fetch(
     Ok(buffer)
 }
 
+struct Selected {
+    epoch: Epoch,
+    batch: Vec<RowEntry>,
+    versions_left: usize,
+    previous: Option<(u64, SourceEnd)>,
+}
+
 // INV-02/04. Only manifest-selected tables can witness the prior owner and
 // the complete batch that SlateDB would skip at last_l0_seq.
 async fn selected(
@@ -156,12 +163,14 @@ async fn selected(
     remaining: &mut u64,
     tables_left: usize,
     expected: Option<&Images>,
-) -> Outcome<(Epoch, Vec<RowEntry>, usize)> {
+) -> Outcome<Selected> {
     let mut versions = Versions::default();
     let paths = PathResolver::new(path, manifest);
     let mut tables = BTreeSet::new();
     let mut views = BTreeSet::new();
     let mut newest = (0, Epoch(0));
+    let mut head_seq = 0;
+    let mut previous = None;
     let mut batch = Vec::new();
     for view in manifest.all_sst_views() {
         if tables.len() >= tables_left
@@ -194,6 +203,12 @@ async fn selected(
                     }
                 } else {
                     versions.observe(&row, expected, MAX_VERSIONS)?;
+                    // An owner-only flush leaves the logical head at an older sequence.
+                    if row.key == b"0head"[..] && row.seq > head_seq {
+                        let (_, n, cut) = decode_head(&row)?;
+                        previous = Some((n, cut));
+                        head_seq = row.seq;
+                    }
                 }
                 if row.seq == manifest.last_l0_seq() {
                     if batch.len() == MAX_BATCH_ROWS {
@@ -204,14 +219,19 @@ async fn selected(
             }
         }
     }
-    if manifest.last_l0_seq() != 0 && (newest.0 == 0 || batch.is_empty()) {
-        return Err("missing selected owner or batch".into());
+    if manifest.last_l0_seq() != 0 && (newest.0 == 0 || batch.is_empty() || previous.is_none()) {
+        return Err("missing selected owner, head or batch".into());
     }
     if let Some(expected) = expected {
         versions.compare(expected)?;
     }
     batch.sort_unstable_by(|a, b| a.key.cmp(&b.key));
-    Ok((newest.1, batch, MAX_VERSIONS - versions.0.len()))
+    Ok(Selected {
+        epoch: newest.1,
+        batch,
+        versions_left: MAX_VERSIONS - versions.0.len(),
+        previous,
+    })
 }
 
 enum Body {
@@ -227,6 +247,25 @@ fn canonical<T: serde::de::DeserializeOwned + serde::Serialize>(bytes: &[u8]) ->
         return Err("noncanonical WAL encoding".into());
     }
     Ok(value)
+}
+
+fn decode_head(row: &RowEntry) -> Outcome<([usize; 3], u64, SourceEnd)> {
+    let ValueDeletable::Value(value) = &row.value else {
+        return Err("missing WAL head".into());
+    };
+    if value.len() > 512 << 10 {
+        return Err("oversized WAL head".into());
+    }
+    let (state, sizes): (State, [usize; 3]) = canonical(value)?;
+    if sizes.iter().any(|&n| n > MAX_ROWS)
+        || state.cut.0 == 0
+        || state.sequence.0 == 0
+        || state.sequence.0 > row.seq
+        || (state.sequence.0 == 1) != (row.seq == 1)
+    {
+        return Err("invalid WAL head".into());
+    }
+    Ok((sizes, state.sequence.0, state.cut))
 }
 
 // Validate even versions that a later WAL will replace before State::restore.
@@ -305,24 +344,7 @@ fn classify(path: &str, rows: &[RowEntry]) -> Outcome<Body> {
         }
         match row.key.as_ref() {
             b"owner" => epoch = Some(owner(path, row)?),
-            b"0head" => {
-                let ValueDeletable::Value(value) = &row.value else {
-                    return Err("missing WAL head".into());
-                };
-                if value.len() > 512 << 10 {
-                    return Err("oversized WAL head".into());
-                }
-                let (state, sizes): (State, [usize; 3]) = canonical(value)?;
-                if sizes.iter().any(|&n| n > MAX_ROWS)
-                    || state.cut.0 == 0
-                    || state.sequence.0 == 0
-                    || state.sequence.0 > first.seq
-                    || (state.sequence.0 == 1) != (first.seq == 1)
-                {
-                    return Err("invalid WAL head".into());
-                }
-                head = Some((sizes, state.sequence.0, state.cut));
-            }
+            b"0head" => head = Some(decode_head(row)?),
             b"catalog" => {
                 let ValueDeletable::Value(value) = &row.value else {
                     return Err("missing WAL catalog".into());
@@ -374,7 +396,7 @@ pub(super) async fn verify_drain(
 ) -> Outcome<()> {
     identity(path, manifest)?;
     let mut remaining = MAX_BYTES;
-    let (epoch, batch, _) = selected(
+    let Selected { epoch, batch, .. } = selected(
         store,
         path,
         manifest,
@@ -445,7 +467,12 @@ pub(super) async fn verify(
     let writer = Epoch(manifest.writer_epoch());
     writer.0.checked_add(1).ok_or("writer epoch exhausted")?;
     let mut remaining = MAX_BYTES;
-    let (mut epoch, selected, mut versions_left) = selected(
+    let Selected {
+        mut epoch,
+        batch,
+        mut versions_left,
+        mut previous,
+    } = selected(
         store.as_ref(),
         path,
         manifest,
@@ -457,7 +484,6 @@ pub(super) async fn verify(
     let mut seq = manifest.last_l0_seq();
     let mut fence = false;
     let mut recovering = false;
-    let mut previous: Option<(u64, SourceEnd)> = None;
     for (index, &(id, size)) in files.iter().enumerate() {
         let key = prefix.clone().join(format!("{id:020}.sst"));
         let buffer = fetch(store.as_ref(), &key, Some(size), &mut remaining).await?;
@@ -473,6 +499,12 @@ pub(super) async fn verify(
             return Err("invalid WAL size".into());
         }
         let body = classify(path, &rows)?;
+        if index == 0 && rows.first().is_some_and(|r| r.seq == seq) {
+            if rows != batch {
+                return Err("unmatched WAL overlap".into());
+            }
+            continue;
+        }
         if let Body::Data(n, cut) = body {
             if let Some((prior, end)) = previous
                 && (prior.checked_add(1) != Some(n) || cut <= end)
@@ -480,12 +512,6 @@ pub(super) async fn verify(
                 return Err("discontinuous WAL receipt".into());
             }
             previous = Some((n, cut));
-        }
-        if index == 0 && rows.first().is_some_and(|r| r.seq == seq) {
-            if rows != selected {
-                return Err("unmatched WAL overlap".into());
-            }
-            continue;
         }
         // A flush can retain every replayed version. Reserve only once for
         // the first overlapping batch and exclude owner-only maintenance.
@@ -685,6 +711,60 @@ pub(super) mod tests {
         assert!(check(b"SN", json!([0, "0"])).is_err());
         assert!(check(b"P12345678", json!([9999, 9999])).is_ok());
         assert!(check(b"P12345678", json!([9999, 1])).is_err());
+    }
+
+    #[tokio::test]
+    async fn first_replayed_receipt_must_follow_the_selected_head() -> Outcome<()> {
+        for owner in [false, true] {
+            for duplicate in [true, false] {
+                let store = Arc::new(InMemory::new());
+                let mut db = open(store.clone()).await?;
+                let mut tx = batches(3, "N")?.into_iter();
+                append(&db, tx.next().unwrap()).await?;
+                let second = tx.next().unwrap();
+                append(&db, second.clone()).await?;
+                db.flush_with_options(FlushOptions {
+                    flush_type: FlushType::MemTable,
+                })
+                .await?;
+                if owner {
+                    db.close().await?;
+                    db = open(store.clone()).await?;
+                    let mut marker = WriteBatch::new();
+                    marker.put(b"owner", format!("{PATH}:2"));
+                    append(&db, marker).await?;
+                    db.flush_with_options(FlushOptions {
+                        flush_type: FlushType::MemTable,
+                    })
+                    .await?;
+                }
+                let physical = if owner { 4 } else { 3 };
+                assert_eq!(db.manifest().last_l0_seq(), physical - 1);
+                append(
+                    &db,
+                    if duplicate {
+                        second
+                    } else {
+                        tx.next().unwrap()
+                    },
+                )
+                .await?;
+                let result = verify(store, PATH, &db.manifest()).await;
+                db.close().await?;
+                if duplicate {
+                    assert_eq!(result.unwrap_err().to_string(), "discontinuous WAL receipt");
+                } else {
+                    assert_eq!(
+                        result?,
+                        Verified {
+                            files: 1,
+                            seq: physical
+                        }
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]
