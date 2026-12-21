@@ -499,6 +499,29 @@ fn snapshot_gate() -> Result<()> {
     Ok(())
 }
 
+fn ready_write(fd: impl std::os::fd::AsFd, bytes: &[u8], deadline: Instant) -> Outcome<()> {
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+    let flags = fcntl_getfl(&fd)?;
+    fcntl_setfl(&fd, flags | OFlags::NONBLOCK)?;
+    let result = (|| -> Outcome<()> {
+        let mut remaining = bytes;
+        while !remaining.is_empty() {
+            if Instant::now() >= deadline {
+                return Err("activation deadline".into());
+            }
+            match rustix::io::write(&fd, remaining) {
+                Ok(0) => return Err("ready write stopped".into()),
+                Ok(n) => remaining = &remaining[n..],
+                Err(rustix::io::Errno::AGAIN) => thread::sleep(Duration::from_millis(1)),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    })();
+    fcntl_setfl(&fd, flags)?;
+    result
+}
+
 async fn serve(
     authority: &Authority,
     mut source: Source,
@@ -546,35 +569,31 @@ async fn serve(
             }
         }
     }
+    authority.check()?;
+    ready_write(
+        io::stdout(),
+        format!("{}\n", json!({"ready":state.cut})).as_bytes(),
+        deadline,
+    )?;
     let (requests, inbox) = mpsc::sync_channel(1);
     let (outbox, replies) = mpsc::sync_channel(1);
     // Slow clients cannot hold the writer or an expired snapshot.
     thread::spawn(move || {
         let mut input = io::stdin().lock();
         let mut output = io::stdout().lock();
-        let mut initial = true;
-        while let Ok(response) = replies.recv() {
-            if initial && Instant::now() >= deadline {
+        while let Ok(cmd) = command(&mut input) {
+            if requests.send(cmd).is_err() {
                 break;
             }
-            initial = false;
+            let Ok(response) = replies.recv() else { break };
             if writeln!(output, "{response}")
                 .and_then(|_| output.flush())
                 .is_err()
             {
                 break;
             }
-            let Ok(cmd) = command(&mut input) else { break };
-            if requests.send(cmd).is_err() {
-                break;
-            }
         }
     });
-    authority.check()?;
-    if Instant::now() >= deadline {
-        return Err("activation deadline".into());
-    }
-    outbox.try_send(json!({"ready":state.cut}))?;
 
     loop {
         authority.check()?;
@@ -680,6 +699,41 @@ async fn serve(
 #[cfg(test)]
 mod inspection_tests {
     use super::*;
+
+    #[test]
+    fn ready_refuses_a_full_pipe_at_deadline() -> Outcome<()> {
+        use std::os::unix::net::UnixStream;
+        let (mut writer, mut reader) = UnixStream::pair()?;
+        writer.set_nonblocking(true)?;
+        while writer.write(&[1; 4096]).is_ok() {}
+        writer.set_nonblocking(false)?;
+        let start = Instant::now();
+        assert!(ready_write(&writer, b"ready\n", start + Duration::from_millis(20)).is_err());
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(!rustix::fs::fcntl_getfl(&writer)?.contains(rustix::fs::OFlags::NONBLOCK));
+        reader.set_nonblocking(true)?;
+        let mut drained = [0; 8192];
+        loop {
+            match reader.read(&mut drained) {
+                Ok(0) => return Err("unexpected EOF".into()),
+                Ok(_) => (),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        reader.set_nonblocking(false)?;
+        ready_write(&writer, b"ready\n", Instant::now() + Duration::from_secs(2))?;
+        assert!(!rustix::fs::fcntl_getfl(&writer)?.contains(rustix::fs::OFlags::NONBLOCK));
+        let mut actual = [0; 6];
+        reader.read_exact(&mut actual)?;
+        assert_eq!(&actual, b"ready\n");
+        writer.set_nonblocking(true)?;
+        ready_write(&writer, b"again\n", Instant::now() + Duration::from_secs(2))?;
+        assert!(rustix::fs::fcntl_getfl(&writer)?.contains(rustix::fs::OFlags::NONBLOCK));
+        reader.read_exact(&mut actual)?;
+        assert_eq!(&actual, b"again\n");
+        Ok(())
+    }
 
     #[test]
     fn inspection_counts_results_and_preserves_original_shape() -> Outcome<()> {
