@@ -24,13 +24,18 @@ from transport_fault import SingleFaultProxy
 class PostgresReadinessTests(unittest.TestCase):
     def test_log_diagnostics_are_redacted_and_timeout_is_contained(self):
         output = io.StringIO()
-        result = SimpleNamespace(stdout=b"ready to accept connections secret query", stderr=b"", returncode=0)
-        with patch("silo_smoke.subprocess.run", return_value=result) as run, contextlib.redirect_stderr(output):
+        result = SimpleNamespace(stdout=b"ready to accept connections secret query", returncode=0)
+        process = MagicMock()
+        with patch("silo_smoke.subprocess.Popen", return_value=process), \
+             patch("silo_smoke.subprocess.run", return_value=result) as run, contextlib.redirect_stderr(output):
             report_postgres_logs("fixture")
-        self.assertIn("ready=True", output.getvalue())
+        self.assertIn("log_contains_ready=True", output.getvalue())
         self.assertNotIn("secret", output.getvalue())
+        self.assertEqual(run.call_args.args[0], ["head", "-c", "8192"])
         self.assertEqual(run.call_args.kwargs["timeout"], 5)
-        with patch("silo_smoke.subprocess.run", side_effect=subprocess.TimeoutExpired("docker", 5)), contextlib.redirect_stderr(output):
+        with patch("silo_smoke.subprocess.Popen", return_value=process), \
+             patch("silo_smoke.subprocess.run", side_effect=subprocess.TimeoutExpired("head", 5)), \
+             contextlib.redirect_stderr(output):
             report_postgres_logs("fixture")
         self.assertIn("unavailable", output.getvalue())
 
