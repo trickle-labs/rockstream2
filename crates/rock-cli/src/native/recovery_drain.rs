@@ -136,7 +136,7 @@ pub(super) async fn drain(
     let result = flush_owner(&db, path, epoch, verified.seq, engine, mode).await;
     db.close_with_options(CloseOptions { flush_type: None })
         .await?;
-    result?;
+    let images = result?;
     let manifest = Admin::builder(path, store.clone())
         .build()
         .read_manifest(None)
@@ -149,7 +149,7 @@ pub(super) async fn drain(
     {
         return Err("unconfirmed drain".into());
     }
-    recovery_tail::verify_drain(store.as_ref(), path, &manifest).await
+    recovery_tail::verify_drain(store.as_ref(), path, &manifest, &images).await
 }
 
 async fn flush_owner(
@@ -159,11 +159,12 @@ async fn flush_owner(
     replayed: u64,
     engine: &mut Engine<'_>,
     mode: Option<u8>,
-) -> Outcome<()> {
+) -> Outcome<recovery_tail::Images> {
     if db.snapshot()?.seq() != replayed {
         return Err("incomplete WAL replay".into());
     }
     State::restore_mode(db, engine, mode).await?;
+    let images = recovery_tail::capture(db).await?;
     // A run of empty fences alone cannot freeze a memtable. Advance just
     // the owner, leaving every input and publication key unchanged.
     let owner = db.get(b"owner").await?.ok_or("missing prior owner")?;
@@ -180,7 +181,7 @@ async fn flush_owner(
     })
     .await?;
     handle.await_durable().await?;
-    Ok(())
+    Ok(images)
 }
 
 #[cfg(test)]

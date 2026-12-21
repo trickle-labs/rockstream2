@@ -1,15 +1,19 @@
 //! MS-110. Every request, including compaction and close, passes through one ledger.
 use super::{Outcome, recovery_dispatch::Charge};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 const MIB: u64 = 1 << 20;
 const RECOVERY: Cost = Cost {
-    objects: 96,
-    bytes: 6 * MIB,
+    objects: 64,
+    bytes: 4 * MIB,
 };
 const ORDINARY: Cost = Cost {
-    objects: 128,
-    bytes: 6 * MIB,
+    objects: 120,
+    bytes: 5 * MIB,
+};
+const CLEANUP: Cost = Cost {
+    objects: 4,
+    bytes: MIB / 2,
 };
 const PRESSURE: Cost = Cost {
     objects: 256,
@@ -20,10 +24,10 @@ const STOP: Cost = Cost {
     bytes: 48 * MIB,
 };
 
-// INV-07. Strictly below pressure leaves the whole ordinary grant and four recoveries.
+// INV-07. Strictly below pressure leaves the ordinary work, six recoveries and two cleanup attempts.
 const HEADROOM: Cost = Cost {
-    objects: ORDINARY.objects + 4 * RECOVERY.objects,
-    bytes: ORDINARY.bytes + 4 * RECOVERY.bytes,
+    objects: ORDINARY.objects + 6 * RECOVERY.objects + 2 * CLEANUP.objects,
+    bytes: ORDINARY.bytes + 6 * RECOVERY.bytes + 2 * CLEANUP.bytes,
 };
 const _: () = assert!(
     PRESSURE.objects + HEADROOM.objects <= STOP.objects
@@ -81,12 +85,13 @@ impl Pool {
 enum Append {
     Closed,
     Fence(u64),
-    Batch(u64),
+    Batch { id: u64, max_bytes: u64 },
 }
 
 #[derive(Debug)]
 enum Phase {
     Preflight,
+    Cleanup,
     Maintenance,
     Writer { remaining: u64 },
 }
@@ -128,9 +133,14 @@ impl Ledger {
                 // The two WAL attempts cannot be spent on concurrent metadata or retries.
                 self.append = match self.append {
                     Append::Fence(id) if bytes == 0 && name == format!("{id:020}.sst") => {
-                        Append::Batch(id.checked_add(1)?)
+                        Append::Batch {
+                            id: id.checked_add(1)?,
+                            max_bytes: MIB / 2,
+                        }
                     }
-                    Append::Batch(id) if bytes != 0 && name == format!("{id:020}.sst") => {
+                    Append::Batch { id, max_bytes }
+                        if bytes != 0 && bytes <= max_bytes && name == format!("{id:020}.sst") =>
+                    {
                         Append::Closed
                     }
                     _ => return None,
@@ -179,19 +189,12 @@ impl Budget {
         Ok(())
     }
 
-    pub fn activate(
-        self,
+    fn preflight(
+        &self,
         inventory: Cost,
-        last: u64,
-        maintenance: bool,
+        reserve: Cost,
         remaining: u64,
-    ) -> Outcome<Self> {
-        // A maintenance-only drain must leave room for the subsequent writer.
-        let reserve = if maintenance {
-            RECOVERY.add(RECOVERY).ok_or("recovery reserve")?
-        } else {
-            RECOVERY
-        };
+    ) -> Outcome<MutexGuard<'_, Ledger>> {
         let bound = inventory.add(reserve).ok_or("recovery reserve")?;
         if bound.objects >= STOP.objects
             || bound.bytes >= STOP.bytes
@@ -199,19 +202,51 @@ impl Budget {
         {
             return Err("recovery reserve".into());
         }
+        let ledger = self.ledger.lock().map_err(|_| "storage accounting")?;
+        if ledger.work_denied || !self.control || !matches!(ledger.phase, Phase::Preflight) {
+            return Err("invalid activation".into());
+        }
+        Ok(ledger)
+    }
+
+    pub fn cleanup(&self, inventory: Cost, remaining: u64) -> Outcome<()> {
+        let mut ledger = self.preflight(inventory, CLEANUP, remaining)?;
+        ledger.phase = Phase::Cleanup;
+        ledger.control = Pool::new(CLEANUP.objects, CLEANUP.bytes);
+        Ok(())
+    }
+
+    pub fn activate(
+        self,
+        inventory: Cost,
+        last: u64,
+        maintenance: bool,
+        remaining: u64,
+        files: usize,
+    ) -> Outcome<Self> {
+        // Allow interrupted fences through 66, an interrupted drain, drain and reopen.
+        let grants = match (files, maintenance) {
+            (0, false) => 1,
+            (1..=64, false) => 6,
+            (65, false) => 5,
+            (66, false) => 4,
+            (67..=68, true) => 2,
+            _ => return Err("invalid recovery suffix".into()),
+        };
+        let mut reserve = CLEANUP.add(CLEANUP).ok_or("cleanup reserve")?;
+        for _ in 0..grants {
+            reserve = reserve.add(RECOVERY).ok_or("recovery reserve")?;
+        }
         {
-            let mut ledger = self.ledger.lock().map_err(|_| "storage accounting")?;
-            if ledger.work_denied || !self.control || !matches!(ledger.phase, Phase::Preflight) {
-                return Err("invalid activation".into());
-            }
+            let mut ledger = self.preflight(inventory, reserve, remaining)?;
             ledger.phase = if maintenance {
                 Phase::Maintenance
             } else {
                 ledger.append = Append::Fence(last.checked_add(1).ok_or("WAL overflow")?);
                 Phase::Writer { remaining }
             };
-            ledger.work = Pool::new(86, 4 * MIB);
-            ledger.control = Pool::new(8, MIB);
+            ledger.work = Pool::new(54, 3 * MIB);
+            ledger.control = Pool::new(8, MIB / 2);
         }
         Ok(Self {
             control: false,
@@ -253,9 +288,9 @@ impl Budget {
             return Err("storage pressure".into());
         }
         // Replace the remaining grant atomically; no task owns a private copy.
-        ledger.work = Pool::new(119, 4 * MIB);
+        ledger.work = Pool::new(111, 3 * MIB);
         ledger.control = Pool::new(8, MIB);
-        ledger.append = next.map_or(Append::Closed, Append::Batch);
+        ledger.append = next.map_or(Append::Closed, |id| Append::Batch { id, max_bytes: MIB });
         Ok(())
     }
 }
@@ -302,21 +337,62 @@ mod tests {
     const OWNER: &str = "ms110-v1/bucket/wal/00000000000000000066.sst";
 
     #[test]
-    fn pressure_is_not_recovery_exhaustion() {
-        for (objects, bytes, ok) in [
-            (256, 16 * MIB, true),
-            (511, 32 * MIB - 1, true),
-            (671, 42 * MIB - 1, true),
-            (672, 0, false),
-            (0, 42 * MIB, false),
-            (usize::MAX, 0, false),
-            (0, u64::MAX, false),
+    fn reject_66_files_without_room_to_repeat_drain() {
+        let inventory = Cost {
+            objects: 575,
+            bytes: 0,
+        };
+        assert!(
+            Budget::new(PATH)
+                .activate(inventory, 66, false, u64::MAX, 66)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn suffix_selects_exact_recovery_and_successor_reserves() {
+        for (files, slots, mib) in [
+            (0, 72, 5),
+            (1, 392, 25),
+            (63, 392, 25),
+            (64, 392, 25),
+            (65, 328, 21),
+            (66, 264, 17),
+            (67, 136, 9),
+            (68, 136, 9),
         ] {
-            let b = Budget::new(PATH);
-            let cost = Cost { objects, bytes };
-            assert!(cost.pressure());
-            assert_eq!(b.clone().activate(cost, 64, false, 96).is_ok(), ok);
-            assert!(b.refresh(Cost::default(), cost, Some(1)).is_err());
+            let activate = |objects, bytes, remaining| {
+                Budget::new(PATH).activate(
+                    Cost { objects, bytes },
+                    68,
+                    files > 66,
+                    remaining,
+                    files,
+                )
+            };
+            let objects = 768 - slots;
+            let bytes = (48 - mib) * MIB;
+            let ids = u64::try_from(slots).unwrap();
+            assert!(activate(objects - 1, bytes - 1, ids).is_ok());
+            assert!(activate(objects, 0, ids).is_err());
+            assert!(activate(0, bytes, ids).is_err());
+            assert!(activate(0, 0, ids - 1).is_err());
+            assert!(activate(usize::MAX, 0, ids).is_err());
+            assert!(activate(0, u64::MAX, ids).is_err());
+            assert!(
+                Budget::new(PATH)
+                    .activate(Cost::default(), 68, files <= 66, ids, files)
+                    .is_err()
+            );
+        }
+        for files in [69, usize::MAX] {
+            for maintenance in [true, false] {
+                assert!(
+                    Budget::new(PATH)
+                        .activate(Cost::default(), 68, maintenance, u64::MAX, files)
+                        .is_err()
+                );
+            }
         }
     }
 
@@ -325,22 +401,22 @@ mod tests {
         let control = Budget::new(PATH);
         let writer = control
             .clone()
-            .activate(Cost::default(), 64, false, u64::MAX)
+            .activate(Cost::default(), 64, false, u64::MAX, 64)
             .unwrap();
         assert!(
             control
                 .clone()
-                .activate(Cost::default(), 64, false, u64::MAX)
+                .activate(Cost::default(), 64, false, u64::MAX, 64)
                 .is_err()
         );
-        for _ in 0..86 {
+        for _ in 0..54 {
             assert!(writer.charge(Some((META, 1))));
         }
         for _ in 0..8 {
             assert!(control.charge(Some((META, 1))));
         }
         assert!(writer.charge(Some((FENCE, 0))));
-        assert!(writer.charge(Some((OWNER, MIB))));
+        assert!(writer.charge(Some((OWNER, MIB / 2))));
         assert!(!writer.charge(Some((OWNER, 1))));
         assert!(writer.check().is_err());
         assert!(control.charge(None));
@@ -351,7 +427,7 @@ mod tests {
         let control = Budget::new(PATH);
         let writer = control
             .clone()
-            .activate(Cost::default(), 64, false, u64::MAX)
+            .activate(Cost::default(), 64, false, u64::MAX, 64)
             .unwrap();
         let before = writer.before_list().unwrap();
         assert!(writer.charge(Some((META, 100))));
@@ -386,14 +462,9 @@ mod tests {
 
     #[test]
     fn maintenance_leaves_a_writer_grant_and_cannot_append_or_refresh() {
-        let activate = |objects, bytes, remaining| {
-            Budget::new(PATH).activate(Cost { objects, bytes }, 64, true, remaining)
-        };
-        assert!(activate(576, 0, 192).is_err());
-        assert!(activate(0, 36 * MIB, 192).is_err());
-        assert!(activate(0, 0, 191).is_err());
-        assert!(activate(575, 36 * MIB - 1, 192).is_ok());
-        let maintenance = activate(0, 0, u64::MAX).unwrap();
+        let maintenance = Budget::new(PATH)
+            .activate(Cost::default(), 68, true, u64::MAX, 68)
+            .unwrap();
         assert!(maintenance.charge(Some((META, 1))));
         for next in [None, Some(65)] {
             assert!(
@@ -409,8 +480,8 @@ mod tests {
     #[test]
     fn confirmed_writes_never_restore_id_headroom() {
         let empty = Cost::default();
-        let activate = |remaining| Budget::new(PATH).activate(empty, 64, false, remaining);
-        assert!(activate(95).is_err());
+        let activate = |remaining| Budget::new(PATH).activate(empty, 64, false, remaining, 64);
+        assert!(activate(391).is_err());
         for remaining in [512, 513] {
             let writer = activate(remaining).unwrap();
             assert!(writer.charge(Some((META, 1))));
@@ -426,9 +497,9 @@ mod tests {
     #[test]
     fn work_denial_preserves_the_control_reserve_but_both_latches_stop_authority() {
         let empty = Cost::default();
-        for ordinary in [false, true] {
+        for (ordinary, limit) in [(false, MIB / 2), (true, MIB)] {
             let control = Budget::new(PATH);
-            let work = control.clone().activate(empty, 64, false, 512).unwrap();
+            let work = control.clone().activate(empty, 64, false, 512, 64).unwrap();
             if ordinary {
                 work.refresh(empty, empty, None).unwrap();
             }
@@ -439,13 +510,13 @@ mod tests {
             assert!(control.check().is_err());
             assert!(work.refresh(empty, empty, Some(65)).is_err());
             for _ in 0..8 {
-                assert!(control.charge(Some((META, MIB / 8))));
+                assert!(control.charge(Some((META, limit / 8))));
             }
             assert!(!control.charge(Some((META, 1))));
             assert!(!control.charge(None));
         }
         let control = Budget::new(PATH);
-        let work = control.clone().activate(empty, 64, false, 512).unwrap();
+        let work = control.clone().activate(empty, 64, false, 512, 64).unwrap();
         control.deny();
         assert!(work.check().is_err());
         assert!(!work.charge(None));
@@ -454,10 +525,10 @@ mod tests {
     #[test]
     fn one_byte_or_object_over_stops_only_the_exhausted_work_grant() {
         let empty = Cost::default();
-        for (ordinary, objects) in [(false, 86), (true, 119)] {
-            for (count, size) in [(objects, 1), (4, MIB)] {
+        for (ordinary, objects, work_mib, limit) in [(false, 54, 3, MIB / 2), (true, 111, 3, MIB)] {
+            for (count, size) in [(objects, 1), (work_mib, MIB)] {
                 let control = Budget::new(PATH);
-                let work = control.clone().activate(empty, 64, false, 512).unwrap();
+                let work = control.clone().activate(empty, 64, false, 512, 64).unwrap();
                 if ordinary {
                     work.refresh(empty, empty, None).unwrap();
                 }
@@ -465,82 +536,191 @@ mod tests {
                     assert!(work.charge(Some((META, size))));
                 }
                 assert!(!work.charge(Some((META, 1))));
-                assert!(control.charge(Some((META, MIB))));
+                assert!(control.charge(Some((META, limit))));
                 assert!(!control.charge(Some((META, 1))));
             }
         }
     }
 
     #[test]
-    fn ordinary_then_four_interrupted_recoveries_fit_without_deletes() {
-        let mut inventory = Cost {
-            objects: 255,
-            bytes: 16 * MIB - 1,
+    fn owner_wal_cannot_spend_the_ordinary_allowance() {
+        let writer = Budget::new(PATH)
+            .activate(Cost::default(), 64, false, 392, 64)
+            .unwrap();
+        assert!(writer.charge(Some((FENCE, 0))));
+        assert!(!writer.charge(Some((OWNER, MIB / 2 + 1))));
+    }
+
+    // Fill both metadata pools, leaving only the separately reserved WAL slots.
+    fn spend_metadata(writer: &Budget, control: &Budget, ordinary: bool) {
+        let (work, bytes, reserved) = if ordinary {
+            (111, 3 * MIB, MIB)
+        } else {
+            (54, 3 * MIB, MIB / 2)
         };
-        let mut remaining = 512;
-        let mut last = 52;
+        for i in 0..work {
+            let n = if i == 0 {
+                bytes - (work - 1) * 24576
+            } else {
+                24576
+            };
+            assert!(writer.charge(Some((META, n))));
+        }
+        for _ in 0..8 {
+            assert!(control.charge(Some((META, reserved / 8))));
+        }
+    }
+
+    #[test]
+    fn interrupted_fences_and_drain_leave_room_to_reopen_without_deletes() {
         let wal = |id: u64| format!("{PATH}/wal/{id:020}.sst");
-        for episode in 0..=4 {
+        for schedule in [
+            &[64, 65, 67, 67, 0, 2][..],
+            &[64, 66, 67, 67, 0, 2],
+            &[64, 66, 68, 68, 0, 2],
+            &[64, 65, 66, 67, 67, 0, 2],
+            &[64, 65, 66, 68, 68, 0, 2],
+        ] {
+            let almost = Cost {
+                objects: 255,
+                bytes: 16 * MIB - 1,
+            };
             let control = Budget::new(PATH);
             let writer = control
                 .clone()
-                .activate(inventory, last, false, remaining)
+                .activate(almost, 63, false, 512, 63)
                 .unwrap();
-            let (count, work) = if episode == 0 {
-                writer
-                    .refresh(Cost::default(), inventory, Some(last + 1))
-                    .unwrap();
-                (128, 119)
-            } else {
-                last += 1;
-                assert!(writer.charge(Some((&wal(last), 0))));
-                (96, 86)
-            };
-            for i in 0..work {
-                let bytes = match i {
-                    0..=2 => MIB,
-                    3 => MIB - (work - 4),
-                    _ => 1,
-                };
-                assert!(writer.charge(Some((META, bytes))));
-            }
-            for _ in 0..8 {
-                assert!(control.charge(Some((META, MIB / 8))));
-            }
-            last += 1;
-            assert!(writer.charge(Some((&wal(last), MIB))));
-            writer.check().unwrap();
+            writer.refresh(Cost::default(), almost, Some(64)).unwrap();
+            spend_metadata(&writer, &control, true);
+            assert!(writer.charge(Some((&wal(64), MIB))));
             let spent = writer.ledger.lock().unwrap().dispatched;
             assert_eq!(
                 spent,
                 Cost {
-                    objects: count,
-                    bytes: 6 * MIB
+                    objects: 120,
+                    bytes: 5 * MIB
                 }
             );
-            inventory = inventory.add(spent).unwrap();
-            remaining -= u64::try_from(count).unwrap();
-            assert!(!writer.charge(Some((META, 1))));
-        }
-        assert_eq!(
-            inventory,
-            Cost {
-                objects: 767,
-                bytes: 46 * MIB - 1
+            let mut inventory = almost.add(spent).unwrap();
+            let mut remaining = 392;
+            let mut last = 64;
+            for pair in schedule.windows(2) {
+                let (files, next) = (pair[0], pair[1]);
+                let maintenance = files > 66;
+                let control = Budget::new(PATH);
+                let work = control
+                    .clone()
+                    .activate(inventory, last, maintenance, remaining, files)
+                    .unwrap();
+                spend_metadata(&work, &control, false);
+                let mut expected = Cost {
+                    objects: 62,
+                    bytes: 3 * MIB + MIB / 2,
+                };
+                if !maintenance {
+                    last += 1;
+                    assert!(work.charge(Some((&wal(last), 0))));
+                    expected.objects += 1;
+                    if next == files + 2 {
+                        last += 1;
+                        assert!(work.charge(Some((&wal(last), MIB / 2))));
+                        expected.objects += 1;
+                        expected.bytes += MIB / 2;
+                    }
+                }
+                work.check().unwrap();
+                assert_eq!(work.ledger.lock().unwrap().dispatched, expected);
+                inventory = inventory.add(expected).unwrap();
+                remaining -= u64::try_from(expected.objects).unwrap();
+                assert!(inventory.objects < 768 && inventory.bytes < 48 * MIB);
+                assert!(!work.charge(Some((META, 1))));
             }
-        );
-        assert_eq!(remaining, 0);
+            assert!(
+                Budget::new(PATH)
+                    .activate(inventory, last, false, u64::MAX, 2)
+                    .is_err()
+            );
+            for _ in 0..2 {
+                let cleaner = Budget::new(PATH);
+                cleaner.cleanup(inventory, remaining).unwrap();
+                for _ in 0..4 {
+                    assert!(cleaner.charge(Some((META, MIB / 8))));
+                }
+                let spent = cleaner.ledger.lock().unwrap().dispatched;
+                inventory = inventory.add(spent).unwrap();
+                remaining -= u64::try_from(spent.objects).unwrap();
+            }
+            assert!(inventory.objects < 768 && inventory.bytes < 48 * MIB);
+        }
+    }
+
+    #[test]
+    fn cleanup_is_one_shot_and_independent_of_writer_admission() {
+        let inventory = Cost {
+            objects: 763,
+            bytes: 48 * MIB - MIB / 2 - 1,
+        };
+        let b = Budget::new(PATH);
+        assert!(b.clone().activate(inventory, 66, false, 4, 66).is_err());
         assert!(
-            Budget::new(PATH)
-                .activate(inventory, last, false, u64::MAX)
+            b.cleanup(
+                Cost {
+                    objects: 764,
+                    ..inventory
+                },
+                4
+            )
+            .is_err()
+        );
+        assert!(
+            b.cleanup(
+                Cost {
+                    bytes: inventory.bytes + 1,
+                    ..inventory
+                },
+                4
+            )
+            .is_err()
+        );
+        assert!(b.cleanup(inventory, 3).is_err());
+        b.cleanup(inventory, 4).unwrap();
+        assert!(b.cleanup(inventory, 4).is_err());
+        assert!(
+            b.clone()
+                .activate(Cost::default(), 64, false, 512, 64)
                 .is_err()
         );
+        assert!(b.refresh(Cost::default(), Cost::default(), None).is_err());
+        for _ in 0..4 {
+            assert!(b.charge(Some((META, MIB / 8))));
+        }
+        for _ in 4..1024 {
+            assert!(b.charge(None));
+        }
+        assert!(!b.charge(None));
+        assert!(b.check().is_err());
+
+        let b = Budget::new(PATH);
+        let writer = b
+            .clone()
+            .activate(Cost::default(), 64, false, 512, 64)
+            .unwrap();
+        assert!(writer.cleanup(inventory, 4).is_err());
+        assert!(b.cleanup(inventory, 4).is_err());
+        for (count, bytes) in [(4, 1), (1, MIB / 2)] {
+            let b = Budget::new(PATH);
+            b.cleanup(inventory, 4).unwrap();
+            for _ in 0..count {
+                assert!(b.charge(Some((META, bytes))));
+            }
+            assert!(!b.charge(Some((META, 1))));
+        }
     }
 
     #[test]
     fn exactly_one_fence_can_win() {
         let writer = Budget::new(PATH)
-            .activate(Cost::default(), 64, false, u64::MAX)
+            .activate(Cost::default(), 64, false, u64::MAX, 64)
             .unwrap();
         std::thread::scope(|scope| {
             let calls: Vec<_> = (0..8)

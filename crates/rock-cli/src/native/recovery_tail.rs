@@ -1,10 +1,16 @@
 //! MS-110 pre-open evidence under exclusive, drained custody. A zero-byte
 //! fence has no embedded identity. Only that custody establishes provenance.
-use super::{Outcome, State, state::MAX_ROWS};
+use super::{
+    Outcome, Row, SourceEnd, State,
+    state::{MAX_ROWS, amount},
+};
 use futures_util::TryStreamExt;
 use object_store::{ObjectStore, ObjectStoreExt, memory::InMemory, path::Path};
 use slatedb::{PathResolver, RowEntry, SstReader, ValueDeletable, VersionedManifest, WalReader};
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 const ORDINARY: usize = 64;
 const MAX_IN_FLIGHT: usize = ORDINARY + 4;
@@ -13,6 +19,88 @@ const MAX_BYTES: u64 = 48 << 20;
 const MAX_WAL_BYTES: u64 = 1 << 20;
 // Three indexed maps, the head, catalog and owner.
 const MAX_BATCH_ROWS: usize = 3 * MAX_ROWS + 3;
+
+// A drain may retain obsolete keys and multiple versions of each live key.
+// Bound their aggregate independently of the current image.
+const MAX_VERSIONS: usize = MAX_BATCH_ROWS * MAX_OBJECTS;
+pub(super) type Images = BTreeMap<Vec<u8>, Vec<u8>>;
+
+fn check_record(key: &[u8], bytes: usize) -> Outcome<()> {
+    match key {
+        b"0head" if bytes <= 512 << 10 => Ok(()),
+        b"catalog" if bytes <= 1024 => Ok(()),
+        [b'C' | b'O' | b'P', ..] if key.len() == 9 && bytes <= 1024 => Ok(()),
+        [b'S', region @ ..] if region.len() <= 32 && bytes <= 1024 => Ok(()),
+        _ => Err("unsupported recovery record".into()),
+    }
+}
+
+// After State::restore_mode and before advancing the owner, under exclusion.
+pub(super) async fn capture(db: &slatedb::Db) -> Outcome<Images> {
+    let mut scan = db.scan(..).await?;
+    let mut expected = Images::new();
+    while let Some(row) = scan.next().await? {
+        if row.key == b"owner"[..] {
+            continue;
+        }
+        check_record(&row.key, row.value.len())?;
+        if expected.len() >= MAX_BATCH_ROWS - 1
+            || row.expire_ts.is_some()
+            || expected
+                .insert(row.key.to_vec(), row.value.to_vec())
+                .is_some()
+        {
+            return Err("invalid recovery image".into());
+        }
+    }
+    Ok(expected)
+}
+
+// Store only comparison results. Retaining a Bytes slice can pin a whole SST.
+#[derive(Default)]
+struct Versions(BTreeMap<(Vec<u8>, u64), bool>);
+
+impl Versions {
+    fn observe(&mut self, row: &RowEntry, expected: Option<&Images>, limit: usize) -> Outcome<()> {
+        check_record(&row.key, row.value.len())?;
+        if self.0.len() >= limit || row.expire_ts.is_some() {
+            return Err("unsupported recovery history".into());
+        }
+        let saved = expected.and_then(|images| images.get(row.key.as_ref()));
+        let matches = match &row.value {
+            ValueDeletable::Value(value) => saved.is_some_and(|v| v.as_slice() == value.as_ref()),
+            ValueDeletable::Tombstone => saved.is_none(),
+            ValueDeletable::Merge(_) => return Err("unsupported recovery merge".into()),
+        };
+        if self
+            .0
+            .insert((row.key.to_vec(), row.seq), matches)
+            .is_some()
+        {
+            return Err("duplicate recovery version".into());
+        }
+        Ok(())
+    }
+
+    fn compare(&self, expected: &Images) -> Outcome<()> {
+        let mut prior = None;
+        let mut found = 0;
+        for ((key, _), matches) in self.0.iter().rev() {
+            if prior == Some(key) {
+                continue;
+            }
+            if !matches {
+                return Err("changed drain image".into());
+            }
+            found += usize::from(expected.contains_key(key));
+            prior = Some(key);
+        }
+        if found != expected.len() {
+            return Err("missing drain image".into());
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 struct Epoch(u64);
@@ -67,7 +155,9 @@ async fn selected(
     manifest: &VersionedManifest,
     remaining: &mut u64,
     tables_left: usize,
-) -> Outcome<(Epoch, Vec<RowEntry>)> {
+    expected: Option<&Images>,
+) -> Outcome<(Epoch, Vec<RowEntry>, usize)> {
+    let mut versions = Versions::default();
     let paths = PathResolver::new(path, manifest);
     let mut tables = BTreeSet::new();
     let mut views = BTreeSet::new();
@@ -102,6 +192,8 @@ async fn selected(
                     if row.seq > newest.0 {
                         newest = (row.seq, epoch);
                     }
+                } else {
+                    versions.observe(&row, expected, MAX_VERSIONS)?;
                 }
                 if row.seq == manifest.last_l0_seq() {
                     if batch.len() == MAX_BATCH_ROWS {
@@ -115,15 +207,78 @@ async fn selected(
     if manifest.last_l0_seq() != 0 && (newest.0 == 0 || batch.is_empty()) {
         return Err("missing selected owner or batch".into());
     }
+    if let Some(expected) = expected {
+        versions.compare(expected)?;
+    }
     batch.sort_unstable_by(|a, b| a.key.cmp(&b.key));
-    Ok((newest.1, batch))
+    Ok((newest.1, batch, MAX_VERSIONS - versions.0.len()))
 }
 
 enum Body {
     Fence,
     Seed,
     Owner(Epoch),
-    Data,
+    Data(u64, SourceEnd),
+}
+
+fn canonical<T: serde::de::DeserializeOwned + serde::Serialize>(bytes: &[u8]) -> Outcome<T> {
+    let value = serde_json::from_slice(bytes).map_err(|_| "invalid WAL encoding")?;
+    if serde_json::to_vec(&value)? != bytes {
+        return Err("noncanonical WAL encoding".into());
+    }
+    Ok(value)
+}
+
+// Validate even versions that a later WAL will replace before State::restore.
+fn data_column(row: &RowEntry) -> Outcome<usize> {
+    let key = row.key.as_ref();
+    check_record(key, row.value.len())?;
+    let value = row.value.as_bytes();
+    match key {
+        [b'C' | b'O', ..] => {
+            if let Some(bytes) = value {
+                let image: Row = canonical(&bytes)?;
+                if key != image.key() {
+                    return Err("wrong WAL image key".into());
+                }
+                match image {
+                    Row::C(_, s) if s.len() <= 32 && !s.contains('\0') => {}
+                    Row::O(_, _, n) => {
+                        amount(n)?;
+                    }
+                    _ => return Err("invalid WAL customer".into()),
+                }
+            }
+            Ok(0)
+        }
+        [b'S', region @ ..] => {
+            if std::str::from_utf8(region)?.contains('\0') {
+                return Err("invalid WAL region".into());
+            }
+            if let Some(bytes) = value {
+                let (count, cents): (usize, String) = canonical(&bytes)?;
+                let sum = cents.parse::<i128>()?;
+                // Each contributing NUMERIC(18,2) has at most 18 coefficient digits.
+                if !(1..=MAX_ROWS).contains(&count)
+                    || sum.to_string() != cents
+                    || sum.unsigned_abs() > u128::try_from(count)? * 999_999_999_999_999_999
+                {
+                    return Err("invalid WAL sale".into());
+                }
+            }
+            Ok(1)
+        }
+        [b'P', ..] => {
+            if let Some(bytes) = value {
+                let (a, b): (i64, i64) = canonical(&bytes)?;
+                if a != b || !(-9999..=9999).contains(&b) {
+                    return Err("invalid WAL projection".into());
+                }
+            }
+            Ok(2)
+        }
+        _ => Err("unknown WAL record".into()),
+    }
 }
 
 // WriteBatch emits one sorted, deduplicated sequence. Only the seed may
@@ -157,40 +312,40 @@ fn classify(path: &str, rows: &[RowEntry]) -> Outcome<Body> {
                 if value.len() > 512 << 10 {
                     return Err("oversized WAL head".into());
                 }
-                let (state, sizes): (State, [usize; 3]) = serde_json::from_slice(value)?;
+                let (state, sizes): (State, [usize; 3]) = canonical(value)?;
                 if sizes.iter().any(|&n| n > MAX_ROWS)
+                    || state.cut.0 == 0
                     || state.sequence.0 == 0
                     || state.sequence.0 > first.seq
                     || (state.sequence.0 == 1) != (first.seq == 1)
                 {
                     return Err("invalid WAL head".into());
                 }
-                head = Some(sizes);
+                head = Some((sizes, state.sequence.0, state.cut));
             }
             b"catalog" => {
                 let ValueDeletable::Value(value) = &row.value else {
                     return Err("missing WAL catalog".into());
                 };
-                let _: (String, String, String) = serde_json::from_slice(value)?;
+                let _: (String, String, String) = canonical(value)?;
                 catalog = true;
             }
-            [b'C' | b'O', ..] if row.key.len() == 9 => counts[0] += 1,
-            [b'S', region @ ..] if region.len() <= 32 => counts[1] += 1,
-            [b'P', ..] if row.key.len() == 9 => counts[2] += 1,
-            _ => return Err("unknown WAL record".into()),
+            _ => counts[data_column(row)?] += 1,
         }
     }
-    match epoch {
-        Some(Epoch(1))
+    match (epoch, head) {
+        (Some(Epoch(1)), Some((sizes, _, _)))
             if first.seq == 1
-                && head == Some(counts)
+                && sizes == counts
                 && catalog
                 && !rows.iter().any(|r| r.value.is_tombstone()) =>
         {
             Ok(Body::Seed)
         }
-        Some(e) if rows.len() == 1 && first.seq > 1 => Ok(Body::Owner(e)),
-        None if head.is_some() && counts[0] > 0 && !catalog && first.seq > 1 => Ok(Body::Data),
+        (Some(e), None) if rows.len() == 1 && first.seq > 1 => Ok(Body::Owner(e)),
+        (None, Some((_, n, cut))) if counts[0] > 0 && !catalog && first.seq > 1 => {
+            Ok(Body::Data(n, cut))
+        }
         _ => Err("invalid WAL contents".into()),
     }
 }
@@ -215,10 +370,19 @@ pub(super) async fn verify_drain(
     store: &dyn ObjectStore,
     path: &str,
     manifest: &VersionedManifest,
+    expected: &Images,
 ) -> Outcome<()> {
     identity(path, manifest)?;
     let mut remaining = MAX_BYTES;
-    let (epoch, batch) = selected(store, path, manifest, &mut remaining, MAX_OBJECTS).await?;
+    let (epoch, batch, _) = selected(
+        store,
+        path,
+        manifest,
+        &mut remaining,
+        MAX_OBJECTS,
+        Some(expected),
+    )
+    .await?;
     if epoch.0 != manifest.writer_epoch() || !matches!(classify(path, &batch)?, Body::Owner(_)) {
         return Err("missing maintenance owner".into());
     }
@@ -281,11 +445,19 @@ pub(super) async fn verify(
     let writer = Epoch(manifest.writer_epoch());
     writer.0.checked_add(1).ok_or("writer epoch exhausted")?;
     let mut remaining = MAX_BYTES;
-    let (mut epoch, selected) =
-        selected(store.as_ref(), path, manifest, &mut remaining, tables_left).await?;
+    let (mut epoch, selected, mut versions_left) = selected(
+        store.as_ref(),
+        path,
+        manifest,
+        &mut remaining,
+        tables_left,
+        None,
+    )
+    .await?;
     let mut seq = manifest.last_l0_seq();
     let mut fence = false;
     let mut recovering = false;
+    let mut previous: Option<(u64, SourceEnd)> = None;
     for (index, &(id, size)) in files.iter().enumerate() {
         let key = prefix.clone().join(format!("{id:020}.sst"));
         let buffer = fetch(store.as_ref(), &key, Some(size), &mut remaining).await?;
@@ -301,12 +473,26 @@ pub(super) async fn verify(
             return Err("invalid WAL size".into());
         }
         let body = classify(path, &rows)?;
+        if let Body::Data(n, cut) = body {
+            if let Some((prior, end)) = previous
+                && (prior.checked_add(1) != Some(n) || cut <= end)
+            {
+                return Err("discontinuous WAL receipt".into());
+            }
+            previous = Some((n, cut));
+        }
         if index == 0 && rows.first().is_some_and(|r| r.seq == seq) {
             if rows != selected {
                 return Err("unmatched WAL overlap".into());
             }
             continue;
         }
+        // A flush can retain every replayed version. Reserve only once for
+        // the first overlapping batch and exclude owner-only maintenance.
+        let added = rows.iter().filter(|r| r.key != b"owner"[..]).count();
+        versions_left = versions_left
+            .checked_sub(added)
+            .ok_or("recovery history reserve")?;
         if let Some(row) = rows.first() {
             seq = seq.checked_add(1).ok_or("WAL sequence exhausted")?;
             if row.seq != seq {
@@ -333,7 +519,7 @@ pub(super) async fn verify(
             // writer_epoch with no WAL. Every actual fence consumes an epoch.
             Body::Owner(e) if fence && e >= epoch => epoch = e,
             // A recovered owner flushes before any new ordinary work.
-            Body::Data if index < ORDINARY && !recovering && manifest.last_l0_seq() != 0 => {}
+            Body::Data(..) if index < ORDINARY && !recovering && manifest.last_l0_seq() != 0 => {}
             _ => return Err("unverified recovery WAL".into()),
         }
         fence = rows.is_empty();
@@ -412,6 +598,43 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn compare_the_latest_version_including_deletes() -> Outcome<()> {
+        let put = |value: &'static str| ValueDeletable::Value(value.into());
+        let row = |key: &'static str, seq, value| RowEntry {
+            key: key.into(),
+            value,
+            seq,
+            create_ts: Some(1),
+            expire_ts: None,
+        };
+        let expected = Images::from([(b"SN".to_vec(), b"now".to_vec())]);
+        let mut versions = Versions::default();
+        for record in [
+            row("SN", 6, put("now")),
+            row("SW", 4, ValueDeletable::Tombstone),
+            row("SN", 2, put("before")),
+            row("SW", 3, put("obsolete")),
+            row("SN", 5, ValueDeletable::Tombstone),
+        ] {
+            versions.observe(&record, Some(&expected), 5)?;
+        }
+        versions.compare(&expected)?;
+        let deleted = row("SN", 7, ValueDeletable::Tombstone);
+        assert!(versions.observe(&deleted, Some(&expected), 5).is_err());
+        versions.observe(&deleted, Some(&expected), 6)?;
+        assert!(versions.compare(&expected).is_err());
+        let duplicate = row("SW", 3, put("different"));
+        assert_eq!(
+            versions
+                .observe(&duplicate, Some(&expected), 7)
+                .unwrap_err()
+                .to_string(),
+            "duplicate recovery version"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn owner_is_exactly_one_canonical_put() {
         let owner = RowEntry {
             key: "owner".into(),
@@ -439,6 +662,71 @@ pub(super) mod tests {
             };
             assert!(classify(PATH, &[bad]).is_err());
         }
+    }
+
+    #[test]
+    fn typed_wal_values_match_keys_and_ranges() {
+        let check = |key: &[u8], value: serde_json::Value| {
+            data_column(&RowEntry {
+                key: key.to_vec().into(),
+                value: ValueDeletable::Value(serde_json::to_vec(&value).unwrap().into()),
+                seq: 2,
+                create_ts: Some(1),
+                expire_ts: None,
+            })
+        };
+        use serde_json::json;
+        let order = Row::O(1, 2, -3);
+        assert!(check(&order.key(), json!(order)).is_ok());
+        assert!(check(&order.key(), json!(Row::O(1, 2, i64::MAX))).is_err());
+        assert!(check(&order.key(), json!(Row::O(2, 2, -3))).is_err());
+        assert!(check(b"SN", json!([2, "-6"])).is_ok());
+        assert!(check(b"SN", json!([1, "1000000000000000000"])).is_err());
+        assert!(check(b"SN", json!([0, "0"])).is_err());
+        assert!(check(b"P12345678", json!([9999, 9999])).is_ok());
+        assert!(check(b"P12345678", json!([9999, 1])).is_err());
+    }
+
+    #[tokio::test]
+    async fn reject_overwritten_data_and_discontinuous_receipts() -> Outcome<()> {
+        for fault in ["malformed", "sequence", "cut"] {
+            let store = Arc::new(InMemory::new());
+            let db = open(store.clone()).await?;
+            let mut tx = batches(3, "N")?.into_iter();
+            append(&db, tx.next().unwrap()).await?;
+            db.flush_with_options(FlushOptions {
+                flush_type: FlushType::MemTable,
+            })
+            .await?;
+            let mut first = tx.next().unwrap();
+            let mut last = tx.next().unwrap();
+            let customer = Row::C(2, "N".into());
+            if fault == "malformed" {
+                first.put(customer.key(), b"bad");
+            }
+            append(&db, first).await?;
+            if fault == "sequence" {
+                last = batches(2, "N")?.pop().unwrap();
+            }
+            if fault == "cut" {
+                let mut iter = WalReader::new(PATH, store.clone())
+                    .get(3)
+                    .iterator()
+                    .await?;
+                let head = iter.next().await?.unwrap().value.as_bytes().unwrap();
+                let (mut state, counts): (State, [usize; 3]) = serde_json::from_slice(&head)?;
+                state.sequence.0 = 3;
+                last.put(b"0head", serde_json::to_vec(&(state, counts))?);
+            }
+            last.put(customer.key(), serde_json::to_vec(&customer)?);
+            append(&db, last).await?;
+            assert!(
+                verify(store.clone(), PATH, &db.manifest()).await.is_err(),
+                "accepted {fault}"
+            );
+            db.close().await?;
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -576,7 +864,12 @@ pub(super) mod tests {
         .await?;
         let manifest = db.manifest();
         assert_eq!(manifest.replay_after_wal_id(), 4);
-        assert!(verify_drain(store.as_ref(), PATH, &manifest).await.is_err());
+        let expected = capture(&db).await?;
+        assert!(
+            verify_drain(store.as_ref(), PATH, &manifest, &expected)
+                .await
+                .is_err()
+        );
         let mut marker = WriteBatch::new();
         marker.put(b"owner", format!("{PATH}:2"));
         append(&db, marker).await?;
@@ -588,7 +881,28 @@ pub(super) mod tests {
             flush_type: FlushType::MemTable,
         })
         .await?;
-        verify_drain(store.as_ref(), PATH, &db.manifest()).await?;
+        let drained = db.manifest();
+        verify_drain(store.as_ref(), PATH, &drained, &expected).await?;
+        let mut wrong = expected.clone();
+        wrong.remove(b"catalog".as_slice());
+        assert!(
+            verify_drain(store.as_ref(), PATH, &drained, &wrong)
+                .await
+                .is_err()
+        );
+        wrong.insert(b"catalog".to_vec(), vec![1]);
+        assert!(
+            verify_drain(store.as_ref(), PATH, &drained, &wrong)
+                .await
+                .is_err()
+        );
+        let mut extra = expected;
+        extra.insert(b"Sabsent".to_vec(), vec![1]);
+        assert!(
+            verify_drain(store.as_ref(), PATH, &drained, &extra)
+                .await
+                .is_err()
+        );
         db.close().await?;
         store.put(&wal(4), vec![1].into()).await?;
         assert!(verify(store.clone(), PATH, &manifest).await.is_err());

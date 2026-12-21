@@ -33,7 +33,7 @@ pub(super) struct Engine<'a> {
     pub counters: super::counters::Counters,
 }
 
-fn amount(cents: i64) -> Outcome<Decimal> {
+pub(super) fn amount(cents: i64) -> Outcome<Decimal> {
     let ty = DecimalType::new(18, 2).map_err(|_| "amount type")?;
     Ok(Decimal::new(ty, cents.into()).map_err(|_| "amount overflow")?)
 }
@@ -167,7 +167,7 @@ fn key(table: u8, id: i64) -> [u8; 9] {
 }
 
 impl Row {
-    fn key(&self) -> [u8; 9] {
+    pub(super) fn key(&self) -> [u8; 9] {
         match self {
             Self::C(id, _) => key(b'C', *id),
             Self::O(id, _, _) => key(b'O', *id),

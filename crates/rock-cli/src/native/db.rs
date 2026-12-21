@@ -180,6 +180,7 @@ async fn prepare(
     // Db::open can initialize an absent manifest. Require the existing
     // manifest and a contiguous replay range before claiming its epoch.
     let mut last_wal = 0;
+    let mut files = 0;
     let mut maintenance = None;
     let mut remaining = u64::from(u32::MAX) - 2;
     let expected = if fresh {
@@ -207,6 +208,7 @@ async fn prepare(
                 return Err("inconsistent metadata".into());
             }
             let verified = recovery_tail::verify(store.clone(), &path, &manifest).await?;
+            files = verified.files;
             if (verified.files > 66) != drain {
                 return Err(if drain {
                     "drain requires 67 or 68 verified WAL files"
@@ -267,9 +269,32 @@ async fn prepare(
         }
         epoch
     };
-    let budget = budget
-        .map(|b| b.activate(total.cost, last_wal, drain, remaining))
-        .transpose()?;
+    let budget = if let Some(control) = budget {
+        match control
+            .clone()
+            .activate(total.cost, last_wal, drain, remaining, files)
+        {
+            Ok(writer) => Some(writer),
+            Err(error) if total.cost.pressure() => {
+                // Excluded predecessors, validated authority and no writer. A
+                // cleanup-only invocation can discharge failed-delete debt
+                // without another epoch, fence or owner. Reopen only on a new
+                // invocation after the supervisor drains outstanding I/O.
+                control.cleanup(total.cost, remaining)?;
+                collect_once(&path, store.clone(), false).await;
+                control.check()?;
+                let after = inventory(store.as_ref(), &path).await?;
+                return Err(format!(
+                    "{error} after offline collection: {} objects, {} bytes",
+                    after.cost.objects, after.cost.bytes
+                )
+                .into());
+            }
+            Err(error) => return Err(error),
+        }
+    } else {
+        None
+    };
     let writer = match &budget {
         Some(b) => recovery_dispatch::store(port, bucket, Arc::new(b.clone()))?,
         None => store.clone(),
@@ -305,6 +330,31 @@ pub(super) async fn drain(
     .await?;
     inventory(prepared.store.as_ref(), &prepared.path).await?;
     prepared.budget.ok_or("missing drain budget")?.check()
+}
+
+async fn collect_once(path: &str, store: Arc<dyn ObjectStore>, fences: bool) {
+    // INV-04/09. No GC during replay, uncertain writes or takeover.
+    // Fence deletion requires exclusion of even delayed predecessor I/O.
+    let directory = Some(GarbageCollectorDirectoryOptions {
+        interval: None,
+        min_age: Duration::from_secs(1),
+        dry_run: false,
+    });
+    GarbageCollectorBuilder::new(path, store)
+        .with_options(GarbageCollectorOptions {
+            wal_options: directory,
+            wal_fence_options: if fences { directory } else { None },
+            manifest_options: directory,
+            compacted_options: directory,
+            compactions_options: directory,
+            detach_options: None,
+            boundary_files_enabled: true,
+            object_store_max_retries: Some(0),
+            ..Default::default()
+        })
+        .build()
+        .run_gc_once()
+        .await;
 }
 
 impl Authority {
@@ -369,6 +419,9 @@ impl Authority {
     }
 
     pub async fn close(&self) -> Outcome<()> {
+        // A denial is terminal. Do not mint a shutdown grant shared with
+        // background work or attempt a close on a failed authority.
+        self.check()?;
         self.db.close().await?;
         // SlateDB can log a shutdown error without returning it.
         if let Some(b) = &self.budget {
@@ -417,28 +470,7 @@ impl Authority {
 
     pub async fn collect(&self) -> Outcome<()> {
         self.check()?;
-        // INV-04/09. No GC during replay, uncertain writes or takeover.
-        // Fence deletion requires exclusion of even delayed predecessor I/O.
-        let directory = Some(GarbageCollectorDirectoryOptions {
-            interval: None,
-            min_age: Duration::from_secs(1),
-            dry_run: false,
-        });
-        GarbageCollectorBuilder::new(self.path.clone(), self.store.clone())
-            .with_options(GarbageCollectorOptions {
-                wal_options: directory,
-                wal_fence_options: directory,
-                manifest_options: directory,
-                compacted_options: directory,
-                compactions_options: directory,
-                detach_options: None,
-                boundary_files_enabled: true,
-                object_store_max_retries: Some(0),
-                ..Default::default()
-            })
-            .build()
-            .run_gc_once()
-            .await;
+        collect_once(&self.path, self.store.clone(), true).await;
         self.check()
     }
 
