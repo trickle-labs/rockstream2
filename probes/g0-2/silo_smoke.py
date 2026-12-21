@@ -116,6 +116,20 @@ def start_postgres():
         raise
 
 
+def report_postgres_logs(name):
+    try:
+        logs = subprocess.run(["docker", "logs", "--tail", "100", name], capture_output=True,
+                              timeout=5, env=silo_environment())
+        text = (logs.stdout + logs.stderr).lower()
+        print("PostgreSQL fixture log summary:",
+              f"ready={b'ready to accept connections' in text}",
+              f"shutdown={b'shut down' in text}",
+              f"fatal={b'fatal:' in text}", f"docker_status={logs.returncode}",
+              file=sys.stderr, flush=True)
+    except Exception:
+        print("PostgreSQL fixture log summary unavailable", file=sys.stderr, flush=True)
+
+
 def expect_negative(result, marker, label):
     if result.returncode == 0 or marker not in result.stderr:
         raise AssertionError(f"{label}: {result.stderr!r}")
@@ -795,10 +809,7 @@ def main():
                                         "concurrent_updates": [r[3] for r in writes], "read": current[3]}}, indent=2))
     except BaseException:
         if postgres_name is not None:
-            logs = subprocess.run(["docker", "logs", postgres_name], capture_output=True,
-                                  env=silo_environment())
-            print("PostgreSQL fixture logs:", (logs.stdout + logs.stderr).decode(
-                "utf-8", errors="replace")[-8192:], file=sys.stderr, flush=True)
+            report_postgres_logs(postgres_name)
         raise
     finally:
         if postgres_name is not None:
