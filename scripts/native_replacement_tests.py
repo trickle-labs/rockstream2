@@ -30,6 +30,23 @@ class ReplacementOracle(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 driver.receipt(before, after, wrong)
 
+    def test_request_epoch_is_encoded_in_the_operation(self):
+        prior = {"source": "old", "cut": 60}
+        req = driver.request("fixture", prior, 0xE2)
+        self.assertEqual(req["epoch"], 226)
+        self.assertRegex(req["operation"], r"^00000000000000e2[0-9a-f]{32}$")
+        for epoch in (0, -1, 1 << 64):
+            with self.assertRaises(AssertionError):
+                driver.request("fixture", prior, epoch)
+
+    def test_note_only_update_distinguishes_null_and_empty_text(self):
+        row = {"O": [1, 2, 3]}
+        receipt = driver.receipt([row], [row], [("O", 1)], ({"1": None}, {"1": ""}))
+        self.assertEqual(receipt, [{"old": row, "new": row, "note": [None, ""]}])
+        with self.assertRaises(AssertionError):
+            driver.receipt([row], [row], [], ({"1": None}, {"1": ""}))
+        self.assertEqual(driver.receipt([], [row], None), [{"old": None, "new": row}])
+
     def test_confirmation_cannot_hide_ahead_write_or_apply(self):
         for field in range(3):
             positions = [40] * 3

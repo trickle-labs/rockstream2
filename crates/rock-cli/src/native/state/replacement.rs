@@ -7,7 +7,7 @@ use crate::native::{cdc::binding, counters::Counters};
 // region names. Exhaustion refuses the next replacement before selection.
 const MAX_HISTORY: usize = MAX_HEAD / 2;
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Gap {
     request: Request,
@@ -19,7 +19,7 @@ struct Gap {
 
 // Indices into the ordered incarnations. A first failure during replacement
 // has its last good result on the predecessor and its failure on the new seed.
-#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Frozen {
     good: usize,
@@ -34,6 +34,18 @@ pub(super) struct Binding {
     gaps: Vec<Gap>,
     orders: Option<Frozen>,
     r3: Option<Frozen>,
+}
+
+impl Request {
+    fn valid_operation(&self) -> bool {
+        // Fencing consumes the epoch even if this attempt never selects.
+        self.operation.len() == 48
+            && self.operation.starts_with(&format!("{:016x}", self.epoch))
+            && self
+                .operation
+                .bytes()
+                .all(|v| matches!(v, b'0'..=b'9' | b'a'..=b'f'))
+    }
 }
 
 impl Binding {
@@ -73,6 +85,7 @@ impl Binding {
             let (version, domain, slot, seed) = binding(self.source_at(i + 1))?;
             if req.installation != installation
                 || req.epoch <= epoch
+                || !req.valid_operation()
                 || req.cut.0 < start
                 || gap.sequence == 0
                 || (gap.sequence == 1) != (req.cut.0 == start)
@@ -141,22 +154,85 @@ impl State {
         self.sequence.0 == 1 && self.binding.as_ref().is_some_and(|b| !b.gaps.is_empty())
     }
 
+    // Compare the durable heads directly. A later manifest-only activation
+    // can raise the manifest epoch without changing the selected owner.
     pub(in crate::native) fn matches_parent(
         &self,
-        cut: SourceEnd,
-        sequence: u64,
-        source: Option<&str>,
+        prior: &Self,
+        installation: &str,
+        owner: u64,
     ) -> bool {
-        self.replacement_seed()
-            && self
-                .binding
-                .as_ref()
-                .and_then(|b| b.gaps.last())
-                .is_some_and(|g| {
-                    g.request.cut == cut
-                        && g.sequence == sequence
-                        && source == Some(g.request.parent.as_str())
+        let (Some(old), Some(new)) = (&prior.binding, &self.binding) else {
+            return false;
+        };
+        if self.receipt.0 != self.cut
+            || (self.receipt.1 == 0) != self.replacement_seed()
+            || Self::validate_notes(
+                &self.receipt.2,
+                !self.replacement_seed() && new.mapping == 2,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        let preserved = |before, after, same_result| match (before, after) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a == b && same_result,
+            (None, Some(b)) => b == self.cut && same_result,
+            _ => false,
+        };
+        if !preserved(
+            prior.failed,
+            self.failed,
+            prior.orders_cut == self.orders_cut,
+        ) {
+            return false;
+        }
+        match (&prior.overlap, &self.overlap) {
+            (None, None) => {}
+            (Some(a), Some(b))
+                if a.mode == b.mode
+                    && preserved(
+                        a.r3_failed,
+                        b.r3_failed,
+                        a.r3_cut == b.r3_cut && a.r3 == b.r3,
+                    ) => {}
+            _ => return false,
+        }
+        if !self.replacement_seed() {
+            return prior.sequence.0.checked_add(1) == Some(self.sequence.0)
+                && self.cut > prior.cut
+                && new.source == old.source
+                && (old.mapping..=2).contains(&new.mapping)
+                && new.gaps == old.gaps
+                && new.orders == old.orders
+                && new.r3 == old.r3;
+        }
+        let Some((gap, prefix)) = new.gaps.split_last() else {
+            return false;
+        };
+        let inherited = |frozen: Option<Frozen>, was_failed: bool, failed: bool| {
+            frozen.or_else(|| {
+                failed.then_some(Frozen {
+                    good: old.gaps.len(),
+                    failed: if was_failed {
+                        old.gaps.len()
+                    } else {
+                        new.gaps.len()
+                    },
                 })
+            })
+        };
+        gap.request.epoch.checked_add(1) == Some(owner)
+            && gap.request.parent == old.source
+            && gap.request.cut == prior.cut
+            && gap.sequence == prior.sequence.0
+            && gap.mapping == old.mapping
+            && gap.seed == self.cut
+            && prefix == old.gaps
+            && new.orders == inherited(old.orders, prior.failed.is_some(), self.failed.is_some())
+            && new.r3 == inherited(old.r3, prior.r3_failed(), self.r3_failed())
+            && new.validate(old.source_at(0), installation, owner).is_ok()
     }
 
     pub(in crate::native) fn selected(&self, request: &Request) -> Outcome<bool> {
@@ -194,11 +270,7 @@ impl State {
                 .all(|v| v.is_ascii_lowercase() || v.is_ascii_digit() || v == b'-')
             || request.epoch == 0
             || request.epoch != expected_epoch
-            || request.operation.len() != 32
-            || !request
-                .operation
-                .bytes()
-                .all(|v| v.is_ascii_hexdigit() && !v.is_ascii_uppercase())
+            || !request.valid_operation()
         {
             return Err("invalid replacement request".into());
         }
@@ -216,6 +288,7 @@ impl State {
         let b = self.binding.as_mut().ok_or("missing binding")?;
         if b.source != source
             || mapping < b.mapping
+            || (tx.lsn == self.cut && mapping != b.mapping)
             || mapping > 2
             || tx.xid == 0
             || (self.sequence.0 == 1 && tx.lsn == self.cut)

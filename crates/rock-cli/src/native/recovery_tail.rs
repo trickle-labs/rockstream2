@@ -257,7 +257,11 @@ fn decode_head(row: &RowEntry) -> Outcome<([usize; 3], Box<State>)> {
         return Err("oversized WAL head".into());
     }
     let (state, sizes): (State, [usize; 3]) = canonical(value)?;
-    if sizes.iter().any(|&n| n > MAX_ROWS)
+    let source = state.binding_source().ok_or("source format mismatch")?;
+    let (version, _, _, seed) = super::cdc::binding(source)?;
+    if !(version..=2).contains(&state.mapping_version())
+        || (state.sequence.0 == 1 && (state.mapping_version() != version || state.cut.0 != seed))
+        || sizes.iter().any(|&n| n > MAX_ROWS)
         || state.cut.0 == 0
         || state.sequence.0 == 0
         || state.sequence.0 > row.seq
@@ -542,16 +546,23 @@ pub(super) async fn verify(
             // A recovered owner flushes before any new ordinary work.
             Body::Data(head) if index < ORDINARY && !recovering && manifest.last_l0_seq() != 0 => {
                 let prior = previous.as_ref().ok_or("missing selected head")?;
-                if head.replacement_seed() {
-                    if !head.matches_parent(prior.cut, prior.sequence.0, prior.binding_source()) {
-                        return Err("wrong replacement parent".into());
-                    }
-                } else if prior.sequence.0.checked_add(1) != Some(head.sequence.0)
-                    || head.cut <= prior.cut
-                    || head.binding_source() != prior.binding_source()
-                    || head.mapping_version() < prior.mapping_version()
+                // Selection is the first input after the owner-only activation
+                // flush. A quarantined orders group never mutates its P keys.
+                let installation = path
+                    .strip_prefix("ms110-v1/")
+                    .ok_or("invalid installation")?;
+                if head.replacement_seed()
+                    && (manifest.last_l0_seq().checked_add(1) != Some(seq)
+                        || !matches!(classify(path, &batch)?, Body::Owner(_)))
+                    || head.failed.is_some() && rows.iter().any(|r| r.key.starts_with(b"P"))
+                    || !head.matches_parent(prior, installation, epoch.0)
                 {
-                    return Err("discontinuous WAL receipt".into());
+                    return Err(if head.replacement_seed() {
+                        "wrong replacement parent"
+                    } else {
+                        "discontinuous WAL receipt"
+                    }
+                    .into());
                 }
                 previous = Some(head);
             }
@@ -603,7 +614,13 @@ pub(super) mod tests {
         format!("{PATH}/wal/{id:020}.sst").into()
     }
 
+    const BOOT: &str = "ms110:1:13:1:postgres:2:wfpub:3:4:5:wfslot:1";
+
     pub(in crate::native) fn batches(n: u64, region: &str) -> Outcome<Vec<WriteBatch>> {
+        Ok(fixture(n, region, 1)?.1)
+    }
+
+    fn fixture(n: u64, region: &str, mapping: u8) -> Outcome<(State, Vec<WriteBatch>)> {
         let (plan, schemas) = crate::w1g_profile()?;
         let mut engine = Engine {
             sales: rock_engine::JoinCountEngine::new(&plan, LIMITS).unwrap(),
@@ -611,25 +628,91 @@ pub(super) mod tests {
             schemas,
             counters: Default::default(),
         };
-        let mut state = State::new("test:1".into());
+        let mut state = State::new(BOOT.into());
         let mut batches = (1..=n)
             .map(|lsn| {
-                state.apply(
-                    &mut engine,
-                    &Tx {
-                        lsn: SourceEnd(lsn),
-                        xid: u32::try_from(lsn - 1)?,
-                        bytes: 0,
-                        changes: vec![Change {
-                            old: None,
-                            new: Some(Row::C(i64::try_from(lsn)?, region.into())),
-                        }],
-                    },
-                )
+                let tx = Tx {
+                    lsn: SourceEnd(lsn),
+                    xid: u32::try_from(lsn - 1)?,
+                    bytes: 0,
+                    changes: vec![Change {
+                        note: None,
+                        old: None,
+                        new: Some(Row::C(i64::try_from(lsn)?, region.into())),
+                    }],
+                };
+                if lsn == 1 {
+                    state.apply(&mut engine, &tx)
+                } else {
+                    state.apply_bound(&mut engine, &tx, BOOT, mapping)
+                }
             })
             .collect::<Outcome<Vec<_>>>()?;
         batches[0].put(b"owner", format!("{PATH}:1"));
-        Ok(batches)
+        Ok((state, batches))
+    }
+
+    #[tokio::test]
+    async fn replacement_wal_requires_exact_selected_writer_and_mapping() -> Outcome<()> {
+        for (epoch, mapping) in [(3, 1), (1, 2), (3, 2)] {
+            let store = Arc::new(InMemory::new());
+            let mut db = open(store.clone()).await?;
+            for batch in fixture(2, "N", 2)?.1 {
+                append(&db, batch).await?;
+            }
+            for writer in 2..=4 {
+                db.close().await?;
+                db = open(store.clone()).await?;
+                let mut marker = WriteBatch::new();
+                marker.put(b"owner", format!("{PATH}:{writer}"));
+                append(&db, marker).await?;
+            }
+            db.flush_with_options(FlushOptions {
+                flush_type: FlushType::MemTable,
+            })
+            .await?;
+            assert_eq!(db.manifest().writer_epoch(), 4);
+            let (prior, _) = fixture(2, "N", mapping)?;
+            let (plan, schemas) = crate::w1g_profile()?;
+            let mut engine = Engine {
+                sales: rock_engine::JoinCountEngine::new(&plan, LIMITS).unwrap(),
+                filtered: None,
+                schemas,
+                counters: Default::default(),
+            };
+            let operation = format!("{epoch:016x}{epoch:032x}");
+            let id = format!("ms110:2:13:1:postgres:2:wfpub:3:4:5:wfslot_{operation}:3");
+            let request = super::super::Request {
+                parent: BOOT.into(),
+                installation: "test".into(),
+                cut: prior.cut,
+                epoch,
+                operation,
+            };
+            let seed = Tx {
+                lsn: SourceEnd(3),
+                xid: 0,
+                bytes: 0,
+                changes: vec![],
+            };
+            let (_, batch) = prior.replacement(&mut engine, request, "missing", id, &seed)?;
+            append(&db, batch).await?;
+            let result = verify(store.clone(), PATH, &db.manifest()).await;
+            db.close_with_options(CloseOptions { flush_type: None })
+                .await?;
+            if epoch == 3 && mapping == 2 {
+                assert_eq!(result?.files, 1);
+                // A subsequent interruption advances the manifest. Its
+                // writer must not replace the selecting owner's witness.
+                let interrupted = open(store.clone()).await?;
+                assert_eq!(interrupted.manifest().writer_epoch(), 5);
+                assert_eq!(verify(store, PATH, &interrupted.manifest()).await?.files, 2);
+                interrupted.close().await?;
+            } else {
+                assert_eq!(result.unwrap_err().to_string(), "wrong replacement parent");
+            }
+        }
+        Ok(())
     }
 
     #[test]

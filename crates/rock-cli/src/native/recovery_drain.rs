@@ -163,7 +163,11 @@ async fn flush_owner(
     if db.snapshot()?.seq() != replayed {
         return Err("incomplete WAL replay".into());
     }
-    State::restore_mode(db, engine, mode).await?;
+    let state = State::restore_mode(db, engine, mode).await?;
+    if state.binding_source().is_none() {
+        return Err("source format mismatch".into());
+    }
+    drop(state);
     let images = recovery_tail::capture(db).await?;
     // A run of empty fences alone cannot freeze a memtable. Advance just
     // the owner, leaving every input and publication key unchanged.
@@ -233,6 +237,60 @@ mod tests {
             }
         }
         Ok(records)
+    }
+
+    #[tokio::test]
+    async fn legacy_head_cannot_authorize_native_maintenance() -> Outcome<()> {
+        let store = Arc::new(InMemory::new());
+        let db = open(store.clone()).await?;
+        let (plan, schemas) = crate::w1g_profile()?;
+        let kernel = || Engine {
+            sales: JoinCountEngine::new(&plan, LIMITS).unwrap(),
+            filtered: None,
+            schemas: schemas.clone(),
+            counters: Default::default(),
+        };
+        let mut legacy = State::new("test:1".into());
+        let mut seed = legacy.apply(
+            &mut kernel(),
+            &crate::native::Tx {
+                lsn: crate::native::SourceEnd(1),
+                xid: 0,
+                changes: vec![],
+                bytes: 0,
+            },
+        )?;
+        seed.put(b"owner", format!("{PATH}:1"));
+        let handle = db.write(seed).await?;
+        db.flush().await?;
+        handle.await_durable().await?;
+        for selected in [false, true] {
+            if selected {
+                db.flush_with_options(FlushOptions {
+                    flush_type: FlushType::MemTable,
+                })
+                .await?;
+            }
+            assert_eq!(
+                recovery_tail::verify(store.clone(), PATH, &db.manifest())
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                "source format mismatch"
+            );
+        }
+        db.close().await?;
+        let db = open(store).await?;
+        let err = flush_owner(&db, PATH, 2, 1, &mut kernel(), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "source format mismatch");
+        assert_eq!(
+            db.get(b"owner").await?.unwrap().as_ref(),
+            format!("{PATH}:1").as_bytes()
+        );
+        db.close().await?;
+        Ok(())
     }
 
     #[tokio::test]

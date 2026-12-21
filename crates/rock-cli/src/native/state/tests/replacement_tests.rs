@@ -9,7 +9,7 @@ fn request(state: &State, epoch: u64) -> Request {
         parent: state.source.clone(),
         cut: state.cut,
         epoch,
-        operation: format!("{epoch:032x}"),
+        operation: format!("{epoch:016x}{epoch:032x}"),
     }
 }
 
@@ -50,12 +50,17 @@ async fn replacement_rebuilds_hidden_support_and_preserves_original_frozen_sourc
     let mut a = State::new_overlap(BOOT.into(), 5);
     let boot = snapshot(1, vec![Row::C(1, "North".into()), Row::O(7, 1, 50)]);
     save(&db, a.apply(&mut engine, &boot)?, 1).await?;
-    let failure = transaction(9, vec![update(Row::O(7, 1, 50), Row::O(7, 1, 12000))]);
+    let mut failure = transaction(9, vec![update(Row::O(7, 1, 50), Row::O(7, 1, 12000))]);
+    failure.changes[0].note = Some((None, None));
     save(&db, a.apply_bound(&mut engine, &failure, BOOT, 2)?, 1).await?;
     assert_eq!(a.mapping_version(), 2);
     assert_eq!(a.read("r3 stale")["rows"], json!([["North", "50"]]));
     assert_eq!(a.read("orders stale")["rows"], json!([[7, 50, 50]]));
     let req = request(&a, 1);
+    // A discarded operation cannot name another snapshot after inspection.
+    let mut rebound = req.clone();
+    rebound.epoch = 2;
+    assert!(a.validate_request(&rebound, BUCKET, 2).is_err());
     let id = source(&req, 1);
     let seed = snapshot(1, vec![Row::O(8, 2, -25)]);
     // A reused hydrated engine or a schema rollback must leave A untouched.
@@ -76,10 +81,16 @@ async fn replacement_rebuilds_hidden_support_and_preserves_original_frozen_sourc
     );
     let mut engine = kernel();
     let (mut b, batch) = a.replacement(&mut engine, req.clone(), "missing", id.clone(), &seed)?;
-    assert!(b.replacement_seed() && b.matches_parent(SourceEnd(9), 2, Some(BOOT)));
-    assert!(!b.matches_parent(SourceEnd(9), 1, Some(BOOT)));
-    assert!(!b.matches_parent(SourceEnd(9), 2, None));
-    assert!(!b.matches_parent(SourceEnd(9), 2, Some(&id)));
+    assert!(b.replacement_seed() && b.matches_parent(&a, BUCKET, 2));
+    assert!(!b.matches_parent(&a, BUCKET, 3));
+    assert!(!b.matches_parent(&a, "other", 2));
+    assert!(!b.matches_parent(&State::new(BOOT.into()), BUCKET, 2));
+    for key in ["r3", "orders"] {
+        let mut value = serde_json::to_value(&b)?;
+        value["binding"][key] = serde_json::Value::Null;
+        let changed: State = serde_json::from_value(value)?;
+        assert!(!changed.matches_parent(&a, BUCKET, 2));
+    }
     assert_eq!(b.binding_source(), Some(id.as_str()));
     assert_eq!(b.read("sales")["rows"], json!([]));
     assert_eq!(b.lineage()["images"], json!([{"O":[8,2,-25]}]));
@@ -105,7 +116,8 @@ async fn replacement_rebuilds_hidden_support_and_preserves_original_frozen_sourc
     assert!(cold.apply_bound(&mut engine, &c, BOOT, 2).is_err());
     assert!(cold.apply_bound(&mut engine, &c, &id, 2)?.is_empty());
     assert!(cold.apply_bound(&mut engine, &failure, &id, 2).is_err());
-    let d = transaction(10, vec![update(Row::O(8, 2, -25), Row::O(8, 2, 71))]);
+    let mut d = transaction(10, vec![update(Row::O(8, 2, -25), Row::O(8, 2, 71))]);
+    d.changes[0].note = Some((None, None));
     save(&db, cold.apply_bound(&mut engine, &d, &id, 2)?, 2).await?;
     assert!(cold.selected(&req)?);
     assert_eq!(cold.lineage()["gap"]["seed"], json!(1));
@@ -123,6 +135,11 @@ async fn replacement_rebuilds_hidden_support_and_preserves_original_frozen_sourc
     let again = State::restore_overlap(&db, &mut kernel(), 5).await?;
     assert!(again.selected(&req).is_err());
     assert!(again.selected(&second)?);
+    assert!(again.matches_parent(&cold, BUCKET, 3));
+    let mut history = serde_json::to_value(&again)?;
+    history["binding"]["gaps"][0]["reason"] = json!("wal_removed");
+    let changed: State = serde_json::from_value(history)?;
+    assert!(!changed.matches_parent(&cold, BUCKET, 3));
     for group in ["orders", "r3"] {
         assert_eq!(again.read(group), json!({"error":"quarantined"}));
         let stale = format!("{group} stale");
@@ -326,6 +343,95 @@ async fn replacement_keeps_initial_no_result_obligation() -> Outcome<()> {
     );
     assert_eq!(b.read("orders")["source"], id);
     assert_eq!(b.read("orders")["rows"], json!([]));
+    db.close().await?;
+    Ok(())
+}
+
+#[test]
+fn equal_end_replay_must_match_mapping() -> Outcome<()> {
+    let (plan, schemas) = w1g_profile()?;
+    let mut engine = fresh(&plan, &schemas);
+    let mut state = State::new(BOOT.into());
+    state.apply(&mut engine, &snapshot(1, vec![]))?;
+    let tx = transaction(2, vec![insert(Row::C(1, "North".into()))]);
+    state.apply_bound(&mut engine, &tx, BOOT, 1)?;
+    assert!(state.apply_bound(&mut engine, &tx, BOOT, 2).is_err());
+    assert_eq!(state.mapping_version(), 1);
+    assert!(state.apply_bound(&mut engine, &tx, BOOT, 1)?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn note_receipt_survives_reopen_and_rejects_changed_images() -> Outcome<()> {
+    let db = Db::open("note-receipt", Arc::new(InMemory::new())).await?;
+    let (plan, schemas) = w1g_profile()?;
+    let mut engine = fresh(&plan, &schemas);
+    let mut state = State::new(BOOT.into());
+    let order = Row::O(1, 1, 42);
+    let seed = snapshot(1, vec![order.clone()]);
+    save(&db, state.apply(&mut engine, &seed)?, 1).await?;
+    let mut tx = transaction(2, vec![update(order.clone(), order)]);
+    tx.changes[0].note = Some((None, Some("old".into())));
+    save(&db, state.apply_bound(&mut engine, &tx, BOOT, 2)?, 1).await?;
+    let mut engine = fresh(&plan, &schemas);
+    let mut cold = State::restore(&db, &mut engine).await?;
+    let before = cold.lineage();
+    assert_eq!(before["receipt"][2][0]["note"], json!([null, "old"]));
+    for changed in [
+        None,
+        Some((Some(String::new()), Some("old".into()))),
+        Some((None, Some("new".into()))),
+        Some((None, None)),
+    ] {
+        let mut conflict = tx.clone();
+        conflict.changes[0].note = changed;
+        assert!(cold.apply_bound(&mut engine, &conflict, BOOT, 2).is_err());
+        assert_eq!(cold.lineage(), before);
+    }
+    assert!(cold.apply_bound(&mut engine, &tx, BOOT, 2)?.is_empty());
+    tx.changes[0].note = Some((Some("a".repeat(8192)), Some("b".repeat(8193))));
+    assert!(State::validate_notes(&tx.changes, true).is_err());
+    db.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn warm_and_cold_admit_the_same_last_rows_after_selection() -> Outcome<()> {
+    use crate::native::MS110_LIMITS;
+    let db = Db::open("capacity", Arc::new(InMemory::new())).await?;
+    let (plan, schemas) = w1g_profile()?;
+    let kernel = || Engine {
+        sales: JoinCountEngine::new(&plan, MS110_LIMITS).unwrap(),
+        filtered: Some(JoinCountEngine::new(&plan, MS110_LIMITS).unwrap()),
+        schemas: schemas.clone(),
+        counters: crate::native::counters::Counters::default(),
+    };
+    let mut a = State::new_overlap(BOOT.into(), 5);
+    save(&db, a.apply(&mut kernel(), &snapshot(1, vec![]))?, 1).await?;
+    let req = request(&a, 1);
+    let id = source(&req, 2);
+    let mut hot = kernel();
+    let (mut b, batch) =
+        a.replacement(&mut hot, req, "missing", id.clone(), &snapshot(2, vec![]))?;
+    save(&db, batch, 2).await?;
+    let rows = |start: u64, n: u64| {
+        transaction(
+            start + 3,
+            (start..start + n)
+                .map(|i| insert(Row::C(i as i64, "East".into())))
+                .collect(),
+        )
+    };
+    for start in (0..248).step_by(8) {
+        save(&db, b.apply_bound(&mut hot, &rows(start, 8), &id, 2)?, 2).await?;
+    }
+    let mut cold = kernel();
+    let mut restored = State::restore_overlap(&db, &mut cold, 5).await?;
+    for (state, engine) in [(&mut b, &mut hot), (&mut restored, &mut cold)] {
+        state.apply_bound(engine, &rows(248, 8), &id, 2)?;
+        assert_eq!(state.images.len(), MAX_ROWS);
+        assert!(state.apply_bound(engine, &rows(256, 1), &id, 2).is_err());
+    }
     db.close().await?;
     Ok(())
 }

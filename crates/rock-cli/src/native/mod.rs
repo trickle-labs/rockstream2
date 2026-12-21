@@ -39,6 +39,9 @@ enum Row {
 struct Change {
     old: Option<Row>,
     new: Option<Row>,
+    // Only the receipt needs the unused nullable column from live v2 orders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note: Option<(Option<String>, Option<String>)>,
 }
 #[derive(
     Clone,
@@ -61,6 +64,16 @@ struct Tx {
     bytes: usize,
     changes: Vec<Change>,
 }
+
+// Keep kernel admission identical after handoff and cold restore.
+// Two kernels leave half the row and byte budget for both sets of maps.
+const MS110_LIMITS: Limits = Limits {
+    state_rows: 512,
+    output_rows: 256,
+    bytes: 8 << 20,
+    work: 40_000_000,
+    ..LIMITS
+};
 
 const LIMITS: Limits = Limits {
     input_rows: state::MAX_ROWS,
@@ -331,7 +344,12 @@ async fn start(
             schemas: schemas.clone(),
         })
     };
-    let mut engine = new_engine(LIMITS)?;
+    let limits = if env::var("ROCKSTREAM_NATIVE_MS110").as_deref() == Ok("1") {
+        MS110_LIMITS
+    } else {
+        LIMITS
+    };
+    let mut engine = new_engine(limits)?;
     if drain {
         bounded("drain", db::drain(port, bucket, &mut engine, overlap)).await?;
         writeln!(io::stdout(), "{}", json!({"drained":true}))?;
@@ -394,14 +412,7 @@ async fn start(
         let (mut fresh, tx, id) =
             Source::replacement_snapshot(&state.source, &slot, snapshot_gate)?;
         drop(engine);
-        // Leave half of the evaluation bytes and rows for old and new maps.
-        engine = new_engine(Limits {
-            state_rows: 512,
-            output_rows: 256,
-            bytes: 8 << 20,
-            work: 40_000_000,
-            ..LIMITS
-        })?;
+        engine = new_engine(limits)?;
         let (next, batch) = state.replacement(&mut engine, request.clone(), reason, id, &tx)?;
         #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
         hit("preselect")?;
@@ -658,10 +669,12 @@ mod inspection_tests {
                 bytes: 0,
                 changes: vec![
                     Change {
+                        note: None,
                         old: None,
                         new: Some(Row::C(1, "North".into())),
                     },
                     Change {
+                        note: None,
                         old: None,
                         new: Some(Row::O(1, 1, 100)),
                     },

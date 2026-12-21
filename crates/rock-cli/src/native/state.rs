@@ -124,7 +124,11 @@ impl Engine<'_> {
                 };
                 let old = c.old.clone().filter(keep);
                 let new = c.new.clone().filter(keep);
-                (old.is_some() || new.is_some()).then_some(Change { old, new })
+                (old.is_some() || new.is_some()).then_some(Change {
+                    old,
+                    new,
+                    note: None,
+                })
             })
             .collect();
         let mut other = self.filtered.take().ok_or("missing filtered engine")?;
@@ -215,6 +219,32 @@ impl State {
         [self.images.len(), self.sales.len(), self.paired.len()]
     }
 
+    fn validate_notes(changes: &[Change], mapped: bool) -> Outcome<()> {
+        let mut remaining = 16 * 1024usize;
+        for change in changes {
+            let order = matches!(
+                change.old.as_ref().or(change.new.as_ref()),
+                Some(Row::O(..))
+            );
+            if change.note.is_some() != (mapped && order) {
+                return Err("invalid note mapping".into());
+            }
+            if let Some((old, new)) = &change.note {
+                for (note, image) in [(old, &change.old), (new, &change.new)] {
+                    if let Some(text) = note {
+                        remaining = remaining
+                            .checked_sub(text.len())
+                            .ok_or("note receipt limit")?;
+                        if !matches!(image, Some(Row::O(..))) || text.contains('\0') {
+                            return Err("invalid note image".into());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn validate_boundary(&self) -> Outcome<()> {
         let (lsn, xid, changes) = &self.receipt;
         let snapshot: u64 = self
@@ -282,6 +312,10 @@ impl State {
         if tx.lsn < self.cut {
             return Err("expired receipt".into());
         }
+        Self::validate_notes(
+            &tx.changes,
+            self.sequence.0 != 0 && self.mapping_version() == 2,
+        )?;
         if self.sequence.0 != 0 && tx.lsn == self.cut {
             return if tx.xid == self.receipt.1 && tx.changes == self.receipt.2 {
                 Ok(batch)
@@ -645,6 +679,10 @@ impl State {
         }
         state.restore_binding(owner.as_deref())?;
         state.validate_boundary()?;
+        Self::validate_notes(
+            &state.receipt.2,
+            state.sequence.0 != 1 && state.mapping_version() == 2,
+        )?;
         state.verify(engine)?;
         Ok(state)
     }
@@ -684,6 +722,7 @@ impl State {
         for row in self.images.values() {
             engine.counters.recovery(1, 0)?;
             let change = Change {
+                note: None,
                 old: None,
                 new: Some(row.clone()),
             };
@@ -846,6 +885,7 @@ mod tests {
 
     fn insert(row: Row) -> Change {
         Change {
+            note: None,
             old: None,
             new: Some(row),
         }
@@ -853,6 +893,7 @@ mod tests {
 
     fn update(old: Row, new: Row) -> Change {
         Change {
+            note: None,
             old: Some(old),
             new: Some(new),
         }
@@ -1230,6 +1271,7 @@ mod tests {
             }
         }
         let delete = Change {
+            note: None,
             old: Some(Row::O(128, 128, -9999)),
             new: None,
         };

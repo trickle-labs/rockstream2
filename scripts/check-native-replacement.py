@@ -70,14 +70,24 @@ def images(sql):
     )
 
 
-def receipt(before, after, order):
+def receipt(before, after, order, notes=None):
     def index(rows):
         return {(tag, values[0]): row for row in rows for tag, values in row.items()}
 
     old, new = index(before), index(after)
     keys = list(new) if order is None else order
-    equal(sorted(keys), sorted(k for k in old.keys() | new.keys() if old.get(k) != new.get(k)))
-    return [{"old": old.get(k), "new": new.get(k)} for k in keys]
+    changed = {k for k in old.keys() | new.keys() if old.get(k) != new.get(k)}
+    if notes is not None:
+        first, last = notes
+        changed.update(("O", int(k)) for k in first.keys() | last.keys() if first.get(k) != last.get(k))
+    equal(sorted(keys), sorted(changed))
+    result = []
+    for k in keys:
+        change = {"old": old.get(k), "new": new.get(k)}
+        if notes is not None and k[0] == "O":
+            change["note"] = [version.get(str(k[1])) for version in notes]
+        result.append(change)
+    return result
 
 
 def oracle(sql, count, cut, source, prior, freeze):
@@ -197,7 +207,7 @@ class Run(base.Run):
         self.previous = stats
 
     def slot_status(self):
-        require(re.fullmatch(r"wfslot(_[0-9a-f]{32})?", self.slot), "invalid fixture slot")
+        require(re.fullmatch(r"wfslot(_[0-9a-f]{48})?", self.slot), "invalid fixture slot")
         result = self.sql(f"""
             SELECT json_build_object('active',s.active, 'confirmed',s.confirmed_flush_lsn-'0/0',
                 'lag',pg_current_wal_insert_lsn()-s.restart_lsn,
@@ -205,6 +215,7 @@ class Run(base.Run):
             FROM pg_replication_slots s LEFT JOIN pg_stat_replication r ON s.active_pid=r.pid
             WHERE s.slot_name='{self.slot}' AND s.plugin='pgoutput' AND s.database=current_database()
               AND s.slot_type='logical' AND NOT s.temporary AND s.invalidation_reason IS NULL
+              AND NOT s.two_phase AND NOT s.failover AND NOT s.synced AND s.active=(s.active_pid IS NOT NULL)
         """)
         status = json.loads(result)
         require(0 <= status["lag"] <= 32 << 20, "retained WAL lag")
@@ -226,6 +237,7 @@ class Run(base.Run):
 
     def drop(self, cut):
         # Only the single verified, inactive slot in this exclusively administered disposable cluster.
+        require(type(cut) is int and cut > 0, "unverified slot point")
         equal(self.sql("SELECT slot_name FROM pg_replication_slots"), self.slot)
         if self.slot != "wfslot":
             equal(self.slot, "wfslot_" + self.request["operation"])
@@ -236,7 +248,9 @@ class Run(base.Run):
         equal(self.sql("SELECT count(*) FROM pg_replication_slots"), "0")
         record("dropped", slot=self.slot, cut=cut)
 
-    def capture(self, cut, source, sequence, gap, prior=None, xid=0, keys=None, freeze=False, mapping=1):
+    def capture(
+        self, cut, source, sequence, gap, prior=None, xid=0, keys=None, freeze=False, mapping=1, notes=None
+    ):
         start = time.monotonic()
         rows = images(self.sql)
         old = prior["lineage"]["images"] if keys is not None else []
@@ -250,7 +264,7 @@ class Run(base.Run):
             "cut": cut,
             "floor": cut,
             "sequence": sequence,
-            "receipt": [cut, xid, receipt(old, rows, keys)],
+            "receipt": [cut, xid, receipt(old, rows, keys, notes)],
             "images": rows,
             "gap": gap,
             "gaps": gaps,
@@ -288,6 +302,12 @@ class Run(base.Run):
         return self.capture(cut, source, 1, gap, prior)
 
     def change(self, prior, dml, keys, freeze=False, mapping=1):
+        def notes():
+            return json.loads(
+                self.sql("SELECT coalesce(json_object_agg(order_id, to_jsonb(o)->'note'),'{}') FROM orders o")
+            )
+
+        before = notes() if mapping == 2 else None
         start = self.sql("SELECT pg_current_wal_insert_lsn()")
         require(re.fullmatch(r"[0-9A-F]+/[0-9A-F]+", start), "invalid WAL position")
         cut = base.commit(self.sql, dml)
@@ -308,6 +328,7 @@ class Run(base.Run):
             keys,
             freeze,
             mapping,
+            (before, notes()) if mapping == 2 else None,
         )
 
     def observe(self, ask, expected):
@@ -364,6 +385,17 @@ def setup(run, healthy=False):
     return a
 
 
+def request(installation, prior, epoch):
+    require(0 < epoch < 1 << 64, "invalid request epoch")
+    return {
+        "installation": installation,
+        "parent": prior["source"],
+        "cut": prior["cut"],
+        "epoch": epoch,
+        "operation": f"{epoch:016x}" + uuid4().hex,
+    }
+
+
 def prepare(run, prior, offline, stale=False):
     run.drop(prior["cut"])
     gap_commit = base.commit(run.sql, offline)
@@ -374,24 +406,12 @@ def prepare(run, prior, offline, stale=False):
     equal(run.sql("SELECT count(*) FROM pg_replication_slots"), "0")
     epoch = run.inspect(prior)
     if stale:
-        run.request = {
-            "installation": run.bucket.name,
-            "parent": prior["source"],
-            "cut": prior["cut"],
-            "epoch": epoch - 1,
-            "operation": uuid4().hex,
-        }
+        run.request = request(run.bucket.name, prior, epoch - 1)
         run.reject("stale replacement request", mode="resnapshot")
         run.drain()
         equal(run.sql("SELECT count(*) FROM pg_replication_slots"), "0")
         epoch = run.inspect(prior)
-    run.request = {
-        "installation": run.bucket.name,
-        "parent": prior["source"],
-        "cut": prior["cut"],
-        "epoch": epoch,
-        "operation": uuid4().hex,
-    }
+    run.request = request(run.bucket.name, prior, epoch)
     run.slot = "wfslot_" + run.request["operation"]
     record("request", payload=run.request)
 
@@ -492,8 +512,16 @@ def interrupted(run, fault):
         run.drain()
     # Resolve the exact operation from object storage before any orphan cleanup or source reconnection.
     if fault in ("snapshot", "preselect", "drop"):
-        run.inspect(a)
+        epoch = run.inspect(a)
         run.drop(cut)
+        if fault == "preselect":
+            # Even after verified orphan cleanup, the operation cannot move to a new epoch.
+            require(epoch > run.request["epoch"], "unadvanced writer epoch")
+            run.request = dict(run.request, epoch=epoch)
+            run.reject("stale replacement request", mode="resnapshot")
+            run.drain()
+            equal(run.sql("SELECT count(*) FROM pg_replication_slots"), "0")
+            run.inspect(a)
     else:
         run.inspect(s)
         # The durable operation ID cannot be rebound. An exact retry reuses the selected
@@ -511,6 +539,79 @@ def interrupted(run, fault):
             c = run.change(s, C, [("C", 2), ("C", 3), ("O", 103), ("O", 104)])
             run.observe(ask, c)
         run.inspect(c)
+
+
+def replacement_guard(run, name):
+    a = setup(run)
+    offline = B.format(hidden=-2)
+    if name in ("rows32", "rows33"):
+        # B leaves two customers and four orders. Each scan separately fits the limit.
+        n = int(name[4:])
+        offline += f"INSERT INTO customers SELECT i,'Extra' FROM generate_series(1001,{1000 + n - 6}) i;"
+    prepare(run, a, offline)
+    if name in ("rows32", "rows33"):
+        equal(len(images(run.sql)), n)
+        if n == 32:
+            replace(run, a, concurrent=False)
+        else:
+            run.reject("snapshot count", mode="resnapshot")
+            run.drain()
+            run.inspect(a)
+            run.drop(run.slot_status()["confirmed"])
+    elif name == "slotlost":
+        with run.process("resnapshot", fault="snapshot", error="replication slot missing") as (_, child):
+            gate(child, "snapshot")
+            status = run.slot_status()
+            equal(status["positions"], [None] * 3)
+            run.drop(status["confirmed"])
+            print("continue", file=child.stdin, flush=True)
+            require(select.select([child.stdout], [], [], 20)[0], "refusal timeout")
+            equal(child.stdout.read(1), "")
+        equal(run.sql("SELECT count(*) FROM pg_replication_slots"), "0")
+        run.inspect(a)
+    elif name == "unknown":
+        # A matching slot name does not prove this operation created it.
+        run.sql(f"SELECT pg_create_logical_replication_slot('{run.slot}', 'pgoutput')")
+        before = run.slot_status()
+        equal(before["active"], False)
+        run.reject("unexpected slot", mode="resnapshot")
+        run.drain()
+        run.inspect(a)
+        equal(run.sql("SELECT slot_name FROM pg_replication_slots"), run.slot)
+        equal(run.slot_status()["confirmed"], before["confirmed"])
+        # Never remove the unknown slot. The enclosing disposable cluster is torn down.
+    elif name == "unavailable":
+        c = replace(run, a)
+        bucket = run.bucket
+        before = bucket.stats()["operations"]
+        bucket.arm("deny")
+        run.reject("native: ", mode="inspect-stale")
+        bucket.release()
+        run.drain()
+        delta = overlap.delta(before, bucket.stats()["operations"])
+        require(delta["GET"]["statuses"]["403"] > 0, "missing denied dependency")
+        for method in ("PUT", "DELETE", "MULTI_DELETE"):
+            equal(delta.get(method, {}).get("requests", 0), 0)
+        unchanged(run, c)
+    else:
+        raise AssertionError("unhandled replacement guard")
+
+
+def ahead(run):
+    a = setup(run)
+    newer = base.commit(run.sql, B.format(hidden=-2))
+    run.sql("SELECT pg_replication_slot_advance('wfslot', pg_current_wal_flush_lsn())")
+    advanced = run.slot_status()["confirmed"]
+    require(advanced >= newer > a["cut"], "slot-ahead fault not delivered")
+    run.reject("slot active, unavailable or ahead")
+    run.drain()
+    epoch = run.inspect(a)
+    run.request = request(run.bucket.name, a, epoch)
+    run.reject("replication slot loss not established", mode="resnapshot")
+    run.drain()
+    equal(run.sql("SELECT slot_name FROM pg_replication_slots"), "wfslot")
+    equal(run.slot_status()["confirmed"], advanced)
+    run.inspect(a)
 
 
 DDL = {
@@ -557,6 +658,40 @@ def reject_stream(run, name):
     unchanged(run, a)
 
 
+def exact_bytes(run, size):
+    a = setup(run, healthy=True)
+    # pgoutput v1, text 501, 1, 1.00, note. Count the messages through COMMIT,
+    # excluding the CopyData and XLogData envelopes, as the transaction decoder does.
+    n = size - (21 + 91 + 36 + 26)
+    dml = NOTE + f"INSERT INTO orders VALUES(501,1,1,repeat('x',{n}));"
+    if size == 16384:
+        expected = run.change(a, dml, [("O", 501)], mapping=2)
+    else:
+        base.commit(run.sql, dml)
+    # Observe framing independently before activation. Peeking must not acknowledge.
+    equal(run.slot_status()["active"], False)
+    lengths = json.loads(
+        run.sql("""
+        SELECT json_agg(octet_length(data) ORDER BY ordinality)
+        FROM pg_logical_slot_peek_binary_changes('wfslot',NULL,NULL,
+            'proto_version','1','publication_names','wfpub') WITH ORDINALITY
+    """)
+    )
+    record("pgoutput", lengths=lengths, total=sum(lengths))
+    equal(lengths, [21, 91, 36 + n, 26])
+    equal(sum(lengths), size)
+    equal(run.slot_status()["confirmed"], a["cut"])
+    if size == 16384:
+        with run.process() as (ask, _):
+            equal(ask(), {"ready": a["cut"]})
+            run.observe(ask, expected)
+        run.inspect(expected)
+    else:
+        with run.process(error="transaction bytes") as (ask, _):
+            equal(ask(), {"ready": a["cut"]})
+        unchanged(run, a)
+
+
 def additive(run):
     a = setup(run, healthy=True)
     with run.process() as (ask, _):
@@ -573,6 +708,11 @@ def additive(run):
         )
         run.observe(ask, next_cut)
     run.inspect(next_cut)
+    with run.process() as (ask, _):
+        equal(ask(), {"ready": next_cut["cut"]})
+        empty = run.change(next_cut, "UPDATE orders SET note='' WHERE order_id=102;", [("O", 102)], mapping=2)
+        run.observe(ask, empty)
+    run.inspect(empty)
 
 
 def authentication(run):
@@ -631,7 +771,8 @@ FAULTS = ("snapshot", "preselect", "drop", "lose", "selected", "feedback")
 
 
 TWINS = ("twin5a", "twin5b", "twin0a", "twin0b", "twin1a", "twin2a")
-CASES = (*TWINS, *FAULTS, "auth", "note", *DDL, *STREAM)
+GUARDS = ("rows32", "rows33", "slotlost", "unknown", "unavailable")
+CASES = (*TWINS, *FAULTS, *GUARDS, "ahead", "bytes16384", "bytes16385", "auth", "note", *DDL, *STREAM)
 
 
 @contextmanager
@@ -660,6 +801,12 @@ def main():
             continuation(run, -2 if name.endswith("a") else -7, repeat=name == "twin5a")
         elif name in FAULTS:
             interrupted(run, name)
+        elif name in GUARDS:
+            replacement_guard(run, name)
+        elif name == "ahead":
+            ahead(run)
+        elif name in ("bytes16384", "bytes16385"):
+            exact_bytes(run, int(name[5:]))
         elif name == "auth":
             authentication(run)
         elif name == "note":

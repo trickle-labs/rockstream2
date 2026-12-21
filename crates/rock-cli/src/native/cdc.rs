@@ -256,7 +256,7 @@ const NOTE: (&str, u32, u32) = ("note", 25, u32::MAX);
 
 fn fresh_slot(name: &str) -> bool {
     name.strip_prefix("wfslot_").is_some_and(|suffix| {
-        suffix.len() == 32
+        suffix.len() == 48
             && suffix
                 .bytes()
                 .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
@@ -628,10 +628,9 @@ fn row(i: usize, fields: &[&str]) -> Result<Row> {
     }
 }
 
-fn tuple(data: &mut &[u8], i: usize, tag: u8, mapping: u8) -> Result<Row> {
+fn tuple(data: &mut &[u8], i: usize, tag: u8, mapped: bool) -> Result<(Row, Option<String>)> {
     require(
-        byte(data)? == tag
-            && count(data)? == COLUMNS[i].len() + usize::from(i == 1 && mapping == 2),
+        byte(data)? == tag && count(data)? == COLUMNS[i].len() + usize::from(mapped),
         "full image required",
     )?;
     let mut fields = [""; 3];
@@ -640,17 +639,21 @@ fn tuple(data: &mut &[u8], i: usize, tag: u8, mapping: u8) -> Result<Row> {
         let n = usize::try_from(word(data)?).map_err(msg)?;
         *field = std::str::from_utf8(take(data, n)?).map_err(msg)?;
     }
-    if i == 1 && mapping == 2 {
+    let note = if mapped {
         match byte(data)? {
-            b'n' => (),
+            b'n' => None,
             b't' => {
                 let len = usize::try_from(word(data)?).map_err(msg)?;
-                std::str::from_utf8(take(data, len)?).map_err(msg)?;
+                let text = std::str::from_utf8(take(data, len)?).map_err(msg)?;
+                require(!text.contains('\0'), "invalid note image")?;
+                Some(text.to_owned())
             }
             _ => return Err("missing or invalid note image".into()),
         }
-    }
-    row(i, &fields[..COLUMNS[i].len()])
+    } else {
+        None
+    };
+    Ok((row(i, &fields[..COLUMNS[i].len()])?, note))
 }
 
 struct Decoder {
@@ -750,23 +753,33 @@ impl Decoder {
                     "pgoutput schema",
                 )?;
             }
-            if note {
+            if note && self.mapping == 1 {
+                require(
+                    !tx.changes
+                        .iter()
+                        .any(|c| matches!(c.old.as_ref().or(c.new.as_ref()), Some(Row::O(..)))),
+                    "mixed order mappings",
+                )?;
                 self.mapping = 2;
             }
             self.seen[i] = true;
         } else {
             require(self.seen[i], "unsupported change")?;
             require(tx.changes.len() < ROWS, "transaction mutation limit")?;
-            let old = if tag != b'I' {
-                Some(tuple(&mut data, i, b'O', self.mapping)?)
+            let mapped = i == 1 && self.mapping == 2;
+            let mut image =
+                |kind| tuple(&mut data, i, kind, mapped).map(|(row, note)| (Some(row), note));
+            let (old, old_note) = if tag == b'I' {
+                (None, None)
             } else {
-                None
+                image(b'O')?
             };
-            let new = if tag != b'D' {
-                Some(tuple(&mut data, i, b'N', self.mapping)?)
+            let (new, new_note) = if tag == b'D' {
+                (None, None)
             } else {
-                None
+                image(b'N')?
             };
+            let note = mapped.then_some((old_note, new_note));
             let key = |r: &Row| match r {
                 Row::C(id, _) | Row::O(id, _, _) => *id,
             };
@@ -774,7 +787,7 @@ impl Decoder {
                 require(key(a) == key(b), "primary key update")?;
             }
             // Preserve each physical mutation in input order for preimage checks.
-            tx.changes.push(Change { old, new });
+            tx.changes.push(Change { old, new, note });
         }
         require(data.is_empty(), "pgoutput trailing bytes")?;
         Ok(None)
@@ -793,6 +806,7 @@ fn append_snapshot(tx: &mut Tx, i: usize, rows: Vec<Vec<String>>) -> Result<()> 
             .ok_or("snapshot bytes")?;
         let image = row(i, &fields.iter().map(String::as_str).collect::<Vec<_>>())?;
         tx.changes.push(Change {
+            note: None,
             old: None,
             new: Some(image),
         });
@@ -1098,7 +1112,7 @@ mod tests {
     #[test]
     fn canonical_binding_and_confirmed_loss_only() {
         let origin = "9:2:postgres:4:wfpub:3:1:2";
-        let slot = "wfslot_0123456789abcdef0123456789abcdef";
+        let slot = "wfslot_00000000000000010123456789abcdef0123456789abcdef";
         let id = format!("ms110:2:{origin}:{slot}:20");
         assert_eq!(binding(&id).unwrap(), (2, origin, slot, 20));
         assert_eq!(
@@ -1231,6 +1245,44 @@ mod tests {
             );
             assert_eq!(d.mapping, 2);
         }
+        let decoded = |text: &[u8]| {
+            let mut d = Decoder {
+                mapping: 2,
+                ..decoder()
+            };
+            d.event(BEGIN, 0).unwrap();
+            d.event(&[&insert[..], b"t\0\0\0\x02", text].concat(), 0)
+                .unwrap();
+            d.event(COMMIT, 12).unwrap().unwrap().changes
+        };
+        assert_ne!(decoded(b"ok"), decoded(b"no"));
+        let mut mixed = Decoder {
+            mapping: 1,
+            ..decoder()
+        };
+        mixed.event(BEGIN, 0).unwrap();
+        let mut prior = insert.to_vec();
+        prior[7] = 3;
+        mixed.event(&prior, 0).unwrap();
+        assert_eq!(
+            mixed.event(&extended, 0),
+            Err("mixed order mappings".into())
+        );
+        assert_eq!(mixed.latest, 10);
+
+        let mut update = b"U\0\0\0\x02O".to_vec();
+        update.extend_from_slice(&insert[6..]);
+        update.extend_from_slice(b"t\0\0\0\x03old");
+        update.extend_from_slice(&insert[5..]);
+        update.push(b'n');
+        let mut d = Decoder {
+            mapping: 2,
+            ..decoder()
+        };
+        d.event(BEGIN, 0).unwrap();
+        d.event(&update, 0).unwrap();
+        let tx = d.event(COMMIT, 12).unwrap().unwrap();
+        assert_eq!(tx.changes[0].note, Some((Some("old".into()), None)));
         for (mapping, relation) in [(0, &extended), (2, &base)] {
             let mut d = Decoder {
                 mapping,
@@ -1288,6 +1340,7 @@ mod tests {
                 assert_eq!(
                     tx.changes,
                     [Change {
+                        note: None,
                         old: None,
                         new: Some(Row::C(1, "North".into()))
                     }]
