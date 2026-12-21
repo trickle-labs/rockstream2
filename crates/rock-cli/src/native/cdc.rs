@@ -81,6 +81,10 @@ impl Connection {
             "private absolute PostgreSQL socket directory required",
         )?;
         let socket = UnixStream::connect(directory.join(".s.PGSQL.5432")).map_err(msg)?;
+        Self::startup(socket, replication)
+    }
+
+    fn startup(socket: UnixStream, replication: bool) -> Result<Self> {
         socket.set_write_timeout(Some(LIMIT)).map_err(msg)?;
         let mut wire = Self {
             socket,
@@ -102,6 +106,7 @@ impl Connection {
             let (tag, body) = wire.blocking()?;
             match tag {
                 b'R' if body == [0; 4] && !auth => auth = true,
+                b'R' => return Err("unsupported PostgreSQL authentication".into()),
                 b'K' if auth && body.len() == 8 => {
                     let pid = u32::from_be_bytes(body[..4].try_into().map_err(msg)?);
                     wire.pid = pid;
@@ -247,7 +252,69 @@ const COLUMNS: [&[(&str, u32, u32)]; 2] = [
 ];
 const TABLES: [&str; 2] = ["customers", "orders"];
 
-fn catalog(sql: &mut Connection) -> Result<(String, [u32; 2])> {
+const NOTE: (&str, u32, u32) = ("note", 25, u32::MAX);
+
+fn fresh_slot(name: &str) -> bool {
+    name.strip_prefix("wfslot_").is_some_and(|suffix| {
+        suffix.len() == 32
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    })
+}
+
+// The first mapping is immutable. Later additions advance the mapping at
+// their wire boundary, which can lag the live catalog on restart.
+pub(super) fn binding(id: &str) -> Result<(u8, &str, &str, u64)> {
+    require(id.is_ascii() && id.len() <= 300, "source identity size")?;
+    let (version, rest) = id
+        .strip_prefix("ms110:")
+        .and_then(|v| v.split_once(':'))
+        .ok_or("source format")?;
+    let (source, base) = rest.rsplit_once(':').ok_or("source identity")?;
+    let (origin, name) = source.rsplit_once(':').ok_or("source identity")?;
+    let version = match version {
+        "1" => 1,
+        "2" => 2,
+        _ => return Err("source mapping".into()),
+    };
+    require(name == "wfslot" || fresh_slot(name), "invalid slot name")?;
+    let mut fields = origin.split(':');
+    let [
+        Some(sys),
+        Some(tli),
+        Some("postgres"),
+        Some(db),
+        Some("wfpub"),
+        Some(publication),
+        Some(customers),
+        Some(orders),
+    ] = std::array::from_fn(|_| fields.next())
+    else {
+        return Err("source identity".into());
+    };
+    require(
+        fields.next().is_none() && customers != orders,
+        "source identity",
+    )?;
+    for field in [sys, tli, db, publication, customers, orders, base] {
+        require(
+            field
+                .as_bytes()
+                .first()
+                .is_some_and(|b| matches!(b, b'1'..=b'9'))
+                && field.bytes().all(|b| b.is_ascii_digit()),
+            "source identity",
+        )?;
+    }
+    sys.parse::<u64>().map_err(msg)?;
+    for field in [tli, db, publication, customers, orders] {
+        field.parse::<u32>().map_err(msg)?;
+    }
+    Ok((version, origin, name, base.parse().map_err(msg)?))
+}
+
+fn read_catalog(sql: &mut Connection, native: bool) -> Result<(String, [u32; 2], u8)> {
     let [db, pubid] = sql.one(
         r#"
         SELECT d.oid,p.oid FROM pg_database d,pg_publication p
@@ -266,7 +333,7 @@ fn catalog(sql: &mut Connection) -> Result<(String, [u32; 2])> {
     )?;
     let rows = sql.query(
         r#"
-        SELECT c.oid,c.relname,a.attnum,a.attname,a.atttypid,a.atttypmod
+        SELECT c.oid,c.relname,a.attnum,a.attname,a.atttypid,a.atttypmod,c.relnatts
         FROM pg_class c JOIN pg_publication_rel pr ON pr.prrelid=c.oid
         JOIN pg_publication p ON p.oid=pr.prpubid
         JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum>0
@@ -274,17 +341,27 @@ fn catalog(sql: &mut Connection) -> Result<(String, [u32; 2])> {
         WHERE p.pubname='wfpub' AND pr.prattrs IS NULL AND pr.prqual IS NULL
           AND c.relnamespace='public'::regnamespace AND c.relkind='r' AND c.relpersistence='p'
           AND c.relreplident='f' AND NOT c.relhassubclass AND NOT c.relispartition
-          AND c.relnatts=CASE c.relname WHEN 'customers' THEN 2 WHEN 'orders' THEN 3 END
+          AND NOT EXISTS (SELECT FROM pg_inherits WHERE inhrelid=c.oid)
+          AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity
           AND i.indnatts=1 AND i.indkey[0]=1 AND i.indimmediate
-          AND a.attnotnull AND NOT a.attisdropped AND a.attgenerated=''
+          AND a.attnotnull=(a.attnum<4) AND NOT a.attisdropped AND a.attgenerated=''
           AND (a.atttypid<>25 OR a.attcollation='"C"'::regcollation)
         ORDER BY c.relname,a.attnum LIMIT 6"#,
     )?;
+    let mapping = if !native {
+        0
+    } else if rows.len() == 6 {
+        2
+    } else {
+        1
+    };
     let mut rel = [0; 2];
     let mut actual = rows.iter();
     for i in 0..2 {
-        for (j, &(name, oid, typmod)) in COLUMNS[i].iter().enumerate() {
-            let [id, table, num, attr, ty, tm] = actual
+        let note = (i == 1 && mapping == 2).then_some(&NOTE);
+        let len = COLUMNS[i].len() + usize::from(note.is_some());
+        for (j, &(name, oid, typmod)) in COLUMNS[i].iter().chain(note).enumerate() {
+            let [id, table, num, attr, ty, tm, width] = actual
                 .next()
                 .ok_or("publication schema missing")?
                 .as_slice()
@@ -297,6 +374,7 @@ fn catalog(sql: &mut Connection) -> Result<(String, [u32; 2])> {
             require(
                 id == &rel[i].to_string()
                     && table == TABLES[i]
+                    && width == &len.to_string()
                     && num == &(j + 1).to_string()
                     && attr == name
                     && ty == &oid.to_string()
@@ -309,21 +387,61 @@ fn catalog(sql: &mut Connection) -> Result<(String, [u32; 2])> {
         actual.next().is_none() && rel[0] != rel[1],
         "publication ambiguity",
     )?;
-    Ok((
-        format!("postgres:{db}:wfpub:{pubid}:{}:{}:wfslot", rel[0], rel[1]),
-        rel,
-    ))
+    let mut origin = format!("postgres:{db}:wfpub:{pubid}:{}:{}", rel[0], rel[1]);
+    if native {
+        // AuthenticationOk alone also covers peer. This fixture permits only
+        // private Unix sockets with trusted local administration.
+        let [sys, tli, trust] = sql.one(
+            "SELECT system_identifier,timeline_id,
+               current_setting('listen_addresses')='' AND inet_client_addr() IS NULL
+               AND EXISTS (SELECT FROM pg_hba_file_rules WHERE type='local' AND auth_method='trust')
+               AND NOT EXISTS (SELECT FROM pg_hba_file_rules WHERE error IS NOT NULL
+                               OR (type='local' AND auth_method IS DISTINCT FROM 'trust'))
+             FROM pg_control_system(),pg_control_checkpoint()",
+        )?;
+        require(trust == "t", "private PostgreSQL trust required")?;
+        origin = format!("{sys}:{tli}:{origin}");
+    }
+    Ok((origin, rel, mapping))
 }
 
-fn slot(sql: &mut Connection, base: u64, durable: u64, pid: u32) -> Result<u64> {
-    let [status] = sql.one(
-        "SELECT coalesce((SELECT CASE \
-         WHEN invalidation_reason='idle_timeout' THEN 'idle_timeout' \
-         WHEN invalidation_reason='wal_removed' THEN 'wal_removed' \
-         WHEN invalidation_reason IS NOT NULL THEN 'invalid' \
-         WHEN active THEN 'active' ELSE 'present' END FROM pg_replication_slots \
-         WHERE slot_name='wfslot'), 'missing')",
-    )?;
+fn catalog(sql: &mut Connection, native: bool) -> Result<(String, [u32; 2], u8)> {
+    read_catalog(sql, native).map_err(|e| format!("publication coverage: {e}"))
+}
+
+// A failed catalog read, unrecognized slot or competing owner never proves loss.
+fn status(sql: &mut Connection, name: &str) -> Result<String> {
+    let [status] = sql.one(&format!(
+        "SELECT coalesce((SELECT CASE
+         WHEN (slot_type='logical' AND plugin='pgoutput' AND database=current_database()
+          AND NOT temporary AND NOT two_phase AND NOT failover AND NOT synced
+          AND active=(active_pid IS NOT NULL)) IS NOT TRUE THEN 'foreign'
+         WHEN active THEN 'active'
+         WHEN invalidation_reason IN ('idle_timeout','wal_removed') THEN invalidation_reason
+         WHEN invalidation_reason IS NOT NULL THEN 'invalid'
+         ELSE 'present' END FROM pg_replication_slots WHERE slot_name='{name}'), 'missing')"
+    ))?;
+    Ok(status)
+}
+
+fn proven_loss(status: &str) -> Result<&'static str> {
+    match status {
+        "missing" => Ok("missing"),
+        "idle_timeout" => Ok("idle_timeout"),
+        "wal_removed" => Ok("wal_removed"),
+        "active" => Err("replication slot active".into()),
+        _ => Err("replication slot loss not established".into()),
+    }
+}
+
+fn lag_bytes(lag: &str) -> Result<u64> {
+    let bytes = lag.parse::<u64>().map_err(msg)?;
+    require(bytes <= 32 * 1024 * 1024, "source retention limit")?;
+    Ok(bytes)
+}
+
+fn slot(sql: &mut Connection, name: &str, base: u64, durable: u64, pid: u32) -> Result<u64> {
+    let status = status(sql, name)?;
     match status.as_str() {
         "missing" => return Err("replication slot missing".into()),
         "idle_timeout" => return Err("replication slot invalid: idle_timeout".into()),
@@ -333,16 +451,17 @@ fn slot(sql: &mut Connection, base: u64, durable: u64, pid: u32) -> Result<u64> 
         "active" | "present" => (),
         _ => return Err("replication slot status".into()),
     }
-    let [confirmed, restart, actual] = sql.one(
+    let [confirmed, restart, actual, lag] = sql.one(&format!(
         "
-        SELECT confirmed_flush_lsn,restart_lsn,coalesce(active_pid,0)
-        FROM pg_replication_slots WHERE slot_name='wfslot' AND slot_type='logical'
+        SELECT confirmed_flush_lsn,restart_lsn,coalesce(active_pid,0),pg_current_wal_insert_lsn() - restart_lsn
+        FROM pg_replication_slots WHERE slot_name='{name}' AND slot_type='logical'
           AND plugin='pgoutput' AND database=current_database() AND NOT temporary
           AND NOT two_phase AND NOT failover AND NOT synced
           AND invalidation_reason IS NULL AND NOT conflicting
           AND wal_status IN ('reserved','extended') AND safe_wal_size>0
           AND active=(active_pid IS NOT NULL)",
-    )?;
+    ))?;
+    lag_bytes(&lag)?;
     let confirmed = lsn(&confirmed)?;
     let restart = lsn(&restart)?;
     require(
@@ -359,12 +478,18 @@ fn slot(sql: &mut Connection, base: u64, durable: u64, pid: u32) -> Result<u64> 
 struct Startup {
     sql: Connection,
     repl: Connection,
-    id: String,
+    origin: String,
+    mapping: u8,
     rel: [u32; 2],
     flush: u64,
+    slot_name: String,
 }
 impl Startup {
-    fn connect() -> Result<Self> {
+    fn connect(slot_name: &str, native: bool) -> Result<Self> {
+        require(
+            slot_name == "wfslot" || native && fresh_slot(slot_name),
+            "invalid slot name",
+        )?;
         let mut sql = Connection::connect(false)?;
         let mut repl = Connection::connect(true)?;
         let [sys, tli, pos, db] = repl.one("IDENTIFY_SYSTEM")?;
@@ -372,18 +497,50 @@ impl Startup {
         let tli = tli.parse::<u32>().map_err(msg)?;
         require(sys > 0 && tli > 0 && db == "postgres", "system identity")?;
         sql.query("SET search_path TO pg_catalog")?;
-        let (catalog, rel) = catalog(&mut sql)?;
+        let (schema, rel, mapping) = catalog(&mut sql, native)?;
+        let origin = if native {
+            require(
+                schema.starts_with(&format!("{sys}:{tli}:")),
+                "source continuity",
+            )?;
+            schema
+        } else {
+            format!("{sys}:{tli}:{schema}")
+        };
         Ok(Self {
             sql,
             repl,
-            id: format!("{sys}:{tli}:{catalog}"),
+            origin,
+            mapping,
             rel,
             flush: lsn(&pos)?,
+            slot_name: slot_name.to_owned(),
         })
     }
 
-    fn stream(mut self, base: u64, durable: u64) -> Result<Source> {
-        let confirmed = slot(&mut self.sql, base, durable, 0)?;
+    fn recover(id: &str, durable: u64) -> Result<(Self, u64, u8)> {
+        require(id.is_ascii() && id.len() <= 300, "source identity size")?;
+        let (version, origin, name, base) = if id.starts_with("ms110:") {
+            binding(id)?
+        } else {
+            let (prefix, base) = id.rsplit_once(':').ok_or("source identity")?;
+            let origin = prefix.strip_suffix(":wfslot").ok_or("source identity")?;
+            (0, origin, "wfslot", base.parse::<u64>().map_err(msg)?)
+        };
+        let setup = Self::connect(name, version > 0)?;
+        require(
+            origin == setup.origin
+                && setup.mapping >= version
+                && base > 0
+                && base <= durable
+                && durable <= setup.flush,
+            "source continuity",
+        )?;
+        Ok((setup, base, version))
+    }
+
+    fn stream(mut self, id: String, base: u64, durable: u64, version: u8) -> Result<Source> {
+        let confirmed = slot(&mut self.sql, &self.slot_name, base, durable, 0)?;
         let request = durable;
         // The test asks PostgreSQL to resend the one committed UPDATE
         // behind lost feedback. Normal recovery never depends on old WAL.
@@ -396,23 +553,31 @@ impl Startup {
         };
         let pos = format!("{:X}/{:X}", request >> 32, request & 0xffff_ffff);
         self.repl.command(&format!(
-            "START_REPLICATION SLOT wfslot LOGICAL {pos} (\"proto_version\" '1', \"publication_names\" 'wfpub')"
+            "START_REPLICATION SLOT {} LOGICAL {pos} (\"proto_version\" '1', \"publication_names\" 'wfpub')", self.slot_name
         ))?;
         let (tag, body) = self.repl.blocking()?;
         require(tag == b'W' && body == [0; 3], "START_REPLICATION")?;
-        let (schema, rel) = catalog(&mut self.sql)?;
+        let (schema, rel, mapping) = catalog(&mut self.sql, self.mapping > 0)?;
         require(
-            self.id.ends_with(&format!(":{schema}:{base}"))
+            (if mapping == 0 {
+                self.origin.ends_with(&format!(":{schema}"))
+            } else {
+                self.origin == schema
+            }) && mapping == self.mapping
                 && rel == self.rel
-                && slot(&mut self.sql, base, durable, self.repl.pid)? == confirmed,
+                && slot(&mut self.sql, &self.slot_name, base, durable, self.repl.pid)? == confirmed,
             "identity changed through startup",
         )?;
         let mut pending = VecDeque::with_capacity(PENDING);
         pending.push_back(durable);
         Ok(Source {
+            identity: id,
+            catalog_mapping: self.mapping,
+            slot_name: self.slot_name,
             control: self.sql,
             conn: self.repl,
             decoder: Decoder {
+                mapping: version,
                 rel,
                 seen: [false; 2],
                 tx: None,
@@ -463,9 +628,10 @@ fn row(i: usize, fields: &[&str]) -> Result<Row> {
     }
 }
 
-fn tuple(data: &mut &[u8], i: usize, tag: u8) -> Result<Row> {
+fn tuple(data: &mut &[u8], i: usize, tag: u8, mapping: u8) -> Result<Row> {
     require(
-        byte(data)? == tag && count(data)? == COLUMNS[i].len(),
+        byte(data)? == tag
+            && count(data)? == COLUMNS[i].len() + usize::from(i == 1 && mapping == 2),
         "full image required",
     )?;
     let mut fields = [""; 3];
@@ -474,10 +640,21 @@ fn tuple(data: &mut &[u8], i: usize, tag: u8) -> Result<Row> {
         let n = usize::try_from(word(data)?).map_err(msg)?;
         *field = std::str::from_utf8(take(data, n)?).map_err(msg)?;
     }
+    if i == 1 && mapping == 2 {
+        match byte(data)? {
+            b'n' => (),
+            b't' => {
+                let len = usize::try_from(word(data)?).map_err(msg)?;
+                std::str::from_utf8(take(data, len)?).map_err(msg)?;
+            }
+            _ => return Err("missing or invalid note image".into()),
+        }
+    }
     row(i, &fields[..COLUMNS[i].len()])
 }
 
 struct Decoder {
+    mapping: u8,
     rel: [u32; 2],
     seen: [bool; 2],
     tx: Option<(Tx, u64, u64)>,
@@ -540,6 +717,10 @@ impl Decoder {
             self.replay = false;
             return Ok(self.tx.take().map(|(tx, _, _)| tx));
         }
+        require(
+            matches!(tag, b'R' | b'I' | b'U' | b'D'),
+            "unsupported change",
+        )?;
         let id = word(&mut data)?;
         let i = self
             .rel
@@ -550,11 +731,17 @@ impl Decoder {
             require(
                 cstr(&mut data)? == "public"
                     && cstr(&mut data)? == TABLES[i]
-                    && byte(&mut data)? == b'f'
-                    && count(&mut data)? == COLUMNS[i].len(),
+                    && byte(&mut data)? == b'f',
                 "relation identity",
             )?;
-            for &(name, ty, tm) in COLUMNS[i] {
+            let width = count(&mut data)?;
+            let note = i == 1 && width == 4 && self.mapping != 0;
+            require(
+                width == COLUMNS[i].len() + usize::from(note)
+                    && !(i == 1 && self.mapping == 2 && !note),
+                "relation identity",
+            )?;
+            for &(name, ty, tm) in COLUMNS[i].iter().chain(note.then_some(&NOTE)) {
                 require(
                     byte(&mut data)? == 1
                         && cstr(&mut data)? == name
@@ -563,20 +750,20 @@ impl Decoder {
                     "pgoutput schema",
                 )?;
             }
+            if note {
+                self.mapping = 2;
+            }
             self.seen[i] = true;
         } else {
-            require(
-                self.seen[i] && matches!(tag, b'I' | b'U' | b'D'),
-                "unsupported change",
-            )?;
+            require(self.seen[i], "unsupported change")?;
             require(tx.changes.len() < ROWS, "transaction mutation limit")?;
             let old = if tag != b'I' {
-                Some(tuple(&mut data, i, b'O')?)
+                Some(tuple(&mut data, i, b'O', self.mapping)?)
             } else {
                 None
             };
             let new = if tag != b'D' {
-                Some(tuple(&mut data, i, b'N')?)
+                Some(tuple(&mut data, i, b'N', self.mapping)?)
             } else {
                 None
             };
@@ -614,6 +801,9 @@ fn append_snapshot(tx: &mut Tx, i: usize, rows: Vec<Vec<String>>) -> Result<()> 
 }
 
 pub(super) struct Source {
+    identity: String,
+    catalog_mapping: u8,
+    slot_name: String,
     control: Connection,
     conn: Connection,
     decoder: Decoder,
@@ -622,20 +812,48 @@ pub(super) struct Source {
     pub(super) peak_queued: usize,
 }
 impl Source {
+    pub(super) fn incarnation(&self) -> &str {
+        &self.identity
+    }
+
     pub(super) fn bootstrap(pause: impl FnOnce() -> Result<()>) -> Result<(Source, Tx, String)> {
-        let mut setup = Startup::connect()?;
+        Self::snapshot(false, "wfslot", None, pause)
+    }
+
+    pub(super) fn bootstrap_native(
+        pause: impl FnOnce() -> Result<()>,
+    ) -> Result<(Source, Tx, String)> {
+        Self::snapshot(true, "wfslot", None, pause)
+    }
+
+    fn snapshot(
+        native: bool,
+        slot_name: &str,
+        prior: Option<&str>,
+        pause: impl FnOnce() -> Result<()>,
+    ) -> Result<(Source, Tx, String)> {
+        let mut setup = Startup::connect(slot_name, native)?;
+        let query = if let Some(prior) = prior {
+            let (version, origin, old_slot, base) = binding(prior)?;
+            require(
+                origin == setup.origin
+                    && version <= setup.mapping
+                    && base <= setup.flush
+                    && old_slot != slot_name
+                    && fresh_slot(slot_name),
+                "source continuity",
+            )?;
+            proven_loss(&status(&mut setup.sql, old_slot)?)?;
+            format!("SELECT 1 FROM pg_replication_slots WHERE slot_name<>'{old_slot}' LIMIT 1")
+        } else {
+            "SELECT 1 FROM pg_replication_slots LIMIT 1".into()
+        };
+        require(setup.sql.query(&query)?.is_empty(), "unexpected slot")?;
+        let [name, point, snapshot, plugin] = setup.repl.one(&format!(
+            "CREATE_REPLICATION_SLOT {slot_name} LOGICAL pgoutput EXPORT_SNAPSHOT"
+        ))?;
         require(
-            setup
-                .sql
-                .query("SELECT 1 FROM pg_replication_slots LIMIT 1")?
-                .is_empty(),
-            "unexpected slot",
-        )?;
-        let [name, point, snapshot, plugin] = setup
-            .repl
-            .one("CREATE_REPLICATION_SLOT wfslot LOGICAL pgoutput EXPORT_SNAPSHOT")?;
-        require(
-            name == "wfslot"
+            name == slot_name
                 && plugin == "pgoutput"
                 && !snapshot.is_empty()
                 && snapshot.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'),
@@ -643,7 +861,14 @@ impl Source {
         )?;
         let base = lsn(&point)?;
         require(base > 0 && base >= setup.flush, "snapshot point")?;
-        setup.id.push_str(&format!(":{base}"));
+        let version = setup.mapping;
+        let mut id = format!("{}:{slot_name}:{base}", setup.origin);
+        if native {
+            id = format!("ms110:{version}:{id}");
+            binding(&id)?;
+        } else {
+            require(id.is_ascii() && id.len() <= 300, "source identity size")?;
+        }
         setup
             .sql
             .query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")?;
@@ -670,23 +895,84 @@ impl Source {
         ))?;
         append_snapshot(&mut tx, 1, orders)?;
         setup.sql.query("COMMIT")?;
-        let id = setup.id.clone();
-        require(id.is_ascii() && id.len() <= 300, "source identity size")?;
-        let src = setup.stream(base, base)?;
+        let src = setup.stream(id.clone(), base, base, version)?;
         Ok((src, tx, id))
     }
 
-    pub(super) fn resume(id: &str, SourceEnd(durable): SourceEnd) -> Result<Source> {
-        require(id.is_ascii() && id.len() <= 300, "source identity size")?;
-        let (prefix, base) = id.rsplit_once(':').ok_or("source identity")?;
-        let base = base.parse::<u64>().map_err(msg)?;
-        let mut setup = Startup::connect()?;
+    // The caller owns exclusion, the exact-parent check, loss at the
+    // committed cut and proof that this new slot belongs to its request.
+    pub(super) fn replacement_snapshot(
+        prior: &str,
+        slot_name: &str,
+        pause: impl FnOnce() -> Result<()>,
+    ) -> Result<(Source, Tx, String)> {
+        Self::snapshot(true, slot_name, Some(prior), pause)
+    }
+
+    pub(super) fn loss(
+        prior: &str,
+        SourceEnd(cut): SourceEnd,
+        prior_mapping: u8,
+    ) -> Result<&'static str> {
+        let (mut setup, _, version) = Startup::recover(prior, cut)?;
         require(
-            prefix == setup.id && base > 0 && base <= durable && durable <= setup.flush,
-            "source continuity",
+            version > 0 && (version..=setup.mapping).contains(&prior_mapping),
+            "source mapping",
         )?;
-        setup.id = id.to_owned();
-        setup.stream(base, durable)
+        proven_loss(&status(&mut setup.sql, &setup.slot_name)?)
+    }
+
+    pub(super) fn resume(id: &str, SourceEnd(durable): SourceEnd) -> Result<Source> {
+        Startup::recover(id, durable)
+            .and_then(|(setup, base, version)| setup.stream(id.to_owned(), base, durable, version))
+            .map_err(|e| format!("{e} (last committed cut {durable})"))
+    }
+
+    pub(super) fn mapping_version(&self) -> u8 {
+        self.decoder.mapping
+    }
+
+    // On resume bind the durable wire version before initial feedback.
+    pub(super) fn require_mapping(&mut self, prior: u8) -> Result<()> {
+        require(
+            self.decoder.mapping > 0
+                && (self.decoder.mapping..=self.catalog_mapping).contains(&prior),
+            "source mapping",
+        )?;
+        self.decoder.mapping = prior;
+        Ok(())
+    }
+
+    fn coverage(&mut self) -> Result<()> {
+        if self.catalog_mapping != 0 {
+            let (current, rel, mapping) = catalog(&mut self.control, true)?;
+            let (_, origin, _, _) = binding(self.incarnation())?;
+            require(
+                origin == current
+                    && rel == self.decoder.rel
+                    && mapping >= self.catalog_mapping
+                    && mapping >= self.mapping_version(),
+                "publication coverage",
+            )?;
+            self.catalog_mapping = mapping;
+        }
+        Ok(())
+    }
+
+    pub(super) fn recheck(&mut self, SourceEnd(cut): SourceEnd) -> Result<()> {
+        let (_, _, name, base) = binding(&self.identity)?;
+        require(
+            self.pending.front() == Some(&cut) || self.confirmed == Some(cut),
+            "unknown source boundary",
+        )?;
+        slot(
+            &mut self.control,
+            name,
+            base,
+            self.confirmed.unwrap_or(cut),
+            self.conn.pid,
+        )?;
+        self.coverage()
     }
 
     pub(super) fn queued(&self) -> usize {
@@ -696,18 +982,16 @@ impl Source {
     // Check retention even while idle. Server-side limits apply independently
     // during process death and blocked I/O.
     pub(super) fn retention(&mut self) -> Result<u64> {
-        let [pid, lag] = self.control.one(
+        self.coverage()?;
+        let [pid, lag] = self.control.one(&format!(
             "SELECT active_pid, pg_current_wal_insert_lsn() - restart_lsn
-             FROM pg_replication_slots WHERE slot_name='wfslot'
+             FROM pg_replication_slots WHERE slot_name='{}'
              AND invalidation_reason IS NULL AND safe_wal_size>0
              AND wal_status IN ('reserved','extended')",
-        )?;
-        let bytes = lag.parse::<u64>().map_err(msg)?;
-        require(
-            pid == self.conn.pid.to_string() && bytes <= 32 * 1024 * 1024,
-            "source retention limit",
-        )?;
-        Ok(bytes)
+            self.slot_name
+        ))?;
+        require(pid == self.conn.pid.to_string(), "source retention limit")?;
+        lag_bytes(&lag)
     }
 
     pub(super) fn next(&mut self, timeout_ms: u64) -> Result<Option<Tx>> {
@@ -747,6 +1031,9 @@ impl Source {
                     require(depth <= PENDING, "unacknowledged source limit")?;
                     self.peak_queued = self.peak_queued.max(depth);
                     if let Some(tx) = decoded {
+                        if self.catalog_mapping != 0 {
+                            self.recheck(SourceEnd(confirmed))?;
+                        }
                         self.pending.push_back(tx.lsn.0);
                         return Ok(Some(tx));
                     }
@@ -771,6 +1058,9 @@ impl Source {
     }
 
     fn feedback(&mut self, lsn: u64) -> Result<()> {
+        if self.catalog_mapping != 0 {
+            self.recheck(SourceEnd(lsn))?;
+        }
         let instant = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(msg)?
@@ -796,11 +1086,175 @@ mod tests {
 
     fn decoder() -> Decoder {
         Decoder {
+            mapping: 0,
             rel: [1, 2],
             seen: [true, true],
             tx: None,
             latest: 10,
             replay: false,
+        }
+    }
+
+    #[test]
+    fn canonical_binding_and_confirmed_loss_only() {
+        let origin = "9:2:postgres:4:wfpub:3:1:2";
+        let slot = "wfslot_0123456789abcdef0123456789abcdef";
+        let id = format!("ms110:2:{origin}:{slot}:20");
+        assert_eq!(binding(&id).unwrap(), (2, origin, slot, 20));
+        assert_eq!(
+            binding(&format!("ms110:1:{origin}:wfslot:5")).unwrap(),
+            (1, origin, "wfslot", 5)
+        );
+        for bad in [
+            id.replace("ms110:2", "ms110:3"),
+            id.replace(":3:1:2:", ":3:2:2:"),
+            id.replace(":20", ":020"),
+            id.replace(":20", ":0"),
+            id.replace("postgres:4", "postgres:4294967296"),
+            id.replace("wfpub", "other"),
+            id.replace("wfslot_", "slot_"),
+            id.replace("abc", "ABC"),
+            id.replace("abc", "'--"),
+            id.replace("abc", "ab"),
+            id.replace("abc", "abcd"),
+            format!("{id}:1"),
+        ] {
+            assert!(binding(&bad).is_err());
+        }
+        for reason in ["missing", "idle_timeout", "wal_removed"] {
+            assert_eq!(proven_loss(reason).unwrap(), reason);
+        }
+        for reason in ["present", "active", "invalid", "foreign", "42501", ""] {
+            assert!(proven_loss(reason).is_err());
+        }
+        assert_eq!(lag_bytes("33554432"), Ok(32 << 20));
+        assert!(lag_bytes("33554433").is_err());
+    }
+
+    #[test]
+    fn authentication_challenge_never_writes_credentials() {
+        for request in [3, 5, 10] {
+            let (client, mut peer) = UnixStream::pair().unwrap();
+            peer.set_read_timeout(Some(LIMIT)).unwrap();
+            peer.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, request])
+                .unwrap();
+            assert!(matches!(Connection::startup(client, true), Err(e)
+                if e == "unsupported PostgreSQL authentication"));
+            let mut sent = vec![];
+            peer.read_to_end(&mut sent).unwrap();
+            assert_eq!(
+                u32::from_be_bytes(sent[..4].try_into().unwrap()) as usize,
+                sent.len()
+            );
+        }
+    }
+
+    #[test]
+    fn slot_confirmation_and_retention_fence_the_stream() {
+        fn check(
+            status: &str,
+            confirmed: &str,
+            restart: &str,
+            pid: &str,
+            lag: &str,
+        ) -> Result<u64> {
+            let (socket, mut peer) = UnixStream::pair().unwrap();
+            let mut control = Connection {
+                socket,
+                pid: 1,
+                buf: [0; BYTES + 30],
+                used: 0,
+            };
+            for fields in [&[status][..], &[confirmed, restart, pid, lag][..]] {
+                let mut body = (fields.len() as u16).to_be_bytes().to_vec();
+                for field in fields {
+                    body.extend_from_slice(&(field.len() as u32).to_be_bytes());
+                    body.extend_from_slice(field.as_bytes());
+                }
+                peer.write_all(b"D").unwrap();
+                peer.write_all(&((body.len() + 4) as u32).to_be_bytes())
+                    .unwrap();
+                peer.write_all(&body).unwrap();
+                peer.write_all(b"C\0\0\0\x04Z\0\0\0\x05I").unwrap();
+            }
+            slot(&mut control, "wfslot", 10, 12, 2)
+        }
+        assert_eq!(check("active", "0/C", "0/A", "2", "33554432"), Ok(12));
+        assert!(check("active", "0/D", "0/A", "2", "1").is_err());
+        assert!(check("active", "0/9", "0/8", "2", "1").is_err());
+        assert!(check("active", "0/C", "0/D", "2", "1").is_err());
+        assert!(check("active", "0/C", "0/A", "3", "1").is_err());
+        assert!(check("active", "0/C", "0/A", "2", "33554433").is_err());
+        assert_eq!(
+            check("missing", "0/C", "0/A", "2", "1"),
+            Err("replication slot missing".into())
+        );
+    }
+
+    #[test]
+    fn nullable_order_mapping_is_one_way_and_charged() {
+        let mut base = b"R\0\0\0\x02public\0orders\0f\0\x03".to_vec();
+        for (name, oid, typmod) in [
+            ("order_id", 20u32, -1i32),
+            ("customer_id", 20, -1),
+            ("amount", 1700, 1_179_654),
+        ] {
+            base.push(1);
+            base.extend_from_slice(name.as_bytes());
+            base.push(0);
+            base.extend_from_slice(&oid.to_be_bytes());
+            base.extend_from_slice(&typmod.to_be_bytes());
+        }
+        let mut extended = base.clone();
+        extended[21] = 4;
+        extended.extend_from_slice(b"\x01note\0\0\0\0\x19\xff\xff\xff\xff");
+        let insert = b"I\0\0\0\x02N\0\x04t\0\0\0\x011t\0\0\0\x012t\0\0\0\x041.00";
+        for note in [&b"n"[..], &b"t\0\0\0\x02ok"[..]] {
+            let mut d = Decoder {
+                mapping: 1,
+                ..decoder()
+            };
+            d.event(BEGIN, 0).unwrap();
+            d.event(&base, 0).unwrap();
+            d.event(&extended, 0).unwrap();
+            d.event(&[&insert[..], note].concat(), 0).unwrap();
+            let tx = d.event(COMMIT, 12).unwrap().unwrap();
+            assert_eq!(tx.changes[0].new, Some(Row::O(1, 2, 100)));
+            assert_eq!(
+                tx.bytes,
+                BEGIN.len()
+                    + base.len()
+                    + extended.len()
+                    + insert.len()
+                    + note.len()
+                    + COMMIT.len()
+            );
+            assert_eq!(d.mapping, 2);
+        }
+        for (mapping, relation) in [(0, &extended), (2, &base)] {
+            let mut d = Decoder {
+                mapping,
+                ..decoder()
+            };
+            d.event(BEGIN, 0).unwrap();
+            assert!(d.event(relation, 0).is_err());
+            assert_eq!(d.latest, 10);
+        }
+        let mut wrong = extended;
+        wrong[23] = b'x';
+        for event in [
+            wrong,
+            [&insert[..], b"u"].concat(),
+            b"T\0\0\0\x01".to_vec(),
+            b"U\0\0\0\x02N\0\x04".to_vec(),
+        ] {
+            let mut d = Decoder {
+                mapping: 2,
+                ..decoder()
+            };
+            d.event(BEGIN, 0).unwrap();
+            assert!(d.event(&event, 0).is_err());
+            assert_eq!(d.latest, 10);
         }
     }
 
@@ -886,6 +1340,9 @@ mod tests {
         let (socket, mut peer) = UnixStream::pair().unwrap();
         peer.set_read_timeout(Some(LIMIT)).unwrap();
         let mut source = Source {
+            identity: "test".into(),
+            catalog_mapping: 0,
+            slot_name: "wfslot".into(),
             control: Connection {
                 socket: socket.try_clone().unwrap(),
                 pid: 1,

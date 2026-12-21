@@ -134,7 +134,7 @@ pub(super) struct Maintenance {
 
 pub(super) struct Authority {
     pub db: Db,
-    epoch: u64,
+    pub(super) epoch: u64,
     store: Arc<dyn ObjectStore>,
     path: String,
     budget: Option<Budget>,
@@ -370,6 +370,10 @@ async fn collect_once(path: &str, store: Arc<dyn ObjectStore>) {
 }
 
 impl Authority {
+    pub(super) fn ms110(&self) -> bool {
+        self.budget.is_some()
+    }
+
     pub async fn open(port: u16, bucket: &str, fresh: bool, overlap: bool) -> Outcome<Self> {
         let Prepared {
             path,

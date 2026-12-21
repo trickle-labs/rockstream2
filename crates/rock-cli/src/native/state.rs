@@ -11,6 +11,19 @@ use serde_json::{from_slice, json, to_vec};
 use slatedb::{Db, WriteBatch};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod replacement;
+use replacement::Binding;
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Request {
+    pub installation: String,
+    pub parent: String,
+    pub cut: SourceEnd,
+    pub epoch: u64,
+    pub operation: String,
+}
+
 pub(super) const MAX_ROWS: usize = 256;
 const CATALOG: &str = "ms105-1/w1g-1/sales-1/orders-1:amount,cast(amount as numeric(4,2))";
 const OVERLAP_CATALOG: &str =
@@ -138,6 +151,8 @@ pub(super) struct State {
     pub failed: Option<SourceEnd>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     overlap: Option<Overlap>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binding: Option<Binding>,
     #[serde(skip)]
     pub source: String,
     #[serde(skip)]
@@ -213,7 +228,7 @@ impl State {
             || !self.source.is_ascii()
             || snapshot == 0
             || snapshot > self.cut.0
-            || self.failed.is_some() && self.orders_cut.0 < snapshot
+            || self.binding.is_none() && self.failed.is_some() && self.orders_cut.0 < snapshot
             || self.sequence.0 == 0
             || self.cut != *lsn
             || (self.cut.0 == snapshot) != initial
@@ -248,6 +263,21 @@ impl State {
     // Any error here or while writing the batch is terminal. The owner
     // discards both maps and engine before selecting another read or input.
     pub fn apply(&mut self, engine: &mut Engine<'_>, tx: &Tx) -> Outcome<WriteBatch> {
+        if self.source.starts_with("ms110:") {
+            if self.sequence.0 != 0 || tx.bytes > 16 * 1024 || tx.changes.len() > 32 {
+                return Err("invalid initial binding or snapshot".into());
+            }
+            self.binding = Some(Binding::initial(&self.source)?);
+        }
+        self.apply_inner(engine, tx, None)
+    }
+
+    fn apply_inner(
+        &mut self,
+        engine: &mut Engine<'_>,
+        tx: &Tx,
+        prior: Option<&Self>,
+    ) -> Outcome<WriteBatch> {
         let mut batch = WriteBatch::new();
         if tx.lsn < self.cut {
             return Err("expired receipt".into());
@@ -264,7 +294,7 @@ impl State {
         self.sequence.0 = self.sequence.0.checked_add(1).ok_or("sequence overflow")?;
         self.receipt = (tx.lsn, tx.xid, tx.changes.clone());
         self.validate_boundary()?;
-        if parent.0 == 0 {
+        if parent.0 == 0 && prior.is_none() {
             let (catalog, sql) = if self.overlap.is_some() {
                 (OVERLAP_CATALOG, OVERLAP_SQL)
             } else {
@@ -330,6 +360,9 @@ impl State {
         if self.failed.is_none() {
             self.project(&mut batch, touched, &mut engine.counters)?;
         }
+        if let Some(prior) = prior {
+            self.finish_replacement(prior, &mut batch, &mut engine.counters)?;
+        }
         if let Some(o) = &self.overlap {
             let visited =
                 o.r2.len()
@@ -338,6 +371,9 @@ impl State {
                     .and_then(|n| n.checked_add(o.r5.len()))
                     .ok_or("counter overflow")?;
             engine.counters.result(6, visited)?;
+        }
+        if self.binding.is_some() {
+            self.check_maps()?;
         }
         let head = to_vec(&(&*self, self.counts()))?;
         engine.counters.head_bytes(head.len())?;
@@ -450,7 +486,7 @@ impl State {
             counters.source(1)?;
             let value = if let Some(Row::O(_, _, n)) = self.images.get(&key(b'O', id)) {
                 let Ok(v) = amount(*n)?.cast(ty) else {
-                    if self.orders_cut.0 == 0 {
+                    if self.orders_cut.0 == 0 && !self.replacement_seed() {
                         return Err("invalid initial order projection".into());
                     }
                     self.failed = Some(self.cut);
@@ -477,7 +513,7 @@ impl State {
         Ok(())
     }
 
-    pub fn read(&self, cmd: &str) -> serde_json::Value {
+    fn result(&self, cmd: &str) -> serde_json::Value {
         if let Some(o) = &self.overlap {
             let active = |rows: serde_json::Value| json!({"cut":self.cut,"definition":1,"status":"active","rows":rows});
             match cmd {
@@ -552,10 +588,17 @@ impl State {
         {
             return Err("invalid head encoding or counts".into());
         }
+        let mut owner = None;
         while let Some(entry) = scan.next().await? {
             let k = entry.key.as_ref();
             let v = entry.value.as_ref();
             if k == b"owner" {
+                if state.binding.is_some() {
+                    if v.len() > MAX_RECORD {
+                        return Err("invalid owner capacity".into());
+                    }
+                    owner = Some(entry.value);
+                }
                 continue;
             }
             if v.len() > MAX_RECORD {
@@ -600,6 +643,7 @@ impl State {
         if state.counts() != counts {
             return Err("missing state".into());
         }
+        state.restore_binding(owner.as_deref())?;
         state.validate_boundary()?;
         state.verify(engine)?;
         Ok(state)
@@ -659,7 +703,7 @@ impl State {
         }
         let valid = match self.failed {
             None => self.orders_cut == self.cut && orders == self.paired.len(),
-            Some(lsn) => self.orders_cut.0 > 0 && self.orders_cut < lsn && lsn <= self.cut,
+            Some(lsn) => self.orders_cut.0 > 0 && self.valid_failure(false, self.orders_cut, lsn),
         };
         if !valid {
             return Err("inconsistent order group".into());
@@ -718,16 +762,10 @@ impl State {
                             same
                         }
                     }
-                    Some(failed) if o.r3_cut.0 == 0 => {
-                        o.r3.is_empty()
-                            && self
-                                .source
-                                .rsplit_once(':')
-                                .and_then(|(_, s)| s.parse::<u64>().ok())
-                                == Some(failed.0)
-                            && failed <= self.cut
+                    Some(failed) => {
+                        (o.r3_cut.0 != 0 || o.r3.is_empty())
+                            && self.valid_failure(true, o.r3_cut, failed)
                     }
-                    Some(failed) => o.r3_cut < failed && failed <= self.cut,
                 };
                 if !valid {
                     return Err("inconsistent r3".into());
@@ -794,6 +832,8 @@ mod tests {
     use crate::{native::LIMITS, w1g_profile};
     use slatedb::object_store::memory::InMemory;
     use std::sync::Arc;
+
+    mod replacement_tests;
 
     fn transaction(lsn: u64, changes: Vec<Change>) -> Tx {
         Tx {

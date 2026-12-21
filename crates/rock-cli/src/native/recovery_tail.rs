@@ -1,7 +1,7 @@
 //! MS-110 pre-open evidence under exclusive, drained custody. A zero-byte
 //! fence has no embedded identity. Only that custody establishes provenance.
 use super::{
-    Outcome, Row, SourceEnd, State,
+    Outcome, Row, State,
     state::{MAX_ROWS, amount},
 };
 use futures_util::TryStreamExt;
@@ -151,7 +151,7 @@ struct Selected {
     epoch: Epoch,
     batch: Vec<RowEntry>,
     versions_left: usize,
-    previous: Option<(u64, SourceEnd)>,
+    previous: Option<Box<State>>,
 }
 
 // INV-02/04. Only manifest-selected tables can witness the prior owner and
@@ -205,8 +205,8 @@ async fn selected(
                     versions.observe(&row, expected, MAX_VERSIONS)?;
                     // An owner-only flush leaves the logical head at an older sequence.
                     if row.key == b"0head"[..] && row.seq > head_seq {
-                        let (_, n, cut) = decode_head(&row)?;
-                        previous = Some((n, cut));
+                        let (_, head) = decode_head(&row)?;
+                        previous = Some(head);
                         head_seq = row.seq;
                     }
                 }
@@ -238,7 +238,7 @@ enum Body {
     Fence,
     Seed,
     Owner(Epoch),
-    Data(u64, SourceEnd),
+    Data(Box<State>),
 }
 
 fn canonical<T: serde::de::DeserializeOwned + serde::Serialize>(bytes: &[u8]) -> Outcome<T> {
@@ -249,7 +249,7 @@ fn canonical<T: serde::de::DeserializeOwned + serde::Serialize>(bytes: &[u8]) ->
     Ok(value)
 }
 
-fn decode_head(row: &RowEntry) -> Outcome<([usize; 3], u64, SourceEnd)> {
+fn decode_head(row: &RowEntry) -> Outcome<([usize; 3], Box<State>)> {
     let ValueDeletable::Value(value) = &row.value else {
         return Err("missing WAL head".into());
     };
@@ -261,11 +261,12 @@ fn decode_head(row: &RowEntry) -> Outcome<([usize; 3], u64, SourceEnd)> {
         || state.cut.0 == 0
         || state.sequence.0 == 0
         || state.sequence.0 > row.seq
-        || (state.sequence.0 == 1) != (row.seq == 1)
+        || (state.sequence.0 == 1) != (row.seq == 1 || state.replacement_seed())
+        || (row.seq == 1 && state.replacement_seed())
     {
         return Err("invalid WAL head".into());
     }
-    Ok((sizes, state.sequence.0, state.cut))
+    Ok((sizes, Box::new(state)))
 }
 
 // Validate even versions that a later WAL will replace before State::restore.
@@ -356,7 +357,7 @@ fn classify(path: &str, rows: &[RowEntry]) -> Outcome<Body> {
         }
     }
     match (epoch, head) {
-        (Some(Epoch(1)), Some((sizes, _, _)))
+        (Some(Epoch(1)), Some((sizes, _)))
             if first.seq == 1
                 && sizes == counts
                 && catalog
@@ -365,8 +366,10 @@ fn classify(path: &str, rows: &[RowEntry]) -> Outcome<Body> {
             Ok(Body::Seed)
         }
         (Some(e), None) if rows.len() == 1 && first.seq > 1 => Ok(Body::Owner(e)),
-        (None, Some((_, n, cut))) if counts[0] > 0 && !catalog && first.seq > 1 => {
-            Ok(Body::Data(n, cut))
+        (None, Some((_, head)))
+            if (counts[0] > 0 || head.replacement_seed()) && !catalog && first.seq > 1 =>
+        {
+            Ok(Body::Data(head))
         }
         _ => Err("invalid WAL contents".into()),
     }
@@ -505,14 +508,6 @@ pub(super) async fn verify(
             }
             continue;
         }
-        if let Body::Data(n, cut) = body {
-            if let Some((prior, end)) = previous
-                && (prior.checked_add(1) != Some(n) || cut <= end)
-            {
-                return Err("discontinuous WAL receipt".into());
-            }
-            previous = Some((n, cut));
-        }
         // A flush can retain every replayed version. Reserve only once for
         // the first overlapping batch and exclude owner-only maintenance.
         let added = rows.iter().filter(|r| r.key != b"owner"[..]).count();
@@ -545,7 +540,21 @@ pub(super) async fn verify(
             // writer_epoch with no WAL. Every actual fence consumes an epoch.
             Body::Owner(e) if fence && e >= epoch => epoch = e,
             // A recovered owner flushes before any new ordinary work.
-            Body::Data(..) if index < ORDINARY && !recovering && manifest.last_l0_seq() != 0 => {}
+            Body::Data(head) if index < ORDINARY && !recovering && manifest.last_l0_seq() != 0 => {
+                let prior = previous.as_ref().ok_or("missing selected head")?;
+                if head.replacement_seed() {
+                    if !head.matches_parent(prior.cut, prior.sequence.0, prior.binding_source()) {
+                        return Err("wrong replacement parent".into());
+                    }
+                } else if prior.sequence.0.checked_add(1) != Some(head.sequence.0)
+                    || head.cut <= prior.cut
+                    || head.binding_source() != prior.binding_source()
+                    || head.mapping_version() < prior.mapping_version()
+                {
+                    return Err("discontinuous WAL receipt".into());
+                }
+                previous = Some(head);
+            }
             _ => return Err("unverified recovery WAL".into()),
         }
         fence = rows.is_empty();

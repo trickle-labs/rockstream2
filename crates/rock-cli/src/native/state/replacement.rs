@@ -1,0 +1,491 @@
+//! MS-110 only. The catalog retains the bootstrap binding. The head records
+//! every selected handoff and the source of each frozen outcome.
+use super::*;
+use crate::native::{cdc::binding, counters::Counters};
+
+// Reserve space in the smaller head for future receipts, including escaped
+// region names. Exhaustion refuses the next replacement before selection.
+const MAX_HISTORY: usize = MAX_HEAD / 2;
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Gap {
+    request: Request,
+    sequence: u64,
+    mapping: u8,
+    reason: String,
+    seed: SourceEnd,
+}
+
+// Indices into the ordered incarnations. A first failure during replacement
+// has its last good result on the predecessor and its failure on the new seed.
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Frozen {
+    good: usize,
+    failed: usize,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Binding {
+    source: String,
+    mapping: u8,
+    gaps: Vec<Gap>,
+    orders: Option<Frozen>,
+    r3: Option<Frozen>,
+}
+
+impl Binding {
+    pub(super) fn initial(source: &str) -> Outcome<Self> {
+        let (mapping, _, slot, _) = binding(source)?;
+        if slot != "wfslot" {
+            return Err("invalid initial binding".into());
+        }
+        Ok(Self {
+            source: source.into(),
+            mapping,
+            gaps: vec![],
+            orders: None,
+            r3: None,
+        })
+    }
+
+    fn source_at(&self, index: usize) -> &str {
+        self.gaps
+            .get(index)
+            .map_or(&self.source, |g| &g.request.parent)
+    }
+
+    fn validate(&self, anchor: &str, installation: &str, owner: u64) -> Outcome<()> {
+        let (mut mapping, origin, slot, _) = binding(anchor)?;
+        if self.source_at(0) != anchor
+            || slot != "wfslot"
+            || to_vec(&self.gaps)?.len() > MAX_HISTORY
+        {
+            return Err("invalid binding history".into());
+        }
+        let mut operations = BTreeSet::new();
+        let mut epoch = 0;
+        for (i, gap) in self.gaps.iter().enumerate() {
+            let req = &gap.request;
+            let (_, _, _, start) = binding(&req.parent)?;
+            let (version, domain, slot, seed) = binding(self.source_at(i + 1))?;
+            if req.installation != installation
+                || req.epoch <= epoch
+                || req.cut.0 < start
+                || gap.sequence == 0
+                || (gap.sequence == 1) != (req.cut.0 == start)
+                || !matches!(
+                    gap.reason.as_str(),
+                    "missing" | "idle_timeout" | "wal_removed"
+                )
+                || domain != origin
+                || slot.strip_prefix("wfslot_") != Some(&req.operation)
+                || !operations.insert(&req.operation)
+                || gap.seed.0 != seed
+                || (gap.sequence == 1 && gap.mapping != mapping)
+                || gap.mapping < mapping
+                || version < gap.mapping
+            {
+                return Err("invalid gap".into());
+            }
+            mapping = version;
+            epoch = req.epoch;
+        }
+        if self.mapping < mapping || self.mapping > 2 || owner <= epoch {
+            return Err("invalid mapping or owner".into());
+        }
+        for f in [self.orders, self.r3].into_iter().flatten() {
+            if f.good >= self.gaps.len()
+                || f.failed > self.gaps.len()
+                || !(f.failed == f.good || f.failed == f.good + 1)
+            {
+                return Err("invalid frozen binding".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn frozen(&self, r3: bool) -> Option<Frozen> {
+        if r3 { self.r3 } else { self.orders }
+    }
+}
+
+impl State {
+    // At most two complete sets of seven maps coexist during replacement.
+    // Each map admits MAX_ROWS. Durable indexed writes additionally have
+    // at most three maps of deletes and three maps of puts plus one head.
+    pub(super) fn check_maps(&self) -> Outcome<()> {
+        if self.counts().into_iter().any(|n| n > MAX_ROWS)
+            || self.overlap.as_ref().is_some_and(|o| {
+                [o.r2.len(), o.r3.len(), o.r4.len(), o.r5.len()]
+                    .into_iter()
+                    .any(|n| n > MAX_ROWS)
+            })
+        {
+            return Err("replacement map capacity".into());
+        }
+        Ok(())
+    }
+
+    pub(in crate::native) fn binding_source(&self) -> Option<&str> {
+        self.binding.as_ref().map(|b| b.source.as_str())
+    }
+
+    pub(in crate::native) fn mapping_version(&self) -> u8 {
+        self.binding.as_ref().map_or(1, |b| b.mapping)
+    }
+
+    pub(in crate::native) fn replacement_seed(&self) -> bool {
+        self.sequence.0 == 1 && self.binding.as_ref().is_some_and(|b| !b.gaps.is_empty())
+    }
+
+    pub(in crate::native) fn matches_parent(
+        &self,
+        cut: SourceEnd,
+        sequence: u64,
+        source: Option<&str>,
+    ) -> bool {
+        self.replacement_seed()
+            && self
+                .binding
+                .as_ref()
+                .and_then(|b| b.gaps.last())
+                .is_some_and(|g| {
+                    g.request.cut == cut
+                        && g.sequence == sequence
+                        && source == Some(g.request.parent.as_str())
+                })
+    }
+
+    pub(in crate::native) fn selected(&self, request: &Request) -> Outcome<bool> {
+        let b = self.binding.as_ref().ok_or("missing binding")?;
+        if let Some(gap) = b.gaps.last()
+            && gap.request == *request
+        {
+            return Ok(true);
+        }
+        if b.gaps
+            .iter()
+            .any(|g| g.request.operation == request.operation)
+        {
+            return Err("operation already used".into());
+        }
+        Ok(false)
+    }
+
+    pub(in crate::native) fn validate_request(
+        &self,
+        request: &Request,
+        bucket: &str,
+        expected_epoch: u64,
+    ) -> Outcome<()> {
+        if self.selected(request)?
+            || self.sequence.0 == 0
+            || request.cut != self.cut
+            || request.parent != self.source
+            || request.installation != bucket
+            || !(3..=63).contains(&bucket.len())
+            || bucket.starts_with('-')
+            || bucket.ends_with('-')
+            || !bucket
+                .bytes()
+                .all(|v| v.is_ascii_lowercase() || v.is_ascii_digit() || v == b'-')
+            || request.epoch == 0
+            || request.epoch != expected_epoch
+            || request.operation.len() != 32
+            || !request
+                .operation
+                .bytes()
+                .all(|v| v.is_ascii_hexdigit() && !v.is_ascii_uppercase())
+        {
+            return Err("invalid replacement request".into());
+        }
+        Ok(())
+    }
+
+    pub(in crate::native) fn apply_bound(
+        &mut self,
+        engine: &mut Engine<'_>,
+        tx: &Tx,
+        source: &str,
+        mapping: u8,
+    ) -> Outcome<WriteBatch> {
+        // Check identity before consulting even an equal-end receipt.
+        let b = self.binding.as_mut().ok_or("missing binding")?;
+        if b.source != source
+            || mapping < b.mapping
+            || mapping > 2
+            || tx.xid == 0
+            || (self.sequence.0 == 1 && tx.lsn == self.cut)
+            || tx.bytes > 16 * 1024
+            || tx.changes.len() > 32
+        {
+            return Err("invalid stream binding or transaction".into());
+        }
+        if tx.lsn > self.cut {
+            b.mapping = mapping;
+        }
+        self.apply_inner(engine, tx, None)
+    }
+
+    // The caller retires the predecessor's kernels and admits at most two
+    // 512-state / 256-output kernels. Reserve the remaining 1024 state and
+    // 512 output rows before allocating the replacement. Each order can
+    // match one customer, and a frozen projection may keep its old support.
+    fn replacement_budget(&self, seed: &Tx) -> Outcome<()> {
+        let orders = seed
+            .changes
+            .iter()
+            .filter(|change| matches!(change.new, Some(Row::O(..))))
+            .count();
+        let customers = seed.changes.len().checked_sub(orders).ok_or("seed shape")?;
+        let groups = orders.min(customers);
+        let projected = |old: usize, new: usize, failed: bool| match (failed, new) {
+            (true, _) => old,
+            (false, 0) => 0,
+            _ => old.max(new),
+        };
+        let paired = projected(self.paired.len(), orders, self.failed.is_some());
+        let mut overlap = [0; 8];
+        if let Some(o) = &self.overlap {
+            overlap[..4].copy_from_slice(&[o.r2.len(), o.r3.len(), o.r4.len(), o.r5.len()]);
+            if o.mode >= 2 {
+                overlap[4] = groups;
+            }
+            if o.mode == 5 {
+                let r3 = projected(o.r3.len(), groups, o.r3_failed.is_some());
+                overlap[5..].copy_from_slice(&[r3, groups, groups]);
+            }
+        }
+        let outputs = [self.sales.len(), self.paired.len(), groups, paired]
+            .into_iter()
+            .chain(overlap)
+            .try_fold(0usize, usize::checked_add)
+            .ok_or("output count")?;
+        let rows = self
+            .images
+            .len()
+            .checked_add(seed.changes.len())
+            .and_then(|n| n.checked_add(outputs))
+            .ok_or("state count")?;
+        if outputs > 512 || rows > 1024 {
+            return Err("replacement map budget".into());
+        }
+        Ok(())
+    }
+
+    pub(in crate::native) fn replacement(
+        &self,
+        engine: &mut Engine<'_>,
+        request: Request,
+        reason: &str,
+        id: String,
+        seed: &Tx,
+    ) -> Outcome<(Self, WriteBatch)> {
+        self.validate_request(&request, &request.installation, request.epoch)?;
+        self.check_maps()?;
+        let (mapping, _, _, base) = binding(&id)?;
+        let mode = self.overlap.as_ref().map(|o| o.mode);
+        if seed.xid != 0
+            || seed.lsn.0 != base
+            || seed.changes.len() > 32
+            || seed.bytes > 16 * 1024
+            || engine.sales.epoch().0 != 0
+            || engine.filtered.is_some() != (mode == Some(5))
+            || engine.filtered.as_ref().is_some_and(|e| e.epoch().0 != 0)
+            || !matches!(reason, "missing" | "idle_timeout" | "wal_removed")
+        {
+            return Err("invalid replacement seed or engine".into());
+        }
+        self.replacement_budget(seed)?;
+        let current = self.binding.as_ref().ok_or("missing binding")?;
+        let gap = Gap {
+            request,
+            sequence: self.sequence.0,
+            mapping: current.mapping,
+            reason: reason.into(),
+            seed: seed.lsn,
+        };
+        if to_vec(&current.gaps)?
+            .len()
+            .checked_add(to_vec(&gap)?.len())
+            .and_then(|n| n.checked_add(1))
+            .is_none_or(|n| n > MAX_HISTORY)
+        {
+            return Err("replacement history full".into());
+        }
+        let mut next = current.clone();
+        next.source = id.clone();
+        next.mapping = mapping;
+        let owner = gap.request.epoch.checked_add(1).ok_or("owner exhausted")?;
+        next.gaps.push(gap);
+        next.validate(
+            current.source_at(0),
+            &next.gaps.last().ok_or("missing gap")?.request.installation,
+            owner,
+        )?;
+
+        // The caller retires the parent's kernels before allocating this pair.
+        let mut candidate = Self {
+            source: id,
+            binding: Some(next),
+            failed: self.failed,
+            overlap: self.overlap.as_ref().map(|o| Overlap {
+                mode: o.mode,
+                r3_failed: o.r3_failed,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let batch = candidate.apply_inner(engine, seed, Some(self))?;
+        Ok((candidate, batch))
+    }
+
+    pub(super) fn finish_replacement(
+        &mut self,
+        prior: &Self,
+        batch: &mut WriteBatch,
+        counters: &mut Counters,
+    ) -> Outcome<()> {
+        let b = self.binding.as_mut().ok_or("missing binding")?;
+        let good = b.gaps.len().checked_sub(1).ok_or("missing gap")?;
+        let origin = |inherited: bool| Frozen {
+            good,
+            failed: if inherited { good } else { good + 1 },
+        };
+        if self.failed.is_some() {
+            b.orders
+                .get_or_insert_with(|| origin(prior.failed.is_some()));
+            self.orders_cut = prior.orders_cut;
+            self.paired.clone_from(&prior.paired);
+        }
+        if let (Some(old), Some(new)) = (&prior.overlap, &mut self.overlap)
+            && new.r3_failed.is_some()
+        {
+            b.r3.get_or_insert_with(|| origin(old.r3_failed.is_some()));
+            new.r3_cut = old.r3_cut;
+            new.r3.clone_from(&old.r3);
+        }
+        // Fresh engine deltas contain only inserts. Retire every obsolete
+        // durable key, including keys outside the new transaction's support.
+        counters.source(prior.images.len())?;
+        for k in prior.images.keys() {
+            if !self.images.contains_key(k) {
+                batch.delete(k);
+            }
+        }
+        counters.result(0, prior.sales.len())?;
+        for region in prior.sales.keys() {
+            if !self.sales.contains_key(region) {
+                batch.delete(format!("S{region}"));
+            }
+        }
+        counters.result(5, prior.paired.len())?;
+        for id in prior.paired.keys() {
+            if !self.paired.contains_key(id) {
+                batch.delete(key(b'P', *id));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn restore_binding(&mut self, owner: Option<&[u8]>) -> Outcome<()> {
+        let Some(b) = &self.binding else {
+            return if self.source.starts_with("ms110:") {
+                Err("missing binding".into())
+            } else {
+                Ok(())
+            };
+        };
+        let (bucket, epoch) = std::str::from_utf8(owner.ok_or("missing owner")?)?
+            .strip_prefix("ms110-v1/")
+            .and_then(|s| s.split_once(':'))
+            .ok_or("invalid owner")?;
+        let writer: u64 = epoch.parse()?;
+        if bucket.is_empty()
+            || epoch != writer.to_string()
+            || self.sequence.0 == 1 && b.mapping != binding(&b.source)?.0
+            || b.orders.is_some() && self.failed.is_none()
+            || b.r3.is_some() && !self.r3_failed()
+        {
+            return Err("inconsistent binding".into());
+        }
+        self.check_maps()?;
+        b.validate(&self.source, bucket, writer)?;
+        self.source.clone_from(&b.source);
+        Ok(())
+    }
+
+    pub(super) fn valid_failure(&self, r3: bool, cut: SourceEnd, failed: SourceEnd) -> bool {
+        let Some(b) = &self.binding else {
+            return failed <= self.cut
+                && if cut.0 == 0 {
+                    self.source
+                        .rsplit_once(':')
+                        .and_then(|(_, s)| s.parse::<u64>().ok())
+                        == Some(failed.0)
+                } else {
+                    cut < failed
+                };
+        };
+        let current = b.gaps.len();
+        let f = b.frozen(r3).unwrap_or(Frozen {
+            good: current,
+            failed: current,
+        });
+        let through = |i| b.gaps.get(i).map_or(self.cut, |g: &Gap| g.request.cut);
+        let Ok((_, _, _, start)) = binding(b.source_at(f.failed)) else {
+            return false;
+        };
+        if f.good != f.failed {
+            cut == through(f.good) && failed.0 == start
+        } else if cut.0 == 0 {
+            f.good == 0 && failed.0 == start
+        } else {
+            start <= cut.0 && cut < failed && failed <= through(f.failed)
+        }
+    }
+
+    fn origin(&self, r3: bool) -> (&str, &str) {
+        if let Some(b) = &self.binding
+            && let Some(f) = b.frozen(r3)
+        {
+            (b.source_at(f.good), b.source_at(f.failed))
+        } else {
+            (&self.source, &self.source)
+        }
+    }
+
+    pub(in crate::native) fn read(&self, cmd: &str) -> serde_json::Value {
+        let mut result = self.result(cmd);
+        if self.binding.is_some()
+            && (result.get("rows").is_some() || result.get("failed").is_some())
+        {
+            let (source, failure) = match cmd {
+                "orders" | "orders stale" => self.origin(false),
+                "r3" | "r3 stale" => self.origin(true),
+                _ => (self.source.as_str(), self.source.as_str()),
+            };
+            result["source"] = json!(source);
+            if failure != source {
+                result["failed_source"] = json!(failure);
+            }
+        }
+        result
+    }
+
+    pub(in crate::native) fn lineage(&self) -> serde_json::Value {
+        let r3 = self.overlap.as_ref().is_some_and(|o| o.mode == 5);
+        json!({
+            "source":self.source, "mapping":self.mapping_version(), "sequence":self.sequence.0,
+            "cut":self.cut, "floor":self.receipt.0, "receipt":self.receipt,
+            "images":self.images.values().collect::<Vec<_>>(),
+            "gap":self.binding.as_ref().and_then(|b| b.gaps.last()),
+            "gaps":self.binding.as_ref().map(|b| &b.gaps),
+            "orders_source":self.origin(false).0,
+            "r3_source":r3.then(|| self.origin(true).0),
+        })
+    }
+}

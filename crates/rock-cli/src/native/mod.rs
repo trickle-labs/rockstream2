@@ -17,7 +17,7 @@ use cdc::Source;
 use db::Authority;
 use rock_engine::{JoinCountEngine, Limits};
 use serde_json::{Value, json};
-use state::{Engine, State};
+use state::{Engine, Request, State};
 use std::{
     env,
     error::Error,
@@ -241,6 +241,22 @@ pub(super) fn run() -> Outcome<()> {
         .ok_or("expected Silo port")?;
     let name = args.next().ok_or("expected private bucket")?;
     let bucket = name.to_str().ok_or("invalid bucket")?;
+    let replacement = if mode == "resnapshot" {
+        if !cfg!(all(debug_assertions, feature = "test-publication-gate"))
+            || env::var("ROCKSTREAM_NATIVE_MS110").as_deref() != Ok("1")
+            || env::var_os("ROCKSTREAM_NATIVE_TERMINAL").is_some()
+        {
+            return Err("replacement disabled".into());
+        }
+        let request =
+            env::var("ROCKSTREAM_NATIVE_REQUEST").map_err(|_| "expected replacement request")?;
+        if request.len() > 1024 {
+            return Err("oversized replacement request".into());
+        }
+        Some(serde_json::from_str::<Request>(&request).map_err(|_| "invalid replacement request")?)
+    } else {
+        None
+    };
     let inspection = match mode.to_str() {
         Some("inspect") => Some("orders"),
         Some("inspect-stale") => Some("orders stale"),
@@ -253,7 +269,11 @@ pub(super) fn run() -> Outcome<()> {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         || args.next().is_some()
-        || (mode != "init" && mode != "resume" && mode != "drain" && inspection.is_none())
+        || (mode != "init"
+            && mode != "resume"
+            && mode != "drain"
+            && inspection.is_none()
+            && replacement.is_none())
     {
         return Err("expected native init|resume|inspect|inspect-stale|drain PORT BUCKET".into());
     }
@@ -275,6 +295,7 @@ pub(super) fn run() -> Outcome<()> {
             bucket,
             mode == "init",
             mode == "drain",
+            replacement,
             inspection,
             overlap,
         ))
@@ -292,21 +313,25 @@ async fn start(
     bucket: &str,
     fresh: bool,
     drain: bool,
+    replacement: Option<Request>,
     inspection: Option<&str>,
     overlap: Option<u8>,
 ) -> Outcome<()> {
     let started = Instant::now();
     let (plan, schemas) = super::w1g_profile()?;
-    let mut engine = Engine {
-        sales: JoinCountEngine::new(&plan, LIMITS).map_err(|_| "W1-G plan")?,
-        counters: counters::Counters::default(),
-        filtered: if overlap == Some(5) {
-            Some(JoinCountEngine::new(&plan, LIMITS).map_err(|_| "W1-G plan")?)
-        } else {
-            None
-        },
-        schemas,
+    let new_engine = |limits| -> Outcome<Engine<'_>> {
+        Ok(Engine {
+            sales: JoinCountEngine::new(&plan, limits).map_err(|_| "W1-G plan")?,
+            counters: counters::Counters::default(),
+            filtered: if overlap == Some(5) {
+                Some(JoinCountEngine::new(&plan, limits).map_err(|_| "W1-G plan")?)
+            } else {
+                None
+            },
+            schemas: schemas.clone(),
+        })
     };
+    let mut engine = new_engine(LIMITS)?;
     if drain {
         bounded("drain", db::drain(port, bucket, &mut engine, overlap)).await?;
         writeln!(io::stdout(), "{}", json!({"drained":true}))?;
@@ -317,18 +342,12 @@ async fn start(
         Authority::open(port, bucket, fresh, overlap.is_some()),
     )
     .await?;
-    let (mut state, source, seed) = if fresh {
-        let (source, tx, id) = Source::bootstrap(|| {
-            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
-            if env::var("ROCKSTREAM_NATIVE_FAULT").as_deref() == Ok("snapshot") {
-                eprintln!("HIT snapshot");
-                if command(&mut io::stdin().lock())? != "continue" {
-                    return Err("snapshot gate".into());
-                }
-            }
-            Ok(())
-        })?;
-
+    let (mut state, mut source, seed) = if fresh {
+        let (source, tx, id) = if authority.ms110() {
+            Source::bootstrap_native(snapshot_gate)?
+        } else {
+            Source::bootstrap(snapshot_gate)?
+        };
         let mut state = match overlap {
             Some(mode) => State::new_overlap(id, mode),
             None => State::new(id),
@@ -345,28 +364,110 @@ async fn start(
         } else {
             bounded("State::restore", State::restore(&authority.db, &mut engine)).await?
         };
+        if authority.ms110() != state.binding_source().is_some() {
+            return Err("source format mismatch".into());
+        }
         (state, None, slatedb::WriteBatch::new())
     };
     // Advance the native replay watermark even on idle replacement. The
     // owner record never changes the source sequence, cut or receipt.
+    let prior_epoch = authority
+        .epoch
+        .checked_sub(1)
+        .ok_or("missing prior epoch")?;
+    if let Some(request) = &replacement
+        && !state.selected(request)?
+    {
+        state
+            .validate_request(request, bucket, prior_epoch)
+            .map_err(|_| "stale replacement request")?;
+    }
     bounded("authority.commit", authority.commit(seed, true)).await?;
     bounded("authority.activate", authority.activate()).await?;
     bounded("authority.collect", authority.collect()).await?;
+    if let Some(request) = replacement
+        && !state.selected(&request)?
+    {
+        bounded("replacement admission", authority.admit()).await?;
+        let reason = Source::loss(&state.source, state.cut, state.mapping_version())?;
+        let slot = format!("wfslot_{}", request.operation);
+        let (mut fresh, tx, id) =
+            Source::replacement_snapshot(&state.source, &slot, snapshot_gate)?;
+        drop(engine);
+        // Leave half of the evaluation bytes and rows for old and new maps.
+        engine = new_engine(Limits {
+            state_rows: 512,
+            output_rows: 256,
+            bytes: 8 << 20,
+            work: 40_000_000,
+            ..LIMITS
+        })?;
+        let (next, batch) = state.replacement(&mut engine, request.clone(), reason, id, &tx)?;
+        #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+        hit("preselect")?;
+        bounded("selection admission", authority.admit()).await?;
+        state.validate_request(&request, bucket, prior_epoch)?;
+        if Source::loss(&state.source, state.cut, state.mapping_version())? != reason {
+            return Err("changed continuity evidence".into());
+        }
+        fresh.recheck(next.cut)?;
+        fresh.retention()?;
+        if started.elapsed() >= Duration::from_secs(20) {
+            return Err("replacement deadline".into());
+        }
+        bounded("selection", authority.commit(batch, false)).await?;
+        #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+        hit("selected")?;
+        state = next;
+        source = Some(fresh);
+    }
     if started.elapsed() >= Duration::from_secs(20) {
         return Err("activation deadline".into());
     }
     if inspection.is_none() {
-        let source = match source {
+        let mut source = match source {
             Some(seed) => seed,
             None => Source::resume(&state.source, state.cut)?,
         };
-        serve(&authority, source, &mut engine, &mut state).await?;
+        if authority.ms110() {
+            source.require_mapping(state.mapping_version())?;
+        }
+        if started.elapsed() >= Duration::from_secs(20) {
+            return Err("activation deadline".into());
+        }
+        serve(&authority, source, &mut engine, &mut state, overlap).await?;
     }
     // A blocked inspection pipe must not leave unmonitored background maintenance.
     bounded("close", async { authority.close().await }).await?;
     if let Some(command) = inspection {
-        let result = inspection_result(&state, command, overlap, &mut engine.counters)?;
+        let result = inspect(&authority, &state, command, overlap, &mut engine.counters)?;
         writeln!(io::stdout(), "{result}")?;
+    }
+    Ok(())
+}
+
+fn inspect(
+    authority: &Authority,
+    state: &State,
+    command: &str,
+    overlap: Option<u8>,
+    counts: &mut counters::Counters,
+) -> Outcome<Value> {
+    let mut result = inspection_result(state, command, overlap, counts)?;
+    if authority.ms110() {
+        result["epoch"] = json!(authority.epoch);
+        result["lineage"] = state.lineage();
+    }
+    Ok(result)
+}
+
+fn snapshot_gate() -> Result<()> {
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    if env::var("ROCKSTREAM_NATIVE_FAULT").as_deref() == Ok("snapshot") {
+        eprintln!("HIT snapshot");
+        if command(&mut io::stdin().lock())? != "continue" {
+            return Err("snapshot gate".into());
+        }
     }
     Ok(())
 }
@@ -376,6 +477,7 @@ async fn serve(
     mut source: Source,
     engine: &mut Engine<'_>,
     state: &mut State,
+    _overlap: Option<u8>,
 ) -> Outcome<()> {
     let trace = match env::var_os("ROCKSTREAM_NATIVE_TRACE") {
         None => None,
@@ -397,6 +499,25 @@ async fn serve(
     let mut monitored = Instant::now();
     authority.check()?;
     source.ack(state.cut)?;
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    if state.replacement_seed() {
+        hit("feedback")?;
+        if env::var("ROCKSTREAM_NATIVE_FAULT").as_deref() == Ok("snapshot") {
+            eprintln!(
+                "SEEDED {}",
+                inspect(
+                    authority,
+                    state,
+                    "orders stale",
+                    _overlap,
+                    &mut engine.counters
+                )?
+            );
+            if command(&mut io::stdin().lock())? != "continue" {
+                return Err("seed inspection".into());
+            }
+        }
+    }
     let (requests, inbox) = mpsc::sync_channel(1);
     let (outbox, replies) = mpsc::sync_channel(1);
     // Slow clients cannot hold the writer or an expired snapshot.
@@ -471,7 +592,12 @@ async fn serve(
             bounded("authority.admit", authority.admit()).await?;
             let prior = state.cut;
             let r3_failed = state.r3_failed();
-            let batch = state.apply(engine, &tx)?;
+            let batch = if authority.ms110() {
+                source.recheck(tx.lsn)?;
+                state.apply_bound(engine, &tx, source.incarnation(), source.mapping_version())?
+            } else {
+                state.apply(engine, &tx)?
+            };
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
             if tx.lsn == prior
                 && batch.is_empty()
