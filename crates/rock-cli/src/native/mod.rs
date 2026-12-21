@@ -321,6 +321,19 @@ async fn bounded<T>(stage: &'static str, op: impl Future<Output = Outcome<T>>) -
         .map_err(|_| format!("{stage} deadline"))?
 }
 
+async fn close_on_resume_error<T>(
+    result: Result<T>,
+    close: impl Future<Output = Outcome<()>>,
+) -> Outcome<T> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(error) => match bounded("close", close).await {
+            Ok(()) => Err(error.into()),
+            Err(close_error) => Err(format!("{error}; close failed: {close_error}").into()),
+        },
+    }
+}
+
 async fn start(
     port: u16,
     bucket: &str,
@@ -446,7 +459,10 @@ async fn start(
     if inspection.is_none() {
         let mut source = match source {
             Some(seed) => seed,
-            None => Source::resume(&state.source, state.cut)?,
+            None => {
+                close_on_resume_error(Source::resume(&state.source, state.cut), authority.close())
+                    .await?
+            }
         };
         if authority.ms110() {
             source.require_mapping(state.mapping_version())?;
@@ -699,6 +715,31 @@ async fn serve(
 #[cfg(test)]
 mod inspection_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn resume_failure_closes_and_preserves_both_errors() {
+        use std::cell::Cell;
+        let closed = Cell::new(false);
+        let result = close_on_resume_error::<()>(Err("replication slot missing".into()), async {
+            closed.set(true);
+            Ok(())
+        })
+        .await;
+        assert!(closed.get());
+        assert_eq!(result.unwrap_err().to_string(), "replication slot missing");
+        let result = close_on_resume_error::<()>(Err("replication slot missing".into()), async {
+            Err("storage reserve exhausted".into())
+        })
+        .await;
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "replication slot missing; close failed: storage reserve exhausted"
+        );
+        let result =
+            close_on_resume_error(Ok(7), async { panic!("successful resume must not close") })
+                .await;
+        assert_eq!(result.unwrap(), 7);
+    }
 
     #[test]
     fn ready_refuses_a_full_pipe_at_deadline() -> Outcome<()> {
