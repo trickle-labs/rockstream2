@@ -129,6 +129,58 @@ PostgreSQL directory remains available for manual removal.
   the latest prefix are required. A silently removed terminal WAL object
   could resemble an older valid database.
 
+## Experimental MS-110 recovery
+
+Use `ROCKSTREAM_NATIVE_MS110=1` only for a new isolated development
+bucket. Never change formats on an existing store. Preserve the same
+result count, exclusive supervisor and private endpoint across launches.
+[Replacement](../design/consistency-and-storage.md#explicit-source-replacement-ms-110-proposal)
+remains disabled.
+
+The [admission ledger](../../crates/rock-cli/src/native/recovery_budget.rs)
+counts every outgoing HTTP attempt through close, including background
+tasks. It holds ambiguous PUTs until excluded recovery. Reconciliation uses
+confirmed writes sampled before listing, plus subsequent and unconfirmed
+writes. Only actual disappearance releases failed-deletion debt.
+Ordinary work stops at 256 objects or 16 MiB and cannot spend the
+recovery allowance. From there the total must stay strictly below
+768 objects and 48 MiB, including reservations.
+
+| Allowance | Maximum PUT attempts | Maximum PUT bytes |
+| --- | ---: | ---: |
+| Ordinary work between reconciliations | 120 | 5 MiB |
+| Each of six recovery attempts | 64 | 4 MiB |
+| Each of two offline cleanup passes | 4 | 512 KiB |
+
+A recovery attempt includes the writer, fencing, compaction, owner flush,
+shutdown and separate inventory and collection calls. The writer and
+control handles have 1,024 calls each per grant, after a read-only
+preflight with 1,024 calls. Refusal terminates the affected authority.
+Stop launch loops. Exclude all processes, sessions, relaunch rights and
+pending I/O before inspecting or retrying. An error or timeout never
+proves an outstanding PUT failed.
+
+Ordinary input leaves at most 64 replay files. Writable recovery requires
+[verified continuity](../../crates/rock-cli/src/native/recovery_tail.rs)
+through 66 and can append only one fence and one owner, at most 68 in
+flight. For 67 or 68, run `rockstream native drain PORT BUCKET` under the
+same exclusion and format settings. The [drain](../../crates/rock-cli/src/native/recovery_drain.rs)
+replays without a WAL append, flushes a new owner through SlateDB and
+checks every non-owner record against the selected tables after close.
+It never serves or contacts PostgreSQL. Confirm process exit and drain
+endpoint I/O before the next ordinary invocation.
+
+Recovery recomputes whole remaining attempts from physical inventory and
+unused identifiers. Normal opens require four attempts, maintenance
+requires three. When space prevents entry, a bounded offline collection
+may run alone and report failure. Resolve the cause and recheck exclusion.
+For the terminal part of an interrupted recovery only, an excluded
+supervisor may set `ROCKSTREAM_NATIVE_TERMINAL=confirmed` when the normal
+minimum no longer fits. This requires one remaining attempt through 64,
+three at 65–66 and two at 67–68. A terminal attempt has no promise of
+another interruption. It cannot increase any grant or admit ordinary
+work without full replenishment. No unbounded retry guarantee applies.
+
 ## Overlapping results
 
 The [MS-106 fixture](../design/native-overlap.md) is an opt-in development
