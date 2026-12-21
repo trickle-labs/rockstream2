@@ -98,22 +98,45 @@ def start_postgres():
     try:
         for _ in range(30):
             ready = subprocess.run(
-                ["docker", "exec", name, "pg_isready", "-U", "postgres"],
+                ["docker", "exec", name, "pg_isready", "-h", "127.0.0.1", "-U", "postgres"],
                 capture_output=True, env=silo_environment(),
             )
             if ready.returncode == 0:
                 return name, port
             time.sleep(1)
-        logs = subprocess.run(["docker", "logs", name], capture_output=True, env=silo_environment())
-        raise RuntimeError(
-            "PostgreSQL 18.7 did not become ready: "
-            + logs.stdout.decode("utf-8", errors="replace")[-4096:]
-            + logs.stderr.decode("utf-8", errors="replace")[-4096:]
-        )
+        report_postgres_logs(name)
+        raise RuntimeError("PostgreSQL 18.7 did not become ready")
     except BaseException:
         subprocess.run(["docker", "stop", name], check=False,
                        stdout=subprocess.DEVNULL, env=silo_environment())
         raise
+
+
+def report_postgres_logs(name):
+    process = None
+    try:
+        process = subprocess.Popen(["docker", "logs", "--tail", "100", name],
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   env=silo_environment())
+        logs = subprocess.run(["head", "-c", "8192"], stdin=process.stdout,
+                              capture_output=True, timeout=5)
+        text = logs.stdout.lower()
+        print("PostgreSQL fixture log summary:",
+              f"log_contains_ready={b'ready to accept connections' in text}",
+              f"log_contains_shutdown={b'shut down' in text}", f"log_contains_fatal={b'fatal:' in text}",
+              file=sys.stderr, flush=True)
+    except Exception:
+        print("PostgreSQL fixture log summary unavailable", file=sys.stderr, flush=True)
+    finally:
+        if process is not None:
+            try:
+                if process.stdout is not None:
+                    process.stdout.close()
+                if process.poll() is None:
+                    process.kill()
+                process.wait(timeout=1)
+            except Exception:
+                pass
 
 
 def expect_negative(result, marker, label):
@@ -793,6 +816,10 @@ def main():
                           "scope": "local smoke only; not G0.2 qualification",
                           "sample_ms": {"create": first[3], "matching_update": second[3],
                                         "concurrent_updates": [r[3] for r in writes], "read": current[3]}}, indent=2))
+    except BaseException:
+        if postgres_name is not None:
+            report_postgres_logs(postgres_name)
+        raise
     finally:
         if postgres_name is not None:
             subprocess.run(["docker", "stop", postgres_name], check=True,
