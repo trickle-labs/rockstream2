@@ -1,7 +1,10 @@
 //! MS-110 only. The catalog retains the bootstrap binding. The head records
 //! every selected handoff and the source of each frozen outcome.
 use super::*;
-use crate::native::{cdc::binding, counters::Counters};
+use crate::native::{
+    cdc::binding,
+    counters::{Counters, MapCharge},
+};
 
 // Reserve space in the smaller head for future receipts, including escaped
 // region names. Exhaustion refuses the next replacement before selection.
@@ -307,7 +310,7 @@ impl State {
     // 512-state / 256-output kernels. Reserve the remaining 1024 state and
     // 512 output rows before allocating the replacement. Each order can
     // match one customer, and a frozen projection may keep its old support.
-    fn replacement_budget(&self, seed: &Tx) -> Outcome<()> {
+    fn replacement_budget(&self, seed: &Tx) -> Outcome<MapCharge> {
         let orders = seed
             .changes
             .iter()
@@ -343,10 +346,36 @@ impl State {
             .checked_add(seed.changes.len())
             .and_then(|n| n.checked_add(outputs))
             .ok_or("state count")?;
-        if outputs > 512 || rows > 1024 {
+        // Logical bytes, excluding allocator overhead. Reserve a record per
+        // row for map, staging, encoded mutation and batch, plus both heads
+        // and a serialization and batch copy of the new head. Head space
+        // includes the frozen overlap maps, receipt and bounded gap history.
+        let bytes = rows
+            .checked_mul(4 * MAX_RECORD)
+            .and_then(|n| n.checked_add(4 * MAX_OVERLAP_HEAD))
+            .ok_or("replacement map bytes")?;
+        // Charge a unit per reserved byte. For map work, bound even a full
+        // scan per operation: image insert, touched key, projection lookup
+        // and insert, prior scan and membership, frozen copy and head scan.
+        let work = rows
+            .checked_mul(8 * (MAX_ROWS + 1))
+            .and_then(|n| n.checked_add(bytes))
+            .ok_or("replacement map work")?;
+        // Reserve both kernels even when the chosen mode needs only one.
+        use crate::native::{LIMITS, MS110_LIMITS};
+        if outputs > LIMITS.output_rows - 2 * MS110_LIMITS.output_rows
+            || rows > LIMITS.state_rows - 2 * MS110_LIMITS.state_rows
+            || bytes > LIMITS.bytes - 2 * MS110_LIMITS.bytes
+            || work > LIMITS.work - 2 * MS110_LIMITS.work
+        {
             return Err("replacement map budget".into());
         }
-        Ok(())
+        Ok(MapCharge {
+            state_rows: rows,
+            output_rows: outputs,
+            bytes,
+            work,
+        })
     }
 
     pub(in crate::native) fn replacement(
@@ -372,7 +401,7 @@ impl State {
         {
             return Err("invalid replacement seed or engine".into());
         }
-        self.replacement_budget(seed)?;
+        engine.counters.reserve_maps(self.replacement_budget(seed)?);
         let current = self.binding.as_ref().ok_or("missing binding")?;
         let gap = Gap {
             request,
@@ -473,7 +502,7 @@ impl State {
             };
         };
         let (bucket, epoch) = std::str::from_utf8(owner.ok_or("missing owner")?)?
-            .strip_prefix("ms110-v1/")
+            .strip_prefix("ms110-v2/")
             .and_then(|s| s.split_once(':'))
             .ok_or("invalid owner")?;
         let writer: u64 = epoch.parse()?;

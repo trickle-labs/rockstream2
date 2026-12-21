@@ -41,7 +41,7 @@ async fn inventory(store: &dyn ObjectStore, path: &str) -> Outcome<Inventory> {
         {
             total.compactions = total.compactions.max(id.parse()?);
         }
-        if path.starts_with("ms110-v1/") {
+        if path.starts_with("ms110-v2/") {
             if item.size > 2 << 20 {
                 return Err("oversize storage object".into());
             }
@@ -159,16 +159,16 @@ async fn prepare(
     drain: bool,
 ) -> Outcome<Prepared> {
     let version = match std::env::var("ROCKSTREAM_NATIVE_MS110") {
-        Ok(value) if value == "1" => "ms110-v1",
+        Ok(value) if value == "1" => "ms110-v2",
         Err(std::env::VarError::NotPresent) if overlap => "ms106-v1",
         Err(std::env::VarError::NotPresent) => "ms105-v1",
         _ => return Err("invalid native format".into()),
     };
-    if drain && version != "ms110-v1" {
+    if drain && version != "ms110-v2" {
         return Err("drain requires MS-110".into());
     }
     let path = format!("{version}/{bucket}");
-    let budget = (version == "ms110-v1").then(|| Budget::new(&path));
+    let budget = (version == "ms110-v2").then(|| Budget::new(&path));
     let store = match &budget {
         Some(b) => recovery_dispatch::store(port, bucket, Arc::new(b.clone()))?,
         None => super::super::silo_store(port, bucket, 1)?,
@@ -548,6 +548,26 @@ impl Authority {
         self.check()
     }
 
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    pub async fn references(&self) -> Outcome<Value> {
+        self.check()?;
+        let admin = Admin::builder(self.path.clone(), self.store.clone()).build();
+        let head = admin.read_manifest(None).await?.ok_or("missing manifest")?;
+        if head.writer_epoch() != self.epoch || head.checkpoints().len() > 8 {
+            return Err("unverified reference sample".into());
+        }
+        let mut protected = Vec::new();
+        for checkpoint in head.checkpoints() {
+            let prior = admin
+                .read_manifest(Some(checkpoint.manifest_id))
+                .await?
+                .ok_or("missing protected manifest")?;
+            protected.push(prior);
+        }
+        self.check()?;
+        Ok(json!({"head":head,"protected":protected}))
+    }
+
     pub async fn stats(&self, state: &State) -> Outcome<Value> {
         let total = inventory(self.store.as_ref(), &self.path).await?;
         let manifest = self.db.manifest();
@@ -568,7 +588,7 @@ mod tests {
 
     #[tokio::test]
     async fn excluded_cleanup_releases_old_fences_but_preserves_replay() -> Outcome<()> {
-        let path = "ms110-v1/cleanup";
+        let path = "ms110-v2/cleanup";
         let store = Arc::new(InMemory::new());
         for i in 1..=3 {
             let db = Db::builder(path, store.clone())

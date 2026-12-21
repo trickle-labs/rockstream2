@@ -100,7 +100,10 @@ def oracle(sql, count, cut, source, prior, freeze):
                 RAISE EXCEPTION 'expected SQL overflow';
                 EXCEPTION WHEN numeric_value_out_of_range THEN NULL; END $$;""")
     sales, orders = base.oracle(sql, cut, prior["orders"] if freeze or frozen else None)
-    values = {"sales": dict(sales, source=source), "orders": dict(orders, source=source)}
+    values = {
+        "sales": dict(sales, source=source),
+        "orders": dict(orders, source=source),
+    }
     for i in range(1, count):
         name = f"r{i + 1}"
         if name == "r3" and (freeze or frozen):
@@ -138,14 +141,25 @@ class Run(base.Run):
         self.count = count
         self.slot = "wfslot"
         self.request = None
+        self.reason = "missing"
         self.started = time.monotonic()
         self.workers = 0
         self.previous = run.bucket.stats()
 
     @contextmanager
-    def worker(self, mode, fault=None, exclusive=True, diagnostics=subprocess.PIPE, output=subprocess.PIPE):
+    def worker(
+        self,
+        mode,
+        fault=None,
+        exclusive=True,
+        diagnostics=subprocess.PIPE,
+        output=subprocess.PIPE,
+    ):
         self.workers += 1
-        require(self.workers <= 20 and time.monotonic() - self.started < 180, "fixture budget")
+        require(
+            self.workers <= 20 and time.monotonic() - self.started < 180,
+            "fixture budget",
+        )
         with tempfile.TemporaryDirectory(dir="/private/tmp") as scratch:
             env = {"HOME": scratch, "TMPDIR": scratch, "ROCKSTREAM_NATIVE_MS110": "1"}
             if exclusive:
@@ -201,7 +215,10 @@ class Run(base.Run):
             stats["peak_count"] < 768 and stats["peak_bytes"] < 48 << 20 and stats["requests"] <= 8192,
             "object or attempt budget",
         )
-        require(sum(op["requests"] for op in stats["wire_operations"].values()) <= 8192, "wire attempt budget")
+        require(
+            sum(op["requests"] for op in stats["wire_operations"].values()) <= 8192,
+            "wire attempt budget",
+        )
         equal(stats["wire_handler_iterations"], 0)
         equal(stats["operations_inflight"], 0)
         self.previous = stats
@@ -226,9 +243,18 @@ class Run(base.Run):
         for _ in range(100):
             status = self.slot_status()
             values = [status["confirmed"], *status["positions"]]
-            require(all(v is None or 0 <= v <= cut for v in values), "feedback ahead of durability")
+            require(
+                all(v is None or 0 <= v <= cut for v in values),
+                "feedback ahead of durability",
+            )
             if status["active"] and values == [cut] * 4:
-                record("feedback", slot=self.slot, cut=cut, seconds=time.monotonic() - start, **status)
+                record(
+                    "feedback",
+                    slot=self.slot,
+                    cut=cut,
+                    seconds=time.monotonic() - start,
+                    **status,
+                )
                 return
             if time.monotonic() - start >= 3:
                 break
@@ -249,7 +275,17 @@ class Run(base.Run):
         record("dropped", slot=self.slot, cut=cut)
 
     def capture(
-        self, cut, source, sequence, gap, prior=None, xid=0, keys=None, freeze=False, mapping=1, notes=None
+        self,
+        cut,
+        source,
+        sequence,
+        gap,
+        prior=None,
+        xid=0,
+        keys=None,
+        freeze=False,
+        mapping=1,
+        notes=None,
     ):
         start = time.monotonic()
         rows = images(self.sql)
@@ -276,13 +312,20 @@ class Run(base.Run):
         return expected
 
     def snapshot(self, prior=None):
-        equal(self.sql("SELECT slot_name FROM pg_replication_slots"), self.slot)
+        slots = self.sql("SELECT slot_name FROM pg_replication_slots ORDER BY slot_name").splitlines()
+        equal(slots, [self.slot] if self.reason == "missing" else ["wfslot", self.slot])
         status = self.slot_status()
         cut = status["confirmed"]
         require(type(cut) is int and cut > 0, "missing slot point")
         record("slot_initial", slot=self.slot, **status)
+        mapping = int(
+            self.sql("""
+            SELECT 1 + count(*) FROM pg_attribute
+            WHERE attrelid='orders'::regclass AND attname='note' AND NOT attisdropped
+        """)
+        )
         source = self.sql(f"""
-            SELECT concat_ws(':','ms110',1,system_identifier,timeline_id,'postgres',d.oid,
+            SELECT concat_ws(':','ms110',{mapping},system_identifier,timeline_id,'postgres',d.oid,
                              'wfpub',p.oid,'customers'::regclass::oid,'orders'::regclass::oid,
                              '{self.slot}',{cut})
             FROM pg_control_system(),pg_control_checkpoint(),pg_database d,pg_publication p
@@ -295,11 +338,11 @@ class Run(base.Run):
                 "request": self.request,
                 "sequence": prior["sequence"],
                 "mapping": prior["lineage"]["mapping"],
-                "reason": "missing",
+                "reason": self.reason,
                 "seed": cut,
             }
         )
-        return self.capture(cut, source, 1, gap, prior)
+        return self.capture(cut, source, 1, gap, prior, mapping=mapping)
 
     def change(self, prior, dml, keys, freeze=False, mapping=1):
         def notes():
@@ -350,7 +393,10 @@ class Run(base.Run):
             [stats[k] for k in ("cut", "floor", "sequence", "receipts", "queued")],
             [cut, cut, expected["sequence"], 1, 0],
         )
-        require(stats["peak_queued"] <= 2 and stats["source_restart_lag"] <= 32 << 20, "queue or lag")
+        require(
+            stats["peak_queued"] <= 2 and stats["source_restart_lag"] <= 32 << 20,
+            "queue or lag",
+        )
 
     def inspect(self, expected):
         start = time.monotonic()
@@ -401,7 +447,13 @@ def prepare(run, prior, offline, stale=False):
     gap_commit = base.commit(run.sql, offline)
     start = time.monotonic()
     run.reject(f"replication slot missing (last committed cut {prior['cut']})")
-    record("loss", reason="missing", cut=prior["cut"], gap_commit=gap_commit, seconds=time.monotonic() - start)
+    record(
+        "loss",
+        reason="missing",
+        cut=prior["cut"],
+        gap_commit=gap_commit,
+        seconds=time.monotonic() - start,
+    )
     run.drain()
     equal(run.sql("SELECT count(*) FROM pg_replication_slots"), "0")
     epoch = run.inspect(prior)
@@ -411,6 +463,98 @@ def prepare(run, prior, offline, stale=False):
         run.drain()
         equal(run.sql("SELECT count(*) FROM pg_replication_slots"), "0")
         epoch = run.inspect(prior)
+    fresh_request(run, prior, epoch)
+
+
+def invalidated(run, reason):
+    a = setup(run)
+    gap = base.commit(run.sql, B.format(hidden=-2))
+    equal(run.slot_status()["confirmed"], a["cut"])
+    run.reason = reason
+    idle = reason == "idle_timeout"
+    setting, value = ("idle_replication_slot_timeout", "1s") if idle else ("max_slot_wal_keep_size", "1MB")
+
+    def configure(command, expected):
+        run.sql(command)
+        equal(run.sql("SELECT pg_reload_conf()"), "t")
+        equal(run.sql("SHOW " + setting), expected)
+
+    configure(f"ALTER SYSTEM SET {setting} = '{value}'", value)
+    sql = """
+        SELECT json_build_object('inactive',NOT active AND active_pid IS NULL,
+            'since',inactive_since,'reason',invalidation_reason,'status',wal_status,
+            'restart',restart_lsn-'0/0','confirmed',confirmed_flush_lsn-'0/0',
+            'insert',pg_current_wal_insert_lsn()-'0/0',
+            'idle',current_setting('idle_replication_slot_timeout'),
+            'keep',current_setting('max_slot_wal_keep_size'))
+        FROM pg_replication_slots WHERE slot_name='wfslot' AND database=current_database()
+          AND plugin='pgoutput' AND NOT temporary AND NOT two_phase AND NOT failover AND NOT synced
+    """
+    before = json.loads(run.sql(sql))
+    require(
+        before["inactive"] and before["since"] and before["reason"] is None,
+        "inactive slot",
+    )
+    equal(before["confirmed"], a["cut"])
+    record("before_fault", **before)
+    if not idle:
+        equal(before["idle"], "0")
+        equal(run.sql("SHOW wal_segment_size"), "16MB")
+        for _ in range(2):
+            run.sql("SELECT pg_logical_emit_message(false,'fixture','x'),pg_switch_wal()")
+    for attempt in range(6 if idle else 3):
+        started = time.monotonic()
+        run.sql("CHECKPOINT")
+        status = json.loads(run.sql(sql))
+        record(
+            "checkpoint",
+            attempt=attempt + 1,
+            seconds=time.monotonic() - started,
+            **status,
+        )
+        require(
+            status["inactive"] and 0 <= status["insert"] - before["insert"] <= 34 << 20,
+            "fault WAL",
+        )
+        if status["reason"]:
+            break
+        time.sleep(1)
+    equal(status["reason"], reason)
+    if not idle:
+        equal(status["status"], "lost")
+    configure("ALTER SYSTEM RESET " + setting, "0" if idle else "64MB")
+    start = time.monotonic()
+    run.reject(f"replication slot invalid: {reason} (last committed cut {a['cut']})")
+    record(
+        "loss",
+        reason=reason,
+        cut=a["cut"],
+        gap_commit=gap,
+        seconds=time.monotonic() - start,
+    )
+    run.drain()
+    after = json.loads(run.sql(sql))
+    equal(after["reason"], reason)
+    require(
+        after["confirmed"] in (None, a["cut"]) and after["inactive"],
+        "feedback after loss",
+    )
+    record("invalidated", **after)
+    fresh_request(run, a, run.inspect(a))
+    replace(run, a)
+    # Only the original, proven-invalid fixture slot can be retired after selection.
+    final = json.loads(run.sql(sql))
+    equal(final["reason"], reason)
+    require(
+        final["inactive"] and final["confirmed"] == after["confirmed"],
+        "changed predecessor",
+    )
+    run.sql("SELECT pg_drop_replication_slot('wfslot')")
+    equal(run.sql("SELECT slot_name FROM pg_replication_slots"), run.slot)
+    record("retired", slot="wfslot", reason=reason)
+
+
+def fresh_request(run, prior, epoch):
     run.request = request(run.bucket.name, prior, epoch)
     run.slot = "wfslot_" + run.request["operation"]
     record("request", payload=run.request)
@@ -430,7 +574,9 @@ def replace(run, prior, concurrent=True):
         equal(run.slot_status()["positions"], [None] * 3)
         expected = s
         if concurrent:
-            expected = run.change(s, C, [("C", 2), ("C", 3), ("O", 103), ("O", 104)])
+            mapping = s["lineage"]["mapping"]
+            dml = C if mapping == 1 else C.replace("amount=8", "amount=8,note='live'")
+            expected = run.change(s, dml, [("C", 2), ("C", 3), ("O", 103), ("O", 104)], mapping=mapping)
             equal(run.slot_status()["confirmed"], s["cut"])
         print("continue", file=child.stdin, flush=True)
         marker, value = base.line(child.stderr).split(" ", 1)
@@ -448,6 +594,43 @@ def replace(run, prior, concurrent=True):
     return expected
 
 
+def settlement(run):
+    a = setup(run)
+    prepare(run, a, B.format(hidden=-2))
+    c = replace(run, a)
+    prepare(run, c, "UPDATE orders SET amount=9 WHERE order_id=103;")
+    seed = replace(run, c, concurrent=False)
+    for cycle in range(8):
+        with run.process() as (ask, _):
+            equal(ask(), {"ready": seed["cut"]})
+            run.observe(ask, seed)
+            for phase in ("open", "settled"):
+                if phase == "settled":
+                    time.sleep(4)
+                    equal(ask("collect")["cut"], seed["cut"])
+                refs = ask("references")
+                inventory = run.bucket.inventory()
+                record("objects", cycle=cycle, phase=phase, refs=refs, inventory=inventory)
+                head = refs["head"]
+                equal(
+                    sorted(p["id"] for p in refs["protected"]),
+                    sorted(p["manifest_id"] for p in head["checkpoints"]),
+                )
+                prefix = f"ms110-v2/{run.bucket.name}/"
+                required = set()
+                for manifest in [head, *refs["protected"]]:
+                    require(not manifest["segments"] and not manifest["external_dbs"], "unexpected reference")
+                    require(prefix + f"manifest/{manifest['id']:020}.manifest" in inventory, "lost manifest")
+                    views = manifest["l0"] + [v for r in manifest["compacted"] for v in r["sst_views"]]
+                    required.update(prefix + "compacted/" + v["sst"]["id"] + ".sst" for v in views)
+                physical = {k for k in inventory if "/compacted/" in k}
+                require(required and required <= physical, "lost protected table")
+                if phase == "settled":
+                    equal(head["checkpoints"], [])
+                    equal(required, physical)
+    run.inspect(seed)
+
+
 def continuation(run, hidden, repeat=False):
     a = setup(run, healthy=run.count in (1, 2))
     prepare(run, a, B.format(hidden=hidden), stale=True)
@@ -463,8 +646,18 @@ def continuation(run, hidden, repeat=False):
         record("first_verified_update", seconds=time.monotonic() - start)
     run.inspect(d)
     # Across both twins the hidden row is invisible at C, then contributes at D.
-    equal(c["sales"]["rows"], [["East", 1, "800"], ["North", 2, "700"], ["West", 1, "600"]])
-    equal(d["sales"]["rows"], [["East", 2, str((8 + hidden) * 100)], ["North", 2, "1400"], ["West", 1, "600"]])
+    equal(
+        c["sales"]["rows"],
+        [["East", 1, "800"], ["North", 2, "700"], ["West", 1, "600"]],
+    )
+    equal(
+        d["sales"]["rows"],
+        [
+            ["East", 2, str((8 + hidden) * 100)],
+            ["North", 2, "1400"],
+            ["West", 1, "600"],
+        ],
+    )
     if repeat:
         prepare(
             run,
@@ -475,7 +668,11 @@ def continuation(run, hidden, repeat=False):
         next_seed = replace(run, d, concurrent=False)
         with run.process() as (ask, _):
             equal(ask(), {"ready": next_seed["cut"]})
-            updated = run.change(next_seed, "UPDATE orders SET amount=5 WHERE order_id=102;", [("O", 102)])
+            updated = run.change(
+                next_seed,
+                "UPDATE orders SET amount=5 WHERE order_id=102;",
+                [("O", 102)],
+            )
             run.observe(ask, updated)
         run.inspect(updated)
     record("witness", hidden=hidden, c=c["sales"]["rows"], d=d["sales"]["rows"])
@@ -484,9 +681,12 @@ def continuation(run, hidden, repeat=False):
 def interrupted(run, fault):
     a = setup(run)
     prepare(run, a, B.format(hidden=-2))
-    stalled = fault in ("drop", "lose")
-    site = "snapshot" if stalled else fault
-    with run.process("resnapshot", fault=site, kill=True, delayed=stalled) as (_, child):
+    stalled = fault in ("drop", "lose", "late")
+    site = "snapshot" if stalled else "selected" if fault == "lostselected" else fault
+    with run.process("resnapshot", fault=site, kill=True, delayed=stalled) as (
+        _,
+        child,
+    ):
         gate(child, site)
         s = run.snapshot(a)
         cut = s["cut"]
@@ -494,7 +694,10 @@ def interrupted(run, fault):
             run.bucket.arm("stall")
             print("continue", file=child.stdin, flush=True)
             run.bucket.wait()
-            require(not select.select([child.stdout], [], [], 0.15)[0], "READY during stalled replacement")
+            require(
+                not select.select([child.stdout], [], [], 0.15)[0],
+                "READY during stalled replacement",
+            )
             if fault == "lose":
                 run.bucket.release("lose")
         if fault == "feedback":
@@ -506,9 +709,19 @@ def interrupted(run, fault):
         require(not select.select([child.stdout], [], [], 0)[0], "premature READY")
     if stalled:
         require(run.bucket.active(), "no delayed WAL request")
+        added = None
         if fault == "drop":
             run.bucket.release("drop")
-        record("wal_delivery", action=fault)
+        elif fault == "late":
+            # wait4 has reaped the worker. Only now let the proxy forward the held WAL PUT.
+            equal(child.returncode, -signal.SIGKILL)
+            before = run.bucket.stats()
+            run.bucket.release("lose")
+            after = run.bucket.stats()
+            equal(after["wal_count"], before["wal_count"] + 1)
+            added = after["wal_bytes"] - before["wal_bytes"]
+            require(added > 0, "late WAL did not reach Silo")
+        record("wal_delivery", action=fault, wal_bytes_added=added)
         run.drain()
     # Resolve the exact operation from object storage before any orphan cleanup or source reconnection.
     if fault in ("snapshot", "preselect", "drop"):
@@ -521,7 +734,20 @@ def interrupted(run, fault):
             run.reject("stale replacement request", mode="resnapshot")
             run.drain()
             equal(run.sql("SELECT count(*) FROM pg_replication_slots"), "0")
-            run.inspect(a)
+            old_slot = run.slot
+            fresh_request(run, a, run.inspect(a))
+            require(run.slot != old_slot, "reused orphan")
+            replace(run, a)
+    elif fault == "lostselected":
+        # Resolve S before acting on the selected slot. Even the exact request
+        # may not recreate it or roll the operation back to the old lineage.
+        run.inspect(s)
+        run.drop(cut)
+        for mode in ("resume", "resnapshot"):
+            run.reject(f"replication slot missing (last committed cut {cut})", mode=mode)
+            run.drain()
+            equal(run.sql("SELECT count(*) FROM pg_replication_slots"), "0")
+            run.inspect(s)
     else:
         run.inspect(s)
         # The durable operation ID cannot be rebound. An exact retry reuses the selected
@@ -631,7 +857,10 @@ STREAM = {
         "INSERT INTO orders SELECT n,1,1 FROM generate_series(501,533) n;",
         "transaction mutation limit",
     ),
-    "bytes": (NOTE + "INSERT INTO orders VALUES(501,1,1,repeat('a',17000));", "postgres frame length"),
+    "bytes": (
+        NOTE + "INSERT INTO orders VALUES(501,1,1,repeat('a',17000));",
+        "postgres frame length",
+    ),
 }
 
 
@@ -697,22 +926,44 @@ def additive(run):
     with run.process() as (ask, _):
         equal(ask(), {"ready": a["cut"]})
         mapped = run.change(
-            a, NOTE + "UPDATE orders SET amount=3,note='first' WHERE order_id=102;", [("O", 102)], mapping=2
+            a,
+            NOTE + "UPDATE orders SET amount=3,note='first' WHERE order_id=102;",
+            [("O", 102)],
+            mapping=2,
         )
         run.observe(ask, mapped)
     run.inspect(mapped)
     with run.process() as (ask, _):
         equal(ask(), {"ready": mapped["cut"]})
         next_cut = run.change(
-            mapped, "UPDATE orders SET amount=4,note=NULL WHERE order_id=102;", [("O", 102)], mapping=2
+            mapped,
+            "UPDATE orders SET amount=4,note=NULL WHERE order_id=102;",
+            [("O", 102)],
+            mapping=2,
         )
         run.observe(ask, next_cut)
     run.inspect(next_cut)
     with run.process() as (ask, _):
         equal(ask(), {"ready": next_cut["cut"]})
-        empty = run.change(next_cut, "UPDATE orders SET note='' WHERE order_id=102;", [("O", 102)], mapping=2)
+        empty = run.change(
+            next_cut,
+            "UPDATE orders SET note='' WHERE order_id=102;",
+            [("O", 102)],
+            mapping=2,
+        )
         run.observe(ask, empty)
     run.inspect(empty)
+    prepare(
+        run,
+        empty,
+        B.format(hidden=-2) + "UPDATE orders SET note='gap' WHERE order_id=103;",
+    )
+    current = replace(run, empty)
+    equal(current["lineage"]["mapping"], 2)
+    equal(
+        [c["note"] for c in current["lineage"]["receipt"][2] if "note" in c],
+        [["gap", "live"], [None, None]],
+    )
 
 
 def authentication(run):
@@ -721,7 +972,12 @@ def authentication(run):
     data = run.root / "pg"
     hba = data / "pg_hba.conf"
     saved = hba.read_text()
-    env = {"PATH": os.environ["PATH"], "LC_ALL": "C", "TZ": "UTC", "PGPASSFILE": str(run.root / "absent")}
+    env = {
+        "PATH": os.environ["PATH"],
+        "LC_ALL": "C",
+        "TZ": "UTC",
+        "PGPASSFILE": str(run.root / "absent"),
+    }
 
     def switch(contents, trust):
         hba.write_text(contents)
@@ -767,12 +1023,35 @@ def authentication(run):
     unchanged(run, a)
 
 
-FAULTS = ("snapshot", "preselect", "drop", "lose", "selected", "feedback")
+FAULTS = (
+    "snapshot",
+    "preselect",
+    "drop",
+    "lose",
+    "late",
+    "selected",
+    "lostselected",
+    "feedback",
+)
 
 
 TWINS = ("twin5a", "twin5b", "twin0a", "twin0b", "twin1a", "twin2a")
 GUARDS = ("rows32", "rows33", "slotlost", "unknown", "unavailable")
-CASES = (*TWINS, *FAULTS, *GUARDS, "ahead", "bytes16384", "bytes16385", "auth", "note", *DDL, *STREAM)
+INVALIDATED = ("idle_timeout", "wal_removed")
+CASES = (
+    "settle",
+    *INVALIDATED,
+    *TWINS,
+    *FAULTS,
+    *GUARDS,
+    "ahead",
+    "bytes16384",
+    "bytes16385",
+    "auth",
+    "note",
+    *DDL,
+    *STREAM,
+)
 
 
 @contextmanager
@@ -794,11 +1073,18 @@ def main():
     signal.signal(signal.SIGALRM, base.timeout)
     name = args.case
     count = int(name[4]) if name in TWINS else 5
-    with backend(args.silo_port) as store, base.scenario(binary, store, name) as (raw, _):
+    with (
+        backend(args.silo_port) as store,
+        base.scenario(binary, store, name) as (raw, _),
+    ):
         run = Run(raw, count)
         equal(run.sql("SELECT count(*) FROM pg_replication_slots"), "0")
         if name in TWINS:
             continuation(run, -2 if name.endswith("a") else -7, repeat=name == "twin5a")
+        elif name == "settle":
+            settlement(run)
+        elif name in INVALIDATED:
+            invalidated(run, name)
         elif name in FAULTS:
             interrupted(run, name)
         elif name in GUARDS:
@@ -817,7 +1103,12 @@ def main():
             reject_stream(run, name)
         else:
             raise AssertionError("unhandled case")
-        record("fixture_complete", label=name, workers=run.workers, seconds=time.monotonic() - run.started)
+        record(
+            "fixture_complete",
+            label=name,
+            workers=run.workers,
+            seconds=time.monotonic() - run.started,
+        )
     record("complete", case=name)
 
 

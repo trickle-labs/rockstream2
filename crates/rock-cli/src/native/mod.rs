@@ -330,7 +330,9 @@ async fn start(
     inspection: Option<&str>,
     overlap: Option<u8>,
 ) -> Outcome<()> {
-    let started = Instant::now();
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(20))
+        .ok_or("activation deadline")?;
     let (plan, schemas) = super::w1g_profile()?;
     let new_engine = |limits| -> Outcome<Engine<'_>> {
         Ok(Engine {
@@ -350,6 +352,9 @@ async fn start(
         LIMITS
     };
     let mut engine = new_engine(limits)?;
+    if replacement.is_some() && overlap == Some(5) {
+        engine.counters.begin_hydration();
+    }
     if drain {
         bounded("drain", db::drain(port, bucket, &mut engine, overlap)).await?;
         writeln!(io::stdout(), "{}", json!({"drained":true}))?;
@@ -411,8 +416,10 @@ async fn start(
         let slot = format!("wfslot_{}", request.operation);
         let (mut fresh, tx, id) =
             Source::replacement_snapshot(&state.source, &slot, snapshot_gate)?;
+        let counters = std::mem::take(&mut engine.counters);
         drop(engine);
         engine = new_engine(limits)?;
+        engine.counters = counters;
         let (next, batch) = state.replacement(&mut engine, request.clone(), reason, id, &tx)?;
         #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
         hit("preselect")?;
@@ -423,7 +430,7 @@ async fn start(
         }
         fresh.recheck(next.cut)?;
         fresh.retention()?;
-        if started.elapsed() >= Duration::from_secs(20) {
+        if Instant::now() >= deadline {
             return Err("replacement deadline".into());
         }
         bounded("selection", authority.commit(batch, false)).await?;
@@ -432,7 +439,8 @@ async fn start(
         state = next;
         source = Some(fresh);
     }
-    if started.elapsed() >= Duration::from_secs(20) {
+    engine.counters.finish_activation();
+    if Instant::now() >= deadline {
         return Err("activation deadline".into());
     }
     if inspection.is_none() {
@@ -443,10 +451,18 @@ async fn start(
         if authority.ms110() {
             source.require_mapping(state.mapping_version())?;
         }
-        if started.elapsed() >= Duration::from_secs(20) {
+        if Instant::now() >= deadline {
             return Err("activation deadline".into());
         }
-        serve(&authority, source, &mut engine, &mut state, overlap).await?;
+        serve(
+            &authority,
+            source,
+            &mut engine,
+            &mut state,
+            overlap,
+            deadline,
+        )
+        .await?;
     }
     // A blocked inspection pipe must not leave unmonitored background maintenance.
     bounded("close", async { authority.close().await }).await?;
@@ -489,6 +505,7 @@ async fn serve(
     engine: &mut Engine<'_>,
     state: &mut State,
     _overlap: Option<u8>,
+    deadline: Instant,
 ) -> Outcome<()> {
     let trace = match env::var_os("ROCKSTREAM_NATIVE_TRACE") {
         None => None,
@@ -509,7 +526,7 @@ async fn serve(
     let mut maintenance = None;
     let mut monitored = Instant::now();
     authority.check()?;
-    source.ack(state.cut)?;
+    source.ack(state.cut, Some(deadline))?;
     #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
     if state.replacement_seed() {
         hit("feedback")?;
@@ -535,7 +552,12 @@ async fn serve(
     thread::spawn(move || {
         let mut input = io::stdin().lock();
         let mut output = io::stdout().lock();
+        let mut initial = true;
         while let Ok(response) = replies.recv() {
+            if initial && Instant::now() >= deadline {
+                break;
+            }
+            initial = false;
             if writeln!(output, "{response}")
                 .and_then(|_| output.flush())
                 .is_err()
@@ -548,6 +570,10 @@ async fn serve(
             }
         }
     });
+    authority.check()?;
+    if Instant::now() >= deadline {
+        return Err("activation deadline".into());
+    }
     outbox.try_send(json!({"ready":state.cut}))?;
 
     loop {
@@ -560,6 +586,10 @@ async fn serve(
         reader.expire(false);
         match inbox.try_recv() {
             Ok(cmd) if cmd == "quit" => return Ok(()),
+            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+            Ok(cmd) if cmd == "references" && authority.ms110() => {
+                outbox.try_send(bounded("references", authority.references()).await?)?;
+            }
             Ok(cmd) if matches!(cmd.as_str(), "stats" | "collect" | "maintain") => {
                 if cmd == "maintain" {
                     bounded("authority.flush", authority.flush()).await?;
@@ -628,7 +658,7 @@ async fn serve(
                     && (state.failed == Some(tx.lsn) || (!r3_failed && state.r3_failed())),
             );
             authority.check()?;
-            source.ack(state.cut)?;
+            source.ack(state.cut, None)?;
             if prior != state.cut
                 && let Some(socket) = &trace
             {

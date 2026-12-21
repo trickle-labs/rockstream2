@@ -30,7 +30,7 @@ fn snapshot(lsn: u64, rows: Vec<Row>) -> Tx {
 }
 
 async fn save(db: &Db, mut batch: WriteBatch, writer: u64) -> Outcome<()> {
-    batch.put(b"owner", format!("ms110-v1/{BUCKET}:{writer}"));
+    batch.put(b"owner", format!("ms110-v2/{BUCKET}:{writer}"));
     db.write(batch).await?.await_durable().await?;
     Ok(())
 }
@@ -202,7 +202,7 @@ async fn replacement_retires_obsolete_pairs_and_refuses_wrong_custody() -> Outco
     let (_, batch) = a.replacement(&mut kernel(), req.clone(), "idle_timeout", id, &seed)?;
     db.write(batch).await?.await_durable().await?;
     assert!(State::restore(&db, &mut kernel()).await.is_err());
-    db.put(b"owner", b"ms110-v1/other:4")
+    db.put(b"owner", b"ms110-v2/other:4")
         .await?
         .await_durable()
         .await?;
@@ -257,7 +257,7 @@ fn bounded_history_rejects_reused_operations_and_detached_predecessors() -> Outc
                 invalid.source = BOOT.into();
                 assert!(
                     invalid
-                        .restore_binding(Some(b"ms110-v1/test-store:200"))
+                        .restore_binding(Some(b"ms110-v2/test-store:200"))
                         .is_err()
                 );
                 return Ok(());

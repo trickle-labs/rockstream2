@@ -197,7 +197,7 @@ mod tests {
     use rock_engine::JoinCountEngine;
     use std::collections::BTreeMap;
 
-    const PATH: &str = "ms110-v1/test";
+    const PATH: &str = "ms110-v2/test";
 
     fn settings() -> Settings {
         Settings {

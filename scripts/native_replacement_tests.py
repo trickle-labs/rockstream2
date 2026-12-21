@@ -47,6 +47,16 @@ class ReplacementOracle(unittest.TestCase):
             driver.receipt([row], [row], [], ({"1": None}, {"1": ""}))
         self.assertEqual(driver.receipt([], [row], None), [{"old": None, "new": row}])
 
+    def test_replacement_seed_omits_note_but_next_order_receipt_keeps_it(self):
+        seed = [{"C": [2, "South"]}, {"O": [103, 2, 700]}]
+        current = [{"C": [2, "East"]}, {"O": [103, 2, 800]}, {"O": [104, 3, 600]}]
+        notes = ({"103": "gap"}, {"103": "live", "104": None})
+        self.assertTrue(all("note" not in change for change in driver.receipt([], seed, None)))
+        changes = driver.receipt(seed, current, [("C", 2), ("O", 103), ("O", 104)], notes)
+        self.assertNotIn("note", changes[0])
+        self.assertEqual(changes[1]["note"], ["gap", "live"])
+        self.assertEqual(changes[2]["note"], [None, None])
+
     def test_confirmation_cannot_hide_ahead_write_or_apply(self):
         for field in range(3):
             positions = [40] * 3

@@ -258,12 +258,14 @@ fn decode_head(row: &RowEntry) -> Outcome<([usize; 3], Box<State>)> {
     }
     let (state, sizes): (State, [usize; 3]) = canonical(value)?;
     let source = state.binding_source().ok_or("source format mismatch")?;
-    let (version, _, _, seed) = super::cdc::binding(source)?;
+    let (version, _, _, _) = super::cdc::binding(source)?;
+    state.validate_boundary()?;
+    if state.sequence.0 == 1 && state.receipt_changes().len() != sizes[0] {
+        return Err("WAL snapshot count".into());
+    }
     if !(version..=2).contains(&state.mapping_version())
-        || (state.sequence.0 == 1 && (state.mapping_version() != version || state.cut.0 != seed))
+        || (state.sequence.0 == 1 && state.mapping_version() != version)
         || sizes.iter().any(|&n| n > MAX_ROWS)
-        || state.cut.0 == 0
-        || state.sequence.0 == 0
         || state.sequence.0 > row.seq
         || (state.sequence.0 == 1) != (row.seq == 1 || state.replacement_seed())
         || (row.seq == 1 && state.replacement_seed())
@@ -325,6 +327,41 @@ fn data_column(row: &RowEntry) -> Outcome<usize> {
     }
 }
 
+// Reconstruct the final operation for each touched source key. A replacement
+// also deletes obsolete keys that have no image in the new snapshot.
+fn check_receipt_images(head: &State, rows: &[RowEntry]) -> Outcome<()> {
+    let mut expected = BTreeMap::new();
+    for change in head.receipt_changes() {
+        let image = change
+            .old
+            .as_ref()
+            .or(change.new.as_ref())
+            .ok_or("empty mutation")?;
+        if let Some(previous) = expected.insert(image.key(), change.new.as_ref())
+            && previous != change.old.as_ref()
+        {
+            return Err("discontinuous WAL images".into());
+        }
+    }
+    for row in rows {
+        if !matches!(row.key.first(), Some(b'C' | b'O')) {
+            continue;
+        }
+        match expected.remove(row.key.as_ref()) {
+            Some(Some(image))
+                if row.value.as_bytes().as_deref()
+                    == Some(serde_json::to_vec(image)?.as_slice()) => {}
+            Some(None) if row.value.is_tombstone() => {}
+            None if head.replacement_seed() && row.value.is_tombstone() => {}
+            _ => return Err("WAL receipt images".into()),
+        }
+    }
+    if !expected.is_empty() {
+        return Err("WAL receipt images".into());
+    }
+    Ok(())
+}
+
 // WriteBatch emits one sorted, deduplicated sequence. Only the seed may
 // contain both owner and data. State::restore owns semantic validation.
 fn classify(path: &str, rows: &[RowEntry]) -> Outcome<Body> {
@@ -360,6 +397,9 @@ fn classify(path: &str, rows: &[RowEntry]) -> Outcome<Body> {
             _ => counts[data_column(row)?] += 1,
         }
     }
+    if let Some((_, state)) = &head {
+        check_receipt_images(state, rows)?;
+    }
     match (epoch, head) {
         (Some(Epoch(1)), Some((sizes, _)))
             if first.seq == 1
@@ -381,7 +421,7 @@ fn classify(path: &str, rows: &[RowEntry]) -> Outcome<Body> {
 
 fn identity(path: &str, manifest: &VersionedManifest) -> Outcome<()> {
     if !path
-        .strip_prefix("ms110-v1/")
+        .strip_prefix("ms110-v2/")
         .is_some_and(|s| !s.is_empty() && !s.contains('/'))
         || !manifest.initialized()
         || !manifest.external_dbs().is_empty()
@@ -549,7 +589,7 @@ pub(super) async fn verify(
                 // Selection is the first input after the owner-only activation
                 // flush. A quarantined orders group never mutates its P keys.
                 let installation = path
-                    .strip_prefix("ms110-v1/")
+                    .strip_prefix("ms110-v2/")
                     .ok_or("invalid installation")?;
                 if head.replacement_seed()
                     && (manifest.last_l0_seq().checked_add(1) != Some(seq)
@@ -589,7 +629,7 @@ pub(super) mod tests {
         config::{CloseOptions, FlushOptions, FlushType},
     };
 
-    const PATH: &str = "ms110-v1/test";
+    const PATH: &str = "ms110-v2/test";
 
     async fn open(store: Arc<dyn ObjectStore>) -> Outcome<Db> {
         Ok(Db::builder(PATH, store)
@@ -654,7 +694,17 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn replacement_wal_requires_exact_selected_writer_and_mapping() -> Outcome<()> {
-        for (epoch, mapping) in [(3, 1), (1, 2), (3, 2)] {
+        for (epoch, mapping, fault) in [
+            (3, 1, "mapping"),
+            (1, 2, "epoch"),
+            (3, 2, "preimage"),
+            (3, 2, "insert"),
+            (3, 2, "count"),
+            (3, 2, "ordinary"),
+            (3, 2, "repeated"),
+            (3, 2, "nonempty"),
+            (3, 2, "valid"),
+        ] {
             let store = Arc::new(InMemory::new());
             let mut db = open(store.clone()).await?;
             for batch in fixture(2, "N", 2)?.1 {
@@ -693,23 +743,84 @@ pub(super) mod tests {
                 lsn: SourceEnd(3),
                 xid: 0,
                 bytes: 0,
-                changes: vec![],
+                changes: if fault == "nonempty" {
+                    vec![Change {
+                        old: None,
+                        new: Some(Row::O(7, 4, 1)),
+                        note: None,
+                    }]
+                } else {
+                    vec![]
+                },
             };
-            let (_, batch) = prior.replacement(&mut engine, request, "missing", id, &seed)?;
+            let (mut state, mut batch) =
+                prior.replacement(&mut engine, request, "missing", id.clone(), &seed)?;
+            let rewrite = |state: &State, batch: &mut WriteBatch, count: usize| -> Outcome<()> {
+                let mut head = serde_json::to_value(state)?;
+                let forged = Row::C(99, "forged".into());
+                match fault {
+                    "preimage" => {
+                        head["receipt"][2] = serde_json::json!([{"old":forged,"new":null}])
+                    }
+                    "repeated" => {
+                        head["receipt"][2][1]["old"] = serde_json::json!(Row::C(4, "forged".into()))
+                    }
+                    _ => head["receipt"][2] = serde_json::json!([{"old":null,"new":forged}]),
+                }
+                let changed: State = serde_json::from_value(head)?;
+                batch.put(b"0head", serde_json::to_vec(&(changed, [count, 0, 0]))?);
+                Ok(())
+            };
+            if matches!(fault, "preimage" | "insert" | "count") {
+                rewrite(&state, &mut batch, usize::from(fault == "insert"))?;
+            }
             append(&db, batch).await?;
+            // D masks C and C masks S. Final-state restore alone cannot
+            // witness what was selected by the earlier WAL files.
+            for n in [4, 5] {
+                let mut tx = Tx {
+                    lsn: SourceEnd(n),
+                    xid: u32::try_from(n)?,
+                    bytes: 0,
+                    changes: vec![Change {
+                        old: None,
+                        new: Some(Row::C(i64::try_from(n)?, "N".into())),
+                        note: None,
+                    }],
+                };
+                if n == 4 {
+                    tx.changes.push(Change {
+                        old: Some(Row::C(4, "N".into())),
+                        new: Some(Row::C(4, "W".into())),
+                        note: None,
+                    });
+                }
+                let mut batch = state.apply_bound(&mut engine, &tx, &id, 2)?;
+                if matches!(fault, "ordinary" | "repeated") && n == 4 {
+                    rewrite(&state, &mut batch, 1)?;
+                }
+                append(&db, batch).await?;
+            }
             let result = verify(store.clone(), PATH, &db.manifest()).await;
             db.close_with_options(CloseOptions { flush_type: None })
                 .await?;
-            if epoch == 3 && mapping == 2 {
-                assert_eq!(result?.files, 1);
+            if matches!(fault, "valid" | "nonempty") {
+                assert_eq!(result?.files, 3);
                 // A subsequent interruption advances the manifest. Its
                 // writer must not replace the selecting owner's witness.
                 let interrupted = open(store.clone()).await?;
                 assert_eq!(interrupted.manifest().writer_epoch(), 5);
-                assert_eq!(verify(store, PATH, &interrupted.manifest()).await?.files, 2);
+                assert_eq!(verify(store, PATH, &interrupted.manifest()).await?.files, 4);
                 interrupted.close().await?;
             } else {
-                assert_eq!(result.unwrap_err().to_string(), "wrong replacement parent");
+                let expected = match fault {
+                    "epoch" | "mapping" => "wrong replacement parent",
+                    "preimage" => "snapshot preimage",
+                    "count" => "WAL snapshot count",
+                    "repeated" => "discontinuous WAL images",
+                    _ => "WAL receipt images",
+                };
+                assert_eq!(result.unwrap_err().to_string(), expected, "{fault}");
             }
         }
         Ok(())
@@ -756,22 +867,22 @@ pub(super) mod tests {
     fn owner_is_exactly_one_canonical_put() {
         let owner = RowEntry {
             key: "owner".into(),
-            value: ValueDeletable::Value("ms110-v1/test:2".into()),
+            value: ValueDeletable::Value("ms110-v2/test:2".into()),
             seq: 2,
             create_ts: Some(1),
             expire_ts: None,
         };
         let one = std::slice::from_ref(&owner);
         assert!(matches!(classify(PATH, one), Ok(Body::Owner(Epoch(2)))));
-        assert!(classify("ms110-v1/foreign", one).is_err());
+        assert!(classify("ms110-v2/foreign", one).is_err());
         assert!(classify(PATH, &[owner.clone(), owner.clone()]).is_err());
         let mut bad = owner.clone();
         bad.expire_ts = Some(2);
         assert!(classify(PATH, &[bad]).is_err());
         for value in [
-            ValueDeletable::Value("ms110-v1/test:02".into()),
-            ValueDeletable::Value("ms110-v1/test:0".into()),
-            ValueDeletable::Merge("ms110-v1/test:2".into()),
+            ValueDeletable::Value("ms110-v2/test:02".into()),
+            ValueDeletable::Value("ms110-v2/test:0".into()),
+            ValueDeletable::Merge("ms110-v2/test:2".into()),
             ValueDeletable::Tombstone,
         ] {
             let bad = RowEntry {
@@ -877,7 +988,7 @@ pub(super) mod tests {
                 first.put(customer.key(), b"bad");
             }
             append(&db, first).await?;
-            if fault == "sequence" {
+            if matches!(fault, "sequence" | "cut") {
                 last = batches(2, "N")?.pop().unwrap();
             }
             if fault == "cut" {
@@ -892,9 +1003,17 @@ pub(super) mod tests {
             }
             last.put(customer.key(), serde_json::to_vec(&customer)?);
             append(&db, last).await?;
-            assert!(
-                verify(store.clone(), PATH, &db.manifest()).await.is_err(),
-                "accepted {fault}"
+            let error = verify(store.clone(), PATH, &db.manifest())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                if fault == "malformed" {
+                    "invalid WAL encoding"
+                } else {
+                    "discontinuous WAL receipt"
+                },
+                "{fault}"
             );
             db.close().await?;
         }

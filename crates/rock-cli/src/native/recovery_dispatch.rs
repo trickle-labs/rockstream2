@@ -172,7 +172,7 @@ mod tests {
         atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
-    const WAL: &str = "ms110-v1/test/wal/00000000000000000001.sst";
+    const WAL: &str = "ms110-v2/test/wal/00000000000000000001.sst";
 
     #[derive(Debug, Default)]
     struct Ledger {

@@ -106,12 +106,12 @@ impl Engine<'_> {
             }
         }
         super::counters::Counters::start();
-        let rows = self
-            .sales
+        self.sales
             .apply(self.sales.epoch(), &customers, &orders)
             .map_err(|e| format!("W1-G admission: {e:?}"))?;
         self.counters.finish(filtered)?;
-        Ok(rows)
+        self.counters.kernel(&self.sales, filtered)?;
+        Ok(self.sales.output())
     }
 
     fn advance_filtered(&mut self, changes: &[Change]) -> Outcome<Vec<(rock_core::Row, i64)>> {
@@ -245,17 +245,22 @@ impl State {
         Ok(())
     }
 
-    fn validate_boundary(&self) -> Outcome<()> {
+    pub(super) fn receipt_changes(&self) -> &[Change] {
+        &self.receipt.2
+    }
+
+    pub(super) fn validate_boundary(&self) -> Outcome<()> {
         let (lsn, xid, changes) = &self.receipt;
-        let snapshot: u64 = self
-            .source
+        // Before hydration only the binding inside a native head is available.
+        let source = self.binding_source().unwrap_or(&self.source);
+        let snapshot: u64 = source
             .rsplit_once(':')
             .ok_or("source identity")?
             .1
             .parse()?;
         let initial = self.sequence.0 == 1;
-        if self.source.len() > 300
-            || !self.source.is_ascii()
+        if source.len() > 300
+            || !source.is_ascii()
             || snapshot == 0
             || snapshot > self.cut.0
             || self.binding.is_none() && self.failed.is_some() && self.orders_cut.0 < snapshot
@@ -268,6 +273,7 @@ impl State {
         {
             return Err("invalid boundary receipt".into());
         }
+        Self::validate_notes(changes, !initial && self.mapping_version() == 2)?;
         for change in changes {
             match (&change.old, &change.new) {
                 (None, None) => return Err("empty mutation".into()),
@@ -679,10 +685,6 @@ impl State {
         }
         state.restore_binding(owner.as_deref())?;
         state.validate_boundary()?;
-        Self::validate_notes(
-            &state.receipt.2,
-            state.sequence.0 != 1 && state.mapping_version() == 2,
-        )?;
         state.verify(engine)?;
         Ok(state)
     }
@@ -897,6 +899,90 @@ mod tests {
             old: Some(old),
             new: Some(new),
         }
+    }
+
+    #[test]
+    fn replacement_counters_separate_hydration_seed_and_live_input() -> Outcome<()> {
+        use crate::native::MS110_LIMITS;
+        let (plan, schemas) = w1g_profile()?;
+        let pair = || Engine {
+            sales: JoinCountEngine::new(&plan, MS110_LIMITS).unwrap(),
+            filtered: Some(JoinCountEngine::new(&plan, MS110_LIMITS).unwrap()),
+            schemas: schemas.clone(),
+            counters: Default::default(),
+        };
+        let mut engine = pair();
+        let mut prior =
+            State::new_overlap("ms110:1:13:1:postgres:2:wfpub:3:4:5:wfslot:1".into(), 5);
+        let old = transaction(
+            1,
+            vec![insert(Row::C(1, "N".into())), insert(Row::O(7, 1, 25))],
+        );
+        prior.apply(&mut engine, &old)?;
+        assert!(engine.counters.json().get("replacement").is_none());
+        drop(engine);
+        let mut engine = pair();
+        engine.counters.begin_hydration();
+        prior.verify(&mut engine)?;
+        let kernels = |e: &Engine<'_>| {
+            let filtered = e.filtered.as_ref().unwrap();
+            let a = e.sales.accounted_state().unwrap();
+            let b = filtered.accounted_state().unwrap();
+            (
+                e.sales.last_work() + filtered.last_work(),
+                a.0 + b.0,
+                a.1 + b.1,
+            )
+        };
+        let recovered = kernels(&engine);
+        let counters = std::mem::take(&mut engine.counters);
+        drop(engine);
+        let mut engine = pair();
+        engine.counters = counters;
+        let request = Request {
+            installation: "fixture".into(),
+            parent: prior.source.clone(),
+            cut: prior.cut,
+            epoch: 1,
+            operation: format!("{:016x}{:032x}", 1, 5),
+        };
+        let id = format!(
+            "ms110:1:13:1:postgres:2:wfpub:3:4:5:wfslot_{}:2",
+            request.operation
+        );
+        let seed = Tx {
+            xid: 0,
+            ..transaction(2, vec![insert(Row::O(8, 2, -25))])
+        };
+        let (mut next, _) =
+            prior.replacement(&mut engine, request, "missing", id.clone(), &seed)?;
+        assert!(engine.counters.json().get("replacement").is_none());
+        engine.counters.finish_activation();
+        let report = engine.counters.json();
+        // The two images are copied, rewound against the receipt and hydrated.
+        assert_eq!(report["recovery_source_rows"], 6);
+        let usage = &report["replacement"];
+        let hydration = &usage["hydration"];
+        assert_eq!(hydration["applies"], 4);
+        assert!(hydration["work"].as_u64().unwrap() > recovered.0 as u64);
+        assert_eq!(hydration["state_rows"], recovered.1);
+        assert_eq!(hydration["state_bytes"], recovered.2);
+        let selected = kernels(&engine);
+        assert_eq!(
+            usage["seed"],
+            json!({"applies":2,"work":selected.0,
+            "state_rows":selected.1,"state_bytes":selected.2,"output_rows":0})
+        );
+        // 2 old images, 6 old outputs, 1 new image and 1 projected order.
+        assert_eq!(
+            usage["maps"],
+            json!({"state_rows":10,"output_rows":7,
+            "bytes":2_138_112,"work":2_158_672})
+        );
+        let live = transaction(3, vec![insert(Row::C(2, "S".into()))]);
+        next.apply_bound(&mut engine, &live, &id, 1)?;
+        assert_eq!(&engine.counters.json()["replacement"], usage);
+        Ok(())
     }
 
     #[tokio::test]

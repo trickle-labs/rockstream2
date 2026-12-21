@@ -1029,7 +1029,7 @@ impl Source {
                 b'k' => {
                     require(body.len() == 17 && body[16] <= 1, "keepalive shape")?;
                     if body[16] == 1 {
-                        self.feedback(confirmed)?;
+                        self.feedback(confirmed, None)?;
                         #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
                         if std::env::var("ROCKSTREAM_NATIVE_FAULT").as_deref() == Ok("pending") {
                             writeln!(io::stderr(), "KEEPALIVE {confirmed}").map_err(msg)?;
@@ -1060,18 +1060,26 @@ impl Source {
 
     // INV-03/05. Only the caller can establish that the next object WAL commit
     // is durable. A requested keepalive cannot consume a queued boundary.
-    pub(super) fn ack(&mut self, SourceEnd(lsn): SourceEnd) -> Result<()> {
+    pub(super) fn ack(
+        &mut self,
+        SourceEnd(lsn): SourceEnd,
+        deadline: Option<Instant>,
+    ) -> Result<()> {
+        require(
+            self.confirmed.is_none() == deadline.is_some(),
+            "initial feedback deadline",
+        )?;
         require(
             self.pending.front() == Some(&lsn) && self.confirmed.is_none_or(|prior| lsn >= prior),
             "feedback outside complete prefix",
         )?;
-        self.feedback(lsn)?;
+        self.feedback(lsn, deadline)?;
         self.confirmed = Some(lsn);
         self.pending.pop_front();
         Ok(())
     }
 
-    fn feedback(&mut self, lsn: u64) -> Result<()> {
+    fn feedback(&mut self, lsn: u64, deadline: Option<Instant>) -> Result<()> {
         if self.catalog_mapping != 0 {
             self.recheck(SourceEnd(lsn))?;
         }
@@ -1087,7 +1095,24 @@ impl Source {
             buf.copy_from_slice(&lsn.to_be_bytes());
         }
         payload[25..33].copy_from_slice(&i64::try_from(instant).map_err(msg)?.to_be_bytes());
-        self.conn.send(Some(b'd'), &payload)
+        if let Some(end) = deadline {
+            let remaining = end
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or("activation deadline")?;
+            self.conn
+                .socket
+                .set_write_timeout(Some(remaining.min(LIMIT)))
+                .map_err(msg)?;
+        }
+        self.conn.send(Some(b'd'), &payload)?;
+        if deadline.is_some() {
+            self.conn
+                .socket
+                .set_write_timeout(Some(LIMIT))
+                .map_err(msg)?;
+        }
+        Ok(())
     }
 }
 
@@ -1415,10 +1440,25 @@ mod tests {
         };
         assert!(source.next(0).is_err());
         let mut response = [0; 39];
-        source.ack(SourceEnd(10)).unwrap();
+        assert!(source.ack(SourceEnd(10), None).is_err());
+        assert_eq!(
+            source.ack(SourceEnd(10), Some(Instant::now())),
+            Err("activation deadline".into())
+        );
+        assert_eq!(source.pending, [10]);
+        assert_eq!(source.confirmed, None);
+        peer.set_nonblocking(true).unwrap();
+        assert_eq!(
+            peer.read(&mut response).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        peer.set_nonblocking(false).unwrap();
+        source
+            .ack(SourceEnd(10), Some(Instant::now() + LIMIT))
+            .unwrap();
         peer.read_exact(&mut response).unwrap();
         source.pending.extend([12, 15]);
-        assert!(source.ack(SourceEnd(15)).is_err());
+        assert!(source.ack(SourceEnd(15), None).is_err());
         peer.write_all(b"d\0").unwrap();
         assert_eq!(source.next(0), Ok(None));
         peer.write_all(b"\0\0\x16k\0\0\0\0\0\0\0\xff\0\0\0\0\0\0\0\0\x01")
@@ -1431,9 +1471,9 @@ mod tests {
         }
         assert_eq!(response[38], 0);
         assert_eq!(source.pending, [12, 15]);
-        source.ack(SourceEnd(12)).unwrap();
-        source.ack(SourceEnd(15)).unwrap();
-        assert!(source.ack(SourceEnd(12)).is_err());
+        source.ack(SourceEnd(12), None).unwrap();
+        source.ack(SourceEnd(15), None).unwrap();
+        assert!(source.ack(SourceEnd(12), None).is_err());
         peer.write_all(b"d\x7f\xff\xff\xff").unwrap();
         assert_eq!(source.next(0), Err("postgres frame length".into()));
     }

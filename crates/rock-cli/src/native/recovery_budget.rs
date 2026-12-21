@@ -346,10 +346,10 @@ impl Charge for Budget {
 mod tests {
     use super::*;
 
-    const PATH: &str = "ms110-v1/bucket";
-    const META: &str = "ms110-v1/bucket/manifest/00000000000000000001.manifest";
-    const FENCE: &str = "ms110-v1/bucket/wal/00000000000000000065.sst";
-    const OWNER: &str = "ms110-v1/bucket/wal/00000000000000000066.sst";
+    const PATH: &str = "ms110-v2/bucket";
+    const META: &str = "ms110-v2/bucket/manifest/00000000000000000001.manifest";
+    const FENCE: &str = "ms110-v2/bucket/wal/00000000000000000065.sst";
+    const OWNER: &str = "ms110-v2/bucket/wal/00000000000000000066.sst";
 
     #[test]
     fn reject_66_files_without_room_to_repeat_drain() {
