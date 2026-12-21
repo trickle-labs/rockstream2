@@ -17,8 +17,44 @@ from silo_smoke import (expect_http_metrics, expect_negative, expect_probe_isola
                         run_freshness, slate_recovery, validate_freshness_output, validate_layout_cold,
                         validate_layout_idle, validate_paired_read, validate_paired_write, validate_serialized,
                         validate_synthetic_baselines, validate_cli_smoke_output,
-                        validate_cli_smoke_result, wait_for_ready)
+                        validate_cli_smoke_result, wait_for_ready, start_postgres, report_postgres_logs)
 from transport_fault import SingleFaultProxy
+
+
+class PostgresReadinessTests(unittest.TestCase):
+    def test_log_diagnostics_are_redacted_and_timeout_is_contained(self):
+        output = io.StringIO()
+        result = SimpleNamespace(stdout=b"ready to accept connections secret query", returncode=0)
+        process = MagicMock()
+        with patch("silo_smoke.subprocess.Popen", return_value=process), \
+             patch("silo_smoke.subprocess.run", return_value=result) as run, contextlib.redirect_stderr(output):
+            report_postgres_logs("fixture")
+        self.assertIn("log_contains_ready=True", output.getvalue())
+        self.assertNotIn("secret", output.getvalue())
+        self.assertEqual(run.call_args.args[0], ["head", "-c", "8192"])
+        self.assertEqual(run.call_args.kwargs["timeout"], 5)
+        with patch("silo_smoke.subprocess.Popen", return_value=process), \
+             patch("silo_smoke.subprocess.run", side_effect=subprocess.TimeoutExpired("head", 5)), \
+             contextlib.redirect_stderr(output):
+            report_postgres_logs("fixture")
+        self.assertIn("unavailable", output.getvalue())
+
+    def test_waits_for_tcp_not_temporary_socket_server(self):
+        probes = []
+
+        def run(command, **kwargs):
+            if command[:2] == ["docker", "exec"]:
+                probes.append(command)
+                return SimpleNamespace(returncode=1 if len(probes) == 1 else 0)
+            return SimpleNamespace(returncode=0)
+
+        with patch("silo_smoke.subprocess.run", side_effect=run), patch("silo_smoke.time.sleep") as sleep, \
+             patch("silo_smoke.socket.socket") as socket:
+            socket.return_value.__enter__.return_value.getsockname.return_value = ("127.0.0.1", 12345)
+            start_postgres()
+        self.assertEqual(len(probes), 2)
+        self.assertTrue(all(command[-4:] == ["-h", "127.0.0.1", "-U", "postgres"] for command in probes))
+        sleep.assert_called_once_with(1)
 
 
 class CliEvidenceTests(unittest.TestCase):
