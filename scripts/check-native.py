@@ -49,11 +49,12 @@ def equal(actual, expected):
 
 
 @contextmanager
-def postgres(root):
+def postgres(root, separate_admin=False):
     data = root / "pg"
     env = {"PATH": os.environ["PATH"], "LC_ALL": "C", "TZ": "UTC"}
     ctl = ["pg_ctl", "-D", data, "-w", "-t", "20", "-s"]
-    subprocess.run(["initdb", "-D", data, "-U", "postgres", "-A", "trust", "--locale=C", "-E", "UTF8"],
+    bootstrap = "fixture_admin" if separate_admin else "postgres"
+    subprocess.run(["initdb", "-D", data, "-U", bootstrap, "-A", "trust", "--locale=C", "-E", "UTF8"],
                    env=env, timeout=30, stdout=subprocess.DEVNULL, check=True)
     with (data / "postgresql.conf").open("a") as config:
         config.write(f"""
@@ -75,6 +76,10 @@ autovacuum = off
 
     try:
         subprocess.run([*ctl, "-l", root / "postgres.log", "start"], env=env, timeout=25, check=True)
+        if separate_admin:
+            subprocess.run(["psql", "-XqAtw", "-v", "ON_ERROR_STOP=1", "-h", root, "-p", "5432",
+                            "-U", bootstrap, "-d", "postgres", "-c", "CREATE ROLE postgres SUPERUSER LOGIN"],
+                           env=env, timeout=10, check=True)
         equal(sql("SHOW server_version_num"), "180007")
         sql(SETUP)
 
@@ -369,6 +374,69 @@ def dropped_slot(run):
     equal(run.sql("SELECT count(*) FROM pg_replication_slots WHERE slot_name='wfslot'"), "0")
     run.inspect(expected)
     print("actual dropped slot refused; offline state preserved", cut)
+
+
+def permission_failure(run):
+    def admin(script):
+        return subprocess.run(
+            ["psql", "-XqAtw", "-v", "ON_ERROR_STOP=1", "-h", run.root, "-p", "5432",
+             "-U", "fixture_admin", "-d", "postgres", "-c", script],
+            env={"PATH": os.environ["PATH"], "LC_ALL": "C", "TZ": "UTC"},
+            timeout=10, check=True, text=True, stdout=subprocess.PIPE).stdout.strip()
+
+    with run.process("init", "snapshot") as (ask, child):
+        equal(line(child.stderr), "HIT snapshot")
+        seed = run.seed()
+        cut = run.change(A)
+        equal(ask("continue"), {"ready": seed})
+        drain(run.sql, cut)
+        expected = oracle(run.sql, cut)
+        check(ask, expected)
+    new = run.change(B)
+    equal(confirmed(run.sql), cut)
+    run.sql("ALTER ROLE postgres NOSUPERUSER NOREPLICATION")
+    equal(run.sql("SELECT rolsuper OR rolreplication FROM pg_roles WHERE rolname='postgres'"), "f")
+    run.reject('postgres error Some("42501")')
+    equal(admin("SELECT count(*) FROM pg_replication_slots WHERE slot_name='wfslot' AND invalidation_reason IS NULL"), "1")
+    equal(int(admin("SELECT confirmed_flush_lsn-'0/0' FROM pg_replication_slots WHERE slot_name='wfslot'")), cut)
+    run.inspect(expected)
+    admin("ALTER ROLE postgres SUPERUSER REPLICATION")
+    with run.process() as (ask, _):
+        equal(ask(), {"ready": cut})
+        drain(run.sql, new)
+        check(ask, oracle(run.sql, new))
+        equal(ask("stats")["sequence"], len(run.cuts))
+    run.inspect(oracle(run.sql, new))
+    print("actual replication permission denied; slot preserved and offline B resumed", cut, new)
+
+
+def retained_slot(run):
+    with run.process("init", "snapshot") as (ask, child):
+        equal(line(child.stderr), "HIT snapshot")
+        seed = run.seed()
+        cut = run.change(A)
+        equal(ask("continue"), {"ready": seed})
+        drain(run.sql, cut)
+        check(ask, oracle(run.sql, cut))
+    new = run.change(B)
+    equal(confirmed(run.sql), cut)
+    with run.process() as (ask, _):
+        equal(ask(), {"ready": cut})
+        drain(run.sql, new)
+        check(ask, oracle(run.sql, new))
+    with run.process(fault="after", kill=True) as (ask, child):
+        equal(ask(), {"ready": new})
+        latest = run.change(A)
+        equal(line(child.stderr), "HIT after")
+        equal(confirmed(run.sql), new)
+    with run.process(fault="redeliver", kill=True) as (ask, child):
+        equal(ask(), {"ready": latest})
+        equal(line(child.stderr), f"HIT duplicate {latest} {len(run.cuts)}")
+        equal(ask("stats")["sequence"], len(run.cuts))
+        drain(run.sql, latest)
+        check(ask, oracle(run.sql, latest))
+    run.inspect(oracle(run.sql, latest))
+    print("healthy retained slot applied offline B and suppressed lost-feedback replay", latest)
 
 
 def idle_invalidated_slot(run):
@@ -902,10 +970,10 @@ def idle(run, cut):
 
 
 @contextmanager
-def scenario(binary, store, label):
+def scenario(binary, store, label, separate_admin=False):
     print("scenario", label)
     with (store.bucket() as bucket, tempfile.TemporaryDirectory(dir="/private/tmp") as name,
-          postgres(Path(name)) as (sql, restart)):
+          postgres(Path(name), separate_admin) as (sql, restart)):
         yield Run(binary, Path(name), sql, bucket), restart
         peak = bucket.stats()
         print("inventory", label, peak)
@@ -921,6 +989,10 @@ if __name__ == "__main__":
     with silo() as store:
         with scenario(binary, store, "dropped slot") as (run, _):
             dropped_slot(run)
+        with scenario(binary, store, "replication permission", separate_admin=True) as (run, _):
+            permission_failure(run)
+        with scenario(binary, store, "retained slot") as (run, _):
+            retained_slot(run)
         with scenario(binary, store, "idle invalidation") as (run, _):
             idle_invalidated_slot(run)
         with scenario(binary, store, "WAL removed") as (run, _):
