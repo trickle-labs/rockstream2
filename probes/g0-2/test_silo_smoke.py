@@ -24,20 +24,44 @@ from transport_fault import SingleFaultProxy
 class PostgresReadinessTests(unittest.TestCase):
     def test_log_diagnostics_are_redacted_and_timeout_is_contained(self):
         output = io.StringIO()
-        result = SimpleNamespace(stdout=b"ready to accept connections secret query", returncode=0)
+        result = SimpleNamespace(stdout=(b"2026-01-01 00:00:00 UTC [42] 00000 LOG: database system is ready to accept connections\n"
+                                         b"2026-01-01 00:00:01 UTC [42] 00000 STATEMENT: secret query\n"
+                                         b"2026-01-01 00:00:02 UTC [42] 00000 LOG: database system is shut down\n"), returncode=0)
         process = MagicMock()
+        process.wait.return_value = 0
         with patch("silo_smoke.subprocess.Popen", return_value=process), \
              patch("silo_smoke.subprocess.run", return_value=result) as run, contextlib.redirect_stderr(output):
             report_postgres_logs("fixture")
-        self.assertIn("log_contains_ready=True", output.getvalue())
+        self.assertIn("2026-01-01 00:00:00 UTC [42] 00000 LOG database system is ready to accept connections", output.getvalue())
+        self.assertIn("2026-01-01 00:00:01 UTC [42] 00000 STATEMENT [redacted]", output.getvalue())
+        self.assertIn("2026-01-01 00:00:02 UTC [42] 00000 LOG database system is shut down", output.getvalue())
         self.assertNotIn("secret", output.getvalue())
-        self.assertEqual(run.call_args.args[0], ["head", "-c", "8192"])
+        self.assertEqual(run.call_args.args[0], ["tail", "-c", "8193"])
         self.assertEqual(run.call_args.kwargs["timeout"], 5)
         with patch("silo_smoke.subprocess.Popen", return_value=process), \
              patch("silo_smoke.subprocess.run", side_effect=subprocess.TimeoutExpired("head", 5)), \
              contextlib.redirect_stderr(output):
             report_postgres_logs("fixture")
         self.assertIn("unavailable", output.getvalue())
+
+    def test_recent_truncated_logs_reject_spoofed_severity_and_secrets(self):
+        output = io.StringIO()
+        raw = (b"x" * 8180 + b"\n2026-01-01 00:00:01 UTC [4] 00000 STATEMENT: "
+               b"FATAL: password authentication failed secret\n"
+               b"missing timestamp FATAL: secret\n"
+               b"2026-01-01 00:00:02 UTC [5] 28P01 FATAL: password authentication failed for secret\n")
+        process = MagicMock()
+        process.wait.return_value = 0
+        with patch("silo_smoke.subprocess.Popen", return_value=process), \
+             patch("silo_smoke.subprocess.run", return_value=SimpleNamespace(stdout=raw[-8193:], returncode=0)), \
+             contextlib.redirect_stderr(output):
+            report_postgres_logs("fixture")
+        text = output.getvalue()
+        self.assertIn("truncated=True", text)
+        self.assertIn("STATEMENT [redacted]", text)
+        self.assertIn("[unparsed record redacted]", text)
+        self.assertIn("28P01 FATAL password authentication failed", text)
+        self.assertNotIn("secret", text)
 
     def test_waits_for_tcp_not_temporary_socket_server(self):
         probes = []

@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import resource
+import re
 import selectors
 import socket
 import subprocess
@@ -92,7 +93,9 @@ def start_postgres():
         ["docker", "run", "--detach", "--rm", "--name", name,
          "-p", f"127.0.0.1:{port}:5432", "-e", f"POSTGRES_PASSWORD={POSTGRES_PASSWORD}",
          POSTGRES_IMAGE, "postgres", "-c", "wal_level=logical",
-         "-c", "max_replication_slots=4", "-c", "max_wal_senders=4"],
+         "-c", "max_replication_slots=4", "-c", "max_wal_senders=4",
+         "-c", "log_line_prefix=%m [%p] %e ",
+         "-c", "log_connections=on", "-c", "log_disconnections=on"],
         check=True, capture_output=True, env=silo_environment(),
     )
     try:
@@ -115,16 +118,40 @@ def start_postgres():
 def report_postgres_logs(name):
     process = None
     try:
-        process = subprocess.Popen(["docker", "logs", "--tail", "100", name],
+        process = subprocess.Popen(["docker", "logs", name],
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                    env=silo_environment())
-        logs = subprocess.run(["head", "-c", "8192"], stdin=process.stdout,
+        logs = subprocess.run(["tail", "-c", "8193"], stdin=process.stdout,
                               capture_output=True, timeout=5)
-        text = logs.stdout.lower()
-        print("PostgreSQL fixture log summary:",
-              f"log_contains_ready={b'ready to accept connections' in text}",
-              f"log_contains_shutdown={b'shut down' in text}", f"log_contains_fatal={b'fatal:' in text}",
-              file=sys.stderr, flush=True)
+        if logs.returncode != 0:
+            raise RuntimeError("fixture log capture failed")
+        if process.wait(timeout=1) != 0:
+            raise RuntimeError("docker logs failed")
+        events = (b"database system is ready to accept connections", b"database system is shut down",
+                  b"received fast shutdown request", b"database system was interrupted",
+                  b"connection reset by peer", b"broken pipe", b"password authentication failed",
+                  b"no pg_hba.conf entry", b"terminating connection due to administrator command",
+                  b"connection received", b"connection authorized", b"disconnection:",
+                  b"could not receive data from client", b"unexpected eof on client connection")
+        truncated = len(logs.stdout) > 8192
+        data = logs.stdout[-8192:]
+        if truncated:
+            data = data.partition(b"\n")[2]
+        print(f"PostgreSQL fixture log (redacted, truncated={truncated}):", file=sys.stderr)
+        for line in data.splitlines():
+            prefix = re.match(rb"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)? (?:UTC|GMT)) "
+                              rb"\[(\d+)\] ([0-9A-Z]{5}) "
+                              rb"(LOG|FATAL|PANIC|ERROR|WARNING|DETAIL|STATEMENT):\s*", line)
+            if prefix is None:
+                print("[unparsed record redacted]", file=sys.stderr)
+                continue
+            stamp, pid, sqlstate, severity = prefix.groups()
+            message = line[prefix.end():].lower()
+            event = next((item.decode() for item in events if message.startswith(item)), "[redacted]") \
+                if severity in (b"LOG", b"FATAL", b"ERROR", b"PANIC", b"WARNING") else "[redacted]"
+            print(f"{stamp.decode()} [{pid.decode()}] {sqlstate.decode()} {severity.decode()} {event}",
+                  file=sys.stderr)
+        print("PostgreSQL fixture log end (latest at most 8192 bytes)", file=sys.stderr, flush=True)
     except Exception:
         print("PostgreSQL fixture log summary unavailable", file=sys.stderr, flush=True)
     finally:
