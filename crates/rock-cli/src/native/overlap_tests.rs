@@ -88,6 +88,7 @@ async fn negative_boundary_freezes_only_r3_across_restart() -> Outcome<()> {
     db.close().await?;
     let db = Db::open("negative-overlap", store).await?;
     let mut wrong = engine(&plan, schemas.clone());
+    assert!(State::restore(&db, &mut wrong).await.is_err());
     assert!(State::restore_overlap(&db, &mut wrong, 2).await.is_err());
     let mut cold = engine(&plan, schemas);
     let mut state = State::restore_overlap(&db, &mut cold, 5).await?;

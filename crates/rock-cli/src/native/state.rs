@@ -518,6 +518,10 @@ impl State {
     }
 
     pub async fn restore(db: &Db, engine: &mut Engine<'_>) -> Outcome<Self> {
+        Self::restore_mode(db, engine, None).await
+    }
+
+    pub async fn restore_mode(db: &Db, engine: &mut Engine<'_>, mode: Option<u8>) -> Outcome<Self> {
         // The head sorts first. Admit only a complete bounded image of this format.
         let mut scan = db.scan(..).await?;
         let head = scan.next().await?.ok_or("missing head")?;
@@ -525,6 +529,9 @@ impl State {
             return Err("invalid head".into());
         }
         let (mut state, counts): (Self, [usize; 3]) = from_slice(&head.value)?;
+        if state.overlap.as_ref().map(|o| o.mode) != mode {
+            return Err("incompatible result mode".into());
+        }
         if let Some(o) = &state.overlap {
             let result_rows =
                 o.r2.len()
@@ -599,11 +606,7 @@ impl State {
     }
 
     pub async fn restore_overlap(db: &Db, engine: &mut Engine<'_>, mode: u8) -> Outcome<Self> {
-        let state = Self::restore(db, engine).await?;
-        if state.overlap.as_ref().map(|o| o.mode) != Some(mode) {
-            return Err("incompatible result mode".into());
-        }
-        Ok(state)
+        Self::restore_mode(db, engine, Some(mode)).await
     }
 
     fn verify(&self, engine: &mut Engine<'_>) -> Outcome<()> {

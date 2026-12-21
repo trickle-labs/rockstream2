@@ -5,6 +5,9 @@ mod counters;
 mod db;
 #[cfg(test)]
 mod overlap_tests;
+mod recovery_budget;
+mod recovery_dispatch;
+mod recovery_tail;
 #[cfg(feature = "test-retry-notifications")]
 mod retry_notifications;
 mod state;
@@ -346,11 +349,7 @@ async fn start(
         serve(&authority, source, &mut engine, &mut state).await?;
     }
     // A blocked inspection pipe must not leave unmonitored background maintenance.
-    bounded("close", async {
-        authority.db.close().await?;
-        Ok(())
-    })
-    .await?;
+    bounded("close", async { authority.close().await }).await?;
     if let Some(command) = inspection {
         let result = inspection_result(&state, command, overlap, &mut engine.counters)?;
         writeln!(io::stdout(), "{result}")?;
@@ -382,6 +381,7 @@ async fn serve(
     let mut lag = source.retention()?;
     let mut maintenance = None;
     let mut monitored = Instant::now();
+    authority.check()?;
     source.ack(state.cut)?;
     let (requests, inbox) = mpsc::sync_channel(1);
     let (outbox, replies) = mpsc::sync_channel(1);

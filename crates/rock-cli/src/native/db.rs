@@ -1,6 +1,10 @@
 //! One serialized writer under supervised exclusion. The bucket name is
 //! the never-reused installation ID. No local cache or second commit record.
-use super::{Outcome, State};
+use super::{
+    Outcome, State,
+    recovery_budget::{Budget, Cost},
+    recovery_dispatch, recovery_tail,
+};
 use futures_util::TryStreamExt;
 use object_store::ObjectStore;
 use serde_json::{Value, json};
@@ -13,16 +17,11 @@ use std::{sync::Arc, time::Duration};
 
 #[derive(Default)]
 struct Inventory {
-    objects: usize,
-    bytes: u64,
+    cost: Cost,
+    manifest: u64,
+    last_wal: u64,
     wal: usize,
     compactions: u64,
-}
-
-impl Inventory {
-    fn pressure(&self) -> bool {
-        self.objects >= 256 || self.bytes >= 16 * 1024 * 1024
-    }
 }
 
 async fn inventory(store: &dyn ObjectStore, path: &str) -> Outcome<Inventory> {
@@ -42,13 +41,48 @@ async fn inventory(store: &dyn ObjectStore, path: &str) -> Outcome<Inventory> {
         {
             total.compactions = total.compactions.max(id.parse()?);
         }
-        total.objects += 1;
+        if path.starts_with("ms110-v1/") {
+            if item.size > 2 << 20 {
+                return Err("oversize storage object".into());
+            }
+            let revision = |dir: &str, suffix: &str| -> Outcome<u64> {
+                let id = name
+                    .strip_prefix(dir)
+                    .and_then(|n| n.strip_suffix(suffix))
+                    .ok_or("wrong storage key")?
+                    .parse::<u64>()?;
+                if id == 0 || name != format!("{dir}{id:020}{suffix}") {
+                    return Err("invalid storage id".into());
+                }
+                Ok(id)
+            };
+            match name.split_once('/') {
+                Some(("wal", _)) => total.last_wal = total.last_wal.max(revision("wal/", ".sst")?),
+                Some(("manifest", _)) => {
+                    total.manifest = total.manifest.max(revision("manifest/", ".manifest")?)
+                }
+                Some(("compactions", _)) => {
+                    revision("compactions/", ".compactions")?;
+                }
+                Some(("gc", "manifest.boundary" | "compactions.boundary")) => {}
+                Some(("compacted", file))
+                    if file.strip_suffix(".sst").is_some_and(|id| {
+                        id.len() == 26
+                            && id
+                                .bytes()
+                                .all(|v| v.is_ascii_uppercase() || v.is_ascii_digit())
+                    }) => {}
+                _ => return Err("unexpected storage object".into()),
+            }
+        }
+        total.cost.objects += 1;
         total.wal += usize::from(name.starts_with("wal/"));
-        total.bytes = total
+        total.cost.bytes = total
+            .cost
             .bytes
             .checked_add(item.size)
             .ok_or("inventory overflow")?;
-        if total.objects > 768 || total.bytes > 48 * 1024 * 1024 {
+        if total.cost.objects > 768 || total.cost.bytes > 48 * 1024 * 1024 {
             return Err("recovery reserve".into());
         }
     }
@@ -98,18 +132,30 @@ pub(super) struct Authority {
     epoch: u64,
     store: Arc<dyn ObjectStore>,
     path: String,
+    budget: Option<Budget>,
 }
 
 impl Authority {
     pub async fn open(port: u16, bucket: &str, fresh: bool, overlap: bool) -> Outcome<Self> {
-        let store = super::super::silo_store(port, bucket, 1)?;
-        let path = format!("{}/{bucket}", if overlap { "ms106-v1" } else { "ms105-v1" });
+        let version = match std::env::var("ROCKSTREAM_NATIVE_MS110") {
+            Ok(value) if value == "1" => "ms110-v1",
+            Err(std::env::VarError::NotPresent) if overlap => "ms106-v1",
+            Err(std::env::VarError::NotPresent) => "ms105-v1",
+            _ => return Err("invalid native format".into()),
+        };
+        let path = format!("{version}/{bucket}");
+        let budget = (version == "ms110-v1").then(|| Budget::new(&path));
+        let store = match &budget {
+            Some(b) => recovery_dispatch::store(port, bucket, Arc::new(b.clone()))?,
+            None => super::super::silo_store(port, bucket, 1)?,
+        };
         let total = inventory(store.as_ref(), &path).await?;
-        if fresh != (total.objects == 0) {
+        if fresh != (total.cost.objects == 0) {
             return Err("wrong store identity".into());
         }
         // Db::open can initialize an absent manifest. Require the existing
         // manifest and a contiguous replay range before claiming its epoch.
+        let mut last_wal = 0;
         let expected = if fresh {
             0
         } else {
@@ -121,34 +167,77 @@ impl Authority {
             if !manifest.initialized() || !manifest.external_dbs().is_empty() {
                 return Err("wrong store identity".into());
             }
-            let mut wal = store.list(Some(&format!("{path}/wal").into()));
-            let mut ids = Vec::new();
-            while let Some(item) = wal.try_next().await? {
-                let id = item
-                    .location
-                    .filename()
-                    .and_then(|s| s.strip_suffix(".sst"))
-                    .ok_or("invalid WAL name")?
-                    .parse::<u64>()?;
-                if id > manifest.replay_after_wal_id() {
-                    if ids.len() == 64 {
-                        return Err("replay reserve".into());
+            if budget.is_some() {
+                let admin = Admin::builder(path.clone(), store.clone()).build();
+                let jobs = admin
+                    .read_compactions(None)
+                    .await?
+                    .ok_or("missing compactions")?;
+                if manifest.id() != total.manifest
+                    || jobs.id() != total.compactions
+                    || jobs.compactor_epoch() > manifest.compactor_epoch()
+                    || manifest.compactor_epoch().checked_add(2).is_none()
+                    || manifest.writer_epoch().checked_add(2).is_none()
+                    || manifest.id().max(jobs.id()).checked_add(513).is_none()
+                    || manifest
+                        .compacted()
+                        .iter()
+                        .map(|r| r.id)
+                        .chain(
+                            jobs.recent_compactions()
+                                .filter_map(|job| job.spec().destination()),
+                        )
+                        .any(|id| id.checked_add(514).is_none())
+                {
+                    return Err("inconsistent metadata or exhausted revision".into());
+                }
+                let count = recovery_tail::verify(store.clone(), &path, &manifest).await?;
+                last_wal = manifest
+                    .replay_after_wal_id()
+                    .checked_add(u64::try_from(count)?)
+                    .ok_or("WAL overflow")?;
+                if last_wal.checked_add(133).is_none()
+                    || manifest.last_l0_seq().checked_add(70).is_none()
+                {
+                    return Err("replay reserve".into());
+                }
+            } else {
+                let mut wal = store.list(Some(&format!("{path}/wal").into()));
+                let mut ids = Vec::new();
+                while let Some(item) = wal.try_next().await? {
+                    let id = item
+                        .location
+                        .filename()
+                        .and_then(|s| s.strip_suffix(".sst"))
+                        .ok_or("invalid WAL name")?
+                        .parse::<u64>()?;
+                    if id > manifest.replay_after_wal_id() {
+                        if ids.len() == 64 {
+                            return Err("replay reserve".into());
+                        }
+                        ids.push(id);
                     }
-                    ids.push(id);
                 }
-            }
-            ids.sort_unstable();
-            let mut last = manifest.replay_after_wal_id();
-            for id in ids {
-                if last.checked_add(1) != Some(id) {
-                    return Err("missing WAL".into());
+                ids.sort_unstable();
+                let mut last = manifest.replay_after_wal_id();
+                for id in ids {
+                    if last.checked_add(1) != Some(id) {
+                        return Err("missing WAL".into());
+                    }
+                    last = id;
                 }
-                last = id;
             }
             manifest.writer_epoch()
         };
         let epoch = expected.checked_add(1).ok_or("writer epoch exhausted")?;
-        let db = Db::builder(path.clone(), store.clone())
+        let budget = budget
+            .map(|b| b.activate(total.cost, last_wal))
+            .transpose()?;
+        let writer = match &budget {
+            Some(b) => recovery_dispatch::store(port, bucket, Arc::new(b.clone()))?,
+            None => store.clone(),
+        };
+        let db = Db::builder(path.clone(), writer)
             .with_settings(settings())
             .with_db_cache_disabled()
             .with_expected_epoch(expected)
@@ -159,6 +248,7 @@ impl Authority {
             epoch,
             store,
             path,
+            budget,
         };
         this.check()?;
         if !fresh {
@@ -175,7 +265,19 @@ impl Authority {
         Ok(this)
     }
 
+    pub async fn close(&self) -> Outcome<()> {
+        self.db.close().await?;
+        // SlateDB can log a shutdown error without returning it.
+        if let Some(b) = &self.budget {
+            b.check()?;
+        }
+        Ok(())
+    }
+
     pub fn check(&self) -> Outcome<()> {
+        if let Some(b) = &self.budget {
+            b.check()?;
+        }
         let status = self.db.status();
         if status.close_reason.is_some() || status.current_manifest.writer_epoch() != self.epoch {
             return Err("lost writer".into());
@@ -239,8 +341,12 @@ impl Authority {
 
     pub async fn monitor(&self, previous: &mut Option<Maintenance>) -> Outcome<()> {
         self.collect().await?;
+        let before = self.budget.as_ref().map(Budget::before_list).transpose()?;
         let total = inventory(self.store.as_ref(), &self.path).await?;
-        if total.pressure() {
+        if let (Some(b), Some(start)) = (&self.budget, before) {
+            b.refresh(start, total.cost, None)?;
+        }
+        if total.cost.pressure() {
             return Err("storage pressure".into());
         }
         // A failed job can return to Scheduled indefinitely, writing new
@@ -270,11 +376,23 @@ impl Authority {
     pub async fn admit(&self) -> Outcome<()> {
         // run_gc_once logs individual delete failures. Only actual inventory
         // can release the charge for failed or still in-flight deletions.
-        if inventory(self.store.as_ref(), &self.path).await?.pressure() {
+        let mut before = self.budget.as_ref().map(Budget::before_list).transpose()?;
+        let mut total = inventory(self.store.as_ref(), &self.path).await?;
+        if total.cost.pressure() {
             self.collect().await?;
-            if inventory(self.store.as_ref(), &self.path).await?.pressure() {
+            before = self.budget.as_ref().map(Budget::before_list).transpose()?;
+            total = inventory(self.store.as_ref(), &self.path).await?;
+            if total.cost.pressure() {
                 return Err("storage pressure".into());
             }
+        }
+        if let (Some(b), Some(start)) = (&self.budget, before) {
+            let replay = self.db.manifest().replay_after_wal_id();
+            let last = total.last_wal.max(replay);
+            if last - replay >= 62 || last.checked_add(133).is_none() {
+                return Err("replay reserve".into());
+            }
+            b.refresh(start, total.cost, Some(last + 1))?;
         }
         self.check()
     }
@@ -284,7 +402,7 @@ impl Authority {
         let manifest = self.db.manifest();
         Ok(
             json!({"cut":state.cut,"sequence":state.sequence,"floor":state.cut,"receipts":1,
-            "objects":total.objects,"bytes":total.bytes,"wal":total.wal,"epoch":self.epoch,
+            "objects":total.cost.objects,"bytes":total.cost.bytes,"wal":total.wal,"epoch":self.epoch,
             "replay_after":manifest.replay_after_wal_id(),
             "last_compacted":manifest.last_compacted_l0_sst_view_id().map(|id|id.to_string())}),
         )
