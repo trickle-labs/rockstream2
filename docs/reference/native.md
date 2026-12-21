@@ -154,8 +154,9 @@ recovery allowance. From there the total must stay strictly below
 
 A recovery attempt includes the writer, fencing, compaction, owner flush,
 shutdown and separate inventory and collection calls. The writer and
-control handles have 1,024 calls each per grant, after a read-only
-preflight with 1,024 calls. Refusal terminates the affected authority.
+control handles each have 1,024 calls excluding WAL PUTs per grant after a read-only
+preflight with 1,024 calls. Only WAL PUTs use separate slots, two at
+activation, one for ordinary input and none during the offline drain. Refusal terminates the affected authority.
 Stop launch loops. Exclude all processes, sessions, relaunch rights and
 pending I/O before inspecting or retrying. An error or timeout never
 proves an outstanding PUT failed.
@@ -178,7 +179,8 @@ For the terminal part of an interrupted recovery only, an excluded
 supervisor may set `ROCKSTREAM_NATIVE_TERMINAL=confirmed` when the normal
 minimum no longer fits. This requires one remaining attempt through 64,
 three at 65–66 and two at 67–68. A terminal attempt has no promise of
-another interruption. It cannot increase any grant or admit ordinary
+another interruption. A further interruption can leave no safe activation.
+It cannot increase any grant or admit ordinary
 work without full replenishment. No unbounded retry guarantee applies.
 
 ## Overlapping results
