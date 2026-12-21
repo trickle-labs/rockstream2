@@ -353,6 +353,106 @@ def live(run):
     return d
 
 
+def dropped_slot(run):
+    with run.process("init", "snapshot") as (ask, child):
+        equal(line(child.stderr), "HIT snapshot")
+        seed = run.seed()
+        cut = run.change(A)
+        equal(ask("continue"), {"ready": seed})
+        drain(run.sql, cut)
+        expected = oracle(run.sql, cut)
+        check(ask, expected)
+    run.change(B)
+    run.sql("SELECT pg_drop_replication_slot('wfslot')")
+    equal(run.sql("SELECT count(*) FROM pg_replication_slots WHERE slot_name='wfslot'"), "0")
+    run.reject("replication slot missing")
+    equal(run.sql("SELECT count(*) FROM pg_replication_slots WHERE slot_name='wfslot'"), "0")
+    run.inspect(expected)
+    print("actual dropped slot refused; offline state preserved", cut)
+
+
+def idle_invalidated_slot(run):
+    run.sql("ALTER SYSTEM SET idle_replication_slot_timeout = '1s'")
+    run.sql("SELECT pg_reload_conf()")
+    with run.process("init", "snapshot") as (ask, child):
+        ready, _, _ = select.select([child.stdout, child.stderr], [], [], 20)
+        if child.stdout in ready:
+            raise AssertionError(f"snapshot gate absent: {line(child.stdout)}")
+        if child.stderr not in ready:
+            raise AssertionError("snapshot gate timed out before any output")
+        equal(line(child.stderr), "HIT snapshot")
+        seed = run.seed()
+        cut = run.change(A)
+        equal(ask("continue"), {"ready": seed})
+        drain(run.sql, cut)
+        expected = oracle(run.sql, cut)
+        check(ask, expected)
+    run.change(B)
+    print("idle setting and slot state", run.sql("SHOW idle_replication_slot_timeout"),
+          run.sql("SELECT active, inactive_since FROM pg_replication_slots WHERE slot_name='wfslot'"),
+          "confirmed", confirmed(run.sql))
+    equal(confirmed(run.sql), cut)
+    deadline = time.monotonic() + 25
+    while True:
+        checkpoint_start = time.monotonic()
+        run.sql("CHECKPOINT")
+        reason = run.sql("SELECT coalesce(invalidation_reason, '') FROM pg_replication_slots WHERE slot_name='wfslot'")
+        print("idle checkpoint", round(checkpoint_start, 3), round(time.monotonic() - checkpoint_start, 3), reason)
+        if reason == "idle_timeout":
+            break
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"idle invalidation not observed: {reason!r}")
+        time.sleep(1)
+    run.reject("replication slot invalid: idle_timeout")
+    after = run.sql("SELECT coalesce((confirmed_flush_lsn-'0/0')::text, 'NULL') FROM pg_replication_slots WHERE slot_name='wfslot'")
+    if after not in (str(cut), "NULL"):
+        raise AssertionError(f"feedback advanced across lost slot: {after}")
+    print("idle confirmed after refusal", after)
+    run.inspect(expected)
+    print("actual idle slot invalidation refused; offline state preserved", cut)
+
+
+def wal_removed_slot(run):
+    run.sql("ALTER SYSTEM SET idle_replication_slot_timeout = '0'")
+    run.sql("SELECT pg_reload_conf()")
+    equal(run.sql("SHOW idle_replication_slot_timeout"), "0")
+    with run.process("init", "snapshot") as (ask, child):
+        equal(line(child.stderr), "HIT snapshot")
+        seed = run.seed()
+        cut = run.change(A)
+        equal(ask("continue"), {"ready": seed})
+        drain(run.sql, cut)
+        expected = oracle(run.sql, cut)
+        check(ask, expected)
+    run.change(B)
+    before = int(run.sql("SELECT pg_current_wal_insert_lsn() - '0/0'"))
+    print("wal control before", "idle_timeout", run.sql("SHOW idle_replication_slot_timeout"),
+          "max_slot_wal_keep_size", run.sql("SHOW max_slot_wal_keep_size"),
+          "confirmed", confirmed(run.sql), "cut", cut, "wal", before)
+    equal(confirmed(run.sql), cut)
+    started = time.monotonic()
+    # 16,000 messages bound generated payload to 125 MiB, plus WAL overhead.
+    run.sql("SELECT count(*) FROM generate_series(1,16000) WHERE pg_logical_emit_message(false,'load',repeat('x',8192)) IS NOT NULL")
+    after = int(run.sql("SELECT pg_current_wal_insert_lsn() - '0/0'"))
+    print("wal generated", after - before, "bytes in", round(time.monotonic() - started, 3), "s")
+    reason = ""
+    for attempt in range(3):
+        started = time.monotonic()
+        run.sql("CHECKPOINT")
+        reason = run.sql("SELECT coalesce(invalidation_reason, '') FROM pg_replication_slots WHERE slot_name='wfslot'")
+        print("wal checkpoint", attempt + 1, "seconds", round(time.monotonic() - started, 3), "reason", reason)
+        if reason == "wal_removed":
+            break
+    equal(reason, "wal_removed")
+    run.reject("replication slot invalid: wal_removed")
+    after = run.sql("SELECT coalesce((confirmed_flush_lsn-'0/0')::text, 'NULL') FROM pg_replication_slots WHERE slot_name='wfslot'")
+    if after not in (str(cut), "NULL"):
+        raise AssertionError(f"feedback advanced across removed WAL: {after}")
+    print("wal confirmed after refusal", after)
+    run.inspect(expected)
+    print("actual removed WAL refused; offline state preserved", cut)
+
+
 def recovery(run, cut):
     sql = run.sql
     traces = json.loads((ROOT / "models/g2/native.traces").read_text())
@@ -819,6 +919,12 @@ if __name__ == "__main__":
     binary = parser.parse_args().binary.resolve(strict=True)
     signal.signal(signal.SIGALRM, timeout)
     with silo() as store:
+        with scenario(binary, store, "dropped slot") as (run, _):
+            dropped_slot(run)
+        with scenario(binary, store, "idle invalidation") as (run, _):
+            idle_invalidated_slot(run)
+        with scenario(binary, store, "WAL removed") as (run, _):
+            wal_removed_slot(run)
         with scenario(binary, store, "live") as (run, restart):
             run.reject("wrong store identity")
             run.drain()
