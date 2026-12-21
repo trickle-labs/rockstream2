@@ -1046,8 +1046,19 @@ fn silo_store(
     bucket: &str,
     max_attempts: usize,
 ) -> Result<Arc<dyn ObjectStore>, Box<dyn Error>> {
+    let store = silo_builder(port, bucket, max_attempts)?
+        .build()
+        .map_err(|_| "Silo object-store configuration failed")?;
+    Ok(Arc::new(store))
+}
+
+fn silo_builder(
+    port: u16,
+    bucket: &str,
+    max_attempts: usize,
+) -> Result<AmazonS3Builder, &'static str> {
     // An explicit excluded proxy disables reqwest's ambient system proxy for this loopback-only store.
-    let store = AmazonS3Builder::new()
+    Ok(AmazonS3Builder::new()
         .with_bucket_name(bucket)
         .with_region("us-east-1")
         .with_endpoint(format!("http://127.0.0.1:{port}"))
@@ -1056,10 +1067,7 @@ fn silo_store(
         .with_allow_http(true)
         .with_proxy_url("http://127.0.0.1:9")
         .with_proxy_excludes("127.0.0.1")
-        .with_retry(azure_retry_config(max_attempts)?)
-        .build()
-        .map_err(|_| "Silo object-store configuration failed")?;
-    Ok(Arc::new(store))
+        .with_retry(azure_retry_config(max_attempts)?))
 }
 
 /// Return only an allowlisted Azure builder error category.
