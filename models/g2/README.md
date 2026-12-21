@@ -62,6 +62,42 @@ Progress depends on successful exclusion, storage and source availability,
 capacity and eventual cleanup. The process tests exercise those boundaries
 separately.
 
+## MS-110 proposed replacement and maintenance
+
+The [MS-110 proposal](../../docs/design/consistency-and-storage.md#explicit-source-replacement-ms-110-proposal)
+extends the fixed-lineage model above. [The runner](check.sh) checks
+directed cases and samples 1,000 histories of at most 20 steps per model
+with Quint's TypeScript backend and seed 557. These are sampled checks.
+Neither exhaustive exploration nor implementation conformance is claimed.
+
+| Model | Bound and required observation |
+| --- | --- |
+| [Replacement](replacement.qnt) | One domain at A, one healthy and one frozen group, up to two explicit requests, one selected seed S and one subsequent complete transaction C. A and S use the same numeric position. Each grant represents a fresh identity and an approved immutable payload. |
+| [Maintenance](maintenance.qnt) | Start at 64 replay files with a certified input represented by 7. Two stock opens can leave 67 or 68 files. The pending owner create still counts after death. Only a verified drain can move the replay watermark without appending another file at that limit. |
+
+For replacement, map build and submit to the operator and source checks.
+The remote batch selects the binding, gap, images and both outcomes.
+A pending create can complete after death. Resolve only after settlement,
+including the absent case requiring a fresh request. Compare exact receipts,
+confirmation and feedback separately. Controls change the request or input
+independently, bypass incarnation checks, corrupt either group's lineage,
+erase the gap, expose an unconfirmed selection or omit or duplicate C.
+
+For maintenance, map reopen to an epoch and fence with one owner write
+in flight. After exclusion, drain verifies the previous epoch and certified
+input, advances the manifest epoch and flushes an owner marker without new
+WAL. Close includes drained readback before returning to stopped. Require
+ordinary reopen after both 67 and 68, including an interrupted drain. Controls
+admit a late create, exceed the reserve, append during drain or retain a stale
+owner. A zero replay count models a watermark advance, never physical deletion.
+
+The models assume exclusive custody, accurate inventory, bounded admission,
+atomic native durability and complete recovery. Snapshot handoff, SQL, actual
+WAL contents, partial flushes, cleanup and resource consumption require
+separate evidence. Progress requires successful exclusion, storage and capacity.
+[MS-110](https://github.com/trickle-labs/rockstream2/issues/713) still requires
+production trace replay and the real PostgreSQL and Silo process cases.
+
 ## M2 publication
 
 [ADR 0004](../../docs/adr/0004-arrangement-storage.md) selects a durable
