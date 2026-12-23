@@ -167,7 +167,7 @@ if __name__ == "__main__":
     parser.add_argument("--source-tree-sha256", required=True)
     parser.add_argument("--count", type=int, choices=(0, 5), required=True)
     parser.add_argument("--site", default="w5", choices=(
-        "w5", "automatic", "race", "exhaustion", "pressure", "expiry", "retention", "reclaim",
+        "w5", "automatic", "race", "schema-init", "schema-live", "exhaustion", "pressure", "expiry", "retention", "reclaim",
         *sorted(native_lifecycle_faults.SITES), *native_lifecycle_predecessors.COUNTS))
     args = parser.parse_args()
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
@@ -178,6 +178,8 @@ if __name__ == "__main__":
         resources[2].record("scenario_start", site=args.site)
         if args.site == "w5":
             exercise(*resources)
+        elif args.site in ("schema-init", "schema-live"):
+            native_lifecycle_faults.fixed_schema(*resources, args.site)
         elif args.site == "race":
             import native_lifecycle_costs
             native_lifecycle_costs.race(*resources)

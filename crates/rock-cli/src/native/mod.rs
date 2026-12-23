@@ -777,6 +777,10 @@ async fn serve(
                 if state.online()
                     && let Some(control) = state::lifecycle::Control::parse(cmd) =>
             {
+                use state::lifecycle::Control;
+                if matches!(control, Control::Build(..) | Control::Activate(..)) {
+                    source.recheck(state.cut)?;
+                }
                 outbox.try_send(online::command(authority, state, control).await?)?;
             }
             Ok(cmd)

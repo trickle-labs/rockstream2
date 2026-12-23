@@ -70,6 +70,8 @@ class PredecessorTests(unittest.TestCase):
                     proof.continuation.assert_called_once_with(run, -2, repeat=site == "twin5a")
                 elif site in ("rows32", "rows33"):
                     proof.replacement_guard.assert_called_once_with(run, site)
+                elif site == "additive":
+                    proof.additive.assert_called_once_with(run)
                 elif site == "admission":
                     proof.record_fixture_pin.assert_called_once_with(run, site, *pins)
                     proof.initial_admission.assert_called_once_with(run)

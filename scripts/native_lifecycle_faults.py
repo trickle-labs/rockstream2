@@ -185,3 +185,46 @@ def exercise(run, base, proof, site):
         verify_view(ask("view"), generation=operation, plan="scan", cut=current["cut"],
                     sequence=current["sequence"], counts=counts)
         record("fault_continuation", site=site, generation=operation, cut=current["cut"])
+
+
+def fixed_schema(run, base, proof, site):
+    """No orders message is needed to notice an incompatible catalog."""
+    reason = "online source mapping"
+    equal = base.equal
+    if site == "schema-init":
+        run.sql(proof.NOTE)
+        run.reject(reason, mode="init")
+        run.drain()
+        equal(run.sql("SELECT count(*) FROM pg_replication_slots"), "0")
+        proof.record("schema_refusal", stage="before-slot")
+        return
+
+    with run.process("init", fault="manual", error=reason) as (ask, _):
+        ready = ask()
+        current = run.snapshot()
+        cut = current["cut"]
+        equal(ready, {"ready": cut})
+        run.observe(ask, current)
+        equal(ask(f"build 1 0 {cut}")["status"], "pending")
+        equal(ask("verify 1")["status"], "verified")
+        run.sql(proof.NOTE)
+        change = base.commit(run.sql, "UPDATE customers SET region='South' WHERE customer_id=1;")
+        proof.require(change > cut, "missing customer change")
+    equal(run.slot_status()["confirmed"], cut)
+    run.reject(reason)
+    run.drain()
+    equal(run.slot_status()["confirmed"], cut)
+    proof.drain_process(run, expected_files=0, expected_continuation="Low",
+                        expected_ready_tail=896, allow_prior_expiring=True)
+    time.sleep(1.2)
+    with run.worker("inspect-stale") as child:
+        value = json.loads(base.line(child.stdout))
+        equal(child.wait(timeout=20), 0)
+        equal(child.stdout.read(1), "")
+    run.drain()
+    status, view = value.pop("lifecycle"), value.pop("view")
+    proof.verify_inspection(value, current, run.count)
+    equal(view, {"error": "absent"})
+    check_status(status, "before-activate", current, current, equal, proof.require)
+    equal(run.slot_status()["confirmed"], cut)
+    proof.record("schema_refusal", stage="live-and-resume", rejected=change, committed=cut, status=status)

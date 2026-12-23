@@ -4,7 +4,7 @@ from pathlib import Path
 
 COUNTS = {
     "twin0a": 0, "twin5a": 5, "rows32": 5, "rows33": 5,
-    "admission": 5, "tail66": 5, "tail67fence-two": 0,
+    "additive": 5, "admission": 5, "tail66": 5, "tail67fence-two": 0,
     "tail68": 5, "tail577": 5,
     "ms105-twin0": 0, "ms105-twin1": 0, "ms105-unavailable": 0,
     "ms106-group-positive": 5, "ms106-group-negative": 5,
@@ -70,6 +70,8 @@ def exercise(run, base, proof, site, pins):
         proof.continuation(run, -2, repeat=site == "twin5a")
     elif site in ("rows32", "rows33"):
         proof.replacement_guard(run, site)
+    elif site == "additive":
+        proof.additive(run)
     elif site == "admission":
         proof.record_fixture_pin(run, site, *pins)
         proof.initial_admission(run)
