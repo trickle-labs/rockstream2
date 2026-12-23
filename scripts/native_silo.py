@@ -194,7 +194,7 @@ class Store:
 class Proxy(ThreadingHTTPServer):
     # server_close joins every accepted request, including requests from a dead client.
     daemon_threads = False
-    request_queue_size = 64
+    request_queue_size = 128
 
     def __init__(self, bucket):
         super().__init__(("127.0.0.1", 0), Handler)
