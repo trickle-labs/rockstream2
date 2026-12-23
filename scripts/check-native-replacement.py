@@ -1686,7 +1686,7 @@ def drain_process(
         )
         equal(operation_class_delta["manifest"]["PUT"]["requests"], 1)
         new_objects = {key: size for key, size in interrupted_inventory.items() if key not in before}
-        namespace = "ms130-v1" if run.case.startswith("ms130-") else "ms120-v1" if run.case == "lifecycle" else "ms110-v3"
+        namespace = "ms140-v2" if run.case == "ms140" else "ms130-v1" if run.case.startswith("ms130-") else "ms120-v1" if run.case == "lifecycle" else "ms110-v3"
         manifest_prefix = f"{namespace}/{run.bucket.name}/manifest/"
         before_manifest_ids = [
             int(Path(key).stem) for key in before if key.startswith(manifest_prefix)
@@ -2649,7 +2649,7 @@ def seed_inventory(run, objects, byte_count, cutoff_ms, eligible_objects=None, e
         require(remaining - eligible_bytes <= newer_count * (2 << 20), "newer fixture payload capacity")
     else:
         require(remaining <= additions * (2 << 20), "physical fixture object payload capacity")
-    namespace = "ms130-v1" if run.case.startswith("ms130-") else "ms120-v1" if run.case == "lifecycle" else "ms110-v3"
+    namespace = "ms140-v2" if run.case == "ms140" else "ms130-v1" if run.case.startswith("ms130-") else "ms120-v1" if run.case == "lifecycle" else "ms110-v3"
     prefix = f"{namespace}/{run.bucket.name}/compacted/"
     ids = {Path(key).stem for key in before if key.startswith(prefix)}
     eligible, newer = [], None

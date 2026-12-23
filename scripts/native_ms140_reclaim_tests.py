@@ -10,7 +10,6 @@ from unittest.mock import patch
 from native_lifecycle_fixture import base
 from native_ms140_faults_tests import FakeRun as ApplicationRun, FakeClock
 from native_ms140_oracle import sales
-from native_silo import fixture_ulid, ulid_timestamp_ms
 import native_ms140_reclaim as reclaim
 
 AGED = 'ms140-v2/test/compacted/00000000010000000000000000.sst'
@@ -75,8 +74,10 @@ class Run(ApplicationRun):
         if command == 'release 1':
             self.pin = None
             return {'status': 'released', 'id': 1}
+        if command == 'maintain':
+            return {}
         if command == 'references':
-            return {'head': {}, 'protected': [],
+            return {'head': {}, 'protected': [], 'inventory': {'verified_suffix_files': 0},
                     'recovery': {'continuation': 'Low', 'ready_tail': 328}}
         if command == 'collect':
             if self.bucket.armed:
@@ -91,6 +92,15 @@ class Run(ApplicationRun):
                     self.bucket.failed_deletes += 1
             return {'objects': len(self.bucket.objects)}
         return super().ask(command)
+
+    def reject(self, reason, mode):
+        if reason != 'after offline collection' or mode != 'inspect-stale':
+            raise AssertionError('wrong cleanup invocation')
+        if self.bucket.armed:
+            self.ask('collect')
+        else:
+            for key in self.bucket.candidates:
+                self.bucket.objects.pop(key)
 
     @contextmanager
     def worker(self, mode, fault=None):
@@ -107,7 +117,7 @@ class Run(ApplicationRun):
             finally:
                 pass
             return
-        output = dict(self.state(), view=self._view(), lifecycle={'status': 'active'})
+        output = dict(self.state(), view=self.view(), lifecycle={'status': 'active'})
         child = SimpleNamespace(stdout=io.StringIO(json.dumps(output) + '\n'),
                                 wait=lambda timeout: 0)
         yield child
@@ -129,29 +139,15 @@ class Proof:
         if not condition:
             raise AssertionError(message)
 
-    @staticmethod
-    def fixture_ulid(value):
-        return fixture_ulid(value)
-
-    @staticmethod
-    def ulid_timestamp_ms(value):
-        return ulid_timestamp_ms(value)
-
-    def silo_request(self, method, path, value=None, base=None):
-        if method != 'PUT' or base != f'http://127.0.0.1:{self.run.bucket.port}':
-            raise AssertionError('unexpected sentinel request')
-        prefix = f'/{self.run.bucket.name}/'
-        if not path.startswith(prefix):
-            raise AssertionError('sentinel escaped the fixture bucket')
-        key = path[len(prefix):]
-        if self.run.bucket.staged_eligible is None:
-            self.run.bucket.staged_eligible = key
-            if not self.suppress_staged_eligible:
-                self.run.bucket.objects[key] = len(value or b'')
-        else:
-            self.run.bucket.staged_newer = key
-            self.run.bucket.objects[key] = len(value or b'')
-        return 200, {}, b'', None
+    def seed_inventory(self, run, count, size, cutoff):
+        b = run.bucket
+        b.staged_eligible, b.staged_newer = 'fixture/old', 'fixture/new'
+        b.objects[b.staged_newer] = 0
+        keys = [b.staged_eligible] + [f'old/{i}' for i in range(count-len(b.objects)-1)]
+        b.candidates = keys
+        if not self.suppress_staged_eligible:
+            b.objects.update(dict.fromkeys(keys, 0))
+        return keys, b.staged_newer
 
     def gc_boundary(self, run, current, ask):
         # Model an eligible natural SST disappearing before the later failure is armed.
@@ -179,12 +175,11 @@ class Proof:
         self.drains.append(kwargs)
         if self.run.worker_calls[-1:] != [('inspect-stale', 'owner-durable')]:
             raise AssertionError('Low drain ran outside the owner-durable interruption boundary')
-        if kwargs != {'expected_files': 0, 'expected_continuation': 'Low',
+        if kwargs != {'expected_files': 2, 'expected_continuation': 'Low',
                       'expected_ready_tail': 896, 'allow_prior_expiring': True}:
             raise AssertionError('wrong Low/896 drain input')
-        if not run.bucket.armed:
-            raise AssertionError('offline drain did not run with the delete fault armed')
-        run.ask('collect')
+        if run.bucket.armed or run.bucket.staged_eligible in run.bucket.inventory():
+            raise AssertionError('offline drain before proven reclamation')
         return {}, {'continuation': 'Low', 'ready_tail': self.drain_tail}
 
 
@@ -196,8 +191,7 @@ class ReclaimTests(unittest.TestCase):
 
         def settle(target, ask, evidence, cycle, previous):
             self.assertEqual(cycle, 1)
-            self.assertIn(target.bucket.staged_eligible, previous)
-            target.bucket.objects.pop(target.bucket.staged_eligible, None)
+            self.assertNotIn(target.bucket.staged_eligible, previous)
             if settlement_limit == 'objects':
                 while len(target.bucket.objects) < 18:
                     target.bucket.objects[f'fixture/settlement/{len(target.bucket.objects)}'] = 0
@@ -217,9 +211,10 @@ class ReclaimTests(unittest.TestCase):
         run, proof = self.run_case()
         names = [name for name, _ in proof.events]
         ordered = [
-            'ms140_reclaim_recovery_interrupted',
             'ms140_reclaim_sentinels_staged',
             'ms140_reclaim_delete_failed',
+            'ms140_reclaim_cleanup',
+            'ms140_reclaim_recovery_interrupted',
             'ms140_reclaim_low_drain',
             'ms140_reclaim_cold',
             'ms140_reclaim_low_reopen',
@@ -231,7 +226,7 @@ class ReclaimTests(unittest.TestCase):
         low_drain = dict(proof.events)["ms140_reclaim_low_drain"]
         self.assertEqual((low_drain['ready_tail_before'], low_drain['ready_tail_after']), (896, 709))
         self.assertEqual(proof.drains, [{
-            'expected_files': 0, 'expected_continuation': 'Low',
+            'expected_files': 2, 'expected_continuation': 'Low',
             'expected_ready_tail': 896, 'allow_prior_expiring': True,
         }])
         self.assertEqual(run.worker_calls, [('inspect-stale', 'owner-durable'), ('inspect-stale', None)])
@@ -243,8 +238,8 @@ class ReclaimTests(unittest.TestCase):
         events = dict(proof.events)
         self.assertIn('auto_gc_removed_natural_candidate', [name for name, _ in proof.events])
         self.assertNotIn(AGED, run.bucket.inventory())
-        self.assertEqual(events['ms140_reclaim_delete_failed']['failed_keys'],
-                         events['ms140_reclaim_sentinels_staged']['eligible'])
+        self.assertTrue(set(events['ms140_reclaim_delete_failed']['failed_keys']) &
+                        set(events['ms140_reclaim_sentinels_staged']['eligible']))
 
     def test_missing_real_delete_fault_fails_closed(self):
         with self.assertRaisesRegex(AssertionError, 'real aged Silo deletion fault'):

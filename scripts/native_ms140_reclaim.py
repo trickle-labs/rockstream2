@@ -3,7 +3,6 @@ import importlib.util
 import json
 import time
 from pathlib import Path
-from uuid import uuid4
 
 from native_lifecycle_costs import settle
 from native_ms130_oracle import SQL, snapshot, verify_view
@@ -28,7 +27,7 @@ def _view(run, ask, state):
 
 def _drain_low_896_to_709(run, proof, equal):
     _, drained = proof.drain_process(
-        run, expected_files=0, expected_continuation='Low', expected_ready_tail=896,
+        run, expected_files=2, expected_continuation='Low', expected_ready_tail=896,
         allow_prior_expiring=True)
     equal((drained['continuation'], drained['ready_tail']), ('Low', 709))
     return drained
@@ -36,36 +35,15 @@ def _drain_low_896_to_709(run, proof, equal):
 
 def _stage_delete_sentinels(run, proof, cutoff_ms, required, equal, require):
     require(type(cutoff_ms) is int and cutoff_ms > 0, 'missing aged-object cutoff')
-    run.check_budget(10)
     before = run.bucket.inventory()
-    require(len(before) + 2 < 256 and sum(before.values()) < 16 << 20,
+    require(len(before) + 2 <= 256 and sum(before.values()) < 16 << 20,
             'staged deletion sentinels exceed ordinary work limits')
-    prefix = f'ms140-v2/{run.bucket.name}/compacted/'
-    ids = {Path(key).stem for key in before if key.startswith(prefix)}
-    old_ms = cutoff_ms - 1
-    future_ms = max(cutoff_ms + 60_000, int(time.time() * 1000) + 3_600_000)
-    require(future_ms < 1 << 48, 'future fixture ULID timestamp overflow')
-    keys = []
-    for timestamp_ms in (old_ms, future_ms):
-        value = (timestamp_ms << 80) | (uuid4().int & ((1 << 80) - 1))
-        object_id = proof.fixture_ulid(value)
-        require(object_id not in ids, 'staged SST ULID collision')
-        require(proof.ulid_timestamp_ms(object_id) == timestamp_ms,
-                'staged SST timestamp misses collection boundary')
-        key = prefix + object_id + '.sst'
-        run.check_budget(10)
-        status, _, _, _ = proof.silo_request(
-            'PUT', f'/{run.bucket.name}/{key}', value=b'',
-            base=f'http://127.0.0.1:{run.bucket.port}')
-        equal(status, 200)
-        run.check_budget()
-        ids.add(object_id)
-        keys.append(key)
+    keys, newer = proof.seed_inventory(run, 256, sum(before.values()), cutoff_ms)
+    eligible = set(keys)
     staged = run.bucket.inventory()
-    eligible, newer = {keys[0]}, keys[1]
-    require(set(keys) <= staged.keys(), 'staged deletion sentinel disappeared before fault')
+    require(eligible and eligible <= staged.keys() and newer in staged, 'staged deletion sentinel disappeared before fault')
     require(not eligible & required, 'eligible sentinel unexpectedly became protected')
-    require(len(staged) < 256 and sum(staged.values()) < 16 << 20,
+    require(len(staged) == 256 and sum(staged.values()) < 16 << 20,
             'staged deletion sentinels exceed ordinary work limits')
     proof.record('ms140_reclaim_sentinels_staged', cutoff_ms=cutoff_ms,
                  eligible=sorted(eligible), newer=newer,
@@ -138,10 +116,11 @@ def exercise(run, base, proof, case):
         run.observe(ask, successor)
         _view(run, ask, successor)
         equal(ask('protect 1'), pin)
+        ask('maintain')
         refs = ask('references')
+        equal(refs['inventory']['verified_suffix_files'], 0)
         required = proof.reference_keys(run, refs)
         require(required, 'missing protected objects before collection')
-        # Stage the unreferenced sentinels only after this owner exits.
         # The application can read the successor while the old protected cut remains pinned.
         consumer.unit(ask, successor)
         consumer.token = snapshot_token
@@ -149,26 +128,17 @@ def exercise(run, base, proof, case):
 
     run.drain()
 
-    # Interrupt the next cold owner recovery at its durable boundary.
-    with run.worker('inspect-stale', fault='owner-durable') as child:
-        owner_epoch = base.line(child.stderr)
-        require(owner_epoch.startswith('OWNER_EPOCH '), 'missing owner epoch')
-        equal(base.line(child.stderr), 'HIT owner-durable')
-        child.kill()
-        equal(child.wait(timeout=5), -9)
-    record('ms140_reclaim_recovery_interrupted', site='owner-durable',
-           mode='inspect-stale', owner_epoch=owner_epoch, cut=successor['cut'])
-    run.drain()
     inventory, eligible, newer = _stage_delete_sentinels(
         run, proof, cutoff_ms, required, equal, require)
     require(required <= inventory.keys() and newer not in required,
             'staged sentinels overlap or omit a protected dependency')
 
+    time.sleep(1.2)
     failures_before = run.bucket.stats()['failed_deletes']
     event_start = len(run.bucket.mutation_events)
     run.bucket.arm('deletes')
     try:
-        drained = _drain_low_896_to_709(run, proof, equal)
+        run.reject('after offline collection', mode='inspect-stale')
     finally:
         run.bucket.release()
     run.bucket.drain()
@@ -186,14 +156,33 @@ def exercise(run, base, proof, case):
     require(required <= after_failure.keys(), 'failed deletion removed a protected dependency')
     run.expected_failed_deletes = run.bucket.stats()['failed_deletes']
     run.drain()
-    record('ms140_reclaim_delete_failed', attempts=failures, mode='drain',
+    record('ms140_reclaim_delete_failed', attempts=failures, mode='inspect-stale',
            eligible=sorted(eligible), newer=newer, failed_keys=sorted(eligible & failed_keys),
            protected=sorted(required), objects_before=len(inventory),
            objects_after_failure=len(after_failure), bytes_before=sum(inventory.values()),
            bytes_after_failure=sum(after_failure.values()))
+    run.reject('after offline collection', mode='inspect-stale')
+    run.drain()
+    cleaned = run.bucket.inventory()
+    require(eligible.isdisjoint(cleaned) and newer in cleaned,
+            'offline cleanup failed to retire only eligible debt')
+    record('ms140_reclaim_cleanup', objects=len(cleaned), removed=len(eligible))
+
+    # Interrupt the next cold owner recovery at its durable boundary.
+    with run.worker('inspect-stale', fault='owner-durable') as child:
+        owner_epoch = base.line(child.stderr)
+        require(owner_epoch.startswith('OWNER_EPOCH '), 'missing owner epoch')
+        equal(base.line(child.stderr), 'HIT owner-durable')
+        child.kill()
+        equal(child.wait(timeout=5), -9)
+    record('ms140_reclaim_recovery_interrupted', site='owner-durable',
+           mode='inspect-stale', owner_epoch=owner_epoch, cut=successor['cut'])
+    run.drain()
+    drained = _drain_low_896_to_709(run, proof, equal)
     proof.record('ms140_reclaim_low_drain', continuation=drained['continuation'],
                  ready_tail_before=896, ready_tail_after=drained['ready_tail'])
 
+    time.sleep(1.2)
     _cold_inspect(run, base, proof, successor)
 
     with run.process('resume', fault='manual') as (ask, _):
