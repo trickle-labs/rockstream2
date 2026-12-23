@@ -38,6 +38,15 @@ impl Output {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeliveryApplication {
+    #[serde(with = "identity")]
+    query: ApplicationQuery,
+    #[serde(deserialize_with = "crate::native::state::bounded_sequence::<_, _, MAX_CURRENT_ROWS>")]
+    rows: Vec<(Output, i64)>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::native) struct Application {
@@ -74,6 +83,17 @@ mod identity {
 }
 
 impl Application {
+    pub(in crate::native) fn deserialize_output<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Self, D::Error> {
+        let output = DeliveryApplication::deserialize(deserializer)?;
+        Ok(Self {
+            query: output.query,
+            rows: output.rows,
+            totals: BTreeMap::new(),
+        })
+    }
+
     pub(in crate::native) fn absent(query: ApplicationQuery) -> Self {
         Self {
             query,

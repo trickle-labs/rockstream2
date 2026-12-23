@@ -36,7 +36,7 @@ enum Rows {
         #[serde(skip_serializing)]
         balances: Vec<BalanceRow>,
     },
-    View(Application),
+    View(#[serde(deserialize_with = "Application::deserialize_output")] Application),
 }
 
 fn bounded_sales<'de, D>(deserializer: D) -> Result<Vec<SaleRow>, D::Error>
@@ -565,6 +565,32 @@ mod tests {
             current.page(None, 1)?.expect("regional sales frame"),
             ("view", json!([["North", 2, "3000", 1]]), true)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn view_delivery_rejects_aggregate_totals_before_constructing_them() -> Outcome<()> {
+        fn application(rows: usize, totals: usize) -> serde_json::Value {
+            let rows = (0..rows)
+                .map(|i| json!([{"RegionalSales": [format!("r{i:02}"), 1, 1, 0]}, 1]))
+                .collect::<Vec<_>>();
+            let mut application = json!({"query": 136, "rows": rows});
+            if totals != 0 {
+                application["totals"] = (0..totals)
+                    .map(|i| (format!("t{i:02}"), json!([1, 1])))
+                    .collect::<serde_json::Map<_, _>>()
+                    .into();
+            }
+            application
+        }
+
+        let valid = serde_json::from_value::<Output>(json!({
+            "rows": {"view": application(32, 0)}
+        }))?;
+        assert_eq!(valid.read()?.as_array().map(Vec::len), Some(32));
+
+        let oversized = json!({"rows": {"view": application(32, 32)}});
+        assert!(serde_json::from_value::<Output>(oversized).is_err());
         Ok(())
     }
 
