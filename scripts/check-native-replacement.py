@@ -1442,7 +1442,7 @@ def drain_process(
                 continuation=continuation,
                 ready_tail=ready_tail,
                 manifest_epoch_before=manifest_epoch,
-                owner_epoch_before=owner_epoch,
+                owner_epoch_before=verified_epoch,
                 continuation_before=continuation_before,
             )
             result = {
