@@ -147,6 +147,17 @@ pub(super) fn settings(ms110: bool) -> Settings {
     settings
 }
 
+pub(super) fn writer_settings(ms110: bool, path: &str) -> Settings {
+    let mut writer = settings(ms110);
+    if path.starts_with("ms120-v1/") {
+        // Only stock writers can compact. Keep the other four L0 slots
+        // available for recovery even when an activation is interrupted.
+        writer.l0_max_ssts = 4;
+        writer.l0_max_ssts_per_key = 4;
+    }
+    writer
+}
+
 pub(super) struct Maintenance {
     manifest: slatedb::VersionedManifest,
     revision: u64,
@@ -283,7 +294,9 @@ async fn prepare(
             epoch_gap = writer_epoch_gap(manifest.writer_epoch(), verified.epoch)?;
             ownerless_fences = verified.ownerless_fences;
             checkpoint_prune_id_needed = has_pending_checkpoint_prune(&manifest);
-            low_manifest_retry = stock_retry(drain, &verified, epoch_gap)?;
+            // A Low stock retry can compact. Repeated optional owner-only drains
+            // would consume the L0 slots reserved for mandatory transitions.
+            low_manifest_retry = stock_retry(drain && version != "ms120-v1", &verified, epoch_gap)?;
             let low_recompute =
                 !drain && Budget::low_recomputes_tail(continuation, verified.ready_tail);
             let normal_recompute = !drain
@@ -605,7 +618,7 @@ fn identifier_reserve_failure(reason: &str) -> String {
 
 // The suffix may also contain data and lifecycle WALs. Count failed
 // opens from the proven trailing fences and manifest epoch gap alone.
-fn stock_retry(drain: bool, v: &recovery_tail::Verified, gap: u64) -> Outcome<bool> {
+fn stock_retry(prefer_drain: bool, v: &recovery_tail::Verified, gap: u64) -> Outcome<bool> {
     if v.continuation != recovery_tail::Continuation::Low
         || !(1..=super::recovery_budget::LOW_READY_TAIL).contains(&v.ready_tail)
     {
@@ -614,7 +627,7 @@ fn stock_retry(drain: bool, v: &recovery_tail::Verified, gap: u64) -> Outcome<bo
     if v.ownerless_fences.checked_add(gap).is_none_or(|n| n > 2) {
         return Err("Low retry exhausted".into());
     }
-    Ok(!drain
+    Ok(!prefer_drain
         && Budget::low_manifest_retry(
             v.files,
             v.ownerless_fences,
@@ -811,7 +824,7 @@ impl Authority {
             budget.reserve_builder()?;
         }
         let db = Db::builder(path.clone(), writer)
-            .with_settings(settings(budget.is_some()))
+            .with_settings(writer_settings(budget.is_some(), &path))
             .with_db_cache_disabled()
             .with_expected_epoch(expected)
             .build()
@@ -1400,6 +1413,21 @@ mod tests {
         assert!(drain_retry(0, 2, Low, 950));
         assert_eq!(drain_failure_count(0, 1, Low, 950), 1);
         assert_eq!(drain_failure_count(0, 2, Low, 950), 2);
+    }
+
+    #[test]
+    fn only_online_stock_withholds_the_drain_slots() {
+        for (ms110, path, limit) in [
+            (false, "ms105-v1/test", 8),
+            (false, "ms106-v1/test", 8),
+            (true, "ms110-v3/test", 8),
+            (true, "ms120-v1/test", 4),
+        ] {
+            let s = super::writer_settings(ms110, path);
+            assert_eq!((s.l0_max_ssts, s.l0_max_ssts_per_key), (limit, limit));
+        }
+        let drain = super::settings(true);
+        assert_eq!((drain.l0_max_ssts, drain.l0_max_ssts_per_key), (8, 8));
     }
 
     #[test]

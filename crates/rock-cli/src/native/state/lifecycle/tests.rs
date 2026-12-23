@@ -234,3 +234,34 @@ fn cancellation_drop_and_recreate_use_terminal_results_and_monotone_generations(
     assert_eq!(state.view()["generation"], json!(3));
     Ok(())
 }
+
+#[test]
+fn full_width_receipt_and_snapshot_leave_room_for_terminal_control() -> Outcome<()> {
+    let (plan, schemas) = w1g_profile()?;
+    let mut engine = engine(&plan, &schemas);
+    let mut s = State::new(BOOT.into());
+    s.init_lifecycle();
+    let row = |i, c: &str| Row::C(i64::MIN + i, c.repeat(32));
+    s.apply(
+        &mut engine,
+        &tx(1, (0..32).map(|i| insert(row(i, "\u{1}"))).collect()),
+    )?;
+    let change = |from, to| {
+        (0..32)
+            .map(|i| Change {
+                old: Some(row(i, from)),
+                new: Some(row(i, to)),
+                note: None,
+            })
+            .collect()
+    };
+    s.apply_bound(&mut engine, &tx(2, change("\u{1}", "\u{2}")), BOOT, 1)?;
+    build(&mut s, 1)?;
+    s.apply_bound(&mut engine, &tx(3, change("\u{2}", "\u{3}")), BOOT, 1)?;
+    assert_eq!(s.status()["reason"], "capacity");
+    s.select(Control::Build(2, 0, s.cut), 1)?;
+    s.control_batch()?;
+    s.abort_view(Reason::Operator)?;
+    s.control_batch()?;
+    Ok(())
+}

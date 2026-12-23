@@ -7,8 +7,10 @@ const BUILD_WORK: Cost = Cost {
     objects: 18,
     bytes: MIB,
 };
+// A cold writer may need compaction to free a stock L0 slot before
+// flushing its owner. Fund that work by admitting fewer pending objects.
 const OPEN_WORK: Cost = Cost {
-    objects: 14,
+    objects: 18,
     bytes: 3 * MIB / 4,
 };
 const ONLINE_GC: Cost = Cost {
@@ -2337,7 +2339,7 @@ impl Budget {
 }
 
 // INV-07. Bound every prefix without deletion credit. A pending grant
-// includes both WAL slots. A stock open adds 14 work + 4 GC + 2 WAL,
+// includes both WAL slots. A stock open adds 18 work + 4 GC + 2 WAL,
 // a maintenance drain has no WAL. Include an interrupted terminal, two
 // interrupted opens, six maintenance attempts (including the Low
 // sentinel), cleanup and stock admission (7 grants). A successful drain
@@ -7114,9 +7116,14 @@ mod online_tests {
     }
 
     fn stock_puts(writer: &Budget, control: &Budget, first_wal: u64) -> Outcome<Cost> {
-        for i in 0..14 {
-            let bytes = if i == 0 { 3 * MIB / 4 - 13 } else { 1 };
-            assert!(writer.charge(Some(("ms120-v1/online/compacted/run.sst", bytes))));
+        for i in 0..18 {
+            let bytes = if i == 0 { 3 * MIB / 4 - 17 } else { 1 };
+            let key = match i {
+                1 => "ms120-v1/online/manifest/new.manifest",
+                2 => "ms120-v1/online/compactions/new.compactions",
+                _ => "ms120-v1/online/compacted/run.sst",
+            };
+            assert!(writer.charge(Some((key, bytes))));
             writer.confirmed(bytes);
         }
         for _ in 0..4 {
@@ -7231,13 +7238,13 @@ mod online_tests {
     #[test]
     fn projection_includes_pending_append_close_recovery_and_failed_deletes() -> Outcome<()> {
         let limit = Cost {
-            objects: 62,
+            objects: 50,
             bytes: 13 * MIB / 4 - 1,
         };
         assert!(pending_fits(limit, 56, Some(ids()?))?);
         for cost in [
             Cost {
-                objects: 63,
+                objects: 51,
                 ..limit
             },
             Cost {
@@ -7335,7 +7342,7 @@ mod online_tests {
         )?;
         let b = b.activate_fresh(Cost::default(), 0, u64::MAX, 0)?;
         let inventory = Cost {
-            objects: 62,
+            objects: 50,
             bytes: 13 * MIB / 4 - 1,
         };
         assert!(b.refresh_pending(Cost::default(), inventory, 57, 56)?);
@@ -7355,96 +7362,135 @@ mod online_tests {
         Ok(())
     }
 
+    fn carry(writer: &Budget, inventory: Cost) -> Outcome<(Cost, IdHighwater)> {
+        let ledger = writer.ledger.lock().map_err(|_| "storage accounting")?;
+        let ids = ledger.ids.ok_or("missing identifiers")?.remaining;
+        Ok((
+            inventory.add(ledger.dispatched).ok_or("inventory")?,
+            IdHighwater::new(
+                u64::MAX - ids.manifest,
+                u64::MAX - ids.compactions,
+                u64::MAX - ids.writer_epoch,
+                u64::MAX - ids.compactor_epoch,
+                u64::MAX - ids.sequence,
+                u64::MAX - ids.wal - 128,
+                u64::from(u32::MAX) - ids.sorted_run,
+            ),
+        ))
+    }
+
     #[test]
-    fn stock_and_interrupted_terminal_drain_leave_the_last_pending_wal_funded() -> Outcome<()> {
-        use super::super::recovery_tail::Continuation::{High, Normal};
-
-        let ceiling = Cost {
-            objects: 62,
-            bytes: 13 * MIB / 4 - 1,
+    fn pending_interrupted_open_low_drain_and_cancellation_without_delete_credit() -> Outcome<()> {
+        use super::super::recovery_tail::{
+            Continuation::{Low, Normal},
+            MAX_BATCH_ROWS as ROWS,
         };
-        let stock = Cost {
-            objects: 20,
-            bytes: 3 * MIB / 2,
-        };
-        let drain = Cost {
-            objects: 6,
-            bytes: MIB / 4,
-        };
-        let initial = ceiling
-            .sub(stock.add(drain).ok_or("test cost")?)
-            .ok_or("test cost")?;
-        assert_eq!(initial.objects, 36);
-
-        let stock_control = Budget::new(PATH);
-        let stock_writer = stock_control
-            .clone()
-            .activate_fresh(initial, 64, 2_006, 64)?;
-        let after_stock = initial
-            .add(stock_puts(&stock_writer, &stock_control, 65)?)
-            .ok_or("test inventory")?;
-        assert_eq!(after_stock.objects, 56);
-
-        // The first terminal drain is interrupted after an ambiguous PUT. Keep
-        // that object in inventory; the cold retry receives no deletion credit.
-        let interrupted_owner = Budget::new(PATH);
-        let interrupted = interrupted_owner.clone().activate_drain_retry_stage(
-            after_stock,
-            66,
-            1_637,
-            68,
-            0,
-            true,
-            Normal,
-            High,
-            0,
-        )?;
-        let uncertain = drain_puts(&interrupted, 1, 1)?;
-        let after_interruption = after_stock.add(uncertain).ok_or("test inventory")?;
-        let retry_owner = Budget::new(PATH);
-        let retry = retry_owner.clone().activate_drain_retry_stage(
-            after_interruption,
-            66,
-            1_636,
-            68,
-            1,
-            true,
-            Normal,
-            High,
-            0,
-        )?;
-        let recovered = after_interruption
-            .add(drain_puts(&retry, 5, MIB / 4 - 1)?)
-            .ok_or("test inventory")?;
-        assert_eq!(recovered, ceiling);
-
-        let pending_control = Budget::new(PATH);
-        pending_control.attach_ids(
+        let empty = Cost::default();
+        let control = Budget::new(PATH);
+        control.attach_ids(
             IdHighwater::new(0, 0, 0, 0, 0, 0, 0),
-            IdDemand::fresh(super::super::recovery_tail::MAX_BATCH_ROWS)?,
+            IdDemand::fresh(ROWS)?,
         )?;
-        let pending = pending_control
-            .clone()
-            .activate(recovered, 68, false, 2_006, 64, false)?;
-        assert!(pending.refresh_pending(pending.before_list()?, recovered, 69, 56)?);
-        let spent = pending_puts(&pending, &pending_control, 69)?;
-        assert_eq!(spent.objects, 23);
-        assert_eq!(spent.bytes, 7 * MIB / 4);
+        let writer = control.clone().activate_fresh(empty, 0, u64::MAX, 0)?;
+        writer.reserve_builder()?;
+        writer.reserve_sequence_rows(4)?;
+        let seed = stock_puts(&writer, &control, 1)?;
+        assert_eq!(writer.ready_tail()?, 1080);
+        assert!(writer.refresh_pending(writer.before_list()?, seed, 3, 0)?);
+        writer.reserve_sequence_rows(1)?;
+        pending_puts(&writer, &control, 3)?;
         {
-            let ledger = pending.ledger.lock().map_err(|_| "storage accounting")?;
-            assert_eq!(ledger.work.puts, Cost::default());
-            assert_eq!(ledger.control.puts, Cost::default());
+            let ledger = writer.ledger.lock().unwrap();
+            assert_eq!(ledger.work.puts, empty);
+            assert_eq!(ledger.control.puts, empty);
         }
+        let (pending, ids) = carry(&writer, empty)?;
+        assert_eq!((pending.objects, ids.wal.0), (47, 3));
 
-        // At 57 replay rows the extension is refused. Its remaining append is
-        // terminal WAL 70, independent of the exhausted background pools.
-        let full_inventory = recovered.add(spent).ok_or("test inventory")?;
-        assert!(!pending.refresh_pending(pending.before_list()?, full_inventory, 70, 57)?);
-        assert!(pending.charge(Some((
-            "ms120-v1/online/wal/00000000000000000070.sst",
+        // Stock owner becomes durable but is interrupted before MemTable flush.
+        let control = Budget::new(PATH);
+        control.attach_ids(
+            ids,
+            IdDemand::normal_for_tail_with_cleanup(ROWS, 1080, 1, false)?,
+        )?;
+        let opener = control.clone().activate_transition_with_cleanup(
+            pending,
+            3,
+            false,
+            u64::MAX,
+            1,
+            false,
+            Normal,
+            Normal,
+            1080,
+            false,
+        )?;
+        opener.reserve_builder()?;
+        opener.reserve_sequence_rows(1)?;
+        stock_puts(&opener, &control, 4)?;
+        assert_eq!(opener.ready_tail()?, 896);
+        assert!(Budget::continuation_requires_drain(Low, 896));
+        let (lost, ids) = carry(&opener, pending)?;
+        assert_eq!((lost.objects, ids.wal.0, ids.writer_epoch.0), (71, 5, 2));
+
+        let control = Budget::new(PATH);
+        let attempts =
+            IdDemand::low_drain_attempts(896, Budget::minimum(3, true, false).unwrap(), 0)?;
+        control.attach_ids(
+            ids,
+            IdDemand::low_for_tail_with_drains_and_cleanup(ROWS, 896, attempts, false)?,
+        )?;
+        let drain = control.activate_transition_with_cleanup(
+            lost,
+            5,
+            true,
+            u64::MAX,
+            3,
+            false,
+            Low,
+            Low,
+            896,
+            false,
+        )?;
+        drain.reserve_builder()?;
+        drain.reserve_sequence_rows(1)?;
+        drain_puts(&drain, 6, MIB / 4)?;
+        assert_eq!(drain.ready_tail()?, 709);
+        let (drained, ids) = carry(&drain, lost)?;
+        assert_eq!((drained.objects, ids.wal.0, ids.writer_epoch.0), (77, 5, 3));
+
+        let control = Budget::new(PATH);
+        assert!(Budget::low_recomputes_tail(Low, 709));
+        control.attach_ids(ids, IdDemand::low_for_tail_with_cleanup(ROWS, 709, false)?)?;
+        let resumed = control.clone().activate_transition_with_cleanup(
+            drained,
+            5,
+            false,
+            u64::MAX,
+            0,
+            false,
+            Low,
+            Low,
+            0,
+            false,
+        )?;
+        resumed.reserve_builder()?;
+        resumed.reserve_sequence_rows(1)?;
+        stock_puts(&resumed, &control, 6)?;
+        let (current, ids) = carry(&resumed, drained)?;
+        assert_eq!(
+            (current.objects, ids.wal.0, ids.writer_epoch.0),
+            (101, 7, 4)
+        );
+        assert!(!resumed.refresh_pending(resumed.before_list()?, current, 8, 0)?);
+        resumed.reserve_sequence_rows(1)?;
+        assert!(resumed.charge(Some((
+            "ms120-v1/online/wal/00000000000000000008.sst",
             MIB / 2
         ))));
-        assert!(!pending.charge(Some(("ms120-v1/online/compacted/late.sst", 1))));
+        let (cancelled, ids) = carry(&resumed, drained)?;
+        assert_eq!((cancelled.objects, ids.wal.0, ids.sequence.0), (102, 8, 9));
+        assert!(!resumed.charge(Some(("ms120-v1/online/compacted/late.sst", 1))));
         Ok(())
     }
 }

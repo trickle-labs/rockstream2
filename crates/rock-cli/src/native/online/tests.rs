@@ -212,7 +212,7 @@ async fn worst_case_control_burst_can_be_verified_and_hydrated_with_one_work_bud
 {
     let store = Arc::new(InMemory::new());
     let db = Db::builder(PATH, store.clone())
-        .with_settings(crate::native::db::settings(true))
+        .with_settings(crate::native::db::writer_settings(true, PATH))
         .build()
         .await?;
     let (plan, schemas) = crate::w1g_profile()?;
