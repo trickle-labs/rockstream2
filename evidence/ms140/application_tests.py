@@ -18,7 +18,7 @@ def fixture():
             event('ms140_store_open', inventory={}),
             event('fixture_pin', source_revision=PINS[0], source_tree_sha256=PINS[1], binary_sha256=PINS[2], postgresql_settings_sha256=PINS[3], postgresql_version='180007', silo_image=report.IMAGE, max_requests=8192, max_seconds=180, object_ceiling=768, byte_ceiling=48 << 20, starting_inventory={}, silo={'fixture_id': 'private-id'}),
             event('ms140_case', case='sales', campaign='application'),
-            *[event(e) for e in ('ms140_cold', 'ms140_partial', 'ms140_expired', 'ms140_obsolete')],
+            *[event(e) for e in ('ms140_cold', 'ms140_partial', 'ms140_expired', 'ms140_obsolete', 'ms140_signed_page', 'ms140_applied')],
             event('ms140_store_close', inventory={'private': 3}, stats=stats, mutations=[mutation], truncated=False),
             event('silo_teardown', removed=True), event('silo_stop', returncode=0), event('silo_network_teardown', removed=True),
             event('cleanup_verified', fixture_id='private-id'), event('ms140_case_complete', case='sales', campaign='application')]
@@ -33,6 +33,70 @@ class Controls(unittest.TestCase):
         self.assertEqual(result['status'], 'observed')
         self.assertNotIn('private', str(result))
         self.assertFalse(report.reduce_campaign(fixture(), 'application', PINS)['campaign_complete'])
+
+
+    def test_client_evidence_is_required(self):
+        for event in ('ms140_signed_page', 'ms140_applied'):
+            rows = [r for r in fixture() if r['event'] != event]
+            self.assertEqual(self.check_case(rows)['status'], 'incomplete')
+
+
+    def test_fault_recovery_requires_ordered_evidence(self):
+        rows = fixture()
+        for r in rows:
+            if r['event'] in ('ms140_case', 'ms140_case_complete'):
+                r.update(campaign='faults', case='register-lost')
+        close = next(r for r in rows if r['event'] == 'ms140_store_close')
+        close['mutations'][0].update(marker=True, outcome='ambiguous', delivery='failed')
+        hit = dict(event='ms140_fault_hit', operation='register', slot=0, request=1,
+                   key='private', in_flight=1, withheld_reply=True)
+        resolved = dict(event='ms140_fault_resolved', operation='register', slot=0, request=1,
+                        key='private', marker=True, selected=True, action='lose',
+                        outcome='ambiguous', upstream_status=200)
+        events = [dict(event='ms140_fault_negative', state_unchanged=True), hit,
+                  dict(event='ms140_exit'), dict(event='drain', failures={}, transport_failure_events=[], failed_deletes=0),
+                  resolved, dict(event='ms140_fault_cold_worker', source_disabled=True, local_state_shared=False, elapsed_ns=1),
+                  dict(event='drain_result', files=0, continuation='Low', ready_tail=709),
+                  dict(event='ms140_fault_offline_drain', continuation='Low', before_tail=896, after_tail=709, drain_calls=1),
+                  dict(event='ms140_fault_resume'), dict(event='ms140_fault_oracle'), dict(event='ms140_fault_view'),
+                  dict(event='ms140_fault_applied'), dict(event='ms140_fault_retry', selected_before_retry=True)]
+        rows[-1:-1] = events
+        check = lambda r: report.reduce_case(r, 'faults', 'register-lost', PINS)['status']
+        self.assertEqual(check(rows), 'observed')
+        for event in ('ms140_fault_negative', 'ms140_fault_cold_worker', 'drain_result',
+                      'ms140_fault_offline_drain', 'ms140_fault_resume', 'ms140_fault_applied'):
+            with self.subTest(event=event):
+                self.assertEqual(check([r for r in rows if r['event'] != event]), 'incomplete')
+        broken = copy.deepcopy(rows)
+        next(r for r in broken if r['event'] == 'ms140_fault_offline_drain')['after_tail'] = 896
+        self.assertEqual(check(broken), 'incomplete')
+        broken = copy.deepcopy(rows)
+        next(r for r in broken if r['event'] == 'ms140_store_close')['mutations'][0]['marker'] = False
+        self.assertEqual(check(broken), 'incomplete')
+
+    def test_transition_evidence_cannot_be_stripped(self):
+        rows = fixture()
+        for r in rows:
+            if r['event'] in ('ms140_case', 'ms140_case_complete'):
+                r.update(campaign='transitions', case='replacement-drop')
+        transcript = []
+        for i in range(3):
+            for kind in ('begin', 'rows', 'end'):
+                transcript.append(dict(event='ms140_client_frame', kind=kind))
+            transcript.extend([dict(event='ms140_client_bags', slot=0, boundary=[i], bags={}),
+                               dict(event='ms140_combined_applied', slot=0, boundary=[i])])
+        transcript.extend([dict(event='ms140_transition_drop'),
+                           dict(event='ms140_transition_inspection', phase='dropped', operation=3),
+                           dict(event='ms140_retirement_control', before=1, after=0),
+                           dict(event='ms140_transition_recreated', stale_cursor_rejected=True, pin_released=True),
+                           dict(event='ms140_transition_pin_observation')])
+        rows[-1:-1] = transcript
+        check = lambda r: report.reduce_case(r, 'transitions', 'replacement-drop', PINS)['status']
+        self.assertEqual(check(rows), 'observed')
+        for event in ('ms140_client_frame', 'ms140_client_bags', 'ms140_combined_applied',
+                      'ms140_transition_inspection', 'ms140_retirement_control'):
+            with self.subTest(event=event):
+                self.assertEqual(check([r for r in rows if r['event'] != event]), 'incomplete')
 
     def test_missing_cleanup_pin_and_observation(self):
         for event in ('cleanup_verified', 'fixture_pin', 'ms140_cold'):

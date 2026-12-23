@@ -165,20 +165,88 @@ def reduce_case(rows, campaign, expected, pins):
     elif campaign == 'faults':
         required = (('ms140_expiry_renewal_won', 'ms140_expiry_renewal_lost', 'ms140_fault_cold_worker')
                     if expected == 'expiry-renew-replay' else ('ms140_fault_hit', 'ms140_fault_resolved', 'ms140_fault_cold_worker', 'ms140_fault_retry'))
-        for cold in all_of('ms140_fault_cold_worker'):
-            need(all(cold.get(k) is True for k in ('source_disabled', 'predecessor_excluded', 'drain_verified'))
-                 and cold.get('local_state_shared') is False, 'cold boundary mismatch')
-        if expected != 'expiry-renew-replay':
+        cold, offline, drained, hit, resolved = (one(e) for e in ('ms140_fault_cold_worker',
+            'ms140_fault_offline_drain', 'drain_result', 'ms140_fault_hit', 'ms140_fault_resolved'))
+        sequence = ('ms140_fault_hit', 'ms140_exit', 'drain', 'ms140_fault_resolved',
+                    'ms140_fault_cold_worker', 'drain_result', 'ms140_fault_offline_drain', 'ms140_fault_resume')
+        positions = [next((i for i, r in enumerate(rows) if r['event'] == e), -1) for e in sequence]
+        need(all(i >= 0 for i in positions) and positions == sorted(positions), 'fault recovery ordering invalid')
+        need(cold.get('source_disabled') is True and cold.get('local_state_shared') is False
+             and type(cold.get('elapsed_ns')) is int and 0 <= cold['elapsed_ns'] <= 20_000_000_000,
+             'cold boundary mismatch')
+        need((offline.get('continuation'), offline.get('before_tail'), offline.get('after_tail'), offline.get('drain_calls')) == ('Low', 896, 709, 1)
+             and (drained.get('files'), drained.get('continuation'), drained.get('ready_tail')) == (0, 'Low', 709),
+             'offline drain mismatch')
+        markers = [m for m in mutations if type(m) is dict and m.get('marker') is True and m.get('keys') == [hit.get('key')]]
+        need(len(markers) == 1 and hit.get('in_flight') == 1 and hit.get('withheld_reply') is True
+             and resolved.get('marker') is True and hit.get('key') == resolved.get('key')
+             and all(hit.get(k) == resolved.get(k) for k in ('operation', 'slot', 'request'))
+             and bool(markers) and markers[0].get('keys') == [hit.get('key')]
+             and markers[0].get('outcome') == resolved.get('outcome') and markers[0].get('status') == resolved.get('upstream_status')
+             and markers[0].get('method') == 'PUT' and type(markers[0].get('before')) is dict
+             and type(markers[0].get('after')) is dict and markers[0]['before'].get(hit.get('key')) is None
+             and ((type(markers[0].get('after', {}).get(hit.get('key'))) is int
+                   and markers[0]['after'][hit['key']] > 0) if resolved.get('action') == 'lose'
+                  else markers[0].get('after', {}).get(hit.get('key')) is None)
+             and resolved.get('selected') is (resolved.get('action') == 'lose'), 'fault marker mismatch')
+        need(one('ms140_fault_negative').get('state_unchanged') is True
+             and bool(all_of('ms140_fault_applied')) and bool(all_of('ms140_fault_oracle'))
+             and bool(all_of('ms140_fault_view')), 'fault side effects missing')
+        if expected == 'expiry-renew-replay':
+            won, lost = one('ms140_expiry_renewal_won'), one('ms140_expiry_renewal_lost')
+            times = [won.get(k) for k in ('registration_floor_ms', 'registration_upper_ms', 'renewed_at_upper_ms', 'replay_ms')]
+            need(all(type(t) is int for t in times) and times[1] + 60_000 < times[3] < times[0] + 109_900
+                 and times[2] == hit.get('selected_ms_upper') and lost.get('expired_at_upper_ms') == times[2] + 60_000,
+                 'renewal interval mismatch')
+            need(won.get('replay_idempotent') is True and lost.get('old_generation_denied') is True
+                 and lost.get('generation') == 2 and type(lost.get('expiry_wait_ms')) is int
+                 and type(lost.get('expired_at_upper_ms')) is int and lost['expiry_wait_ms'] >= lost['expired_at_upper_ms'],
+                 'expiry recovery mismatch')
+        else:
             action = 'drop' if expected == 'register-dropped' else 'lose'
             resolved = one('ms140_fault_resolved')
             need(one('ms140_fault_hit').get('operation') == resolved.get('operation')
                  and one('ms140_fault_hit').get('withheld_reply') is True and resolved.get('action') == action
                  and resolved.get('outcome') == ('not_sent' if action == 'drop' else 'ambiguous')
                  and resolved.get('upstream_status') == (None if action == 'drop' else 200), 'fault resolution mismatch')
+            retry = one('ms140_fault_retry')
+            if expected != 'cancel-live-lost':
+                need(retry.get('selected_before_retry') is (action == 'lose'), 'fault retry mismatch')
+            else:
+                need(retry.get('cancelled') is True and retry.get('healthy_slot') == 1
+                     and retry.get('distinct_update') is True, 'fault retry mismatch')
     else:
         required = (('ms140_transition_drop', 'ms140_transition_recreated', 'ms140_transition_pin_observation')
                     if expected == 'replacement-drop' else ('ms140_transition_backfill_interrupted', 'ms140_transition_cold_cancelled'))
     need(all(all_of(e) for e in required), 'case-specific observation missing')
+    if campaign == 'application':
+        if expected == 'w19':
+            need(all(all_of(e) for e in ('ms140_client_frame', 'ms140_client_bags', 'ms140_group_applied')),
+                 'group client evidence missing')
+        else:
+            need(all(all_of(e) for e in ('ms140_signed_page', 'ms140_applied')),
+                 'application client evidence missing')
+    if campaign in ('combined', 'transitions'):
+        frames, bags, applied = (all_of(e) for e in ('ms140_client_frame', 'ms140_client_bags', 'ms140_combined_applied'))
+        minimum = 3 if expected == 'replacement-drop' else 4
+        need(len(bags) >= minimum and len(applied) == len(bags)
+             and all(sum(f.get('kind') == kind for f in frames) >= len(bags) for kind in ('begin', 'rows', 'end'))
+             and all(type(b.get('bags')) is dict and b.get('boundary') == a.get('boundary')
+                     and b.get('slot') == a.get('slot') and rows.index(b) < rows.index(a)
+                     for b, a in zip(bags, applied)), 'client transcript missing or mismatched')
+    if campaign == 'transitions':
+        inspection = one('ms140_transition_inspection')
+        if expected == 'replacement-drop':
+            recreated, retirement = one('ms140_transition_recreated'), one('ms140_retirement_control')
+            need((inspection.get('phase'), inspection.get('operation')) == ('dropped', 3)
+                 and (retirement.get('before'), retirement.get('after')) == (1, 0)
+                 and recreated.get('stale_cursor_rejected') is True and recreated.get('pin_released') is True,
+                 'drop recovery evidence mismatch')
+        else:
+            interrupted, cancelled = one('ms140_transition_backfill_interrupted'), one('ms140_transition_cold_cancelled')
+            need((inspection.get('phase'), inspection.get('operation')) == ('pending', 2)
+                 and interrupted.get('pending_ack') is True and cancelled.get('cancelled_operation') == 2
+                 and cancelled.get('healthy_subscriber_after_cancel') is True, 'cancellation recovery evidence mismatch')
     counts = Counter(events)
     observations = {e: counts[e] for e in OBSERVATIONS if counts[e]}
     cold = one('ms140_cold')
