@@ -850,6 +850,10 @@ def settlement(run):
                         k for k in extra if ulid_timestamp_ms(Path(k).stem) < cutoff
                     )
                     if extra:
+                        require(
+                            cutoff > 0,
+                            f"unreferenced SSTs remain without a completed compaction watermark: {sorted(extra)}",
+                        )
                         record(
                             "watermark_protected_ssts",
                             cycle=cycle,
@@ -2018,6 +2022,7 @@ def finish_high_continuation(run, current, high_result, refs, pressure_cutoff):
         )
         # Re-anchor protected set to objects still retained after eligible GC.
         protected = tuple(key for key in protected if key in settled)
+        require(protected, "no protected keys survived eligible GC")
     interrupted = None
     for attempt in range(2):
         interrupted, _ = drain_process(
