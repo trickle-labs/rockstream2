@@ -12,6 +12,7 @@ import re
 import resource
 import select
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -223,11 +224,21 @@ class Run(base.Run):
         )
         with tempfile.TemporaryDirectory(dir="/private/tmp") as scratch:
             env = {"HOME": scratch, "TMPDIR": scratch, "ROCKSTREAM_NATIVE_MS110": "1"}
-            if self.case == "lifecycle" or self.case in {f"ms130-{i}" for i in range(1, 8)}:
+            if self.case in ("lifecycle", "ms140") or self.case in {f"ms130-{i}" for i in range(1, 8)}:
                 env["ROCKSTREAM_NATIVE_MS120"] = "1"
                 if self.case.startswith("ms130-"):
                     from native_ms130_oracle import SQL
                     env["ROCKSTREAM_NATIVE_SQL"] = SQL[int(self.case[-1]) - 1]
+                elif self.case == "ms140":
+                    from native_ms130_oracle import SQL
+                    info = self.ms140_key.lstat()
+                    require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                            and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600
+                            and info.st_size == 32
+                            and (info.st_dev, info.st_ino) == self.ms140_key_identity,
+                            "MS-140 key custody lost")
+                    env["ROCKSTREAM_NATIVE_SQL"] = SQL[0]
+                    env["ROCKSTREAM_NATIVE_MS140"] = str(self.ms140_key)
                 del env["ROCKSTREAM_NATIVE_MS110"]
             elif self.case in ("ms105-twin0", "ms105-twin1", "ms105-unavailable",
                                 "ms106-group-positive", "ms106-group-negative"):
@@ -314,7 +325,7 @@ class Run(base.Run):
                 return result
 
             yield bounded_ask, child
-            if ((self.case == "lifecycle" or self.case.startswith("ms130-")) and kwargs.get("kill") and kwargs.get("fault") == "manual"
+            if ((self.case in ("lifecycle", "ms140") or self.case.startswith("ms130-")) and kwargs.get("kill") and kwargs.get("fault") == "manual"
                     and not kwargs.get("delayed")):
                 stop_at_idle(child, self.bucket)
         self.check_budget()
@@ -367,7 +378,7 @@ class Run(base.Run):
             and stats["failed_deletes"] == self.expected_failed_deletes,
             "request or deletion budget",
         )
-        if self.case in RECOVERY:
+        if self.case in RECOVERY or self.case == "ms140":
             require(not stats["transport_failures"], "unexpected recovery transport failure")
         self.previous = stats
 
@@ -2358,7 +2369,8 @@ def low577_recovery(run, source_revision, source_tree_sha256, binary_sha256, pg_
 
 
 def reference_keys(run, refs):
-    namespace = "ms130-v1" if run.case.startswith("ms130-") else "ms120-v1" if run.case == "lifecycle" else "ms110-v3"
+    namespace = ("ms140-v1" if run.case == "ms140" else "ms130-v1" if run.case.startswith("ms130-")
+                 else "ms120-v1" if run.case == "lifecycle" else "ms110-v3")
     prefix = f"{namespace}/{run.bucket.name}/"
     required = set()
     for manifest in [refs["head"], *refs["protected"]]:
@@ -3431,17 +3443,15 @@ def fixture_network_ids(fixture_id):
 
 
 @contextmanager
-def backend(port, container_id=None, fixture_id=None, require_internal=True):
+def backend(port, container_id=None, fixture_id=None, require_internal=True, *, preserve_on_failure=False):
     if port is None:
         with base.silo() as store:
             yield store
     else:
         require(container_id is not None and fixture_id is not None, "pinned Silo needs container and fixture IDs")
         attestation = None
-        try:
-            attestation = silo_attestation(container_id, fixture_id, port, require_internal=require_internal)
-            yield Store(port, attestation)
-        finally:
+
+        def teardown():
             container = inspect_fixture_container(container_id)
             if container is None:
                 record("silo_teardown", container_id=container_id, removed=True, reason="already absent")
@@ -3532,6 +3542,16 @@ def backend(port, container_id=None, fixture_id=None, require_internal=True):
                     removed=True,
                     reason="already absent",
                 )
+
+        completed = False
+        try:
+            attestation = silo_attestation(container_id, fixture_id, port, require_internal=require_internal)
+            yield Store(port, attestation)
+            completed = True
+        finally:
+            # Stopping the container destroys its tmpfs, including reconciliation evidence.
+            if completed or not preserve_on_failure:
+                teardown()
 
 
 def main():

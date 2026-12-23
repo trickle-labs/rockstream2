@@ -92,7 +92,11 @@ pub(super) async fn command(a: &Authority, s: &mut State, c: Control) -> Outcome
         Decision::Start => {
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
             super::hit("before-build")?;
-            bounded("view checkpoint", checkpoint(&a.db)).await?;
+            if s.delivering() {
+                bounded("view admission", super::subscription::barrier(a)).await?;
+            } else {
+                bounded("view checkpoint", checkpoint(&a.db)).await?;
+            }
             if !bounded("build admission", a.admit_pending()).await? {
                 return Ok(refused);
             }
@@ -102,6 +106,8 @@ pub(super) async fn command(a: &Authority, s: &mut State, c: Control) -> Outcome
         Decision::Finish => {
             if s.pending() {
                 a.terminal_wal()?;
+            } else if s.delivering() {
+                bounded("drop admission", super::subscription::barrier(a)).await?;
             } else {
                 bounded("drop admission", a.admit()).await?;
                 bounded("view checkpoint", checkpoint(&a.db)).await?;

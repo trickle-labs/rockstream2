@@ -232,6 +232,45 @@ of index changes, encoding and physical I/O. Lifecycle and recovery also
 pay for copying and validating complete state. These measurements carry
 no general locality or production performance guarantee.
 
+## Experimental MS-140 sales retention
+
+The first [retention experiment](../../evidence/ms140/README.md) uses the
+five-result configuration above with query 1, a fresh `ms140-v1` installation,
+and a debug binary with `test-publication-gate`. The fixture supplies
+`ROCKSTREAM_NATIVE_MS140` as the path of its private 32-byte key file on
+every activation. Treat the owner and its stdin and stdout as trusted.
+There is no public authentication endpoint. The supervisor simulates three
+principals. Never connect an application directly to this administrative pipe.
+
+A subscription selects base sales at a committed source boundary. The head
+stores each complete bag once, retaining the suffix from the oldest active
+position through the published head. In this schema each region needs at
+least one customer and one order, so 32 current images allow 16 sales rows.
+Adjacent bags yield at most 32 signed edits, served in pages of eight.
+An unchanged result still has a distinct transaction and an empty page.
+Only the end token acknowledges a unit. Restart an interrupted snapshot
+at its original beginning, or an interrupted commit from its predecessor.
+Keep client state through worker loss. The first client stages a complete
+unit in memory and does not cover loss of the application itself.
+
+The private [driver](../../scripts/check-native-ms140.py) registers, fetches,
+acknowledges, cancels and revokes. Each control commits in the same store
+as the data. The fixture uses continuous supervised UTC, a 60-second lease,
+a 120-second maximum lifetime and expiry on the fourth unacknowledged
+successor. A terminal or revoked slot cannot replay. The test checks expiry
+while the original lease would still permit delivery. Missing history
+inside live protection fails closed. No surviving worker files participate
+in recovery. Configure a new key and namespace for a new run.
+
+The first experiment separates active subscriptions from pending builds.
+The five-result head and all recovery and physical limits remain in force.
+The 32-image ceiling is independent of kernel work admission. Some legal
+image sets can be reached through small commits even when a single large
+transaction exceeds the work limit. A refused transaction must never be
+split by the service. The [full contract](../planning/ms140.md) also requires
+group delivery, application grants, simultaneous lifecycle changes and
+pinned reads. These are outside this experiment.
+
 ## Experimental MS-110 recovery
 
 Use `ROCKSTREAM_NATIVE_MS110=1` only for a new isolated development

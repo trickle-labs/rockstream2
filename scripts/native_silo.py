@@ -320,18 +320,28 @@ class Handler(BaseHTTPRequestHandler):
 
     def forward(self):
         b = self.server.bucket
+        tracing = getattr(b, "trace_mutations", False)
+
+        def incomplete(body=b""):
+            if tracing:
+                event = b.mutation_start(self.command, self.path, body, incomplete=True)
+                b.mutation_end(event, None)
+
         try:
             if not getattr(self, "_product_charged", False) and not b.request_budget.product_request():
                 raise AssertionError("Silo product request budget")
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 <= length <= 2**21 or "Transfer-Encoding" in self.headers:
+                incomplete()
                 raise AssertionError("unexpected request size or encoding")
             try:
                 body = self.rfile.read(length)
             except OSError:
+                incomplete()
                 b.transport_failure("incomplete_request", self.command, self.path)
                 return
             if len(body) != length:  # death during upload, nothing forwarded
+                incomplete(body)
                 b.transport_failure("incomplete_request", self.command, self.path)
                 return
             response = b.exchange(self.command, self.path, dict(self.headers), body, True)
@@ -351,13 +361,21 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
             self.wire_finished = True
+            if tracing:
+                b.mutation_delivery(True)
         except OSError:
+            if tracing:
+                b.mutation_delivery(False)
             b.transport_failure("delivery_failure", self.command, self.path, status)
 
     do_GET = do_HEAD = do_DELETE = do_POST = do_PUT = forward
 
 
 class Bucket:
+    marker = None
+    stop_observer = None
+    trace_mutations = False
+
     def __init__(
         self,
         port,
@@ -398,6 +416,11 @@ class Bucket:
         self.compactions_capture = None
         self.compactions_capture_incomplete = False
         self.operations_inflight = 0
+        self.marker_puts = []
+        self.mutation_events = []
+        self.mutation_bytes = 0
+        self.mutation_truncated = False
+        self.mutation_context = threading.local()
         self.error = None
         self.start()
 
@@ -425,6 +448,8 @@ class Bucket:
         expect(self.active(), 0, "outstanding Silo requests")
         observed = self.inventory(cleanup=True)
         self.reconcile_unresolved(observed)
+        if self.stop_observer is not None:
+            self.stop_observer(observed, self.stats(allow_error=True))
         expect(observed, self.inventory_snapshot(), "Silo LIST vs successful mutations")
         if self.error:
             raise self.error
@@ -513,8 +538,91 @@ class Bucket:
             self.resume.set()
         expect(self.done.wait(15), True, f"stalled PUT did not complete ({self.error})")
 
-    def exchange(self, method, path, headers, body, charged=False):
+    def mutation_start(self, method, path, body, incomplete=False):
+        if not self.trace_mutations or method not in ("PUT", "DELETE", "POST"):
+            return None
+        key = unquote(urlsplit(path).path).lstrip("/").partition("/")[2]
+        keys = [key] if method != "POST" else []
+        malformed = False
+        if method == "POST" and not incomplete:
+            try:
+                root = ET.fromstring(body)
+                if root.tag.split("}")[-1] != "Delete":
+                    raise ValueError("invalid multi-delete")
+                for obj in root:
+                    tag = obj.tag.split("}")[-1]
+                    if tag == "Quiet":
+                        continue
+                    if tag != "Object" or len(obj) != 1 or obj[0].tag.split("}")[-1] != "Key" or not obj[0].text:
+                        raise ValueError("invalid multi-delete object")
+                    keys.append(obj[0].text)
+                if not keys:
+                    raise ValueError("empty multi-delete")
+            except (ET.ParseError, ValueError):
+                malformed = True
+        if (len(keys) > 768 or any(not k or len(k.encode()) > 512 for k in keys)):
+            malformed = True
+            keys = []
+        size = 512 + sum(256 + 3 * len(k.encode()) for k in keys)
         with self.lock:
+            if len(self.mutation_events) >= REQUEST_LIMIT or self.mutation_bytes + size > 4 * 1024 * 1024:
+                self.mutation_truncated = True
+                self.error = AssertionError("mutation inventory capacity")
+                raise self.error
+            event = {"started_ns": time.monotonic_ns(), "ended_ns": None,
+                     "method": "MULTI_DELETE" if method == "POST" else method,
+                     "keys": keys, "request_bytes": len(body),
+                     "before": {k: self.objects.get(k) for k in keys},
+                     "marker": bool(method == "PUT" and self.marker is not None and self.marker in body),
+                     "status": None, "delivery": "unobserved",
+                     "outcome": "incomplete" if incomplete else "pending"}
+            self.mutation_events.append(event)
+            self.mutation_bytes += size
+        if malformed:
+            event["outcome"] = "invalid"
+            event["ended_ns"] = time.monotonic_ns()
+            raise AssertionError("invalid mutation inventory request")
+        return event
+
+    def mutation_end(self, event, result):
+        if event is None:
+            return
+        with self.lock:
+            if result is not None and event["status"] is None:
+                event["status"] = result[0]
+            event["ended_ns"] = time.monotonic_ns()
+            if event["outcome"] != "incomplete":
+                submitted = getattr(self.mutation_context, "submitted", False)
+                event["outcome"] = ("ambiguous" if submitted else "not_sent") if result is None else (
+                    "ambiguous" if result[0] >= 500 and submitted else "response")
+            event["after"] = {k: self.objects.get(k) for k in event["keys"]}
+
+    def mutation_delivery(self, delivered):
+        event = getattr(self.mutation_context, "last_event", None)
+        if event is not None:
+            with self.lock:
+                event["delivery"] = "delivered" if delivered else "failed"
+            self.mutation_context.last_event = None
+
+    def exchange(self, method, path, headers, body, charged=False):
+        if not self.trace_mutations:
+            return self.exchange_observed(method, path, headers, body, charged)
+        event = self.mutation_start(method, path, body)
+        self.mutation_context.last_event = event
+        try:
+            return self.exchange_observed(method, path, headers, body, charged)
+        finally:
+            if event is not None:
+                event["status"] = getattr(self.mutation_context, "upstream_status", None)
+            self.mutation_end(event, getattr(self.mutation_context, "result", None))
+            self.mutation_context.result = None
+            self.mutation_context.upstream_status = None
+            self.mutation_context.submitted = False
+
+    def exchange_observed(self, method, path, headers, body, charged=False):
+        with self.lock:
+            if self.trace_mutations and self.error is not None:
+                raise self.error
             deadline = getattr(self, "deadline", None)
             if deadline is not None and time.monotonic() + 10 >= deadline:
                 self.error = AssertionError("fixture wall-clock deadline")
@@ -546,6 +654,8 @@ class Bucket:
         result = None
         try:
             result = self._exchange(method, path, headers, body)
+            if self.trace_mutations:
+                self.mutation_context.result = result
             return result
         finally:
             with self.lock:
@@ -570,12 +680,17 @@ class Bucket:
                     counters["success" if 200 <= status < 300 else "failed"] += 1
                     by_class["response_bytes"] += len(data)
                     by_class["success" if 200 <= status < 300 else "failed"] += 1
+                if method == "PUT" and self.marker is not None:
+                    self.marker_puts.append((key, self.marker in body,
+                                             None if result is None else result[0]))
 
     def transport_failure(self, kind, method, path=None, status=None):
         with self.lock:
             counts = self.transport_failures.setdefault(kind, {})
             counts[method] = counts.get(method, 0) + 1
             self.transport_failure_total += 1
+            if self.trace_mutations:
+                self.error = AssertionError("unexpected MS-140 transport failure")
             event = {
                 "sequence": self.transport_failure_total,
                 "ns": time.monotonic_ns(),
@@ -659,14 +774,20 @@ class Bucket:
                     return None
             if method == "PUT" and not headers:
                 upstream_started = True
+                if self.trace_mutations:
+                    self.mutation_context.submitted = True
                 status, etag, data, _ = request(method, "/" + key, body, base=self.base)
                 known_outcome = True
                 response_headers = [("ETag", etag)] if etag else []
             else:
                 upstream_started = True
+                if self.trace_mutations:
+                    self.mutation_context.submitted = True
                 with closing(HTTPConnection("127.0.0.1", self.upstream, timeout=10)) as conn:
                     conn.request(method, path, body, headers)
                     response = conn.getresponse()
+                    if self.trace_mutations:
+                        self.mutation_context.upstream_status = response.status
                     data = response.read(2**21 + 1)
                     if len(data) > 2**21:
                         raise AssertionError("oversized Silo response")
@@ -674,6 +795,8 @@ class Bucket:
                         raise AssertionError("incomplete Silo response")
                     status, response_headers = response.status, response.getheaders()
                     known_outcome = status < 500
+            if self.trace_mutations:
+                self.mutation_context.upstream_status = status
             if 200 <= status < 300:
                 with self.lock:
                     self.observe(method, key, body, data)
@@ -723,8 +846,8 @@ class Bucket:
                     c["sst_deleted"] += "/compacted/" in target
                     c["fences_deleted"] += "/wal/" in target and size == 0
 
-    def stats(self):
-        if self.error:
+    def stats(self, allow_error=False):
+        if self.error and not allow_error:
             raise self.error
         with self.lock:
             wal = [n for key, n in self.objects.items() if "/wal/" in key]

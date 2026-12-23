@@ -244,6 +244,21 @@ fn head_recovery_work(bytes: usize, entries: usize) -> Outcome<usize> {
         .ok_or_else(|| "head work overflow".into())
 }
 
+fn selected_head_recovery_work(path: &str, bytes: usize, entries: usize) -> Outcome<usize> {
+    let work = head_recovery_work(bytes, entries)?;
+    if installation_suffix(path, "ms140-v1/") {
+        work.checked_add(
+            bytes
+                .checked_mul(5)
+                .and_then(|n| n.checked_add(16_384))
+                .ok_or("head work overflow")?,
+        )
+        .ok_or_else(|| "head work overflow".into())
+    } else {
+        Ok(work)
+    }
+}
+
 fn head_match_work(previous: usize, current: usize, seed: bool) -> Outcome<usize> {
     previous
         .checked_add(current)
@@ -521,7 +536,7 @@ fn charge_record(
                     if let Some(counters) = work.as_deref_mut() {
                         // Reverse up to 32 changes on 32 images and reconstruct up to 32 counts.
                         counters.charge_read_work(128 * MAX_HEAD_ENTRY_WORK + 32 * 32 * 32)?;
-                        if path.starts_with("ms130-v1/") {
+                        if path.starts_with("ms130-v1/") || path.starts_with("ms140-v1/") {
                             // Verification also deduplicates up to 32 projected keys.
                             counters.charge_read_work(32 * MAX_HEAD_ENTRY_WORK)?;
                         }
@@ -530,7 +545,11 @@ fn charge_record(
                 let entries = count_head_maps(value)?;
                 check_head_map_count(path, entries)?;
                 if let Some(counters) = work.as_deref_mut() {
-                    counters.charge_read_work(head_recovery_work(value.len(), entries)?)?;
+                    counters.charge_read_work(selected_head_recovery_work(
+                        path,
+                        value.len(),
+                        entries,
+                    )?)?;
                     counters.charge_read_work(version_entry_work(row.key.len(), versions_seen)?)?;
                 }
             }
@@ -750,6 +769,7 @@ fn installation(path: &str) -> Outcome<&str> {
     path.strip_prefix("ms110-v3/")
         .or_else(|| path.strip_prefix("ms120-v1/"))
         .or_else(|| path.strip_prefix("ms130-v1/"))
+        .or_else(|| path.strip_prefix("ms140-v1/"))
         .filter(|installation| !installation.is_empty() && !installation.contains('/'))
         .ok_or_else(|| "wrong store identity".into())
 }
@@ -757,7 +777,10 @@ fn installation(path: &str) -> Outcome<&str> {
 fn online_path(path: &str) -> Outcome<bool> {
     if installation_suffix(path, "ms110-v3/") {
         Ok(false)
-    } else if installation_suffix(path, "ms120-v1/") || installation_suffix(path, "ms130-v1/") {
+    } else if installation_suffix(path, "ms120-v1/")
+        || installation_suffix(path, "ms130-v1/")
+        || installation_suffix(path, "ms140-v1/")
+    {
         Ok(true)
     } else {
         Err("wrong store identity".into())
@@ -786,10 +809,15 @@ fn decode_head(path: &str, row: &RowEntry) -> Outcome<([usize; 3], Box<State>)> 
     if value.len() > 512 << 10 {
         return Err("oversized WAL head".into());
     }
-    let (state, sizes): (State, [usize; 3]) = canonical(value)?;
+    let (mut state, sizes): (State, [usize; 3]) = canonical(value)?;
+    state.verify_seal(sizes)?;
     let online_path = online_path(path)?;
+    let application_path = path.starts_with("ms130-v1/") || path.starts_with("ms140-v1/");
     if state.online() != online_path
-        || state.application_query().is_some() != path.starts_with("ms130-v1/")
+        || state.application_query().is_some() != application_path
+        || state.delivering() != path.starts_with("ms140-v1/")
+        || path.starts_with("ms140-v1/")
+            && state.application_query() != Some(rock_sql::ApplicationQuery::Left)
     {
         return Err("store/head format mismatch".into());
     }
@@ -801,6 +829,9 @@ fn decode_head(path: &str, row: &RowEntry) -> Outcome<([usize; 3], Box<State>)> 
     state.validate_boundary()?;
     state.check_revision(row.seq)?;
     state.validate_recovered_head(sizes)?;
+    if state.delivering() {
+        state.validate_delivery(installation(path)?)?;
+    }
     if state.sequence.0 == 1 && state.receipt_changes().len() != sizes[0] {
         return Err("WAL snapshot count".into());
     }
@@ -811,12 +842,13 @@ fn decode_head(path: &str, row: &RowEntry) -> Outcome<([usize; 3], Box<State>)> 
         || (state.sequence.0 == 1)
             != (row.seq == 1
                 || state.replacement_seed()
-                || (state.sequence.0 == 1 && state.online() && !state.pristine()))
+                || (state.sequence.0 == 1
+                    && state.online()
+                    && (!state.pristine() || state.delivery_revision() != 0)))
         || (row.seq == 1 && state.replacement_seed())
     {
         return Err("invalid WAL head".into());
     }
-    let mut state = state;
     state.remember_sizes(sizes);
     Ok((sizes, Box::new(state)))
 }
@@ -952,9 +984,9 @@ fn classify(path: &str, rows: &[RowEntry]) -> Outcome<Body> {
     let online_control = is_online
         && rows.len() == 1
         && first.key == b"0head"[..]
-        && head
-            .as_ref()
-            .is_some_and(|(_, state)| state.online() && !state.pristine() && first.seq > 1);
+        && head.as_ref().is_some_and(|(_, state)| {
+            state.online() && (!state.pristine() || state.delivery_revision() != 0) && first.seq > 1
+        });
     if let Some((_, state)) = &head
         && !online_control
     {
@@ -1243,7 +1275,10 @@ async fn verify_inner(
                         false,
                     )?)?;
                 }
-                if !head.online() || !prior.online() || !head.matches_control(prior) {
+                if !head.online()
+                    || !prior.online()
+                    || !(head.matches_control(prior) || head.matches_delivery_control(prior))
+                {
                     return Err("discontinuous lifecycle control".into());
                 }
                 previous = Some(head);
@@ -1588,6 +1623,23 @@ pub(super) mod tests {
                     + MAX_HEAD_MISC_WORK
         );
         assert!(head_recovery_work(MAX_OVERLAP_HEAD + 1, 0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn ms140_head_recovery_charges_each_actual_head_for_seal_and_history() -> Outcome<()> {
+        let bytes = 20_000;
+        let base = head_recovery_work(bytes, 0)?;
+        assert_eq!(
+            selected_head_recovery_work("ms140-v1/test", bytes, 0)?,
+            base + bytes * 5 + 16_384
+        );
+        assert_eq!(
+            selected_head_recovery_work("ms130-v1/test", bytes, 0)?,
+            base
+        );
+        assert!(online_path("ms140-v1/test")?);
+        assert_eq!(installation("ms140-v1/test")?, "test");
         Ok(())
     }
 

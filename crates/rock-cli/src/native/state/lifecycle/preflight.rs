@@ -42,7 +42,11 @@ struct StateHead {
     binding: Option<Binding>,
     #[serde(default)]
     lifecycle: Option<Lifecycle>,
+    #[serde(default)]
+    delivery: Option<super::super::delivery::Delivery>,
 }
+
+const MAX_DELIVERY_BYTES: usize = 36 * 1024 - 160;
 
 #[derive(Deserialize)]
 struct Overlap {
@@ -126,6 +130,11 @@ pub(in crate::native) fn preflight(bytes: &[u8]) -> Outcome<()> {
         lifecycle.coverage,
         lifecycle.app.map(|a| a.rows),
     );
+    if let Some(delivery) = state.delivery
+        && serde_json::to_vec(&delivery)?.len() > MAX_DELIVERY_BYTES
+    {
+        return Err("delivery record capacity".into());
+    }
     if let Some(Intent {
         phase: Phase::Pending(build),
     }) = lifecycle.last

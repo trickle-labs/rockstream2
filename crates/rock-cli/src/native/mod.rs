@@ -13,7 +13,10 @@ mod recovery_tail;
 #[cfg(feature = "test-retry-notifications")]
 mod retry_notifications;
 mod state;
+mod subscription;
 mod view;
+
+use subscription::delivery_key;
 
 use cdc::Source;
 use db::{Authority, BatchKind};
@@ -77,6 +80,12 @@ const MS110_LIMITS: Limits = Limits {
     ..LIMITS
 };
 
+const DELIVERY_LIMITS: Limits = Limits {
+    state_rows: 256,
+    output_rows: 64,
+    ..MS110_LIMITS
+};
+
 const LIMITS: Limits = Limits {
     input_rows: state::MAX_ROWS,
     state_rows: 2048,
@@ -106,7 +115,10 @@ fn hit(site: &str) -> Result<()> {
 
 fn command(input: &mut impl BufRead) -> Result<String> {
     let mut line = String::new();
-    input.take(64).read_line(&mut line).map_err(|_| "input")?;
+    input
+        .take(if subscription::enabled() { 2048 } else { 64 })
+        .read_line(&mut line)
+        .map_err(|_| "input")?;
     if !line.ends_with('\n') {
         return Err("input closed or command too long".into());
     }
@@ -256,7 +268,7 @@ fn inspection_result(
 }
 
 fn online_prefix(path: &str) -> bool {
-    path.starts_with("ms120-v1/") || path.starts_with("ms130-v1/")
+    path.starts_with("ms120-v1/") || path.starts_with("ms130-v1/") || path.starts_with("ms140-v1/")
 }
 
 fn application_query(
@@ -420,6 +432,7 @@ async fn start(
         .ok_or("activation deadline")?;
     let (plan, schemas) = super::w1g_profile()?;
     let query = application_query(&schemas)?;
+    subscription::configure(query)?;
     let new_engine = |limits| -> Outcome<Engine<'_>> {
         Ok(Engine {
             sales: JoinCountEngine::new(&plan, limits).map_err(|_| "W1-G plan")?,
@@ -432,7 +445,9 @@ async fn start(
             schemas: schemas.clone(),
         })
     };
-    let limits = if online_profile()? || env::var("ROCKSTREAM_NATIVE_MS110").as_deref() == Ok("1") {
+    let limits = if subscription::enabled() {
+        DELIVERY_LIMITS
+    } else if online_profile()? || env::var("ROCKSTREAM_NATIVE_MS110").as_deref() == Ok("1") {
         MS110_LIMITS
     } else {
         LIMITS
@@ -444,6 +459,9 @@ async fn start(
         engine
             .counters
             .charge_work(state::lifecycle::activation_work(fresh)?)?;
+        if subscription::enabled() {
+            engine.counters.charge_work(subscription::TURN_WORK)?;
+        }
     }
     if drain {
         bounded(
@@ -487,6 +505,9 @@ async fn start(
         } else if online {
             state.init_lifecycle();
         }
+        if subscription::enabled() {
+            state.init_delivery(bucket)?;
+        }
         let batch = state.apply(&mut engine, &tx)?;
         (state, Some(source), batch)
     } else {
@@ -525,7 +546,8 @@ async fn start(
                 bounded("State::restore", State::restore(&authority.db, &mut engine)).await?
             }
         };
-        if state.application_query() != query
+        if state.delivering() != subscription::enabled()
+            || state.application_query() != query
             || state.online() != online
             || authority.ms110() != state.binding_source().is_some()
         {
@@ -771,6 +793,18 @@ async fn serve(
                     break;
                 }
                 let Ok(response) = replies.recv() else { break };
+                if subscription::enabled() {
+                    if ready_write(
+                        io::stdout(),
+                        format!("{response}\n").as_bytes(),
+                        Instant::now() + Duration::from_secs(2),
+                    )
+                    .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
                 if writeln!(output, "{response}")
                     .and_then(|_| output.flush())
                     .is_err()
@@ -815,6 +849,12 @@ async fn serve(
             online::tick(authority, state).await?;
         }
         match inbox.try_recv() {
+            Ok(cmd) if state.delivering() && cmd.starts_with("sub ") => {
+                outbox.try_send(subscription::request(authority, state, &cmd).await?)?;
+            }
+            Ok(cmd) if cmd.len() >= 64 => {
+                outbox.try_send(json!({"error":"command too long"}))?;
+            }
             Ok(ref cmd)
                 if state.online()
                     && let Some(control) = state::lifecycle::Control::parse(cmd) =>
@@ -823,7 +863,14 @@ async fn serve(
                 if matches!(control, Control::Build(..) | Control::Activate(..)) {
                     source.recheck(state.cut)?;
                 }
-                outbox.try_send(online::command(authority, state, control).await?)?;
+                if state.delivering()
+                    && matches!(control, Control::Build(..))
+                    && state.delivery_active(subscription::now()?)
+                {
+                    outbox.try_send(json!({"status":"rejected"}))?;
+                } else {
+                    outbox.try_send(online::command(authority, state, control).await?)?;
+                }
             }
             Ok(cmd)
                 if state.pending()
@@ -880,18 +927,20 @@ async fn serve(
                 return Err("pending timeout".into());
             }
 
-            if state.pending() {
-                if !bounded("extend build", authority.admit_pending()).await? {
-                    state.abort_view(state::lifecycle::Reason::Capacity)?;
-                    bounded(
-                        "cancel under pressure",
-                        authority.commit(state.control_batch()?, BatchKind::Cancel, 1),
-                    )
-                    .await?;
+            if state.pending() && !bounded("extend build", authority.admit_pending()).await? {
+                state.abort_view(state::lifecycle::Reason::Capacity)?;
+                bounded(
+                    "cancel under pressure",
+                    authority.commit(state.control_batch()?, BatchKind::Cancel, 1),
+                )
+                .await?;
+            }
+            if !state.pending() {
+                if state.delivering() {
+                    bounded("source admission", subscription::barrier(authority)).await?;
+                } else {
                     bounded("authority.admit", authority.admit()).await?;
                 }
-            } else {
-                bounded("authority.admit", authority.admit()).await?;
             }
             let prior = state.cut;
             let r3_failed = state.r3_failed();

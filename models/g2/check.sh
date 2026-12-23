@@ -61,6 +61,16 @@ trap 'rm -rf "$work"' EXIT
     done
     "$quint" run "$models/lifecycle.qnt" --backend typescript --invariant safe \
         --max-samples 1000 --max-steps 20 --seed 557 --verbosity 1
+    "$quint" test "$models/delivery.qnt" --backend typescript --seed 557 \
+        --out-itf 'delivery-{test}.json'
+    for case in delivery responsiveLag disconnectedExpiry lostReplyReplay restartReplay expiryRenewalRace \
+        pinCollection generationRestart cancelDuringDelivery registerAtNonzeroCut \
+        appliedAckRestartReplay earlyRelease missingHistory \
+        partialGroupAck staleAuthorization prematureVisibility; do
+        test -s "delivery-${case}Test.json" || { echo "missing delivery case: $case" >&2; exit 1; }
+    done
+    "$quint" run "$models/delivery.qnt" --backend typescript --invariant safe \
+        --max-samples 1000 --max-steps 20 --seed 557 --verbosity 1
     "$quint" test "$models/branch.qnt" --backend typescript --seed 557 --out-itf '{test}.json'
     test -s ambiguousDivergenceTest.json || { echo "missing B0 ambiguous divergence trace" >&2; exit 1; }
     test -s ambiguousDivergenceBeforeCasTest.json || { echo "missing B0 pre-CAS divergence retry trace" >&2; exit 1; }
