@@ -799,7 +799,11 @@ async fn serve(
                     bounded("authority.flush", authority.flush()).await?;
                 }
                 if cmd != "stats" {
-                    bounded("authority.collect", authority.collect()).await?;
+                    if state.online() {
+                        bounded("maintenance", authority.monitor(&mut maintenance)).await?;
+                    } else {
+                        bounded("authority.collect", authority.collect()).await?;
+                    }
                 }
                 let mut reply = bounded("authority.stats", authority.stats(state)).await?;
                 reply["queued"] = json!(source.queued());

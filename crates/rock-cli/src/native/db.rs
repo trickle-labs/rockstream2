@@ -897,30 +897,41 @@ async fn wait_for_expiring_checkpoints(path: &str, store: Arc<dyn ObjectStore>) 
     Ok(true)
 }
 
-// INV-07/09. The owner has flushed and no application writes can start.
-// A checkpoint and its merge can each beat a GC prune. Wait for the
-// compactor to finish and remove its ability to propose another job.
-async fn wait_for_online_gc(path: &str, store: Arc<dyn ObjectStore>) -> Outcome<()> {
-    let admin = Admin::builder(path, store.clone()).build();
-    for _ in 0..48 {
-        let head = admin
-            .read_manifest(None)
+// INV-07/09. No application writes during collection. A checkpoint
+// and its merge can each beat a prune. Require no job and too few L0
+// inputs to propose another before spending the four control PUTs.
+async fn online_gc_ready(path: &str, store: Arc<dyn ObjectStore>) -> Outcome<bool> {
+    let admin = Admin::builder(path, store).build();
+    let head = admin
+        .read_manifest(None)
+        .await?
+        .ok_or("missing GC manifest")?;
+    if head.l0().len() >= ONLINE_L0
+        || admin
+            .read_compactions(None)
             .await?
-            .ok_or("missing GC manifest")?;
-        if head.l0().len() < ONLINE_L0
-            && !admin
-                .read_compactions(None)
-                .await?
-                .ok_or("missing GC jobs")?
-                .recent_compactions()
-                .any(|job| job.active())
-        {
-            // Five GC tasks each check expiry. Leave at most two prune
-            // writes alongside the two fixed boundary writes.
-            if head.checkpoints().len() > 2 {
-                wait_for_expiring_checkpoints(path, store).await?;
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
+            .ok_or("missing GC jobs")?
+            .recent_compactions()
+            .any(|job| job.active())
+    {
+        return Ok(false);
+    }
+    // Five GC tasks each check expiry. Charge at most one prune for
+    // already expired checkpoints and one later prune, plus both boundaries.
+    let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+    Ok(head.checkpoints().len() <= 2
+        || head
+            .checkpoints()
+            .iter()
+            .filter_map(|c| c.expire_time.as_ref())
+            .filter(|t| t.timestamp_millis() >= now)
+            .count()
+            <= 1)
+}
+
+async fn wait_for_online_gc(path: &str, store: Arc<dyn ObjectStore>) -> Outcome<()> {
+    for _ in 0..48 {
+        if online_gc_ready(path, store.clone()).await? {
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -1138,10 +1149,20 @@ impl Authority {
         if self.path.starts_with("ms120-v1/") {
             wait_for_online_gc(&self.path, self.store.clone()).await?;
         }
-        self.collect().await
+        self.collect_idle().await
     }
 
     pub async fn collect(&self) -> Outcome<()> {
+        // During service defer a busy pass instead of blocking readers.
+        if self.path.starts_with("ms120-v1/")
+            && !online_gc_ready(&self.path, self.store.clone()).await?
+        {
+            return self.check();
+        }
+        self.collect_idle().await
+    }
+
+    async fn collect_idle(&self) -> Outcome<()> {
         self.check()?;
         collect_once(&self.path, self.store.clone()).await;
         self.check()

@@ -184,9 +184,10 @@ PUTs and the pending grant allows 21. Both retain four GC PUTs and
 two WAL slots. Recovery can finish a scheduled merge and clear a full L0.
 After flushing the owner, startup waits for fewer than four L0 tables
 and no active merge before collection. No new data can enter during this
-wait. If more than two checkpoints remain, let their finite lifetimes
-expire together before pruning. This keeps two writes available for
-the GC boundaries. The wait shares the 12-second collection timeout and
+wait. At most two checkpoint prunes may be due during collection,
+leaving two writes for the GC boundaries. During service the monitor
+and explicit maintenance defer busy passes and refresh the ordinary
+grant against actual inventory. The wait shares the 12-second collection timeout and
 20-second activation deadline. A failed collection earns no deletion
 credit. Online admission uses the resulting inventory without another
 GC pass. An older experimental store already at eight L0 tables
