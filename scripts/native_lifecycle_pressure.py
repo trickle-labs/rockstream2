@@ -47,6 +47,8 @@ def exercise(run, base, proof, site):
                 current, cutoff = proof.gc_boundary(run, current, ask)
                 cut = current["cut"]
                 active(ask("view"))
+                time.sleep(2.3)
+                record("settled", objects=ask("collect")["objects"])
                 refs = ask("references")
                 equal(refs["inventory"]["verified_suffix_files"], 0)
                 equal(refs["recovery"], {"continuation": "Normal", "ready_tail": 1080})

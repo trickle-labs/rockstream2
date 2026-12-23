@@ -154,6 +154,14 @@ pub(super) fn writer_settings(ms110: bool, path: &str) -> Settings {
         // available for recovery even when an activation is interrupted.
         writer.l0_max_ssts = 4;
         writer.l0_max_ssts_per_key = 4;
+        // Budget the heartbeat writes of a slow inherited merge. Reclaim
+        // a lost worker early enough to finish within the 12s flush limit.
+        if let Some(c) = &mut writer.compactor_options {
+            c.worker_heartbeat_timeout = Duration::from_secs(6);
+            if let Some(w) = &mut c.worker {
+                w.heartbeat_interval = Duration::from_secs(3);
+            }
+        }
     }
     writer
 }
@@ -1425,6 +1433,16 @@ mod tests {
         ] {
             let s = super::writer_settings(ms110, path);
             assert_eq!((s.l0_max_ssts, s.l0_max_ssts_per_key), (limit, limit));
+            let c = s.compactor_options.unwrap();
+            let w = c.worker.unwrap();
+            assert_eq!(
+                c.worker_heartbeat_timeout.as_secs(),
+                if limit == 4 { 6 } else { 2 }
+            );
+            assert_eq!(
+                w.heartbeat_interval.as_millis(),
+                if limit == 4 { 3000 } else { 250 }
+            );
         }
         let drain = super::settings(true);
         assert_eq!((drain.l0_max_ssts, drain.l0_max_ssts_per_key), (8, 8));

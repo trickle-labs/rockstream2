@@ -113,6 +113,8 @@ def exercise(run, base, proof):
     _, drained = proof.drain_process(run, expected_files=0, expected_continuation="Low",
                                      expected_ready_tail=896, allow_prior_expiring=True)
     equal(drained["continuation"], "Low")
+    time.sleep(1.2)
+    record("recovery_gc_age", seconds=1.2)
     with run.process(fault="manual") as (ask, _):
         equal(ask(), {"ready": hidden["cut"]})
         run.observe(ask, hidden)
@@ -123,6 +125,9 @@ def exercise(run, base, proof):
         proof.require(counts != positive, "predicate control")
         before = view(next_cut, 2, "indexed")
         cut = next_cut["cut"]
+        ask("maintain")
+        time.sleep(2.3)
+        record("settled", objects=ask("collect")["objects"])
         control(f"build 3 2 {cut}", "pending")
         control("step 3", "pending")
         control("cancel 3", "cancelled")
@@ -133,6 +138,9 @@ def exercise(run, base, proof):
         control(f"activate 4 {cut}", "active")
         after = advance(next_cut, "DELETE FROM orders WHERE order_id=105;", [("O", 105)])
         prior = view(after, 4, "scan")
+        ask("maintain")
+        time.sleep(2.3)
+        record("settled", objects=ask("collect")["objects"])
         equal(ask("begin"), {"ok": True})
         control(f"drop 5 4 {after['cut']}", "dropped")
         equal(ask("view"), prior)

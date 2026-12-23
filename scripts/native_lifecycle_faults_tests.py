@@ -156,6 +156,7 @@ class FaultTests(unittest.TestCase):
                                             verify_inspection=lambda value, expected, count: equal(value, expected),
                                             drain_process=drain_process)
                     with (patch.object(faults, "snapshot", side_effect=lambda sql: run.counts()),
+                          patch.object(faults.time, "sleep"),
                           patch.object(faults.select, "select", return_value=([], [], []))):
                         run.sql = object()
                         faults.exercise(run, base, proof, site)

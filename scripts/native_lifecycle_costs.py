@@ -7,7 +7,7 @@ import time
 from native_lifecycle_oracle import snapshot, verify_view
 
 
-SETTLED_OBJECT_LIMIT = 50
+SETTLED_OBJECT_LIMIT = 18  # Leave space for both cycles before the next collection.
 SETTLED_BYTE_LIMIT = 13 * (1 << 20) // 4
 
 
@@ -87,7 +87,7 @@ def exercise(run, base, proof):
                    latency_ns=time.monotonic_ns() - collect_start,
                    live_objects=len(last), live_bytes=sum(last.values()),
                    wal_count=stats["wal"])
-            if prior_wal - {key for key in last if "/wal/" in key}:
+            if len(last) < SETTLED_OBJECT_LIMIT and prior_wal - {key for key in last if "/wal/" in key}:
                 break
         reclaimed = sorted(prior_wal - {key for key in last if "/wal/" in key})
         require(reclaimed, "no previous WAL keys reclaimed after flush and age")

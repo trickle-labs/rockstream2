@@ -10,7 +10,7 @@ const BUILD_WORK: Cost = Cost {
 // A cold writer may need compaction to free a stock L0 slot before
 // flushing its owner. Fund that work by admitting fewer pending objects.
 const OPEN_WORK: Cost = Cost {
-    objects: 18,
+    objects: 26,
     bytes: 3 * MIB / 4,
 };
 const ONLINE_GC: Cost = Cost {
@@ -2339,7 +2339,7 @@ impl Budget {
 }
 
 // INV-07. Bound every prefix without deletion credit. A pending grant
-// includes both WAL slots. A stock open adds 18 work + 4 GC + 2 WAL,
+// includes both WAL slots. A stock open adds 26 work + 4 GC + 2 WAL,
 // a maintenance drain has no WAL. Include an interrupted terminal, two
 // interrupted opens, six maintenance attempts (including the Low
 // sentinel), cleanup and stock admission (7 grants). A successful drain
@@ -7116,8 +7116,9 @@ mod online_tests {
     }
 
     fn stock_puts(writer: &Budget, control: &Budget, first_wal: u64) -> Outcome<Cost> {
-        for i in 0..18 {
-            let bytes = if i == 0 { 3 * MIB / 4 - 17 } else { 1 };
+        let count = if first_wal == 1 { 18 } else { 26 };
+        for i in 0..count {
+            let bytes = if i == 0 { 3 * MIB / 4 - (count - 1) } else { 1 };
             let key = match i {
                 1 => "ms120-v1/online/manifest/new.manifest",
                 2 => "ms120-v1/online/compactions/new.compactions",
@@ -7149,7 +7150,12 @@ mod online_tests {
             } else {
                 1
             };
-            assert!(writer.charge(Some(("ms120-v1/online/compacted/drain.sst", bytes))));
+            let key = if i < 3 {
+                "ms120-v1/online/manifest/drain.manifest"
+            } else {
+                "ms120-v1/online/compacted/drain.sst"
+            };
+            assert!(writer.charge(Some((key, bytes))));
             writer.confirmed(bytes);
         }
         Ok(writer
@@ -7238,13 +7244,13 @@ mod online_tests {
     #[test]
     fn projection_includes_pending_append_close_recovery_and_failed_deletes() -> Outcome<()> {
         let limit = Cost {
-            objects: 50,
+            objects: 26,
             bytes: 13 * MIB / 4 - 1,
         };
         assert!(pending_fits(limit, 56, Some(ids()?))?);
         for cost in [
             Cost {
-                objects: 51,
+                objects: 27,
                 ..limit
             },
             Cost {
@@ -7342,7 +7348,7 @@ mod online_tests {
         )?;
         let b = b.activate_fresh(Cost::default(), 0, u64::MAX, 0)?;
         let inventory = Cost {
-            objects: 50,
+            objects: 26,
             bytes: 13 * MIB / 4 - 1,
         };
         assert!(b.refresh_pending(Cost::default(), inventory, 57, 56)?);
@@ -7431,7 +7437,7 @@ mod online_tests {
         assert_eq!(opener.ready_tail()?, 896);
         assert!(Budget::continuation_requires_drain(Low, 896));
         let (lost, ids) = carry(&opener, pending)?;
-        assert_eq!((lost.objects, ids.wal.0, ids.writer_epoch.0), (71, 5, 2));
+        assert_eq!((lost.objects, ids.wal.0, ids.writer_epoch.0), (79, 5, 2));
 
         let control = Budget::new(PATH);
         let attempts =
@@ -7457,7 +7463,8 @@ mod online_tests {
         drain_puts(&drain, 6, MIB / 4)?;
         assert_eq!(drain.ready_tail()?, 709);
         let (drained, ids) = carry(&drain, lost)?;
-        assert_eq!((drained.objects, ids.wal.0, ids.writer_epoch.0), (77, 5, 3));
+        assert_eq!((drained.objects, ids.wal.0, ids.writer_epoch.0), (85, 5, 3));
+        assert_eq!(ids.manifest.0, 5);
 
         let control = Budget::new(PATH);
         assert!(Budget::low_recomputes_tail(Low, 709));
@@ -7480,7 +7487,7 @@ mod online_tests {
         let (current, ids) = carry(&resumed, drained)?;
         assert_eq!(
             (current.objects, ids.wal.0, ids.writer_epoch.0),
-            (101, 7, 4)
+            (117, 7, 4)
         );
         assert!(!resumed.refresh_pending(resumed.before_list()?, current, 8, 0)?);
         resumed.reserve_sequence_rows(1)?;
@@ -7489,7 +7496,7 @@ mod online_tests {
             MIB / 2
         ))));
         let (cancelled, ids) = carry(&resumed, drained)?;
-        assert_eq!((cancelled.objects, ids.wal.0, ids.sequence.0), (102, 8, 9));
+        assert_eq!((cancelled.objects, ids.wal.0, ids.sequence.0), (118, 8, 9));
         assert!(!resumed.charge(Some(("ms120-v1/online/compacted/late.sst", 1))));
         Ok(())
     }

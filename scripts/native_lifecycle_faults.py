@@ -139,6 +139,9 @@ def exercise(run, base, proof, site):
     _, drained = proof.drain_process(run, expected_files=0, expected_continuation="Low",
                                      expected_ready_tail=896, allow_prior_expiring=True)
     equal(drained["continuation"], "Low")
+    # Let the superseded logs reach GC age before renewing the build grant.
+    time.sleep(1.2)
+    record("recovery_gc_age", seconds=1.2)
 
     with run.process(fault="manual") as (ask, _):
         equal(ask(), {"ready": current["cut"]})
