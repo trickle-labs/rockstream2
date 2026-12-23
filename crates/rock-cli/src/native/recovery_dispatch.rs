@@ -156,7 +156,7 @@ impl HttpService for Dispatch {
             Ok(response) => response,
             Err(err) => {
                 #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
-                eprintln!("DISPATCH_EXECUTE_ERR kind={:?} err={}", err.kind(), err);
+                eprintln!("DISPATCH_EXECUTE_ERR kind={:?} err={:?}", err.kind(), err);
                 return Err(err);
             }
         };
