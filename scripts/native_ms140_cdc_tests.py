@@ -23,7 +23,7 @@ class CdcRun(FakeRun):
 
     def change(self, prior, dml, keys, freeze=False, mapping=1):
         assert prior == self.state()
-        self.orders[102][1] = (300 if "first" in dml else 400)
+        self.orders[102][1] = (300 if "repeat(" in dml else 400)
         self.cut += 1
         self.sequence += 1
         self.mapping = mapping

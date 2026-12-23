@@ -49,7 +49,7 @@ def exercise(run, base, proof, case):
         rows = [[*row] for row, weight in sorted(sales(state).items()) for _ in range(weight)]
         equal(pin, {'status': 'protected', 'id': 1, 'cut': state['cut'], 'rows': rows})
         mapped = advance(ask, state, 'ALTER TABLE orders ADD COLUMN note text COLLATE "C";'
-                         "UPDATE orders SET amount=3,note='first' WHERE order_id=102;")
+                         "UPDATE orders SET amount=3,note=repeat('x',32) WHERE order_id=102;")
         equal(ask('protect 1'), pin)
     with run.worker('inspect-stale') as child:
         observed = json.loads(base.line(child.stdout))
