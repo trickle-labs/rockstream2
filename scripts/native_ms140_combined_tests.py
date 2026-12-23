@@ -261,6 +261,10 @@ class FakeRun(PriorRun):
         if mode != 'inspect-stale':
             raise AssertionError('unexpected inspection mode')
         value = dict(self.head, view=self.view(), lifecycle={'status': 'active'}, epoch=1)
+        cut = self.pin['cut']
+        value['lifecycle']['protection'] = {
+            'pin_cut': cut, 'cuts': [s['cut'] for s in self.states if s['cut'] >= cut],
+            'acknowledged': [cut, None, None]}
         yield SimpleNamespace(stdout=io.StringIO(json.dumps(value) + '\n'),
                               wait=lambda timeout: 0)
 

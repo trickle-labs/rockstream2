@@ -172,6 +172,10 @@ def exercise(run, base, proof, history, committed):
             lifecycle = observed.pop('lifecycle')
             proof.verify_inspection(observed, recovered, run.count)
             equal(lifecycle['status'], 'active')
+            equal(lifecycle['protection'], {
+                'pin_cut': common['cut'],
+                'cuts': [common['cut']] + ([moved['cut']] if committed else []),
+                'acknowledged': [common['cut'], None, None]})
             recovered_bag = sales(recovered)
             _view(lambda command: recovered_view, recovered, recovered_bag, 2, 'indexed')
             require(run.slot_status()['confirmed'] == common['cut'],

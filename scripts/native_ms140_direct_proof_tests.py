@@ -307,7 +307,9 @@ class FakeRun:
     def worker(self, mode):
         state = proof._capture(self, self._base, self.cut,
                                self.before_last, self.last_operations)
-        observed = dict(state, epoch=1, access={"reads": 1}, view={"error": "absent"}, lifecycle={"status": "absent"})
+        observed = dict(state, epoch=1, access={"reads": 1}, view={"error": "absent"}, lifecycle={
+            "status": "absent", "protection": {"pin_cut": 2, "cuts": [2, 3, 4],
+            "acknowledged": [None if getattr(self, "lose_ack", False) else 2, None, None]}})
         child = SimpleNamespace(stdout=io.StringIO(json.dumps(observed) + "\n"),
                                 wait=lambda timeout=None: 0)
         yield child
@@ -369,6 +371,12 @@ class DirectProofTests(unittest.TestCase):
                             for event in self.events))
         self.assertTrue(any(event[0][0] == "ms140_direct_recovered"
                             for event in self.events))
+
+    def test_cold_inspection_requires_the_old_acknowledgement(self):
+        self.run.lose_ack = True
+        with self.assertRaises(AssertionError):
+            proof.exercise(self.run, self.base, self.check_proof, "direct-pin-cold")
+        self.assertFalse(self.run.drain_calls)
 
     def test_unknown_case_refuses_without_touching_fixture(self):
         with self.assertRaises(ValueError):

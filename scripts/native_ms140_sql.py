@@ -202,6 +202,8 @@ def exercise_cdc(run, base, proof, query_id, client):
     observed_view, lifecycle = observed.pop('view'), observed.pop('lifecycle')
     proof.verify_inspection(observed, state, run.count)
     equal(lifecycle['status'], 'active')
+    equal(lifecycle['protection'], dict(pin_cut=state['cut'], cuts=[state['cut']],
+                                        acknowledged=[state['cut'], None, None]))
     verify_view(observed_view, query_id, state, snapshot(run.sql, query_id, state['lineage']['images']), 2, 'indexed')
     proof.drain_process(run, expected_files=0, expected_continuation='Low', expected_ready_tail=896, allow_prior_expiring=True)
     time.sleep(1.2)
@@ -307,6 +309,8 @@ def exercise_direct(run, base, proof, query, client):
     expected_images = Counter(json.dumps(x, sort_keys=True) for x in current['lineage']['images'])
     equal(Counter(json.dumps(x, sort_keys=True) for x in observed['lineage']['images']), expected_images)
     equal(observed['lifecycle']['status'], 'active')
+    equal(observed['lifecycle']['protection'], dict(pin_cut=current['cut'], cuts=[current['cut']],
+                                                   acknowledged=[current['cut'], None, None]))
     verify_view(observed['view'], query, current, snapshot(run.sql, query, current['lineage']['images']), 2, 'indexed')
     proof.drain_process(run, expected_files=0, expected_continuation='Low', expected_ready_tail=896, allow_prior_expiring=True)
     time.sleep(1.2)

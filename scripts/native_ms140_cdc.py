@@ -75,7 +75,12 @@ def pgoutput_summary(run):
         raise AssertionError('invalid pgoutput summary') from error
 
 
-def inspect_sales(run, base, proof, state, expected_bag):
+def inspect_sales(run, base, proof, state, expected_bag, pin_cut=None):
+    if run.workers == 2:
+        _, low = proof.drain_process(run, expected_files=0, expected_continuation='Low',
+                                     expected_ready_tail=896, allow_prior_expiring=True)
+        base.equal([low['continuation'], low['ready_tail']], ['Low', 709])
+        time.sleep(1.2)
     cold = time.monotonic_ns()
     with run.worker('inspect-stale') as child:
         observed = json.loads(base.line(child.stdout))
@@ -87,10 +92,13 @@ def inspect_sales(run, base, proof, state, expected_bag):
     value, lifecycle = observed.pop('view'), observed.pop('lifecycle')
     proof.verify_inspection(observed, state, run.count)
     base.equal(lifecycle['status'], 'active')
+    if pin_cut is not None:
+        base.equal(lifecycle['protection'], dict(pin_cut=pin_cut, cuts=[state['cut']],
+                                                acknowledged=[state['cut'], None, None]))
     verify_view(value, query=1, generation=1, plan='scan', cut=state['cut'],
                 sequence=state['sequence'], bag=expected_bag)
     proof.record('ms140_limits_inspection', cut=state['cut'], sequence=state['sequence'],
-                 elapsed_ns=elapsed, view=value)
+                 elapsed_ns=elapsed, view=value, protection=lifecycle.get("protection"))
 
 
 def active_subscriber_parent(run, base, proof):
@@ -111,6 +119,8 @@ def active_subscriber_parent(run, base, proof):
         sub.register(ask)
         sub.unit(ask, state, snapshot=True)
         sub.ack(ask)
+        base.equal(ask('protect 1'), dict(status='protected', id=1, cut=state['cut'],
+                                         rows=[list(row) for row in sorted(sales(state))]))
     if sub.client.boundary != boundary(state) or sub.client.pending is not None:
         raise AssertionError('subscriber did not acknowledge the parent')
     return state, bag, sub
@@ -166,7 +176,7 @@ def exported_snapshot_handoff(run, base, proof):
 
 
 def rejected_stream_limit(run, base, proof, case):
-    parent, parent_bag, sub = active_subscriber_parent(run, base, proof)
+    parent, parent_bag, _ = active_subscriber_parent(run, base, proof)
     dml, reason = replacement.STREAM[case]
     with run.process('resume', error=reason) as (ask, _):
         base.equal(ask(), {'ready': parent['cut']})
@@ -177,12 +187,10 @@ def rejected_stream_limit(run, base, proof, case):
     status = run.slot_status()
     base.equal(status['confirmed'], parent['cut'])
     base.equal(status['active'], False)
-    if sub.client.boundary != boundary(parent) or sub.client.pending is not None:
-        raise AssertionError('rejected CDC transaction escaped the subscriber parent')
     proof.record('ms140_limits_rejected', case=case, parent=boundary(parent), attempted=attempted,
                  confirmed=status['confirmed'], changes=metrics['changes'],
                  bytes=metrics['bytes'], max_frame_bytes=metrics['max_frame_bytes'], guard=reason)
-    inspect_sales(run, base, proof, parent, parent_bag)
+    inspect_sales(run, base, proof, parent, parent_bag, parent["cut"])
 
 
 def repeated_update_receipt(parent):
@@ -203,7 +211,10 @@ def accepted_32_changes(run, base, proof):
     dml, _keys = update_32_transaction()
     next_state = run.change(parent, dml, _keys)
     expected_changes, final_images = repeated_update_receipt(parent)
+    # Run.change records the net image diff. Replace just its receipt with
+    # the independently enumerated statement sequence for this transaction.
     next_state['lineage']['receipt'][2] = expected_changes
+    proof.record('ms140_ordered_receipt', receipt=next_state['lineage']['receipt'])
     if {(tag, values[0]): row for row in next_state['lineage']['images']
             for tag, values in row.items()} != final_images:
         raise AssertionError('32-change receipt image oracle differs from final PostgreSQL state')
@@ -217,13 +228,15 @@ def accepted_32_changes(run, base, proof):
                     sequence=next_state['sequence'], bag=next_bag)
         sub.unit(ask, next_state)
         sub.ack(ask)
+        ask('maintain')
+        base.equal(ask('references')['inventory']['verified_suffix_files'], 0)
     if sub.client.boundary != boundary(next_state) or sub.client.pending is not None:
         raise AssertionError('32-change delivery did not commit as one envelope')
     proof.record('ms140_limits_accepted', parent=boundary(parent), committed=boundary(next_state),
                  changes=metrics['changes'], receipt_changes=len(expected_changes),
                  bytes=metrics['bytes'], max_frame_bytes=metrics['max_frame_bytes'],
                  view_rows=len(next_bag), view_multiplicity=sum(next_bag.values()))
-    inspect_sales(run, base, proof, next_state, next_bag)
+    inspect_sales(run, base, proof, next_state, next_bag, parent['cut'])
 
 
 

@@ -1,4 +1,5 @@
 """Offline semantic controls for the MS-140 SQL matrix."""
+import io
 import unittest
 import json
 from types import SimpleNamespace
@@ -47,6 +48,14 @@ class OracleTests(unittest.TestCase):
 
 class MatrixRun(PriorRun):
     ms140_credentials = ['fixture']
+
+    @contextmanager
+    def worker(self, mode):
+        assert mode == 'inspect-stale'
+        cut = self.pin['cut']
+        protection = dict(pin_cut=cut, cuts=[cut], acknowledged=[cut, None, None])
+        value = dict(self.state(), view=self.view(), lifecycle=dict(status='active', protection=protection))
+        yield SimpleNamespace(stdout=io.StringIO(json.dumps(value) + '\n'), wait=lambda timeout: 0)
 
     def state(self):
         state = super().state()
