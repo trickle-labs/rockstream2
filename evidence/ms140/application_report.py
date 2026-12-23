@@ -1,5 +1,6 @@
 """Reduce private application campaign traces without disclosing identifiers or diagnostics."""
 import argparse
+import hashlib
 from collections import Counter
 import json
 from pathlib import Path
@@ -28,7 +29,7 @@ OBSERVATIONS = ('ms140_limits_handoff', 'ms140_limits_accepted', 'ms140_limits_r
     'ms140_client_frame', 'ms140_client_bags', 'ms140_group_replay_denied', 'ms140_group_additive',
     'ms140_group_expiry', 'ms140_signed_page', 'ms140_protected', 'ms140_expired', 'ms140_snapshot_restarts',
     'ms140_sql_view', 'ms140_sql_continued', 'ms140_direct_replay', 'ms140_combined_applied', 'ms140_combined_fault_hit',
-    'ms140_combined_recovered', 'ms140_combined_complete', 'ms140_fault_hit', 'ms140_held_stop', 'ms140_fault_remote_held', 'ms140_fault_resolved',
+    'ms140_combined_remote_held', 'ms140_combined_recovered', 'ms140_combined_complete', 'ms140_fault_hit', 'ms140_held_stop', 'ms140_fault_remote_held', 'ms140_fault_resolved',
     'ms140_fault_cold_worker', 'ms140_fault_retry', 'ms140_expiry_renewal_won', 'ms140_expiry_renewal_lost',
     'ms140_transition_auto_started', 'ms140_transition_auto_verified', 'ms140_transition_auto_active',
     'ms140_transition_auto_update', 'ms140_transition_lag_pending', 'ms140_transition_lag_cancelled',
@@ -53,7 +54,7 @@ def load(path):
         if type(row) is not dict or type(row.get('event')) is not str:
             raise ValueError('invalid record')
         rows.append(row)
-    return rows
+    return rows, hashlib.sha256(data).hexdigest()
 
 
 def reduce_case(rows, campaign, expected, pins):
@@ -255,6 +256,14 @@ def reduce_case(rows, campaign, expected, pins):
         hit, recovered, done = (one(e) for e in required)
         history, resolution = expected.split('-') if expected != 'unexpected' else ('', '')
         committed = resolution == 'lose'
+        remote = one('ms140_combined_remote_held')
+        need((remote.get('history') == history and remote.get('upstream') == 200
+              and type(remote.get('confirmed')) is int and type(remote.get('cut')) is int
+              and remote['confirmed'] < remote['cut']) if committed else not all_of('ms140_combined_remote_held'),
+             'wrong combined hold')
+        need(sum(m.get('outcome') == ('ambiguous' if committed else 'not_sent')
+                 and m.get('method') == 'PUT' and m.get('status') == (200 if committed else None)
+                 for m in mutations if type(m) is dict) == 1, 'missing combined upload')
         need(all(r.get('history') == history and r.get('committed') is committed for r in (hit, recovered, done))
              and hit.get('expected_resolution') == resolution and recovered.get('complete_child_selected') is committed
              and recovered.get('prepublication_invisible') is (not committed) and done.get('old_pin_released') is True,
@@ -476,6 +485,9 @@ def reduce_case(rows, campaign, expected, pins):
     need(all(all_of(e) for e in required), 'case-specific observation missing')
     if campaign == 'application':
         if expected == 'w19':
+            need([(r.get('slot'), r.get('frames_before_revocation')) for r in all_of('ms140_group_replay_denied')]
+                 == [(1, 0), (2, 2)] and one('ms140_group_additive').get('mapping') == 2
+                 and one('ms140_group_expiry').get('error') == 'RS_CURSOR_EXPIRED', 'missing W19 denial or transition')
             need(all(all_of(e) for e in ('ms140_client_frame', 'ms140_client_bags', 'ms140_group_applied')),
                  'group client evidence missing')
         else:
@@ -508,7 +520,11 @@ def reduce_case(rows, campaign, expected, pins):
     cold_inspection = cold.get('inspection', {})
     cold_sequence = cold_inspection.get('sequence') if type(cold_inspection) is dict else None
     details = []
-    safe_fields = ('boundary', 'before_move', 'moved', 'retracted', 'pin_boundary', 'replay', 'resnapshot',
+    def synthetic(x):
+        return (x is None or type(x) is int and -(1 << 63) <= x < (1 << 63)
+                or type(x) is str and (x in ('North', 'South', 'West', 'Green', 'Zero')
+                                       or re.fullmatch(r'-?[0-9]{1,20}(?:\.[0-9]{1,20})?', x) is not None))
+    safe_fields = ('ordinal', 'snapshot', 'interrupted', 'boundary', 'before_move', 'moved', 'retracted', 'pin_boundary', 'replay', 'resnapshot',
                    'sequence', 'cut', 'generation', 'query', 'direct', 'committed', 'prepublication_invisible',
                    'complete_child_selected', 'old_pin_released', 'source_disabled', 'predecessor_excluded',
                    'drain_verified', 'local_state_shared', 'elapsed_ns', 'old_generation_denied', 'pending_ack',
@@ -523,8 +539,22 @@ def reduce_case(rows, campaign, expected, pins):
         return (type(value) is bool or (type(value) is int and 0 <= value < 1 << 64)
                 or (type(value) is list and len(value) <= 3 and all(type(v) is int and 0 <= v < 1 << 64 for v in value)))
     for row in rows:
-        if row['event'] in OBSERVATIONS and row['event'] not in ('ms140_client_frame', 'ms140_client_bags'):
+        if row['event'] in OBSERVATIONS and row['event'] != 'ms140_client_bags':
             selected = {k: row[k] for k in safe_fields if k in row and safe(row[k])}
+            # Only synthetic values cross the trace boundary. Omit bindings and tokens.
+            if row['event'] in ('ms140_client_frame', 'ms140_signed_page', 'ms140_applied') and 'rows' in row:
+                data = row['rows']
+                if (type(data) is not list or len(data) > 1024
+                        or not all(type(item) is list and len(item) <= 8 and all(synthetic(x) for x in item)
+                                   for item in data)):
+                    need(False, 'unexpected synthetic row')
+                    continue
+                selected['rows'] = data
+                if row['event'] == 'ms140_client_frame':
+                    if row.get('kind') not in ('begin', 'rows', 'end') or row.get('member') not in (None, 'orders', 'balances', 'view'):
+                        need(False, 'unexpected frame type')
+                        continue
+                    selected.update(kind=row['kind'], member=row.get('member'))
             if selected:
                 details.append({'event': row['event'], **selected})
     return {'case': expected, 'status': 'incomplete' if issues else 'observed', 'issues': issues,
@@ -561,7 +591,7 @@ def reduce_campaign(rows, campaign, pins):
         reports.append(report)
     return {'campaign': campaign, 'campaign_complete': len(reports) == len(SCHEDULES[campaign]) and all(r['status'] == 'observed' for r in reports),
             'missing_cases': SCHEDULES[campaign][len(reports):], 'unexpected_fixtures': max(0, len(reports) - len(SCHEDULES[campaign])),
-            'cases': reports, 'scope': 'bounded observations; no qualification inferred'}
+            'cases': reports, 'scope': 'schedule and accounting only; semantic review is separate'}
 
 
 def main():
@@ -575,7 +605,12 @@ def main():
     if not re.fullmatch(r'[0-9a-f]{40}', pins[0]) or any(not re.fullmatch(r'[0-9a-f]{64}', p) for p in pins[1:]):
         raise SystemExit('invalid expected pins')
     try:
-        print(json.dumps(reduce_campaign(load(args.private_log), args.campaign, pins), sort_keys=True, allow_nan=False))
+        rows, digest = load(args.private_log)
+        report = reduce_campaign(rows, args.campaign, pins)
+        report['trace_sha256'] = digest
+        report.update(revision=pins[0], source_tree_sha256=pins[1], binary_sha256=pins[2],
+                      postgresql_settings_sha256=pins[3])
+        print(json.dumps(report, sort_keys=True, allow_nan=False))
     except (OSError, UnicodeError, ValueError, TypeError, KeyError):
         raise SystemExit('invalid or unreadable private evidence') from None
 

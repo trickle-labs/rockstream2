@@ -81,6 +81,21 @@ class Controls(unittest.TestCase):
             self.assertEqual(status(), 'incomplete')
             record[field] = old
 
+    def test_synthetic_transcript_excludes_tokens_and_rejects_unknown_text(self):
+        rows = fixture()
+        frame = dict(event='ms140_client_frame', kind='rows', member='view', slot=0,
+                     sequence=2, cut=20, xid=3, ordinal=1, token='private', binding='private',
+                     rows=[['North', '2.0000000000000000', -1]])
+        rows.insert(-1, frame)
+        observed = self.check_case(rows)
+        self.assertEqual(observed['status'], 'observed')
+        self.assertEqual(observed['observations'][-1]['rows'], frame['rows'])
+        self.assertNotIn('private', str(observed))
+        for key, value in [('rows', [['private']]), ('member', 'private')]:
+            bad = self.check_case(rows[:-2] + [dict(frame, **{key: value})] + rows[-1:])
+            self.assertEqual(bad['status'], 'incomplete')
+            self.assertNotIn('private', str(bad))
+
     def test_client_evidence_is_required(self):
         for event in ('ms140_signed_page', 'ms140_applied'):
             rows = [r for r in fixture() if r['event'] != event]
