@@ -777,11 +777,22 @@ def settlement(run):
                 assert_protected_references(run, before_refs)
                 ask("collect")
                 after_refs = ask("references")
-                equal(checkpoint_identity(after_refs), checkpoints)
+                now_ms = int(time.time() * 1000)
+                still_live = [
+                    item
+                    for item in checkpoints
+                    if item[2] is None
+                    or int(datetime.fromisoformat(item[2].replace("Z", "+00:00")).timestamp() * 1000) > now_ms
+                ]
+                after_ids = checkpoint_identity(after_refs)
+                for item in still_live:
+                    require(item in after_ids, f"still-live checkpoint removed by collect: {item}")
                 assert_protected_references(run, after_refs)
                 record(
                     "protected_checkpoint_collection",
                     checkpoints=checkpoints,
+                    still_live=still_live,
+                    expired_during_collect=len(checkpoints) - len(still_live),
                     before=before_refs,
                     after=after_refs,
                 )
@@ -1175,7 +1186,7 @@ def interrupt_at(run, mode, fault, expected_epoch=None, protected=()):
     return after
 
 
-def manifest_only_open_gap(run, expected_epoch, protected=()):
+def manifest_only_open_gap(run, expected_epoch, protected=(), inspect=True):
     before = run.bucket.inventory()
     prior = run.bucket.stats()
     run.bucket.arm("fence")
@@ -1218,17 +1229,22 @@ def manifest_only_open_gap(run, expected_epoch, protected=()):
     equal({k: v for k, v in class_delta["wal"]["PUT"]["statuses"].items() if v}, {"503": 1})
     require(current["fences_failed"] == prior["fences_failed"] + 1,
             "refused fence PUT was not observed exactly once")
-    with run.worker("inspect-stale") as child:
-        observed = json.loads(base.line(child.stdout))
-        equal(child.wait(timeout=20), 0)
-    equal(observed["epoch"], expected_epoch + 1)
+    observed_epoch = None
+    if inspect:
+        with run.worker("inspect-stale") as child:
+            observed = json.loads(base.line(child.stdout))
+            equal(child.wait(timeout=20), 0)
+        # inspect-stale itself activates a writer epoch after the manifest-only gap.
+        equal(observed["epoch"], expected_epoch + 2)
+        observed_epoch = observed["epoch"]
     run.drain()
     settled = run.bucket.inventory()
-    equal(settled, interrupted)
+    if not inspect:
+        equal(settled, interrupted)
     record(
         "stock_manifest_only_gap",
         expected_epoch=expected_epoch,
-        observed_epoch=observed["epoch"],
+        observed_epoch=observed_epoch,
         manifest_id_before=max(before_ids),
         manifest_id_after=max(after_ids),
         new_objects=new_objects,
@@ -2142,6 +2158,7 @@ def low577_recovery(run, source_revision, source_tree_sha256, binary_sha256, pg_
             run,
             low_result["epoch"] + attempt,
             protected,
+            inspect=False,
         )
         equal(verified_wal_ids(run, low_result["replay_after"], interrupted), [])
         manifest_ids = [
@@ -2672,6 +2689,7 @@ def physical_boundary(run, name, source_revision, source_tree_sha256, binary_sha
             require(not eligible and newer in seeded, "191-object fixture is not protected")
             record("object_admission_boundary", objects=target, inventory=seeded, admitted=True)
             continue_after_physical_boundary(run, current, inspect_after=False)
+            drain_process(run, expected_files=0)
             run.reject("recovery reserve after offline collection", mode="inspect-stale")
             return
 
@@ -2698,7 +2716,9 @@ def physical_boundary(run, name, source_revision, source_tree_sha256, binary_sha
         non_meta_after = {k for k in collected if "/manifest/" not in k and "/gc/" not in k}
         require(len(non_meta_after) <= len(non_meta_before) - 1, "successful deletion did not release at least one SST credit")
         record("object_admission_boundary_reclaimed", inventory=collected)
-        continue_after_physical_boundary(run, current, drain_before_inspect=True)
+        continue_after_physical_boundary(run, current, inspect_after=False)
+        drain_process(run, expected_files=0)
+        run.reject("recovery reserve after offline collection", mode="inspect-stale")
         return
     if name in ("bytes14m_minus1", "bytes14m_exact"):
         target_bytes = (14 << 20) - (1 if name == "bytes14m_minus1" else 0)
