@@ -39,6 +39,26 @@ class Controls(unittest.TestCase):
             rows = [r for r in fixture() if r['event'] != event]
             self.assertEqual(self.check_case(rows)['status'], 'incomplete')
 
+    def test_paired_histories_need_equal_then_distinct_results(self):
+        def history(name, terminal):
+            data = fixture()
+            for r in data:
+                if r['event'] == 'fixture_pin':
+                    r.update(case='ms140', bucket=name)
+                if r['event'] in ('ms140_case', 'ms140_case_complete'):
+                    r.update(campaign='paired', case=f'1-{name}')
+            for label, i, row in [('equal', 1, 10), ('distinguished', 2, terminal)]:
+                data.insert(-1, dict(event=f'ms130_{label}_endpoint', query=1,
+                                     history=name, cut=i, sequence=i, rows=[[[row], 1]]))
+            return data
+        left, right = history('present', 1), history('absent', 2)
+        self.assertEqual(report.compare(left, right, ms140_query=1), 'ms140')
+        for wrong in (history('absent', 1), history('present', 2)):
+            with self.assertRaises(ValueError):
+                report.compare(left, wrong, ms140_query=1)
+        with self.assertRaises(ValueError):
+            report.compare(left, right, ms140_query=2)
+
     def test_inventory_and_conflict(self):
         rows = fixture()
         close = next(r for r in rows if r['event'] == 'ms140_store_close')

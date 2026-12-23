@@ -4,10 +4,15 @@ from collections import Counter
 import json
 from pathlib import Path
 import re
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
+from native_ms130_compare import compare
 
 LIMIT = 256 << 20
 IMAGE = 'pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329'
 SCHEDULES = {
+    'paired': [f'{i}-{h}' for i in range(1, 8) for h in ('present', 'absent')],
     'application': ['sales', 'w19', 'additive', 'frozen', 'renamed', 'identity', 'generated', 'note-over'],
     'combined': [f'{h}-{v}' for h in ('A', 'B') for v in ('drop', 'lose')],
     'sql': [f'{mode}-{q}' for q in range(1, 11) for mode in ('cdc', 'direct')],
@@ -149,6 +154,9 @@ def reduce_case(rows, campaign, expected, pins):
              and hit.get('expected_resolution') == resolution and recovered.get('complete_child_selected') is committed
              and recovered.get('prepublication_invisible') is (not committed) and done.get('old_pin_released') is True,
              'combined fault or recovery mismatch')
+    elif campaign == 'paired':
+        required = ('ms130_equal_endpoint', 'ms130_distinguished_endpoint', 'ms130_cold', 'ms130_continuation')
+        need(one('ms130_continuation').get('distinguished') is True, 'missing distinguishing continuation')
     elif campaign == 'sql':
         required = ('ms140_sql_view',)
         mode, query = expected.split('-') if expected != 'unexpected' else ('', '0')
@@ -212,6 +220,14 @@ def reduce_campaign(rows, campaign, pins):
             report['issues'].append('fixture identity reused or missing'); report['status'] = 'incomplete'
         if type(fixture_id) is str:
             ids.add(fixture_id)
+        if campaign == 'paired' and i % 2:
+            try:
+                compare(cases[i-1], case, ms140_query=(i + 1) // 2)
+            except (ValueError, KeyError, TypeError):
+                report['issues'].append('paired history discrepancy')
+                report['status'] = 'incomplete'
+            else:
+                report['matched_pair'] = (i + 1) // 2
         reports.append(report)
     return {'campaign': campaign, 'campaign_complete': len(reports) == len(SCHEDULES[campaign]) and all(r['status'] == 'observed' for r in reports),
             'missing_cases': SCHEDULES[campaign][len(reports):], 'unexpected_fixtures': max(0, len(reports) - len(SCHEDULES[campaign])),

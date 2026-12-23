@@ -5,7 +5,7 @@ from collections import Counter
 from pathlib import Path
 
 
-def compare(left, right):
+def compare(left, right, *, ms140_query=None):
     def one(events, kind):
         found = [event for event in events if event.get('event') == kind]
         if len(found) != 1:
@@ -36,16 +36,27 @@ def compare(left, right):
     endpoints = []
     histories = set()
     for events in (left, right):
-        start = one(events, 'scenario_start')
+        if ms140_query is None:
+            start = one(events, 'scenario_start')
+            query, history = start.get('query'), start.get('history')
+            if (start.get('site') != 'w5' or type(query) is not int or query not in range(1, 8)
+                    or history not in ('present', 'absent') or pins[0]['case'] != f'ms130-{query}'):
+                raise ValueError('invalid scenario')
+        else:
+            start = one(events, 'ms140_case')
+            end = one(events, 'ms140_case_complete')
+            query = ms140_query
+            if (type(query) is not int or query not in range(1, 8) or pins[0]['case'] != 'ms140'
+                    or start.get('campaign') != 'paired' or end.get('campaign') != 'paired'
+                    or start.get('case') != end.get('case')
+                    or start.get('case') not in (f'{query}-present', f'{query}-absent')):
+                raise ValueError('invalid paired replay')
+            history = start['case'].split('-')[1]
         equal = one(events, 'ms130_equal_endpoint')
         next_ = one(events, 'ms130_distinguished_endpoint')
         one(events, 'cleanup_verified')
         if any(event.get('event') in ('failure', 'reconciliation_required') for event in events):
             raise ValueError('failed or incomplete fixture')
-        query, history = start.get('query'), start.get('history')
-        if (start.get('site') != 'w5' or type(query) is not int or query not in range(1, 8)
-                or history not in ('present', 'absent') or pins[0]['case'] != f'ms130-{query}'):
-            raise ValueError('invalid scenario')
         for event in (equal, next_):
             if (event.get('query') != query or event.get('history') != history
                     or type(event.get('cut')) is not int or type(event.get('sequence')) is not int):
