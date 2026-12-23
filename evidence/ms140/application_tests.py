@@ -308,8 +308,10 @@ class Controls(unittest.TestCase):
                  initial=seed, following=tail, old_cursor_refused=True, sql_query=1, slot_recreated='wfslot',
                  protection=dict(pin_cut=40, cuts=[50], acknowledged=[50, None, None]),
                  old_store='private-old', new_store='private-new', system_identity='private',
-                 gap_commit_in_seed=True, old_key_survived=True)])
+                 gap_commit=30, gap_commit_in_seed=True, old_key_survived=True,
+                 new_key_survived_through_close=True, inspect_elapsed_ns=1)])
         lineage = [r for r in lineage if r['event'] != 'ms140_applied' or 'boundary' in r]
+        next(r for r in lineage if r['event'] == 'fixture_pin')['bucket'] = 'private-old'
         index = next(i for i, r in enumerate(lineage) if r['event'] == 'ms140_store_close')
         new, last = (copy.deepcopy(lineage[index]) for _ in range(2))
         new.update(installation='successor', store='private-new', prior_count=1, prior_bytes=3)
@@ -325,15 +327,41 @@ class Controls(unittest.TestCase):
         for event, key, value in [('ms140_lineage_old_head', 'pre_loss_acknowledged_boundary', end),
                                   ('ms140_lineage_rebootstrap', 'system_identity', 'different'),
                                   ('ms140_lineage_rebootstrap', 'new_store', 'private-old'),
+                                  ('ms140_lineage_rebootstrap', 'new_key_survived_through_close', False),
+                                  ('ms140_lineage_rebootstrap', 'gap_commit', 31),
+                                  ('ms140_lineage_rebootstrap', 'inspect_elapsed_ns', 20_000_000_001),
+                                  ('fixture_pin', 'bucket', 'other'),
                                   ('ms140_lineage_fixture_slot_disposed', 'owner_excluded', False)]:
             broken = copy.deepcopy(lineage)
             next(r for r in broken if r['event'] == event)[key] = value
             self.assertEqual(observe(broken)['status'], 'incomplete')
+        foreign = copy.deepcopy(lineage)
+        foreign_boot = next(r for r in foreign if r['event'] == 'ms140_lineage_rebootstrap')
+        foreign_boot.update(mode='foreign-postgres', same_images=True, reason='idle_timeout')
+        foreign = [r for r in foreign if r['event'] != 'ms140_applied' or r.get('boundary') in (seed, tail)]
+        for row in foreign:
+            if row['event'] in ('ms140_case', 'ms140_case_complete'):
+                row['case'] = 'idle_timeout-new-source'
+        foreign_check = lambda: report.reduce_case(foreign, 'lineage', 'idle_timeout-new-source', PINS)
+        self.assertNotIn('successor protection or continuation mismatch', foreign_check()['issues'])
+        foreign_boot['inspect_elapsed_ns'] = -1
+        self.assertIn('successor protection or continuation mismatch', foreign_check()['issues'])
         for key, value in [('peak_count', 767), ('peak_bytes', (48 << 20) - 3),
                            ('request_budget', dict(total=0, control=0, product=0, cleanup=0, refused=0))]:
             broken = copy.deepcopy(lineage)
             broken[lineage.index(new)]['stats'][key] = value
             self.assertEqual(observe(broken)['status'], 'incomplete')
+        pending = copy.deepcopy(lineage)
+        old_mutations = copy.deepcopy(next(r for r in pending if r['event'] == 'ms140_store_close')['mutations'])
+        new_mutations = copy.deepcopy(new['mutations'])
+        pending[-1:-1] = [dict(event='ms140_pending_mutations', installation='predecessor', store='private-old', truncated=False, mutations=old_mutations),
+                          dict(event='ms140_pending_mutations', installation='successor', store='private-new', truncated=False, mutations=new_mutations)]
+        result = observe(pending)
+        self.assertEqual(result['status'], 'incomplete')
+        self.assertNotIn('pending mutation trace mismatch', result['issues'])
+        self.assertEqual(result['object_mutations']['success'], 2)
+        pending[-2]['mutations'] = []
+        self.assertIn('pending mutation trace mismatch', observe(pending)['issues'])
         self.assertEqual(observe([r for r in lineage if r is not opened])['status'], 'incomplete')
         self.assertEqual(observe([r for r in lineage if r is not last])['status'], 'incomplete')
         direct = check('direct', 'direct-pin-cold', [

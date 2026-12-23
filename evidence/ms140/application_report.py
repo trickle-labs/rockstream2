@@ -103,6 +103,7 @@ def reduce_case(rows, campaign, expected, pins):
     closes = all_of('ms140_store_close')
     need(bool(closes), 'store close missing')
     mutations = []
+    mutations_by_store = {'initial': [], 'successor': []}
     denied_count = 0
     peaks = dict(peak_count=0, peak_bytes=0, requests=0)
     for close in closes:
@@ -121,6 +122,7 @@ def reduce_case(rows, campaign, expected, pins):
         need(close.get('truncated') is False and type(close.get('mutations')) is list, 'mutation trace missing or truncated')
         for m in close.get('mutations', []):
             mutations.append(m)
+            mutations_by_store[installation].append(m)
             if not isinstance(m, dict):
                 need(False, 'invalid mutation'); continue
             keys, before, after = m.get('keys'), m.get('before'), m.get('after')
@@ -184,13 +186,24 @@ def reduce_case(rows, campaign, expected, pins):
     need(all(r.get('failures') == {} and r.get('transport_failure_events') == []
              and (r.get('failed_deletes') in (0, one('ms140_reclaim_delete_failed').get('attempts')) if campaign == 'reclaim'
                   else r.get('failed_deletes') == 0) for r in all_of('drain')), 'drain failure or missing accounting')
-    need(len(all_of('ms140_pending_mutations')) <= 1, 'repeated pending mutation trace')
-    pending = one('ms140_pending_mutations')
-    if pending:
+    pending_labels = set()
+    for pending in all_of('ms140_pending_mutations'):
+        label = pending.get('installation', 'predecessor')
+        internal = {'predecessor': 'initial', 'successor': 'successor'}.get(label)
+        duplicate = label in pending_labels
+        need(internal is not None and not duplicate, 'repeated or unknown pending mutation trace')
+        pending_labels.add(label)
+        if internal is None or duplicate:
+            continue
+        expected_store = pin.get('bucket') if internal == 'initial' else successor.get('store')
+        if 'store' in pending:
+            need(type(expected_store) is str and pending['store'] == expected_store, 'pending store mismatch')
         all_mutations = pending.get('mutations')
-        need(pending.get('truncated') is False and type(all_mutations) is list and all_mutations[:len(mutations)] == mutations, 'pending mutation trace mismatch')
-        if type(all_mutations) is list:
-            mutations = all_mutations
+        prefix = mutations_by_store[internal]
+        valid = pending.get('truncated') is False and type(all_mutations) is list and all_mutations[:len(prefix)] == prefix
+        need(valid, 'pending mutation trace mismatch')
+        if valid:
+            mutations.extend(all_mutations[len(prefix):])
         need(False, 'pending mutations have no final close inventory')
     outcomes = Counter()
     for m in mutations:
@@ -325,6 +338,7 @@ def reduce_case(rows, campaign, expected, pins):
                     and all(type(n) is int and n >= 0 for n in c))
         need(valid_cut(seed) and valid_cut(tail) and seed[0] == 1 and tail[0] == 2
              and seed[1] < tail[1] and boot.get('old_cursor_refused') is True and boot.get('sql_query') == 1
+             and type(boot.get('inspect_elapsed_ns')) is int and 0 <= boot['inspect_elapsed_ns'] <= 20_000_000_000
              and boot.get('protection') == dict(pin_cut=seed[1], cuts=[tail[1]],
                                                 acknowledged=[tail[1], None, None]),
              'successor protection or continuation mismatch')
@@ -362,10 +376,11 @@ def reduce_case(rows, campaign, expected, pins):
                  and disposed.get('owner_excluded') is True and bool(disposed.get('system_identity'))
                  and disposed.get('system_identity') == boot.get('system_identity')
                  and boot.get('mode') == 'same-postgres-new-store' and boot.get('same_postgres_system') is True
-                 and boot.get('old_key_survived') is True and boot.get('gap_commit_in_seed') is True
+                 and boot.get('old_key_survived') is True and boot.get('new_key_survived_through_close') is True
+                 and boot.get('gap_commit') == gap and boot.get('gap_commit_in_seed') is True
                  and bool(boot.get('new_store')) and bool(boot.get('old_store'))
                  and successor.get('store') == boot.get('new_store')
-                 and successor.get('predecessor') == head.get('old_store') == boot.get('old_store') != boot.get('new_store'),
+                 and pin.get('bucket') == successor.get('predecessor') == head.get('old_store') == boot.get('old_store') != boot.get('new_store'),
                  'missing same-system rebootstrap')
     elif campaign == 'direct':
         required = ('ms140_direct_receipt', 'ms140_direct_results', 'ms140_direct_protection',
@@ -638,7 +653,7 @@ def reduce_case(rows, campaign, expected, pins):
             'event_counts': observations, 'observations': details, 'cold_sequence': cold_sequence if type(cold_sequence) is int and cold_sequence >= 0 else None,
             'object_mutations': {k: outcomes[k] for k in ('success', 'conditional_412', 'lost', 'dropped', 'other')},
             'observed_highs': peaks, 'close_inventories': len(closes), 'final_objects': len(inv), 'final_bytes': sum(inv.values()) if all(type(v) is int and v >= 0 for v in inv.values()) else None,
-            'pending_coverage': bool(pending), 'failure_recorded': bool(all_of('failure')), 'cleanup_verified': bool(cleanup)}
+            'pending_coverage': bool(pending_labels), 'failure_recorded': bool(all_of('failure')), 'cleanup_verified': bool(cleanup)}
 
 
 def reduce_campaign(rows, campaign, pins):
