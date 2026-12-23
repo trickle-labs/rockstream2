@@ -138,6 +138,12 @@ def exercise(run, base, proof):
         run.observe(ask, after)
 
 
+def interrupted(signum, _frame):
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, signal.SIG_IGN)
+    raise InterruptedError(f"supervisor interrupted by signal {signum}")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
@@ -146,6 +152,8 @@ if __name__ == "__main__":
     parser.add_argument("--source-tree-sha256", required=True)
     parser.add_argument("--count", type=int, choices=(0, 5), required=True)
     args = parser.parse_args()
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, interrupted)
     with fixture(args.source_revision, args.source_tree_sha256, args.binary,
                  args.binary_sha256, args.count, "lifecycle") as resources:
         signal.signal(signal.SIGALRM, resources[1].timeout)
