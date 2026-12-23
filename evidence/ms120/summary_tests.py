@@ -14,16 +14,16 @@ def fixture(count=0, shift=0):
     for cycle in range(1, 7):
         plan = "scan" if cycle % 2 else "indexed"
         rows.extend([
-            {"event": "lifecycle_progress", "cycle": cycle, "copied": 3, "applied": 1},
+            {"event": "lifecycle_progress", "generation": cycle, "copied": 3, "applied": 1},
             {"event": "lifecycle_cycle", "cycle": cycle, "plan": plan,
-             "time_to_verified_ns": 20 + shift, "time_to_active_ns": 30 + shift},
+             "activation_ns": 2, "backfill_ns": 10, "time_to_verified_ns": 20 + shift, "time_to_active_ns": 30 + shift},
         ])
         source = {"event": "lifecycle_source_change", "cycle": cycle, "cut": cycle,
-                  "sequence": cycle, "mutations": 2, "ns": 200 + cycle * 100}
+                  "transaction": 1, "mutations": 2, "ns": 200 + cycle * 100}
         rows.append(source)
         rows.extend([
             {"event": "lifecycle_caught_up", "cycle": cycle, "cut": cycle,
-             "sequence": cycle, "ns": source["ns"] + 10 + shift},
+             "tx": 1, "ns": source["ns"] + 10 + shift},
             {"event": "lifecycle_readers", "cycle": cycle,
              "samples": [{"query": "sales", "latency_ns": 5 + shift}]},
             {"event": "lifecycle_storage", "cycle": cycle,
@@ -37,6 +37,8 @@ def fixture(count=0, shift=0):
                  "worker_cpu_seconds": 0.2 + shift / 1000,
                  "child_rss_bytes": 2000 + shift, "wire_requests": 100 + shift,
                  "wire_bytes": 1000 + shift})
+    rows.extend([{"event":"inventory", "peak_count":20, "peak_bytes":200},
+                 {"event":"cleanup_verified"}, {"ok":True, "code":0}])
     return rows
 
 

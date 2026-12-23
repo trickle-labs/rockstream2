@@ -1,6 +1,8 @@
 """Summarize complete automatic MS-120 lifecycle runs from JSONL event logs."""
 
 import argparse
+import ast
+import re
 import gzip
 import json
 import statistics
@@ -14,7 +16,23 @@ class EvidenceError(ValueError):
 def load(path):
     opener = gzip.open if str(path).endswith(".gz") else open
     with opener(path, "rt", encoding="utf-8") as stream:
-        rows = [json.loads(line) for line in stream if line.strip()]
+        rows = []
+        for line in stream:
+            if line.startswith("scenario lifecycle"):
+                continue
+            if line.startswith("exit "):
+                match = re.fullmatch(r"exit init normal peak_rss_bytes (\d+) cpu_s ([0-9.]+) elapsed_s [0-9.]+",line.strip())
+                if not match:
+                    raise EvidenceError("unexpected worker exit")
+                rows.append(dict(event="worker_exit", cpu_s=float(match[2])))
+            elif line.startswith("inventory lifecycle "):
+                inventory = ast.literal_eval(line.split(" ",2)[2])
+                rows.append(dict(event="inventory", **inventory))
+            elif line.strip():
+                rows.append(json.loads(line))
+    if not rows or rows[-1].get("ok") is not True or rows[-1].get("code") != 0:
+        raise EvidenceError("missing successful supervision")
+    one(rows, "cleanup_verified")
     if any(type(row) is not dict for row in rows):
         raise EvidenceError(f"{path}: expected JSON objects")
     return rows
@@ -61,9 +79,9 @@ def reduce_run(path):
     unused = list(caught)
     catchup_ns = []
     for source in offered:
-        key = (source.get("cycle"), source.get("cut"), source.get("sequence"))
+        key = (source.get("cycle"), source.get("cut"), source.get("transaction"))
         match = next((r for r in unused if
-                      (r.get("cycle"), r.get("cut"), r.get("sequence")) == key), None)
+                      (r.get("cycle"), r.get("cut"), r.get("tx")) == key), None)
         if match is None:
             raise EvidenceError(f"{path}: unmatched offered source cut")
         unused.remove(match)
@@ -77,7 +95,7 @@ def reduce_run(path):
     by_cycle = lambda event: {r.get("cycle") for r in rows if r.get("event") == event}
     if by_cycle("lifecycle_readers") != set(range(1, 7)):
         raise EvidenceError(f"{path}: missing reader observations")
-    if by_cycle("lifecycle_progress") != set(range(1, 7)):
+    if {r["generation"] for r in rows if r.get("event") == "lifecycle_progress"} != set(range(1, 7)):
         raise EvidenceError(f"{path}: missing lifecycle progress")
     debt_rows = [r for r in rows if r.get("event") == "lifecycle_settled_debt"]
     if {r.get("cycle") for r in debt_rows} != {2, 4, 6}:
@@ -98,6 +116,9 @@ def reduce_run(path):
     physical_bytes = [r.get("tracked_peak_bytes", r.get("inventory_bytes")) for r in storage]
     if not storage or any(type(n) is not int for n in physical_objects + physical_bytes):
         raise EvidenceError(f"{path}: missing physical inventory observations")
+    inv=one(rows, "inventory")
+    physical_objects.append(inv["peak_count"])
+    physical_bytes.append(inv["peak_bytes"])
     wire_requests = end.get("wire_requests")
     wire_bytes = end.get("wire_bytes")
     if wire_requests is None or wire_bytes is None:
@@ -126,6 +147,9 @@ def reduce_run(path):
         "offered_mutations": mutations, "caught_up_transactions": len(caught),
         "offered_mutations_per_second": mutations * 1_000_000_000 / elapsed,
         "catchup_min_ns": min(catchup_ns), "catchup_max_ns": max(catchup_ns),
+        "activation_pause_max_ns": max(r["activation_ns"] for r in cycles),
+        "backfill_max_ns": max(r["backfill_ns"] for r in cycles),
+        "observed_catchup_mutations_per_second": mutations * 1_000_000_000 / sum(catchup_ns),
         "activation_mean_ns": statistics.fmean(activations),
         "activation_max_ns": max(activations), "verified_max_ns": max(verified),
         "reader_samples": len(reader_ns), "reader_mean_ns": statistics.fmean(reader_ns),
@@ -137,7 +161,8 @@ def reduce_run(path):
     }
 
 
-METRICS = ("elapsed_ns", "offered_mutations_per_second", "catchup_min_ns", "catchup_max_ns",
+METRICS = ("activation_pause_max_ns", "backfill_max_ns", "observed_catchup_mutations_per_second",
+           "elapsed_ns", "offered_mutations_per_second", "catchup_min_ns", "catchup_max_ns",
            "activation_mean_ns", "activation_max_ns", "verified_max_ns", "reader_mean_ns",
            "reader_max_ns", "cpu_seconds", "peak_rss_bytes", "physical_peak_objects",
            "physical_peak_bytes", "settled_objects_max", "settled_bytes_max", "requests", "wire_bytes")
