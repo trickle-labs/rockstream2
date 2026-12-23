@@ -240,7 +240,8 @@ def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case):
             if len(bindings) != 1 or bindings[0]["HostIp"] != "127.0.0.1":
                 raise RuntimeError("Silo endpoint is not loopback-only")
             port = int(bindings[0]["HostPort"])
-            with replacement.backend(port, cid, fixture_id, require_internal=False) as store:
+            with replacement.backend(port, cid, fixture_id, require_internal=False,
+                                     preserve_on_failure=case == "ms140") as store:
                 stage = "health"
                 deadline = time.monotonic() + 30
                 for attempt in range(1, 31):

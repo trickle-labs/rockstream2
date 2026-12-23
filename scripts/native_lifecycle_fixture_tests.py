@@ -191,7 +191,7 @@ class FixtureTests(unittest.TestCase):
     def test_successful_setup_pins_before_yield_and_cleans(self):
         @contextmanager
         def backend(*args, **kwargs):
-            self.assertEqual(kwargs, {"require_internal": False})
+            self.assertEqual(kwargs, {"require_internal": False, "preserve_on_failure": False})
             yield "store"
 
         @contextmanager

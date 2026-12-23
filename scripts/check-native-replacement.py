@@ -3443,17 +3443,15 @@ def fixture_network_ids(fixture_id):
 
 
 @contextmanager
-def backend(port, container_id=None, fixture_id=None, require_internal=True):
+def backend(port, container_id=None, fixture_id=None, require_internal=True, *, preserve_on_failure=False):
     if port is None:
         with base.silo() as store:
             yield store
     else:
         require(container_id is not None and fixture_id is not None, "pinned Silo needs container and fixture IDs")
         attestation = None
-        try:
-            attestation = silo_attestation(container_id, fixture_id, port, require_internal=require_internal)
-            yield Store(port, attestation)
-        finally:
+
+        def teardown():
             container = inspect_fixture_container(container_id)
             if container is None:
                 record("silo_teardown", container_id=container_id, removed=True, reason="already absent")
@@ -3544,6 +3542,16 @@ def backend(port, container_id=None, fixture_id=None, require_internal=True):
                     removed=True,
                     reason="already absent",
                 )
+
+        completed = False
+        try:
+            attestation = silo_attestation(container_id, fixture_id, port, require_internal=require_internal)
+            yield Store(port, attestation)
+            completed = True
+        finally:
+            # Stopping the container destroys its tmpfs, including reconciliation evidence.
+            if completed or not preserve_on_failure:
+                teardown()
 
 
 def main():
