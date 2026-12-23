@@ -142,6 +142,13 @@ class CampaignTests(unittest.TestCase):
         self.assertEqual(len(econom), 24)
         self.assertEqual(len(set(name for name, _, _ in econom)), 24)
         self.assertIn('w19', [name for name, _, _ in driver.schedule('application')])
+        import native_ms140_cdc as cdc
+        limits = driver.schedule('limits')
+        self.assertEqual([name for name, _, _ in limits],
+                         ['handoff', 'accepted-32', 'mutations', 'bytes', 'socket-auth'])
+        self.assertTrue(all(execute is cdc.exercise_limits for _, execute, _ in limits))
+        self.assertEqual([params for _, _, params in limits], [(name,) for name in cdc.LIMIT_CASES])
+        self.assertEqual([name for name, _, _ in driver.schedule('application')][2:], list(cdc.CASES))
         with self.assertRaises(ValueError):
             driver.schedule('other')
 

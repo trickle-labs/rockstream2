@@ -277,6 +277,9 @@ def schedule(campaign):
         import native_ms140_cdc as cdc
         return [('sales', exercise, ()), ('w19', group.exercise, ())] + [
             (case, cdc.exercise, (case,)) for case in cdc.CASES]
+    if campaign == 'limits':
+        import native_ms140_cdc as cdc
+        return [(case, cdc.exercise_limits, (case,)) for case in cdc.LIMIT_CASES]
     if campaign == 'combined':
         import native_ms140_combined as combined
         return [(f'{history}-{"lose" if committed else "drop"}', combined.exercise, (history, committed))
@@ -333,7 +336,7 @@ if __name__ == '__main__':
     parser.add_argument('--binary-sha256', required=True)
     parser.add_argument('--source-revision', required=True)
     parser.add_argument('--source-tree-sha256', required=True)
-    parser.add_argument('--campaign', choices=('application', 'sql', 'economics', 'combined', 'faults', 'transitions', 'paired', 'direct', 'reclaim', 'lineage'), required=True)
+    parser.add_argument('--campaign', choices=('application', 'limits', 'sql', 'economics', 'combined', 'faults', 'transitions', 'paired', 'direct', 'reclaim', 'lineage'), required=True)
     args = parser.parse_args()
     campaign_deadline = time.monotonic() + 45 * 60
     if time.monotonic() + 675 >= campaign_deadline:
