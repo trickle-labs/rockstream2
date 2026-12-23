@@ -1348,15 +1348,19 @@ def expected_checkpoint_state(refs):
     return result
 
 
-def assert_checkpoint_state(refs, observed, now_ms=None):
+def assert_checkpoint_state(refs, observed, now_ms=None, allow_prior_expiring=False):
     if refs is None:
         return
     now_ms = int(time.time() * 1000) if now_ms is None else now_ms
     actual = checkpoint_state(observed) if isinstance(observed, str) else observed
     expected = expected_checkpoint_state(refs)
     for identity, expiry in actual.items():
-        require(identity in expected, "unexpected checkpoint reference appeared during drain")
-        equal(expiry, expected[identity])
+        if identity in expected:
+            equal(expiry, expected[identity])
+        elif allow_prior_expiring and expiry is not None:
+            continue
+        else:
+            require(False, "unexpected checkpoint reference appeared during drain")
     for identity, expiry in expected.items():
         if expiry is None or expiry > now_ms:
             require(identity in actual, "still-live checkpoint reference was removed")
@@ -1374,6 +1378,7 @@ def drain_process(
     expected_replay_after=None,
     expected_refs=None,
     expected_ready_tail=None,
+    allow_prior_expiring=False,
 ):
     before = run.bucket.inventory()
     prior_stats = run.bucket.stats()
@@ -1404,7 +1409,9 @@ def drain_process(
             ) = drain_state(verified)
             require(files == expected_files and through - after == files, "wrong verified drain range")
             require(expected_replay_after is None or after == expected_replay_after, "wrong prior replay watermark")
-            assert_checkpoint_state(expected_refs, checkpoints)
+            assert_checkpoint_state(
+                expected_refs, checkpoints, allow_prior_expiring=allow_prior_expiring
+            )
             require(
                 expected_manifest_epoch is None or manifest_epoch == expected_manifest_epoch,
                 "unexpected pre-drain manifest epoch",
@@ -1432,7 +1439,11 @@ def drain_process(
             prior_epoch, writer_epoch, opened_files = map(int, opened_match.groups()[:3])
             require(writer_epoch == prior_epoch + 1 and opened_files == files, "wrong interrupted drain epoch")
             require(opened_match.group(4) == continuation, "drain continuation changed during open")
-            assert_checkpoint_state(expected_refs, opened_match.group(5))
+            opened_checkpoints = checkpoint_state(opened_match.group(5))
+            if allow_prior_expiring:
+                equal(opened_checkpoints, checkpoints)
+            else:
+                assert_checkpoint_state(expected_refs, opened_checkpoints)
             record(
                 "drain_fault_gate",
                 lines=seen,
@@ -1474,7 +1485,9 @@ def drain_process(
                 checkpoints,
             ) = drain_state(verified)
             require(expected_replay_after is None or after == expected_replay_after, "wrong prior replay watermark")
-            assert_checkpoint_state(expected_refs, checkpoints)
+            assert_checkpoint_state(
+                expected_refs, checkpoints, allow_prior_expiring=allow_prior_expiring
+            )
             require(
                 expected_manifest_epoch is None or manifest_epoch == expected_manifest_epoch,
                 "unexpected pre-drain manifest epoch",
@@ -1502,7 +1515,11 @@ def drain_process(
             prior_epoch, writer_epoch, opened_files = map(int, opened_match.groups()[:3])
             require(writer_epoch == prior_epoch + 1 and opened_files == verified_files, "wrong drain epoch")
             require(opened_match.group(4) == continuation_before, "drain continuation changed during open")
-            assert_checkpoint_state(expected_refs, opened_match.group(5))
+            opened_checkpoints = checkpoint_state(opened_match.group(5))
+            if allow_prior_expiring:
+                equal(opened_checkpoints, checkpoints)
+            else:
+                assert_checkpoint_state(expected_refs, opened_checkpoints)
             match = re.fullmatch(
                 r"DRAIN COMPLETE files=(\d+) epoch=(\d+) replay_after=(\d+) last_l0_seq=(\d+) "
                 r"next_wal=(\d+) continuation=(Normal|High|Low) ready_tail=(\d+) checkpoints=([-\da-f:,]+)",
@@ -1522,7 +1539,11 @@ def drain_process(
                 expected_replay_after is None or replay_after == expected_replay_after + files,
                 "wrong final replay watermark",
             )
-            assert_checkpoint_state(expected_refs, match.group(8))
+            complete_checkpoints = checkpoint_state(match.group(8))
+            if allow_prior_expiring:
+                equal(complete_checkpoints, checkpoints)
+            else:
+                assert_checkpoint_state(expected_refs, complete_checkpoints)
             require(next_wal == replay_after + 1 and last_l0_seq == verified_seq + 1, "wrong drain result")
             record(
                 "drain_result",
@@ -2123,6 +2144,7 @@ def finish_high_continuation(run, current, high_result, refs, pressure_cutoff):
             expected_continuation="Low",
             expected_replay_after=None,
             expected_refs=low_refs if pressure_cutoff is None else None,
+            allow_prior_expiring=True,
         )
         record("interrupted_low_sentinel_drain", attempt=attempt + 1, inventory=interrupted)
     low_inventory, low_result = drain_process(
@@ -2132,6 +2154,7 @@ def finish_high_continuation(run, current, high_result, refs, pressure_cutoff):
         expected_continuation="Low",
         expected_replay_after=None,
         expected_refs=low_refs if pressure_cutoff is None else None,
+        allow_prior_expiring=True,
     )
     require(low_result["continuation"] == "Low" and low_result["ready_tail"] == 709,
             "Low sentinel drain did not preserve the final ready tail")

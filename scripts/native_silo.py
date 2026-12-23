@@ -59,6 +59,8 @@ class RequestBudget:
         control_limit=CONTROL_LIMIT,
         cleanup_reserve=CLEANUP_RESERVE,
     ):
+        if not 0 <= cleanup_reserve <= control_limit <= request_limit:
+            raise ValueError("invalid RequestBudget bounds")
         self.lock = threading.Lock()
         self.request_limit = request_limit
         self.control_limit = control_limit
