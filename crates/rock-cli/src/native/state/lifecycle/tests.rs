@@ -340,6 +340,8 @@ fn tail_four_is_retained_and_fifth_cancels_without_exposing_a_view() -> Outcome<
     assert_eq!(state.sequence.0, 6);
     assert_eq!(state.read("view"), json!({"error":"absent"}));
     let at = state.boundary();
+    // Leave room for a terminal command so the distance guard decides the negative case.
+    state.set_owner_sequence(8);
     state.apply_bound(
         &mut engine,
         &tx(7, vec![insert(Row::O(17, 99, 10))]),
