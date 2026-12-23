@@ -272,6 +272,7 @@ class Metrics(unittest.TestCase):
         handler.rfile = io.BytesIO()
         bucket.exchange = lambda *_: (200, [], b"data")
         handler.send_response_only = lambda *_: None
+        handler.send_header = lambda *_: None
         handler.end_headers = lambda: None
 
         class FailedWrite:

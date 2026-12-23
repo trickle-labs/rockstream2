@@ -326,6 +326,8 @@ class Handler(BaseHTTPRequestHandler):
             for name, value in headers:
                 if name.lower() not in ("connection", "transfer-encoding"):
                     self.send_header(name, value)
+            if self.protocol_version == "HTTP/1.0":
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(data)
             self.wire_finished = True
