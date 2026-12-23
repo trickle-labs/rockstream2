@@ -7104,11 +7104,72 @@ mod tests {
 mod online_tests {
     use super::*;
 
+    const PATH: &str = "ms120-v1/online";
+
     fn ids() -> Outcome<IdLedger> {
         IdLedger::admitted(
             IdHighwater::new(0, 0, 0, 0, 0, 0, 0),
             IdDemand::fresh(super::super::recovery_tail::MAX_BATCH_ROWS)?,
         )
+    }
+
+    fn stock_puts(writer: &Budget, control: &Budget, first_wal: u64) -> Outcome<Cost> {
+        for i in 0..14 {
+            let bytes = if i == 0 { 3 * MIB / 4 - 13 } else { 1 };
+            assert!(writer.charge(Some(("ms120-v1/online/compacted/run.sst", bytes))));
+            writer.confirmed(bytes);
+        }
+        for _ in 0..4 {
+            assert!(control.charge(Some(("ms120-v1/online/gc/manifest.boundary", MIB / 16))));
+            control.confirmed(MIB / 16);
+        }
+        for (id, bytes) in [(first_wal, 0), (first_wal + 1, MIB / 2)] {
+            let wal = format!("{PATH}/wal/{id:020}.sst");
+            assert!(writer.charge(Some((&wal, bytes))));
+            writer.confirmed(bytes);
+        }
+        Ok(writer
+            .ledger
+            .lock()
+            .map_err(|_| "storage accounting")?
+            .dispatched)
+    }
+
+    fn drain_puts(writer: &Budget, count: usize, total_bytes: u64) -> Outcome<Cost> {
+        for i in 0..count {
+            let bytes = if i == 0 {
+                total_bytes - u64::try_from(count - 1)?
+            } else {
+                1
+            };
+            assert!(writer.charge(Some(("ms120-v1/online/compacted/drain.sst", bytes))));
+            writer.confirmed(bytes);
+        }
+        Ok(writer
+            .ledger
+            .lock()
+            .map_err(|_| "storage accounting")?
+            .dispatched)
+    }
+
+    fn pending_puts(writer: &Budget, control: &Budget, wal: u64) -> Outcome<Cost> {
+        for i in 0..18 {
+            let bytes = if i == 0 { MIB - 17 } else { 1 };
+            assert!(writer.charge(Some(("ms120-v1/online/compacted/build.sst", bytes))));
+            writer.confirmed(bytes);
+        }
+        for _ in 0..4 {
+            assert!(control.charge(Some(("ms120-v1/online/gc/manifest.boundary", MIB / 16))));
+            control.confirmed(MIB / 16);
+        }
+        let key = format!("{PATH}/wal/{wal:020}.sst");
+        assert!(writer.charge(Some((&key, MIB / 2))));
+        writer.confirmed(MIB / 2);
+        Ok(writer
+            .ledger
+            .lock()
+            .map_err(|_| "storage accounting")?
+            .dispatched)
     }
 
     #[test]
@@ -7291,6 +7352,99 @@ mod online_tests {
             MIB / 2
         ))));
         assert!(!b.charge(Some(("ms120-v1/test/wal/00000000000000000059.sst", 1))));
+        Ok(())
+    }
+
+    #[test]
+    fn stock_and_interrupted_terminal_drain_leave_the_last_pending_wal_funded() -> Outcome<()> {
+        use super::super::recovery_tail::Continuation::{High, Normal};
+
+        let ceiling = Cost {
+            objects: 62,
+            bytes: 13 * MIB / 4 - 1,
+        };
+        let stock = Cost {
+            objects: 20,
+            bytes: 3 * MIB / 2,
+        };
+        let drain = Cost {
+            objects: 6,
+            bytes: MIB / 4,
+        };
+        let initial = ceiling
+            .sub(stock.add(drain).ok_or("test cost")?)
+            .ok_or("test cost")?;
+        assert_eq!(initial.objects, 36);
+
+        let stock_control = Budget::new(PATH);
+        let stock_writer = stock_control
+            .clone()
+            .activate_fresh(initial, 64, 2_006, 64)?;
+        let after_stock = initial
+            .add(stock_puts(&stock_writer, &stock_control, 65)?)
+            .ok_or("test inventory")?;
+        assert_eq!(after_stock.objects, 56);
+
+        // The first terminal drain is interrupted after an ambiguous PUT. Keep
+        // that object in inventory; the cold retry receives no deletion credit.
+        let interrupted_owner = Budget::new(PATH);
+        let interrupted = interrupted_owner.clone().activate_drain_retry_stage(
+            after_stock,
+            66,
+            1_637,
+            68,
+            0,
+            true,
+            Normal,
+            High,
+            0,
+        )?;
+        let uncertain = drain_puts(&interrupted, 1, 1)?;
+        let after_interruption = after_stock.add(uncertain).ok_or("test inventory")?;
+        let retry_owner = Budget::new(PATH);
+        let retry = retry_owner.clone().activate_drain_retry_stage(
+            after_interruption,
+            66,
+            1_636,
+            68,
+            1,
+            true,
+            Normal,
+            High,
+            0,
+        )?;
+        let recovered = after_interruption
+            .add(drain_puts(&retry, 5, MIB / 4 - 1)?)
+            .ok_or("test inventory")?;
+        assert_eq!(recovered, ceiling);
+
+        let pending_control = Budget::new(PATH);
+        pending_control.attach_ids(
+            IdHighwater::new(0, 0, 0, 0, 0, 0, 0),
+            IdDemand::fresh(super::super::recovery_tail::MAX_BATCH_ROWS)?,
+        )?;
+        let pending = pending_control
+            .clone()
+            .activate(recovered, 68, false, 2_006, 64, false)?;
+        assert!(pending.refresh_pending(pending.before_list()?, recovered, 69, 56)?);
+        let spent = pending_puts(&pending, &pending_control, 69)?;
+        assert_eq!(spent.objects, 23);
+        assert_eq!(spent.bytes, 7 * MIB / 4);
+        {
+            let ledger = pending.ledger.lock().map_err(|_| "storage accounting")?;
+            assert_eq!(ledger.work.puts, Cost::default());
+            assert_eq!(ledger.control.puts, Cost::default());
+        }
+
+        // At 57 replay rows the extension is refused. Its remaining append is
+        // terminal WAL 70, independent of the exhausted background pools.
+        let full_inventory = recovered.add(spent).ok_or("test inventory")?;
+        assert!(!pending.refresh_pending(pending.before_list()?, full_inventory, 70, 57)?);
+        assert!(pending.charge(Some((
+            "ms120-v1/online/wal/00000000000000000070.sst",
+            MIB / 2
+        ))));
+        assert!(!pending.charge(Some(("ms120-v1/online/compacted/late.sst", 1))));
         Ok(())
     }
 }
