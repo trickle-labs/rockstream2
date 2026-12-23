@@ -224,6 +224,60 @@ def process_cpu(value):
     return int(days or 0) * 86400 + int(hours or 0) * 3600 + int(minutes) * 60 + float(seconds)
 
 
+def phase_evidence(rows, mutations):
+    measures = [r for r in rows if r['event'] == 'ms140_economics_measure']
+    result = []
+    for window in range(1, 4):
+        for phase, begin, end in (('work', 'window_start', 'drain_start'), ('drain', 'drain_start', 'drain_end')):
+            left = [r for r in measures if r.get('window') == window and r.get('phase') == begin]
+            right = [r for r in measures if r.get('window') == window and r.get('phase') == end]
+            if len(left) != 1 or len(right) != 1:
+                continue
+            a, b = left[0], right[0]
+            start, finish = a.get('monotonic_ns'), b.get('monotonic_ns')
+            if not nonnegative_int(start) or not nonnegative_int(finish) or finish <= start:
+                continue
+            selected = [r for r in rows if nonnegative_int(r.get('ns')) and start <= r['ns'] < finish]
+            published = sum(r['event'] == 'ms140_economics_transaction' for r in selected)
+            delivered = sum(r['event'] in ('ms140_economics_delivery', 'ms140_economics_replay') for r in selected)
+            units = [r for r in selected if r['event'] == 'ms140_unit_bytes' and r.get('snapshot') is False]
+            logical = sum(r.get('duplicate') is False for r in units) if all(type(r.get('duplicate')) is bool for r in units) else None
+            elapsed = (finish - start) / 1e9
+            transfer = {'attempts': 0, 'attempted_request_bytes': 0, 'successful_attempts': 0,
+                        'successful_request_bytes': 0, 'boundary_overlaps': 0}
+            for m in mutations:
+                if type(m) is not dict or not nonnegative_int(m.get('started_ns')) or not nonnegative_int(m.get('ended_ns')):
+                    continue
+                if m['started_ns'] < finish and m['ended_ns'] >= start:
+                    if m['started_ns'] < start or m['ended_ns'] >= finish or not nonnegative_int(m.get('request_bytes')):
+                        transfer['boundary_overlaps'] += 1
+                        continue
+                    transfer['attempts'] += 1
+                    transfer['attempted_request_bytes'] += m['request_bytes']
+                    if m.get('outcome') == 'response' and type(m.get('status')) is int and 200 <= m['status'] < 300:
+                        transfer['successful_attempts'] += 1
+                        transfer['successful_request_bytes'] += m['request_bytes']
+            cpu = {}
+            for role in ('worker', 'postgres_postmaster'):
+                x = a.get('process_roles', {}).get(role) if type(a.get('process_roles')) is dict else None
+                y = b.get('process_roles', {}).get(role) if type(b.get('process_roles')) is dict else None
+                if type(x) is dict and type(y) is dict and nonnegative_int(x.get('pid')) and x.get('pid') == y.get('pid'):
+                    c, d = process_cpu(x.get('cpu_time')), process_cpu(y.get('cpu_time'))
+                    cpu[role] = d - c if c is not None and d is not None and d >= c else None
+                else:
+                    cpu[role] = None
+            supervisor_a, supervisor_b = a.get('supervisor_cpu_seconds'), b.get('supervisor_cpu_seconds')
+            cpu['supervisor'] = (supervisor_b - supervisor_a if number(supervisor_a) and number(supervisor_b)
+                                 and supervisor_b >= supervisor_a else None)
+            result.append({'window': window, 'phase': phase, 'elapsed_ns': finish - start,
+                           'verified_published_per_second': published / elapsed,
+                           'delivered_units_per_second': delivered / elapsed,
+                           'nonduplicate_nonsnapshot_units_per_second': logical / elapsed if logical is not None else None,
+                           'admitted_per_second': None, 'drained_per_second': None,
+                           'object_mutation_request_transfer': transfer, 'sampled_process_cpu_seconds': cpu})
+    return result
+
+
 def reduce_case(rows, expected):
     events = Counter(row['event'] for row in rows)
     issues = []
@@ -436,6 +490,7 @@ def reduce_case(rows, expected):
             'logical_mutations_in_observed_transactions': sum(observed_mutations) if all(nonnegative_int(n) for n in observed_mutations) else None,
             'schedule_miss_count': sum(n > 0 for n in misses) if misses is not None else None,
             'drain_elapsed_ns': drain_times,
+            'phase_observations': phase_evidence(rows, mutations),
             'worker_command_wire_bytes': {'sent': sum(r['sent'] for r in wire), 'received': sum(r['received'] for r in wire)} if wire_valid else None,
             'sampled_cdc_peak_queued': max(queues) if queues and all(nonnegative_int(v) for v in queues) else None,
             'measured_drain_poll_wait_lower_bound_ns': wait_polls * 500_000_000,

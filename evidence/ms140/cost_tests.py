@@ -235,6 +235,33 @@ class Tests(unittest.TestCase):
         self.assertEqual(result['sampled_cdc_peak_queued'], 2)
         self.assertEqual(result['measured_drain_poll_wait_lower_bound_ns'], 500_000_000)
 
+    def test_phase_rates_transfer_and_cpu(self):
+        rows = [
+            {'event': 'ms140_economics_measure', 'window': 1, 'phase': 'window_start', 'monotonic_ns': 1_000_000_000,
+             'process_roles': {'worker': {'pid': 1, 'cpu_time': '00:01.00'}}},
+            {'event': 'ms140_economics_transaction', 'ns': 1_200_000_000},
+            {'event': 'ms140_economics_replay', 'ns': 1_300_000_000},
+            {'event': 'ms140_unit_bytes', 'ns': 1_400_000_000, 'snapshot': False, 'duplicate': False},
+            {'event': 'ms140_unit_bytes', 'ns': 1_500_000_000, 'snapshot': False, 'duplicate': True},
+            {'event': 'ms140_economics_measure', 'window': 1, 'phase': 'drain_start', 'monotonic_ns': 2_000_000_000,
+             'process_roles': {'worker': {'pid': 1, 'cpu_time': '00:01.50'}}},
+        ]
+        mutations = [{'started_ns': 1_100_000_000, 'ended_ns': 1_200_000_000, 'request_bytes': 10,
+                      'outcome': 'response', 'status': 200},
+                     {'started_ns': 1_900_000_000, 'ended_ns': 2_100_000_000, 'request_bytes': 4}]
+        phase = report.phase_evidence(rows, mutations)[0]
+        self.assertEqual(phase['verified_published_per_second'], 1)
+        self.assertEqual(phase['delivered_units_per_second'], 1)
+        self.assertEqual(phase['nonduplicate_nonsnapshot_units_per_second'], 1)
+        self.assertIsNone(phase['admitted_per_second'])
+        self.assertEqual(phase['object_mutation_request_transfer']['successful_request_bytes'], 10)
+        self.assertEqual(phase['object_mutation_request_transfer']['boundary_overlaps'], 1)
+        self.assertEqual(phase['sampled_process_cpu_seconds']['worker'], 0.5)
+        rows[-1]['process_roles']['worker']['pid'] = 2
+        self.assertIsNone(report.phase_evidence(rows, mutations)[0]['sampled_process_cpu_seconds']['worker'])
+        rows[-1]['monotonic_ns'] = rows[0]['monotonic_ns']
+        self.assertEqual(report.phase_evidence(rows, mutations), [])
+
     def test_cpu_and_mutations(self):
         rows = fixture('absent-0', 'one')
         sample = next(r for r in rows if r['event'] == 'ms140_economics_measure')
