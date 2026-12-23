@@ -19,7 +19,7 @@ SCHEDULES = {
     'combined': [f'{h}-{v}' for h in ('A', 'B') for v in ('drop', 'lose')],
     'sql': [f'{mode}-{q}' for q in range(1, 11) for mode in ('cdc', 'direct')],
     'faults': ['register-lost', 'register-dropped', 'ack-snapshot-lost', 'ack-live-lost', 'expiry-renew-replay', 'cancel-live-lost'],
-    'transitions': ['replacement-drop', 'cancel-cold', 'auto-progress', 'lag-grace'],
+    'transitions': ['replacement-drop', 'cancel-cold', 'auto-progress', 'lag-grace', 'verified-cold'],
     'lineage': [case for reason in ('idle_timeout', 'wal_removed') for case in (reason, reason + '-new-source')],
     'direct': ['direct-pin-cold'],
     'reclaim': ['failed-aged-delete-recovery'],
@@ -31,7 +31,9 @@ OBSERVATIONS = ('ms140_limits_handoff', 'ms140_limits_accepted', 'ms140_limits_r
     'ms140_sql_view', 'ms140_sql_continued', 'ms140_direct_replay', 'ms140_combined_applied', 'ms140_combined_fault_hit',
     'ms140_combined_remote_held', 'ms140_combined_recovered', 'ms140_combined_complete', 'ms140_fault_hit', 'ms140_held_stop', 'ms140_fault_remote_held', 'ms140_fault_resolved',
     'ms140_fault_cold_worker', 'ms140_fault_retry', 'ms140_expiry_renewal_won', 'ms140_expiry_renewal_lost',
-    'ms140_transition_auto_started', 'ms140_transition_auto_verified', 'ms140_transition_auto_active',
+    'ms140_transition_verified_before_crash', 'ms140_transition_verified_cold',
+    'ms140_transition_verified_reject_unverified', 'ms140_transition_verified_catchup',
+    'ms140_transition_verified_active', 'ms140_transition_auto_started', 'ms140_transition_auto_verified', 'ms140_transition_auto_active',
     'ms140_transition_auto_update', 'ms140_transition_lag_pending', 'ms140_transition_lag_cancelled',
     'ms140_transition_lag_result', 'ms140_transition_drop', 'ms140_transition_recreated', 'ms140_transition_backfill_interrupted',
     'ms140_transition_cold_cancelled', 'ms140_lineage_fault_hit', 'ms140_lineage_old_head',
@@ -449,6 +451,23 @@ def reduce_case(rows, campaign, expected, pins):
             else:
                 need(retry.get('cancelled') is True and retry.get('healthy_slot') == 1
                      and retry.get('distinct_update') is True, 'fault retry mismatch')
+    elif expected == 'verified-cold':
+        required = ('ms140_transition_verified_before_crash', 'ms140_transition_verified_cold',
+                    'ms140_transition_verified_reject_unverified', 'ms140_transition_verified_catchup',
+                    'ms140_transition_verified_active')
+        records = [one(e) for e in required]
+        verified, cold, rejected, caught, active = records
+        cuts = [r.get('boundary') for r in all_of('ms140_combined_applied') if r.get('slot') == 0]
+        need(len(cuts) == 3 and all(type(c) is list and len(c) == 3 and c[0] == i for i, c in enumerate(cuts, 1))
+             and all(r.get('operation') == 2 and r.get('pin_boundary') == cuts[0] for r in records)
+             and all(r.get('boundary') == cuts[1] and r.get('active_generation') == 1 for r in records[:3])
+             and verified.get('ack_status') == 'pending' and cold.get('status') == 'pending'
+             and cold.get('volatile_verification_invalidated') is True and rejected.get('status') == 'rejected'
+             and caught.get('boundary') == active.get('boundary') == cuts[2]
+             and caught.get('mapping') == 2 and caught.get('distinct_from_a') is True
+             and active.get('generation') == 2 and active.get('plan') == 'indexed'
+             and active.get('protected_pin') is True and type(active.get('elapsed_ms')) is int
+             and 0 <= active['elapsed_ms'] <= 20_000, 'verified recovery mismatch')
     elif expected == 'auto-progress':
         required = ('ms140_transition_auto_started', 'ms140_transition_auto_verified',
                     'ms140_transition_auto_active', 'ms140_transition_auto_update')
@@ -495,7 +514,7 @@ def reduce_case(rows, campaign, expected, pins):
                  'application client evidence missing')
     if campaign in ('combined', 'transitions', 'sql'):
         frames, bags, applied = (all_of(e) for e in ('ms140_client_frame', 'ms140_client_bags', 'ms140_combined_applied'))
-        minimum = 2 if campaign == 'sql' else 3 if expected == 'replacement-drop' else 4
+        minimum = 2 if campaign == 'sql' else 3 if expected in ('replacement-drop', 'verified-cold') else 4
         need(len(bags) >= minimum and len(applied) == len(bags)
              and all(sum(f.get('kind') == kind for f in frames) >= len(bags) for kind in ('begin', 'rows', 'end'))
              and all(type(b.get('bags')) is dict and b.get('boundary') == a.get('boundary')
@@ -529,7 +548,7 @@ def reduce_case(rows, campaign, expected, pins):
                    'complete_child_selected', 'old_pin_released', 'source_disabled', 'predecessor_excluded',
                    'drain_verified', 'local_state_shared', 'elapsed_ns', 'old_generation_denied', 'pending_ack',
                    'stale_cursor_rejected', 'healthy_subscriber_after_cancel', 'pin_released',
-                   'manual_progress_commands', 'automatic_polls', 'active_slots', 'fault_unset',
+                   'volatile_verification_invalidated', 'elapsed_ms', 'verify_elapsed_ms', 'manual_progress_commands', 'automatic_polls', 'active_slots', 'fault_unset',
                    'source_cut_held', 'response_elapsed_ms', 'responsive_continued', 'only_disconnected_expired',
                    'handlers', 'operations', 'requests', 'upstream', 'same_postgres_system', 'old_cursor_refused', 'old_key_survived', 'gap_commit_in_seed',
                    'pre_loss_acknowledged_boundary', 'unacknowledged_boundary', 'gap_commit', 'initial', 'following',

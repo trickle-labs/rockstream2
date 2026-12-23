@@ -176,7 +176,16 @@ class Controls(unittest.TestCase):
                dict(event='ms140_transition_lag_result', slot0_status='Tail', slot0_boundary=cuts[4],
                     slot1_error='RS_CURSOR_EXPIRED', slot1_pull_error='RS_CURSOR_EXPIRED',
                     only_disconnected_expired=True, response_elapsed_ms=2000)]
-        for case, markers, slots, length in [('auto-progress', auto, (0, 1), 4), ('lag-grace', lag, (0,), 5)]:
+        def verified_marker(suffix, index=1, **fields):
+            return dict(event='ms140_transition_verified_' + suffix, operation=2,
+                        pin_boundary=cuts[0], boundary=cuts[index], active_generation=1, **fields)
+        cold = [verified_marker('before_crash', ack_status='pending'),
+                verified_marker('cold', status='pending', volatile_verification_invalidated=True),
+                verified_marker('reject_unverified', status='rejected'),
+                verified_marker('catchup', 2, mapping=2, distinct_from_a=True),
+                verified_marker('active', 2, plan='indexed', generation=2, protected_pin=True, elapsed_ms=20000)]
+        for case, markers, slots, length in [('auto-progress', auto, (0, 1), 4), ('lag-grace', lag, (0,), 5),
+                                             ('verified-cold', cold, (0,), 3)]:
             rows = fixture()
             for row in rows:
                 if row['event'] in ('ms140_case', 'ms140_case_complete'):
@@ -193,6 +202,8 @@ class Controls(unittest.TestCase):
                 self.assertEqual(status([r for r in rows if r is not marker]), 'incomplete')
             if case == 'auto-progress':
                 auto[2]['manual_progress_commands'] = 1
+            elif case == 'verified-cold':
+                cold[2]['status'] = 'active'
             else:
                 lag[1]['response_elapsed_ms'] = lag[2]['response_elapsed_ms'] = 2001
             self.assertEqual(status(rows), 'incomplete')
