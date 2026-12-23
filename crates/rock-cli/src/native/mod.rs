@@ -767,10 +767,7 @@ async fn serve(
             }
             Ok(cmd)
                 if state.pending()
-                    && matches!(
-                        cmd.as_str(),
-                        "references" | "stats" | "maintain" | "collect"
-                    ) =>
+                    && matches!(cmd.as_str(), "references" | "maintain" | "collect") =>
             {
                 outbox.try_send(json!({"error":"build pending"}))?;
             }

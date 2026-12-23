@@ -1168,6 +1168,13 @@ impl Authority {
     }
 
     pub async fn stats(&self, state: &State) -> Outcome<Value> {
+        // Reads during a build cannot spend the protected LIST allowance.
+        if state.pending() {
+            return Ok(
+                json!({"cut":state.cut,"sequence":state.sequence,"floor":state.cut,
+                "receipts":1,"epoch":self.epoch,"lifecycle":state.status()}),
+            );
+        }
         let total = inventory(self.store.as_ref(), &self.path).await?;
         let manifest = self.db.manifest();
         Ok(
