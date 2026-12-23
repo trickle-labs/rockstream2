@@ -1887,7 +1887,10 @@ def finish_high_continuation(run, current, high_result, refs, pressure_cutoff):
         refused = run.bucket.inventory()
         equal(refused, before)
         delta = overlap.delta(prior["operations"], run.bucket.stats()["operations"])
-        require("PUT" not in delta and "DELETE" not in delta, "High continuation refusal mutated storage")
+        require(
+            all(delta.get(kind, {}).get("requests", 0) == 0 for kind in ("PUT", "DELETE", "MULTI_DELETE")),
+            "High continuation refusal mutated storage",
+        )
         require(verified_wal_ids(run, replay_after, refused) == [], "High continuation changed WAL coverage")
         require(protected <= set(refused), "High continuation refusal lost protected objects")
         record("high_continuation_requires_maintenance", previous_drain=high_result, inventory=refused, requests=delta)
@@ -1986,7 +1989,10 @@ def finish_high_continuation(run, current, high_result, refs, pressure_cutoff):
         refused = run.bucket.inventory()
         equal(refused, before)
         delta = overlap.delta(prior["operations"], run.bucket.stats()["operations"])
-        require("PUT" not in delta and "DELETE" not in delta, "Low sentinel refusal mutated storage")
+        require(
+            all(delta.get(kind, {}).get("requests", 0) == 0 for kind in ("PUT", "DELETE", "MULTI_DELETE")),
+            "Low sentinel refusal mutated storage",
+        )
         record("low_sentinel_requires_drain", inventory=refused, requests=delta)
     interrupted = None
     for attempt in range(2):
