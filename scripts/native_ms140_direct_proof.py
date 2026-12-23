@@ -209,6 +209,7 @@ def exercise(run, base, proof, case):
         run.reject("native: ", mode="inspect-stale")
         run.bucket.wait()
         run.bucket.release()
+        run.drain()
         fault_delta = overlap.delta(before_ops, run.bucket.stats()["operations"])
         proof.require(fault_delta.get("GET", {}).get("statuses", {}).get("403", 0) > 0,
                  "required SST read denial did not fire")

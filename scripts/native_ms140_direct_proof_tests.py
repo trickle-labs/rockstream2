@@ -298,7 +298,8 @@ class FakeRun:
     @contextmanager
     def process(self, mode="resume", fault=None, kill=False):
         self.workers += 1
-        self._base = self._base
+        if mode == "resume" and self.unreconciled:
+            raise AssertionError("resume before rejected reader drain")
         yield self._ask, None
 
     @contextmanager
@@ -313,6 +314,7 @@ class FakeRun:
     def reject(self, reason, mode="resume"):
         if self.bucket.fault != "deny" or mode != "inspect-stale":
             raise AssertionError("unexpected rejection request")
+        self.unreconciled = True
         self.bucket.hit = True
         counts = self.bucket.operations.setdefault("GET", {
             "requests": 0, "success": 0, "failed": 0, "lost": 0, "statuses": {}})
@@ -321,7 +323,7 @@ class FakeRun:
         counts["statuses"]["403"] = counts["statuses"].get("403", 0) + 1
 
     def drain(self):
-        return None
+        self.unreconciled = False
 
 
 class DirectProofTests(unittest.TestCase):
