@@ -13,7 +13,8 @@ from native_ms140_oracle import boundary, sales
 
 
 class Subscription:
-    def __init__(self, principal):
+    def __init__(self, principal, record):
+        self.record = record
         self.principal = principal
         self.generation = 0
         self.request = 0
@@ -23,7 +24,12 @@ class Subscription:
     def mutate(self, ask, operation, token=None):
         self.request += 1
         command = f'sub {self.principal} {self.generation} {self.request} {operation}'
-        return ask(command + (f' {token}' if token is not None else ''))
+        start = time.monotonic_ns()
+        result = ask(command + (f' {token}' if token is not None else ''))
+        self.record('ms140_control', slot=self.principal, operation=operation,
+                    request=self.request, latency_ns=time.monotonic_ns() - start,
+                    success=result.get('status') in ('registered', 'acked', 'cancelled', 'revoked'))
+        return result
 
     def register(self, ask):
         result = self.mutate(ask, 'register')
@@ -35,7 +41,18 @@ class Subscription:
         self.token = result['token']
 
     def pull(self, ask, token):
-        return ask(f'sub {self.principal} {self.generation} 0 pull {token}')
+        start = time.monotonic_ns()
+        frame = ask(f'sub {self.principal} {self.generation} 0 pull {token}')
+        self.record('ms140_pull', slot=self.principal, latency_ns=time.monotonic_ns()-start,
+                    bytes=len(json.dumps(frame, separators=(',', ':')).encode()))
+        return frame
+
+    def apply(self, token, state):
+        replay = self.client.boundary == boundary(state)
+        self.client.commit(token, sales(state))
+        self.record('ms140_applied', slot=self.principal, boundary=self.client.boundary,
+                    duplicate=replay, rows=[[*row, weight] for row, weight in sorted(self.client.bag.items())])
+        self.token = token
 
     def unit(self, ask, state, snapshot=False, stop_after=None):
         token = self.token
@@ -46,8 +63,7 @@ class Subscription:
             if index == stop_after:
                 return token
             if end is not None:
-                self.client.commit(end, sales(state))
-                self.token = end
+                self.apply(end, state)
                 return end
         raise AssertionError('frame limit exceeded')
 
@@ -65,7 +81,7 @@ def error(value, code=None):
 
 def exercise(run, base, proof):
     equal, require, record = base.equal, proof.require, proof.record
-    slow, fast, revoked = (Subscription(i) for i in range(3))
+    slow, fast, revoked = (Subscription(i, record) for i in range(3))
     a = ("UPDATE customers SET region='South' WHERE customer_id=1;"
          "UPDATE orders SET amount=25 WHERE order_id=102;"
          "INSERT INTO orders VALUES (104,2,4); DELETE FROM orders WHERE order_id=103;")
@@ -105,8 +121,7 @@ def exercise(run, base, proof):
             end = slow.client.frame(value, boundary(s), True)
             token = value['token']
             if end is not None:
-                slow.client.commit(end, sales(s))
-                slow.token = end
+                slow.apply(end, s)
                 break
         else:
             raise AssertionError('snapshot frame limit exceeded')
@@ -115,17 +130,22 @@ def exercise(run, base, proof):
         fast.ack(ask)
         partial = slow.unit(ask, first, stop_after=1)
         error(ask(f'sub 0 1 3 ack {partial}'))
+        record('ms140_partial', boundary=boundary(first), previous=slow.client.boundary,
+               partial_ack_rejected=True, revoked_denied=True, wrong_scope_denied=True, tamper_denied=True)
         fast.unit(ask, first)
         fast.ack(ask)
         middle = change(ask, first, b, keys)
         fast.unit(ask, middle)
         fast.ack(ask)
         require(sales(s) == sales(middle), 'B did not restore snapshot')
+    record('ms140_worker_lost', slow=slow.client.boundary, fast=fast.client.boundary)
     slow.client.discard()
+    cold = time.monotonic_ns()
     with run.worker('inspect-stale') as child:
         observed = json.loads(base.line(child.stdout))
         equal(child.wait(timeout=20), 0)
         equal(child.stdout.read(1), '')
+    require(time.monotonic_ns()-cold <= 20_000_000_000, 'cold inspection deadline')
     run.drain()
     value = observed.pop('view')
     lifecycle = observed.pop('lifecycle')
@@ -134,8 +154,12 @@ def exercise(run, base, proof):
     from native_ms130_oracle import snapshot, verify_view
     verify_view(value, query=1, generation=1, plan='scan', cut=middle['cut'],
                 sequence=middle['sequence'], bag=snapshot(run.sql, 1))
+    record('ms140_cold', elapsed_ns=time.monotonic_ns()-cold, view=value, lifecycle=lifecycle,
+           inspection=observed)
     proof.drain_process(run, expected_files=0, expected_continuation='Low',
                         expected_ready_tail=896, allow_prior_expiring=True)
+    # Keep the predecessor fixture's minimum age interval after offline drain.
+    time.sleep(1.2)
     with run.process(fault='manual') as (ask, _):
         equal(ask(), {'ready': middle['cut']})
         run.observe(ask, middle)
@@ -161,6 +185,7 @@ def exercise(run, base, proof):
                 fast.unit(ask, last)
             fast.ack(ask)
         error(slow.pull(ask, slow.token), 'RS_CURSOR_EXPIRED')
+        record('ms140_expired', slot=0, last=slow.client.boundary, current=boundary(last))
         before = run.bucket.inventory()
         native_lifecycle_costs.settle(run, ask, proof, 1, before)
         refs = ask('references')
@@ -179,6 +204,10 @@ def exercise(run, base, proof):
         equal(ask(f"build 2 1 {last['cut']}")['status'], 'pending')
         equal(ask('verify 2')['status'], 'verified')
         equal(ask(f"activate 2 {last['cut']}")['status'], 'active')
+        value = ask('view')
+        verify_view(value, query=1, generation=2, plan='indexed', cut=last['cut'],
+                    sequence=last['sequence'], bag=snapshot(run.sql, 1))
+        record('ms140_after_settlement', view=value)
     inventory = run.bucket.inventory()
     puts = run.bucket.marker_puts
     matching = {key for key, found, status in puts if found and status is not None and 200 <= status < 300}

@@ -33,7 +33,10 @@ class FixtureTests(unittest.TestCase):
                 binary.write_bytes(b'fixture')
                 digest = hashlib.sha256(b'fixture').hexdigest()
                 run = SimpleNamespace(bucket=SimpleNamespace(marker_puts=[]))
-                with (patch.object(fixture, 'lock_fixture', unlocked),
+                mkdtemp = tempfile.mkdtemp
+                with (patch.object(fixture.tempfile, 'mkdtemp',
+                                   side_effect=lambda **k: mkdtemp(dir=tmp, prefix=k['prefix'])),
+                      patch.object(fixture, 'lock_fixture', unlocked),
                       patch.object(fixture, 'local_endpoint', unlocked),
                       patch.object(fixture.replacement, 'source_pin', return_value=('a' * 40, 'b' * 64)),
                       patch.object(fixture, 'ids', return_value=[]),

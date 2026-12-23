@@ -358,6 +358,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class Bucket:
+    marker = None
+    stop_observer = None
+
     def __init__(
         self,
         port,
@@ -398,9 +401,7 @@ class Bucket:
         self.compactions_capture = None
         self.compactions_capture_incomplete = False
         self.operations_inflight = 0
-        self.marker = None
         self.marker_puts = []
-        self.stop_observer = None
         self.error = None
         self.start()
 
