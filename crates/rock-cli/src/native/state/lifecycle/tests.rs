@@ -226,6 +226,83 @@ fn retained_transactions_prove_the_last_good_group_cut() -> Outcome<()> {
     assert_eq!(overlap.r3_cut, SourceEnd(42));
     overlap.r3_cut = SourceEnd(2);
     assert!(cold.validate_recovered_head(cold.counts()).is_err());
+
+    assert!(state.run_step(3, true)?);
+    state.select(Control::Activate(1, state.cut), 3)?;
+    let mut active = copied_head(&state)?;
+    active.validate_recovered_head(active.counts())?;
+    active.orders_cut = SourceEnd(2);
+    assert!(active.validate_recovered_head(active.counts()).is_err());
+    Ok(())
+}
+
+#[test]
+fn two_frozen_pairs_fit_exactly_the_possible_source_paths() {
+    let mut state = State::new_overlap(BOOT.into(), 5);
+    let point = |sequence, end| Boundary {
+        sequence,
+        end: SourceEnd(end),
+        xid: 1,
+    };
+    let pairs: Vec<_> = (1..5)
+        .flat_map(|a| (a + 1..=5).map(move |b| [a, b]))
+        .collect();
+    for left in &pairs {
+        state.orders_cut = SourceEnd(left[0]);
+        state.failed = Some(SourceEnd(left[1]));
+        for right in &pairs {
+            let overlap = state.overlap.as_mut().unwrap();
+            overlap.r3_cut = SourceEnd(right[0]);
+            overlap.r3_failed = Some(SourceEnd(right[1]));
+            for steps in 1..=4 {
+                let possible = (0..8).any(|mask| {
+                    let path: Vec<_> = (1..=5)
+                        .filter(|x| *x == 1 || *x == 5 || mask & (1 << (*x - 2)) != 0)
+                        .collect();
+                    path.len() == steps + 1
+                        && [left, right]
+                            .iter()
+                            .all(|pair| path.windows(2).any(|w| w == *pair))
+                });
+                assert_eq!(
+                    state.group_cuts_fit(point(1, 1), point(1 + steps as u64, 5)),
+                    possible,
+                    "{left:?} {right:?} {steps}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn retained_prior_and_build_start_bound_the_first_failure() -> Outcome<()> {
+    let (plan, schemas) = w1g_profile()?;
+    let mut hot = engine(&plan, &schemas);
+    let mut state = seed(&mut hot)?;
+    for lsn in [40, 42] {
+        state.apply_bound(
+            &mut hot,
+            &tx(lsn, vec![insert(Row::O(lsn as i64, 99, 25))]),
+            BOOT,
+            1,
+        )?;
+    }
+    let prior = copied_head(&state)?;
+    state.apply_bound(
+        &mut hot,
+        &tx(45, vec![insert(Row::O(9, 99, 10000))]),
+        BOOT,
+        1,
+    )?;
+    build(&mut state, 3)?;
+    state.apply_bound(&mut hot, &tx(50, vec![insert(Row::O(10, 99, 25))]), BOOT, 1)?;
+    let mut cold = copied_head(&state)?;
+    cold.validate_recovered_head(cold.counts())?;
+    cold.check_selected_parent(&prior, "test", 3)?;
+    assert_eq!(cold.failed, Some(SourceEnd(45)));
+    cold.failed = Some(SourceEnd(44));
+    cold.validate_recovered_head(cold.counts())?;
+    assert!(cold.check_selected_parent(&prior, "test", 3).is_err());
     Ok(())
 }
 

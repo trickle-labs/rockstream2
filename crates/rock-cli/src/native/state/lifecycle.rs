@@ -606,33 +606,39 @@ impl State {
     // A group's last good cut and first failure are consecutive transactions.
     // Check every known interval, including individual retained changes.
     fn group_cuts_fit(&self, from: Boundary, to: Boundary) -> bool {
-        let fits = |good: SourceEnd, failure: Option<SourceEnd>| {
-            let Some(failed) = failure else {
-                return good == self.cut;
-            };
-            if failed > self.cut || good >= failed {
-                return false;
-            }
-            if failed <= from.end || good >= to.end {
-                return true;
-            }
-            if good < from.end || failed > to.end {
-                return false;
-            }
-            let Some(n) = to.sequence.checked_sub(from.sequence) else {
-                return false;
-            };
-            match (from.end == good, to.end == failed) {
-                (true, true) => n == 1,
-                (false, false) => n >= 3,
-                _ => n >= 2,
-            }
+        let Some(n) = to.sequence.checked_sub(from.sequence) else {
+            return false;
         };
-        fits(self.orders_cut, self.failed)
-            && self
-                .overlap
+        let Some(mut max_steps) = to.end.0.checked_sub(from.end.0) else {
+            return false;
+        };
+        let mut pairs = [
+            self.failed.map(|f| (self.orders_cut, f)),
+            self.overlap
                 .as_ref()
-                .is_none_or(|o| fits(o.r3_cut, o.r3_failed))
+                .and_then(|o| o.r3_failed.map(|f| (o.r3_cut, f))),
+        ];
+        pairs.sort_unstable();
+        if pairs[0] == pairs[1] {
+            pairs[0] = None;
+        }
+        // At most two frozen pairs and three open gaps. Only gaps can absorb extra inputs.
+        let mut last = from.end;
+        let mut min_steps = 0;
+        for (good, failed) in pairs.into_iter().flatten() {
+            if failed <= from.end || good >= to.end {
+                continue;
+            }
+            if good < last || good >= failed || failed > to.end {
+                return false;
+            }
+            min_steps += 1 + u64::from(last < good);
+            // The disjoint open interiors cannot contain any other transaction end.
+            max_steps -= failed.0 - good.0 - 1;
+            last = failed;
+        }
+        min_steps += u64::from(last < to.end);
+        (min_steps..=max_steps).contains(&n)
     }
 
     pub(in crate::native) fn validate_lifecycle(&self, sizes: [usize; 3]) -> Outcome<()> {
@@ -645,6 +651,11 @@ impl State {
             xid: 0,
         };
         if !l.legal(self.boundary())
+            || self.failed.is_none() && self.orders_cut != self.cut
+            || self
+                .overlap
+                .as_ref()
+                .is_some_and(|o| o.r3_failed.is_none() && o.r3_cut != self.cut)
             || !self.group_cuts_fit(seed, self.boundary())
             || self
                 .failed
@@ -756,13 +767,23 @@ impl State {
             // With no intervening input, a gap needs a new operation.
             return operations > 0 && self.same_source(prior, a, b);
         }
+        // Validate the shortest surviving interval crossing this compaction gap.
+        let next = b.last.as_ref().map_or(self.boundary(), |r| {
+            if r.start.sequence > prior.sequence.0 {
+                return r.start;
+            }
+            match r.phase {
+                Phase::Active(at) | Phase::Cancelled(at, _) if at.sequence > prior.sequence.0 => at,
+                _ => self.boundary(),
+            }
+        });
         if advance == 0
             || self.cut <= prior.cut
             || self.binding != prior.binding
             || b.source_revision
                 .checked_sub(a.revision)
                 .is_none_or(|n| n < advance)
-            || !self.group_cuts_fit(prior.boundary(), self.boundary())
+            || !self.group_cuts_fit(prior.boundary(), next)
             || !self.preserves_groups(prior, advance > 1)
         {
             return false;
