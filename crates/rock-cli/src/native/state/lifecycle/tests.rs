@@ -191,6 +191,45 @@ fn compacted_admission_cannot_replace_a_retained_start_image() -> Outcome<()> {
 }
 
 #[test]
+fn retained_transactions_prove_the_last_good_group_cut() -> Outcome<()> {
+    let (plan, schemas) = w1g_profile()?;
+    let mut hot = engine(&plan, &schemas);
+    hot.filtered = Some(JoinCountEngine::new(&plan, LIMITS).unwrap());
+    let mut state = State::new_overlap(BOOT.into(), 5);
+    state.init_lifecycle();
+    state.apply(
+        &mut hot,
+        &tx(
+            1,
+            vec![insert(Row::C(1, "North".into())), insert(Row::O(7, 1, 50))],
+        ),
+    )?;
+    build(&mut state, 3)?;
+    let prior = copied_head(&state)?;
+    state.apply_bound(&mut hot, &tx(42, vec![insert(Row::O(8, 99, 25))]), BOOT, 1)?;
+    state.apply_bound(
+        &mut hot,
+        &tx(43, vec![insert(Row::O(9, 1, 10000))]),
+        BOOT,
+        1,
+    )?;
+    let mut cold = copied_head(&state)?;
+    assert_eq!(cold.failed, Some(SourceEnd(43)));
+    assert_eq!(cold.orders_cut, SourceEnd(42));
+    cold.validate_recovered_head(cold.counts())?;
+    cold.check_selected_parent(&prior, "test", 3)?;
+    cold.orders_cut = SourceEnd(2);
+    assert!(cold.validate_recovered_head(cold.counts()).is_err());
+    cold.orders_cut = SourceEnd(42);
+    let overlap = cold.overlap.as_mut().unwrap();
+    assert_eq!(overlap.r3_failed, Some(SourceEnd(43)));
+    assert_eq!(overlap.r3_cut, SourceEnd(42));
+    overlap.r3_cut = SourceEnd(2);
+    assert!(cold.validate_recovered_head(cold.counts()).is_err());
+    Ok(())
+}
+
+#[test]
 fn compacted_control_preserves_the_last_good_group_cut() -> Outcome<()> {
     let (plan, schemas) = w1g_profile()?;
     let mut hot = engine(&plan, &schemas);

@@ -443,6 +443,9 @@ impl Build {
             {
                 return Err("discontinuous build".into());
             }
+            if !state.group_cuts_fit(point, d.next) {
+                return Err("frozen group contradicts retained input".into());
+            }
             State::validate_mutations(&d.changes, false, false)?;
             point = d.next;
         }
@@ -600,6 +603,38 @@ impl State {
         Ok(())
     }
 
+    // A group's last good cut and first failure are consecutive transactions.
+    // Check every known interval, including individual retained changes.
+    fn group_cuts_fit(&self, from: Boundary, to: Boundary) -> bool {
+        let fits = |good: SourceEnd, failure: Option<SourceEnd>| {
+            let Some(failed) = failure else {
+                return good == self.cut;
+            };
+            if failed > self.cut || good >= failed {
+                return false;
+            }
+            if failed <= from.end || good >= to.end {
+                return true;
+            }
+            if good < from.end || failed > to.end {
+                return false;
+            }
+            let Some(n) = to.sequence.checked_sub(from.sequence) else {
+                return false;
+            };
+            match (from.end == good, to.end == failed) {
+                (true, true) => n == 1,
+                (false, false) => n >= 3,
+                _ => n >= 2,
+            }
+        };
+        fits(self.orders_cut, self.failed)
+            && self
+                .overlap
+                .as_ref()
+                .is_none_or(|o| fits(o.r3_cut, o.r3_failed))
+    }
+
     pub(in crate::native) fn validate_lifecycle(&self, sizes: [usize; 3]) -> Outcome<()> {
         let Some(l) = &self.lifecycle else {
             return Ok(());
@@ -610,6 +645,14 @@ impl State {
             xid: 0,
         };
         if !l.legal(self.boundary())
+            || !self.group_cuts_fit(seed, self.boundary())
+            || self
+                .failed
+                .is_some_and(|f| !self.valid_failure(false, self.orders_cut, f))
+            || self.overlap.as_ref().is_some_and(|o| {
+                o.r3_failed
+                    .is_some_and(|f| !self.valid_failure(true, o.r3_cut, f))
+            })
             || l.coverage.len() != sizes[0]
             || l.coverage.windows(2).any(|w| w[0].key() >= w[1].key())
             || sizes.into_iter().any(|n| n > ROWS)
@@ -660,6 +703,9 @@ impl State {
                     .sequence
                     .checked_sub(r.start.sequence)
                     .is_none_or(|n| n > limit as u64)
+                || !self.group_cuts_fit(seed, r.start)
+                || !self.group_cuts_fit(r.start, at)
+                || !self.group_cuts_fit(at, self.boundary())
                 || !r.start.precedes(at)
                 || !at.precedes(self.boundary())
             {
@@ -716,6 +762,7 @@ impl State {
             || b.source_revision
                 .checked_sub(a.revision)
                 .is_none_or(|n| n < advance)
+            || !self.group_cuts_fit(prior.boundary(), self.boundary())
             || !self.preserves_groups(prior, advance > 1)
         {
             return false;
