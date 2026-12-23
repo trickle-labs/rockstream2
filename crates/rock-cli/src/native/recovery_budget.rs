@@ -1292,6 +1292,14 @@ impl Budget {
         }
     }
 
+    // The small startup and pending grants fund inherited work and L0
+    // relief only. Consolidation resumes under an ordinary grant.
+    pub fn can_consolidate(&self) -> bool {
+        self.ledger
+            .lock()
+            .is_ok_and(|ledger| !ledger.work_denied && ledger.work.puts.objects > OPEN_WORK.objects)
+    }
+
     pub fn check(&self) -> Outcome<()> {
         let ledger = self.ledger.lock().map_err(|_| "storage accounting")?;
         if ledger.work_denied {
@@ -7193,7 +7201,11 @@ mod online_tests {
             .clone()
             .activate_fresh(Cost::default(), 0, u64::MAX, 0)?;
         let zero = Cost::default();
+        assert!(!b.can_consolidate());
+        b.refresh(zero, zero, Some(57))?;
+        assert!(b.can_consolidate());
         assert!(b.refresh_pending(zero, zero, 57, 56)?);
+        assert!(!b.can_consolidate());
         assert!(b.charge(Some((
             "ms120-v1/test/wal/00000000000000000057.sst",
             MIB / 2

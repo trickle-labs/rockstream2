@@ -1138,7 +1138,6 @@ mod tests {
         const NEGATIVE_PATH: &str = "ms120-v1/l0-eight-negative";
         const POSITIVE_PATH: &str = "ms120-v1/l0-four-positive";
         const BOOT: &str = "ms110:1:13:1:postgres:2:wfpub:3:4:5:wfslot:1";
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
         fn no_compactor(mut settings: Settings) -> Settings {
             settings.compactor_options = None;
@@ -1387,7 +1386,6 @@ mod tests {
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn eight_l0_is_blocked_but_four_stock_slots_allow_interrupted_pending_drain()
         -> Outcome<()> {
-            let _serial = LOCK.lock().unwrap();
             use super::super::super::recovery_budget::LOW_DRAIN_TAIL;
 
             // Reproduce the old, unreserved online writer: eight overlapping

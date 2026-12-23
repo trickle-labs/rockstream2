@@ -13,6 +13,10 @@ use serde_json::{Value, json};
 use slatedb::{
     Db, GarbageCollectorBuilder, Settings, WriteBatch,
     admin::Admin,
+    compactor::{
+        CompactionScheduler, CompactionSchedulerSupplier, CompactionSpec, CompactorStateView,
+        SizeTieredCompactionSchedulerSupplier, SourceId,
+    },
     config::{FlushOptions, FlushType, GarbageCollectorDirectoryOptions, GarbageCollectorOptions},
 };
 use std::{
@@ -164,6 +168,76 @@ pub(super) fn writer_settings(ms110: bool, path: &str) -> Settings {
         }
     }
     writer
+}
+
+struct OnlineScheduler {
+    budget: Budget,
+    normal: Box<dyn CompactionScheduler>,
+    recovery: Box<dyn CompactionScheduler>,
+}
+
+impl CompactionSchedulerSupplier for Budget {
+    fn compaction_scheduler(
+        &self,
+        options: &slatedb::config::CompactorOptions,
+    ) -> Box<dyn CompactionScheduler + Send + Sync> {
+        let supplier = SizeTieredCompactionSchedulerSupplier;
+        let mut recovery = options.clone();
+        // Do not make the L0 flush wait behind size-tier backpressure
+        // from sorted runs that are intentionally deferred.
+        recovery
+            .scheduler_options
+            .insert("include_size_threshold".into(), "0".into());
+        recovery
+            .scheduler_options
+            .insert("sorted_run_consolidation_threshold".into(), "0".into());
+        Box::new(OnlineScheduler {
+            budget: self.clone(),
+            normal: supplier.compaction_scheduler(options),
+            recovery: supplier.compaction_scheduler(&recovery),
+        })
+    }
+}
+
+impl CompactionScheduler for OnlineScheduler {
+    fn propose(&self, state: &CompactorStateView) -> Vec<CompactionSpec> {
+        if self.budget.can_consolidate() {
+            return self.normal.propose(state);
+        }
+        let mut jobs = self.recovery.propose(state);
+        jobs.retain(|job| matches!(job.sources().first(), Some(SourceId::SstView(_))));
+        jobs
+    }
+
+    fn validate(
+        &self,
+        state: &CompactorStateView,
+        spec: &CompactionSpec,
+    ) -> Result<(), slatedb::Error> {
+        self.normal.validate(state, spec)
+    }
+}
+
+fn writer_builder(
+    path: String,
+    writer: Arc<dyn ObjectStore>,
+    budget: Option<&Budget>,
+) -> Outcome<slatedb::DbBuilder<String>> {
+    let mut settings = writer_settings(budget.is_some(), &path);
+    let mut builder = Db::builder(path.clone(), writer.clone());
+    if path.starts_with("ms120-v1/") {
+        let scheduler = budget.ok_or("missing online budget")?.clone();
+        let compactor = slatedb::CompactorBuilder::new(path, writer)
+            .with_options(
+                settings
+                    .compactor_options
+                    .take()
+                    .ok_or("missing online compactor")?,
+            )
+            .with_scheduler_supplier(Arc::new(scheduler));
+        builder = builder.with_compactor_builder(compactor);
+    }
+    Ok(builder.with_settings(settings))
 }
 
 pub(super) struct Maintenance {
@@ -831,8 +905,7 @@ impl Authority {
         if let Some(budget) = &budget {
             budget.reserve_builder()?;
         }
-        let db = Db::builder(path.clone(), writer)
-            .with_settings(writer_settings(budget.is_some(), &path))
+        let db = writer_builder(path.clone(), writer, budget.as_ref())?
             .with_db_cache_disabled()
             .with_expected_epoch(expected)
             .build()
