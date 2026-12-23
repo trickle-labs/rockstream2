@@ -20,10 +20,6 @@ CASES = ("direct-pin-cold",)
 QUERY = 8  # The accepted W1-G regional count and revenue SQL.
 
 
-def _require(proof, condition, message):
-    proof.require(condition, message)
-
-
 def _images(sql):
     customers, orders = json.loads(sql("""SELECT json_build_array(
       (SELECT coalesce(json_agg(json_build_array(customer_id,region)), '[]'::json) FROM customers),
@@ -98,7 +94,7 @@ def _check(ask, run, base, proof, state):
 
 def _status(ask, proof, generation, floor, cut, write_token):
     value = ask(f"direct status {generation}")
-    _require(proof, type(value) is dict and value.get("status") == "active"
+    proof.require(type(value) is dict and value.get("status") == "active"
              and value.get("generation") == 1 and value.get("generation_token") == generation
              and value.get("floor") == floor and value.get("cut") == cut
              and value.get("last_token") == write_token,
@@ -116,7 +112,8 @@ def _write(ask, run, base, proof, generation, sequence, operations, statement, b
             or not re.fullmatch(rf"w1\.{sequence}\.{cut}\.[0-9a-f]{{64}}", reply["token"])):
         raise AssertionError("direct request lacks its durable boundary receipt")
     _status(ask, proof, generation, sequence, cut, reply["token"])
-    base.commit(run.sql, statement)
+    if statement:  # The PostgreSQL fixture already includes the seed.
+        base.commit(run.sql, statement)
     state = _capture(run, base, cut, before["lineage"]["images"], operations)
     expected = _check(ask, run, base, proof, state)
     proof.record("ms140_direct_receipt", sequence=sequence, parent=before["cut"],
@@ -136,7 +133,7 @@ def exercise(run, base, proof, case):
             or getattr(run, "workers", None) != 0):
         raise ValueError("direct proof needs a fresh five-result MS-140 fixture")
     run.ms140_target, run.ms140_sql, run.ms140_direct = "sales", sql_matrix.SQL[QUERY - 1], True
-    _require(proof, type(run.ms140_credentials) is list and len(run.ms140_credentials) == 3,
+    proof.require(type(run.ms140_credentials) is list and len(run.ms140_credentials) == 3,
              "missing fixture principals")
     sub = _driver.Subscription(0, run.ms140_credentials[0], proof.record)
     generation = None
@@ -154,9 +151,6 @@ def exercise(run, base, proof, case):
     b_ops = [_row("update", "customers", 1, region="West"),
              _row("delete", "orders", 103)]
     c_ops = [_row("update", "orders", 104, customer_id=2, amount=450)]
-    seed_sql = ("INSERT INTO customers VALUES (1,'North'); INSERT INTO customers VALUES (2,'South'); "
-                "INSERT INTO orders VALUES (101,1,10); INSERT INTO orders VALUES (102,1,20); "
-                "INSERT INTO orders VALUES (103,2,7);")
     a_sql = ("UPDATE orders SET amount=25 WHERE order_id=102; "
              "INSERT INTO orders VALUES (104,2,4);")
     b_sql = ("UPDATE customers SET region='West' WHERE customer_id=1; "
@@ -172,7 +166,7 @@ def exercise(run, base, proof, case):
             generation = ready["generation_token"]
             empty = {"cut": 1, "lineage": {"images": []}}
             _, _, state, expected = _write(ask, run, base, proof, generation, 1,
-                                            seed_ops, seed_sql, empty)
+                                            seed_ops, None, empty)
             grant = ask("grant 0 1 1")
             base.equal(grant, {"status": "granted", "revision": 1})
             sub.register(ask)
@@ -181,7 +175,7 @@ def exercise(run, base, proof, case):
             sub.ack(ask)
             pin_at = time.monotonic_ns()
             pin = {"status": "protected", "id": 1, "cut": state["cut"],
-                   "rows": [[*row, weight] for row, weight in sorted(expected.items())]}
+                   "rows": [list(row) for row in sorted(expected)]}
             base.equal(ask("protect 1"), pin)
 
             command2, reply2, state2, _ = _write(ask, run, base, proof, generation, 2,
@@ -190,7 +184,7 @@ def exercise(run, base, proof, case):
                                                   b_ops, b_sql, state2)
             base.equal(state2["cut"], state["cut"] + 1)
             base.equal(state3["cut"], state2["cut"] + 1)
-            _require(proof, sales(state) != sales(state2) and sales(state2) != sales(state3),
+            proof.require(sales(state) != sales(state2) and sales(state2) != sales(state3),
                      "direct history does not distinguish each committed result")
             proof.record("ms140_direct_protection", pin_cut=state["cut"],
                          subscribed_from=[state["sequence"], state["cut"]])
@@ -200,9 +194,11 @@ def exercise(run, base, proof, case):
             observed = json.loads(base.line(child.stdout))
             base.equal(child.wait(timeout=20), 0)
             base.equal(child.stdout.read(1), "")
-        _require(proof, time.monotonic_ns() - cold_start <= 20_000_000_000,
+        proof.require(time.monotonic_ns() - cold_start <= 20_000_000_000,
                  "direct cold inspection deadline")
         run.drain()
+        base.equal(observed.pop("view"), {"error": "absent"})
+        base.equal(observed.pop("lifecycle"), {"status": "absent"})
         proof.verify_inspection(observed, state3, run.count)
         proof.drain_process(run, expected_files=0, expected_continuation="Low",
                             expected_ready_tail=896, allow_prior_expiring=True)
@@ -214,29 +210,29 @@ def exercise(run, base, proof, case):
         run.bucket.wait()
         run.bucket.release()
         fault_delta = overlap.delta(before_ops, run.bucket.stats()["operations"])
-        _require(proof, fault_delta.get("GET", {}).get("statuses", {}).get("403", 0) > 0,
+        proof.require(fault_delta.get("GET", {}).get("statuses", {}).get("403", 0) > 0,
                  "required SST read denial did not fire")
         for method in ("PUT", "DELETE", "POST", "MULTI_DELETE"):
-            _require(proof, fault_delta.get(method, {}).get("requests", 0) == 0,
+            proof.require(fault_delta.get(method, {}).get("requests", 0) == 0,
                      "failed cold read changed remote state")
         proof.record("ms140_direct_missing_required_object", status=403,
                      writes_during_failure=0, deletes_during_failure=0)
 
-        _require(proof, registered_at is not None and
+        proof.require(registered_at is not None and
                  time.monotonic_ns() - registered_at < 60_000_000_000,
                  "subscription lease could expire before resume")
-        _require(proof, pin_at is not None and time.monotonic_ns() - pin_at < 120_000_000_000,
+        proof.require(pin_at is not None and time.monotonic_ns() - pin_at < 120_000_000_000,
                  "durable pin could expire before resume")
         with run.process(fault="manual") as (ask, _):
             ready = ask()
-            _require(proof, type(ready) is dict and ready.get("ready") == state3["cut"]
+            proof.require(type(ready) is dict and ready.get("ready") == state3["cut"]
                      and ready.get("generation_token") == generation,
                      "direct generation or cut changed across cold recovery")
             base.equal(ask("sales"), state3["sales"])
             _status(ask, proof, generation, 3, state3["cut"], reply3["token"])
             base.equal(ask("protected 1"), pin)
             replay = ask(command3)
-            _require(proof, type(replay) is dict and replay.get("status") == "accepted"
+            proof.require(type(replay) is dict and replay.get("status") == "accepted"
                      and replay.get("cut") == reply3["cut"]
                      and replay.get("token") == reply3["token"]
                      and replay.get("replayed") is True,

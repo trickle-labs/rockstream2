@@ -74,6 +74,7 @@ class FakeBase:
 
     def commit(self, sql, statement):
         self.test.assertTrue(statement)
+        self.test.assertNotIn("INSERT INTO customers", statement)
         for operation in self.run.pending_operations:
             table = operation["table"]
             key = operation["id"]
@@ -114,8 +115,8 @@ class FakeRun:
         self.pending_operations = []
         self.direct_customers = {}
         self.direct_orders = {}
-        self.pg_customers = {}
-        self.pg_orders = {}
+        self.pg_customers = {1: 'North', 2: 'South'}
+        self.pg_orders = {101: [1, 1000], 102: [1, 2000], 103: [2, 700]}
         self.before_last = []
         self.last_operations = []
         self.history = []
@@ -263,7 +264,7 @@ class FakeRun:
             state = self._history_state()
             bag = {tuple(row): 1 for row in state["sales"]["rows"]}
             self.protected = {"status": "protected", "id": 1, "cut": self.cut,
-                              "rows": [[*row, weight] for row, weight in sorted(bag.items())]}
+                              "rows": [list(row) for row in sorted(bag)]}
             return self.protected
         if command == "protected 1":
             return self.protected or {"error": "RS_SNAPSHOT_EXPIRED"}
@@ -304,7 +305,7 @@ class FakeRun:
     def worker(self, mode):
         state = proof._capture(self, self._base, self.cut,
                                self.before_last, self.last_operations)
-        observed = dict(state, epoch=1, access={"reads": 1})
+        observed = dict(state, epoch=1, access={"reads": 1}, view={"error": "absent"}, lifecycle={"status": "absent"})
         child = SimpleNamespace(stdout=io.StringIO(json.dumps(observed) + "\n"),
                                 wait=lambda timeout=None: 0)
         yield child
