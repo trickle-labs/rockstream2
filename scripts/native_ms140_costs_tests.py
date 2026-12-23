@@ -182,6 +182,17 @@ class CostsTests(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, 'watermark'):
                 read(*args)
 
+    def test_checkpoint_delay_keeps_original_collection_budget(self):
+        run = FakeRun()
+        run.bucket.inventory = lambda: {}
+        proof = fake_proof(lambda *a, **k: None, self.assertTrue)
+        times = []
+        with patch.object(costs.time, 'sleep') as sleep:
+            costs.settle_storage(run, lambda cmd: {'wal': 0}, proof, 1, {'a/wal/old': 1},
+                                 midpoint=lambda listing: times.append(sleep.call_count))
+            self.assertEqual(times, [6])
+            self.assertEqual([c.args for c in sleep.call_args_list], [(0.5,)] * 9)
+
     def test_early_gc_needs_confirmed_window_deletion_and_survivor_loss(self):
         prior, *keys = [f'p/wal/{i:020}.sst' for i in range(6, 11)]
         def event(method, keys, size):

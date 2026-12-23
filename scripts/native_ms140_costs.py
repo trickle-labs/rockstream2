@@ -80,13 +80,17 @@ def read_at_drain(run, ask, proof, window, listing, pin_id, state):
         marker = stats['last_compacted']
         cutoff = proof.gc_cutoff_ms(gc, int(time.time() * 1000))
         key = f'ms140-v2/{run.bucket.name}/compacted/{marker}.sst'
-        proof.require(marker and head['compacted'] and not gc['l0_ids']
-                      and proof.ulid_timestamp_ms(marker) == gc['newest_l0_ms'] == cutoff
-                      and gc['compaction_low_watermark_ms'] > cutoff
-                      and {k for k in listing.keys() - required if '/compacted/' in k} == {key}
-                      and any(m['method'] == 'PUT' and m['keys'] == [key] and confirmed(m)
-                              and m['after'][key] == listing[key] > 0 for m in run.bucket.mutation_events),
-                      'missing or ambiguous compacted L0 watermark')
+        unused = {k for k in listing.keys() - required if '/compacted/' in k}
+        checks = dict(completed=bool(marker and head['compacted'] and not gc['l0_ids']),
+                      marker_cut=bool(marker and proof.ulid_timestamp_ms(marker) == gc['newest_l0_ms'] == cutoff),
+                      job_cut=cutoff is not None and gc['compaction_low_watermark_ms'] > cutoff,
+                      sole_unused=unused == {key},
+                      stored=key in listing and any(m['method'] == 'PUT' and m['keys'] == [key] and confirmed(m)
+                              and m['after'][key] == listing[key] > 0 for m in run.bucket.mutation_events))
+        proof.record('ms140_watermark_check', window=window, marker=marker, cutoff_ms=cutoff,
+                     checks=checks, checkpoints=head.get('checkpoints'), gc=gc,
+                     protected=sorted(required), inventory=listing)
+        proof.require(all(checks.values()), 'missing or ambiguous compacted L0 watermark')
         frontier.add(key)
     expected = {'status': 'protected', 'id': pin_id, 'cut': state['cut'],
                 'rows': [list(row) for row, n in sorted(sales(state).items()) for _ in range(n)]}

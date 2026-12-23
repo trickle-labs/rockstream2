@@ -30,7 +30,10 @@ def settle(run, ask, proof, cycle, previous, *, midpoint=None):
                latency_ns=time.monotonic_ns() - collect_start,
                live_objects=len(last), live_bytes=sum(last.values()),
                wal_count=stats["wal"])
-        if midpoint is not None and attempt == 3:
+        # The MS-140 checkpoint can be created after flush. Allow a full
+        # two-second lifetime plus one second for asynchronous selection.
+        # Keep nine polls, with three left for the new L0 and deletion proof.
+        if midpoint is not None and attempt == 5:
             midpoint(last)
         if midpoint is None and len(last) < SETTLED_OBJECT_LIMIT and prior_wal - {key for key in last if "/wal/" in key}:
             break
