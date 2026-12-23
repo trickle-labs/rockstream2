@@ -2146,7 +2146,12 @@ impl Budget {
             ledger.ready_tail = ready_tail;
             ledger.ordinary_ids = ordinary_ids;
             ledger.startup_complete = false;
-            ledger.work = Pool::new(RECOVERY_WORK_PUTS, 3 * MIB);
+            ledger.work = if ledger.prefix.starts_with("ms120-v1/") {
+                // Budget each partial startup even before the head is readable.
+                Pool::new(22, 3 * MIB / 2)
+            } else {
+                Pool::new(RECOVERY_WORK_PUTS, 3 * MIB)
+            };
             ledger.control = Pool::new(CONTROL_PUTS, MIB / 2);
         }
         Ok(Self {
@@ -2174,6 +2179,27 @@ impl Budget {
     }
 
     pub fn refresh(&self, before: Cost, inventory: Cost, next: Option<u64>) -> Outcome<()> {
+        self.refresh_inner(before, inventory, next, None)
+            .map(|_| ())
+    }
+
+    pub fn refresh_pending(
+        &self,
+        before: Cost,
+        inventory: Cost,
+        next: u64,
+        replay: u64,
+    ) -> Outcome<bool> {
+        self.refresh_inner(before, inventory, Some(next), Some(replay))
+    }
+
+    fn refresh_inner(
+        &self,
+        before: Cost,
+        inventory: Cost,
+        next: Option<u64>,
+        replay: Option<u64>,
+    ) -> Outcome<bool> {
         let mut ledger = self.ledger.lock().map_err(|_| "storage accounting")?;
         let effective = ledger
             .dispatched
@@ -2231,8 +2257,58 @@ impl Budget {
         ledger.append = next.map_or(Append::Closed, |id| Append::Batch { id, max_bytes: MIB });
         ledger.ordinary_spent = 0;
         ledger.startup_complete = true;
-        Ok(())
+        let Some(replay) = replay else {
+            return Ok(false);
+        };
+        if !ledger.prefix.starts_with("ms120-v1/") || !pending_fits(effective, replay, ledger.ids)?
+        {
+            return Ok(false);
+        }
+        // Subdivide this grant only after checking the entire continuation.
+        ledger.work = Pool::new(23, 3 * MIB / 2);
+        ledger.control = Pool::new(CONTROL_PUTS, MIB / 2);
+        Ok(true)
     }
+}
+
+// INV-07. A pending append can consume 32 PUTs / 3 MiB including background
+// and close. Each startup gets 22 work, 8 control and two WAL attempts
+// (1.5 + .5 + .5 MiB). Cover two interruptions plus a successful startup
+// and both cleanup attempts without deletion credit. Through 56+1+6 no
+// subsequent open sees a suffix above 61 before its own fence and owner.
+// A complete startup flushes through the owner before any ordinary append.
+fn pending_fits(effective: Cost, replay: u64, ids: Option<IdLedger>) -> Outcome<bool> {
+    const GROWTH: Cost = Cost {
+        objects: 32 + 3 * 32 + CLEANUP_RESERVE.objects,
+        bytes: 3 * MIB + 3 * (5 * MIB / 2) + CLEANUP_RESERVE.bytes,
+    };
+    let projected = effective.add(GROWTH).ok_or("pending storage overflow")?;
+    if replay > 56 || projected.pressure() || !projected.fits(HEADROOM, u64::MAX) {
+        return Ok(false);
+    }
+    let mut ids = ids.ok_or("missing online identifiers")?;
+    // Require a full fresh horizon beyond these attempts, independently
+    // for every physical counter. Preserve the accepted Low successor.
+    let max = super::recovery_tail::MAX_BATCH_ROWS;
+    let successor = IdDemand::fresh(max)?.mul(2)?;
+    if ids.reserve_successor(successor).is_none() {
+        return Ok(false);
+    }
+    for (counter, amount) in [
+        (IdCounter::WalId, 2),
+        (
+            IdCounter::SequenceRows,
+            u64::try_from(max)?.checked_add(1).ok_or("row reserve")?,
+        ),
+        (IdCounter::ManifestRevision, 32 + 119),
+        (IdCounter::CompactionsRevision, 23 + 111),
+        (IdCounter::SortedRunId, 23 + 111),
+    ] {
+        if ids.take(counter, amount).is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 impl Charge for Budget {

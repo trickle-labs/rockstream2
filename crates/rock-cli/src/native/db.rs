@@ -48,7 +48,7 @@ async fn inventory(store: &dyn ObjectStore, path: &str) -> Outcome<Inventory> {
         {
             total.compactions = total.compactions.max(id.parse()?);
         }
-        if path.starts_with("ms110-v3/") {
+        if path.starts_with("ms110-v3/") || path.starts_with("ms120-v1/") {
             if item.size > 2 << 20 {
                 return Err("oversize storage object".into());
             }
@@ -193,17 +193,21 @@ async fn prepare(
     drain: bool,
     evaluation: Option<&mut super::counters::Counters>,
 ) -> Outcome<Prepared> {
-    let version = match std::env::var("ROCKSTREAM_NATIVE_MS110") {
-        Ok(value) if value == "1" => "ms110-v3",
-        Err(std::env::VarError::NotPresent) if overlap => "ms106-v1",
-        Err(std::env::VarError::NotPresent) => "ms105-v1",
-        _ => return Err("invalid native format".into()),
+    let version = if super::online_profile()? {
+        "ms120-v1"
+    } else {
+        match std::env::var("ROCKSTREAM_NATIVE_MS110") {
+            Ok(value) if value == "1" => "ms110-v3",
+            Err(std::env::VarError::NotPresent) if overlap => "ms106-v1",
+            Err(std::env::VarError::NotPresent) => "ms105-v1",
+            _ => return Err("invalid native format".into()),
+        }
     };
     if drain && version != "ms110-v3" {
         return Err("drain requires MS-110".into());
     }
     let path = format!("{version}/{bucket}");
-    let budget = (version == "ms110-v3").then(|| Budget::new(&path));
+    let budget = matches!(version, "ms110-v3" | "ms120-v1").then(|| Budget::new(&path));
     let store = match &budget {
         Some(b) => recovery_dispatch::store(port, bucket, Arc::new(b.clone()))?,
         None => super::super::silo_store(port, bucket, 1)?,
@@ -975,6 +979,14 @@ impl Authority {
     }
 
     pub async fn admit(&self) -> Outcome<()> {
+        self.admit_inner(false).await.map(|_| ())
+    }
+
+    pub async fn admit_pending(&self) -> Outcome<bool> {
+        self.admit_inner(true).await
+    }
+
+    async fn admit_inner(&self, pending: bool) -> Outcome<bool> {
         #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
         if std::env::var("ROCKSTREAM_NATIVE_FAULT").as_deref() == Ok("initial-admission") {
             return Err("initial WAL admission test refusal".into());
@@ -997,9 +1009,15 @@ impl Authority {
             if last - replay >= 64 || last.checked_add(133).is_none() {
                 return Err("replay reserve".into());
             }
+            if pending {
+                let funded = b.refresh_pending(start, total.cost, last + 1, last - replay)?;
+                self.check()?;
+                return Ok(funded);
+            }
             b.refresh(start, total.cost, Some(last + 1))?;
         }
-        self.check()
+        self.check()?;
+        Ok(false)
     }
 
     #[cfg(all(debug_assertions, feature = "test-publication-gate"))]

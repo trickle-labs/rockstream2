@@ -228,6 +228,14 @@ impl State {
             .as_ref()
             .is_some_and(|l| l.pending().is_some())
     }
+    pub(in crate::native) fn needs_step(&self) -> bool {
+        self.pending()
+            && self
+                .lifecycle
+                .as_ref()
+                .and_then(|l| l.scratch.as_ref())
+                .is_none_or(|s| s.verified.is_none())
+    }
     pub(in crate::native) fn expired(&self) -> bool {
         self.lifecycle
             .as_ref()

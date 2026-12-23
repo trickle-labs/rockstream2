@@ -648,6 +648,7 @@ impl State {
             self.check_maps()?;
         }
         self.advance_view(parent)?;
+        self.validate_lifecycle(self.counts())?;
         let mut head = to_vec(&(&*self, self.counts()))?;
         if self.pending() && head.len() > self.head_limit() {
             self.abort_view(lifecycle::Reason::Capacity)?;
