@@ -1200,6 +1200,7 @@ pub(super) mod tests {
         Ok(batches)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn composed_replacement_work(
         store: Arc<dyn ObjectStore>,
         db: &Db,

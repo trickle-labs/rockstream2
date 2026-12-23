@@ -404,22 +404,6 @@ impl IdDemand {
         )
     }
 
-    #[cfg(test)]
-    pub(super) fn low_for_tail_after_manifest_gaps_and_cleanup(
-        max_batch_rows: usize,
-        tail: u64,
-        gaps: u64,
-        cleanup_manifest: bool,
-    ) -> Outcome<Self> {
-        Self::low_for_tail_after_failures_and_cleanup(
-            max_batch_rows,
-            tail,
-            0,
-            gaps,
-            cleanup_manifest,
-        )
-    }
-
     /// Account separately for prior ownerless durable WAL fences (k) and
     /// manifest-only writer-epoch gaps (g) under the finite bound k + g <= 2.
     pub(super) fn low_for_tail_after_failures_and_cleanup(
@@ -577,7 +561,6 @@ impl IdDemand {
             wal_ids: 1,
             sorted_run_ids: 56,
             wal_lookup_guard: 128,
-            ..Self::default()
         }
     }
 
@@ -1448,15 +1431,13 @@ impl Budget {
         if planned < MIN_CONTINUATION_GRANTS {
             return None;
         }
-        Some(
-            u64::try_from(ORDINARY.objects + CLEANUP_RESERVE.objects)
-                .ok()?
-                .checked_add(
-                    u64::try_from(RECOVERY.objects)
-                        .ok()?
-                        .checked_mul(u64::try_from(grants).ok()?)?,
-                )?,
-        )
+        u64::try_from(ORDINARY.objects + CLEANUP_RESERVE.objects)
+            .ok()?
+            .checked_add(
+                u64::try_from(RECOVERY.objects)
+                    .ok()?
+                    .checked_mul(u64::try_from(grants).ok()?)?,
+            )
     }
 
     fn preflight(&self) -> Outcome<MutexGuard<'_, Ledger>> {
@@ -1468,6 +1449,7 @@ impl Budget {
     }
 
     #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub fn cleanup(
         &self,
         inventory: Cost,
@@ -1491,6 +1473,7 @@ impl Budget {
     }
 
     #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub fn cleanup_for(
         &self,
         inventory: Cost,
@@ -1520,6 +1503,7 @@ impl Budget {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn cleanup_stage(
         &self,
         inventory: Cost,
@@ -1616,6 +1600,7 @@ impl Budget {
     }
 
     #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub fn activate_stage(
         self,
         inventory: Cost,
@@ -1643,6 +1628,7 @@ impl Budget {
     }
 
     #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub fn activate_transition(
         self,
         inventory: Cost,
@@ -1669,6 +1655,7 @@ impl Budget {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn activate_transition_with_cleanup(
         self,
         inventory: Cost,
@@ -1755,6 +1742,7 @@ impl Budget {
     }
 
     #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub fn activate_drain_retry_stage(
         self,
         inventory: Cost,
@@ -1781,6 +1769,7 @@ impl Budget {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn activate_drain_retry_stage_with_cleanup(
         self,
         inventory: Cost,
@@ -2470,10 +2459,7 @@ mod tests {
             before_prune.manifest_revisions,
             after_prune.manifest_revisions + 1
         );
-        assert_eq!(
-            IdLedger::admitted(id_highwater_with_headroom(before_prune), before_prune).is_ok(),
-            true
-        );
+        assert!(IdLedger::admitted(id_highwater_with_headroom(before_prune), before_prune).is_ok());
 
         let mut ledger =
             IdLedger::admitted(id_highwater_with_headroom(before_prune), before_prune)?;

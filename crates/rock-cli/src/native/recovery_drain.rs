@@ -110,6 +110,7 @@ impl WalWriter for Closed {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn drain(
     store: Arc<dyn ObjectStore>,
     path: &str,
@@ -232,6 +233,7 @@ pub(super) async fn drain(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn flush_owner(
     db: &Db,
     path: &str,
