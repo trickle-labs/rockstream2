@@ -138,6 +138,29 @@ fn rejects_sql_that_changes_a_fixed_operator_or_adds_a_clause() {
 }
 
 #[test]
+fn rejects_all_even_when_the_parser_discards_it() {
+    let customers = customer_schema();
+    let orders = order_schema();
+    let relations = relations(&customers, &orders);
+    for sql in [
+        "SELECT MIN(NULLIF(o.amount, 0)), MAX(NULLIF(o.amount, 0)) FROM orders o LIMIT ALL;",
+        "SELECT c.region FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE NULLIF(o.customer_id, 0) = NULLIF(c.customer_id, 0) LIMIT /* nested */ all)",
+        "SELECT ALL MIN(NULLIF(o.amount, 0)), MAX(NULLIF(o.amount, 0)) FROM orders o",
+    ] {
+        assert_eq!(
+            bind_application(sql, &relations),
+            Err(BindError::Unsupported),
+            "{sql}"
+        );
+    }
+    let commented = format!("/* LIMIT ALL */ {}", ApplicationQuery::Scalar.sql());
+    assert_eq!(
+        bind_application(&commented, &relations),
+        Ok(ApplicationQuery::Scalar)
+    );
+}
+
+#[test]
 fn rejects_a_catalog_that_is_not_the_ordered_w1g_schema() {
     let customers = customer_schema();
     let orders = order_schema();

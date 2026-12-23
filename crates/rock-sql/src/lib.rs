@@ -9,8 +9,9 @@ use sqlparser::ast::{
     Statement, TableFactor, UnaryOperator, Value as SqlValue,
 };
 use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
-use sqlparser::tokenizer::{Token, Tokenizer};
+use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum BindError {
@@ -111,7 +112,15 @@ pub fn bind_application(
     sql: &str,
     relations: &[Relation<'_>],
 ) -> Result<ApplicationQuery, BindError> {
-    let body = parse_query(sql)?;
+    let tokens = query_tokens(sql)?;
+    // sqlparser erases LIMIT ALL, including inside EXISTS, before AST comparison.
+    if tokens
+        .iter()
+        .any(|t| matches!(&t.token, Token::Word(w) if w.keyword == Keyword::ALL))
+    {
+        return Err(BindError::Unsupported);
+    }
+    let body = parse_tokens(tokens)?;
     if !application_catalog_matches(relations) {
         return Err(BindError::Unsupported);
     }
@@ -382,6 +391,10 @@ fn parse_select(sql: &str) -> Result<ParsedSelect, BindError> {
 }
 
 fn parse_query(sql: &str) -> Result<SetExpr, BindError> {
+    parse_tokens(query_tokens(sql)?)
+}
+
+fn query_tokens(sql: &str) -> Result<Vec<TokenWithSpan>, BindError> {
     if sql.len() > 65_536 {
         return Err(BindError::ResourceLimit);
     }
@@ -395,6 +408,11 @@ fn parse_query(sql: &str) -> Result<SetExpr, BindError> {
     if tokens.iter().any(|token| token.token == Token::DoubleEq) {
         return Err(BindError::Unsupported);
     }
+    Ok(tokens)
+}
+
+fn parse_tokens(tokens: Vec<TokenWithSpan>) -> Result<SetExpr, BindError> {
+    let dialect = PostgreSqlDialect {};
     let mut statements = Parser::new(&dialect)
         .with_recursion_limit(64)
         .with_tokens_with_locations(tokens)

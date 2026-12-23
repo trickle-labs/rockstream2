@@ -173,9 +173,15 @@ The failed logs end in a reconciliation requirement. Their suppressed tails
 are represented by length and SHA-256 only (1,284 and 1,225 bytes). Neither
 case counts as a pass. Subsequent exclusive checks found no fixture containers,
 networks, Rockstream workers or temporary PostgreSQL workers and a free port.
-All runtime changes were present in campaign 1. Later changes affect tests,
-supervision, evidence and documentation only. Campaigns 2 and 3 used identical
-executables. The live pins differ from final PR and main CI revisions.
+The operator, publication, recovery and lifecycle code is unchanged since
+campaign 1. Campaigns 2 and 3 used identical executables. After the live
+runs, review found that the parser erased an extra `LIMIT ALL` clause.
+The [binder regression](../../crates/rock-sql/tests/application.rs) first
+observed an incorrect Scalar admission. The application binder now rejects
+the ALL keyword before parsing, including in nested queries. Tests preserve
+all seven original query identities and allow comments containing that word.
+This admission correction has local and CI coverage separate from the live
+pins. No campaign used the rejected syntax.
 
 ### Commands
 
