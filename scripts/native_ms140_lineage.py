@@ -196,10 +196,11 @@ def _same_system_rebootstrap(run, base, proof, subscription_type, gap, gap_image
         with store.bucket(predecessor=old_bucket) as successor_bucket:
             run.ms140_successor_bucket = successor_bucket
             run.ms140_successor_closed = False
+            opening = successor_bucket.inventory()
             proof.record('ms140_store_open', installation='successor',
                          store=successor_bucket.name, predecessor=old_name,
-                         inventory=successor_bucket.inventory_snapshot(),
-                         stats=successor_bucket.stats())
+                         inventory=opening, stats=successor_bucket.stats())
+            base.equal(opening, {})
             if successor_bucket.name == old_name:
                 raise AssertionError('rebootstrap reused the predecessor bucket')
             proof.require(successor_bucket.request_budget is old_bucket.request_budget,

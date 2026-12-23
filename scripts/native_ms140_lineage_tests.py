@@ -482,6 +482,25 @@ class LineageTests(unittest.TestCase):
         self.assertTrue(rebuilt['gap_commit_in_seed'] and rebuilt['old_cursor_refused'])
         self.assertEqual(result['identity']['source'].split(':')[2], '111')
 
+    def test_nonempty_remote_successor_is_rejected_before_launch(self):
+        original = FakeBucket.inventory
+
+        def inventory(bucket):
+            observed = original(bucket)
+            if bucket.name == 'successor-installation':
+                observed['unexpected'] = 1
+            return observed
+
+        run = FakeRun()
+        self.addCleanup(run.temp.cleanup)
+        proof = Proof(run)
+        with patch.object(FakeBucket, 'inventory', inventory), self.assertRaises(AssertionError):
+            execute(run, proof)
+        opening = next(values for name, values in proof.events if name == 'ms140_store_open'
+                       and values.get('installation') == 'successor')
+        self.assertEqual(opening['inventory'], {'unexpected': 1})
+        self.assertEqual([name for name, _ in run.processes], ['init'])
+
     def test_failed_successor_close_keeps_identity_and_pending_mutations(self):
         class FailCloseBucket(FakeBucket):
             def stop(self):

@@ -371,6 +371,12 @@ def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case, *, 
                     check_daemon()
                     cleanup(fixture_id, container_name, network_name)
                     check_daemon()
+                    if key_dir is not None:
+                        expected_keys = [(run.ms140_key, run.ms140_key_identity)]
+                        expected_keys.extend(zip(run.ms140_principal_files,
+                                                 run.ms140_principal_identities))
+                        expected_keys.extend(run.ms140_additional_key_files)
+                        remove_key_material(key_dir, expected_keys)
                 except BaseException:
                     replacement.record("reconciliation_required", fixture_id=fixture_id, stage="cleanup",
                                        network_name=network_name, container_name=container_name,
@@ -378,10 +384,4 @@ def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case, *, 
                     if key_dir is not None:
                         replacement.record("key_custody", directory=str(key_dir))
                     raise
-                if key_dir is not None:
-                    expected_keys = [(run.ms140_key, run.ms140_key_identity)]
-                    expected_keys.extend(zip(run.ms140_principal_files,
-                                             run.ms140_principal_identities))
-                    expected_keys.extend(run.ms140_additional_key_files)
-                    remove_key_material(key_dir, expected_keys)
                 replacement.record("cleanup_verified", fixture_id=fixture_id)

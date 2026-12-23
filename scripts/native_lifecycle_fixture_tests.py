@@ -3,7 +3,7 @@ import hashlib
 import os
 import tempfile
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -406,6 +406,12 @@ class FixtureTests(unittest.TestCase):
             self.assertFalse(key_dir.exists())
 
     def test_ms140_cleanup_removes_successor_key_after_silo_cleanup(self):
+        self.check_ms140_key_removal(False)
+
+    def test_ms140_failed_key_removal_retains_custody(self):
+        self.check_ms140_key_removal(True)
+
+    def check_ms140_key_removal(self, fail):
         @contextmanager
         def backend(*args, **kwargs):
             self.assertEqual(kwargs, {"require_internal": False, "preserve_on_failure": True})
@@ -463,7 +469,11 @@ class FixtureTests(unittest.TestCase):
                   patch.object(fixture.tempfile, "mkdtemp", return_value=str(key_dir)),
                   patch.object(fixture.replacement, "record_fixture_pin"),
                   patch.object(fixture, "check_daemon"),
-                  patch.object(fixture, "cleanup", side_effect=cleanup)):
+                  patch.object(fixture.replacement, "record") as record,
+                  patch.object(fixture, "cleanup", side_effect=cleanup),
+                  self.assertRaisesRegex(OSError, "key removal") if fail else nullcontext(),
+                  patch.object(fixture, "remove_key_material", side_effect=OSError("key removal"))
+                  if fail else nullcontext()):
                 with fixture.fixture("a" * 40, "b" * 64, binary, digest, 5, "ms140") as (run, _, _):
                     successor = key_dir / "key-successor"
                     fd = os.open(successor, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -473,7 +483,12 @@ class FixtureTests(unittest.TestCase):
                     run.ms140_additional_key_files.append((successor, (info.st_dev, info.st_ino)))
                     self.assertTrue(successor.is_file())
             self.assertEqual(saw_keys_during_silo_cleanup, [True])
-            self.assertFalse(key_dir.exists())
+            self.assertEqual(key_dir.exists(), fail)
+            events = {call.args[0]: call.kwargs for call in record.call_args_list}
+            self.assertEqual("cleanup_verified" in events, not fail)
+            if fail:
+                self.assertEqual(events["reconciliation_required"]["stage"], "cleanup")
+                self.assertEqual(events["key_custody"]["directory"], str(key_dir))
 
     def test_lock_rejects_symlink(self):
         with tempfile.TemporaryDirectory() as tmp:
