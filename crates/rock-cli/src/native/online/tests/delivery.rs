@@ -6,6 +6,7 @@ use crate::native::{
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
 const DELIVERY_PATH: &str = "ms140-v2/test";
 
@@ -178,6 +179,194 @@ fn simultaneous_delivery_reservations_fit_the_existing_caps() {
     assert_eq!(bytes, LIMITS.bytes);
     assert_eq!(state_rows, LIMITS.state_rows);
     assert_eq!(output_rows, LIMITS.output_rows);
+}
+
+fn pull_end(state: &mut State, slot: usize, token: &str) -> Outcome<String> {
+    let mut token = token.to_owned();
+    for _ in 0..8 {
+        let (frame, changed) = state.delivery_request(
+            &format!("sub {slot} 1 0 pull {token}"),
+            subscription::now()?,
+        )?;
+        assert!(!changed);
+        if frame["kind"] == "end" {
+            return Ok(frame["token"]
+                .as_str()
+                .ok_or("missing end token")?
+                .to_owned());
+        }
+        token = frame["token"]
+            .as_str()
+            .ok_or("missing delivery frame token")?
+            .to_owned();
+    }
+    Err("delivery frame limit".into())
+}
+
+#[tokio::test]
+async fn snapshot_ack_grants_input_grace_and_exact_retry_does_not_extend_it() -> Outcome<()> {
+    subscription::test_key();
+    let store = Arc::new(InMemory::new());
+    let db = Db::builder(DELIVERY_PATH, store)
+        .with_settings(crate::native::db::writer_settings(true, DELIVERY_PATH))
+        .build()
+        .await?;
+    let (plan, schemas) = crate::w1g_profile()?;
+    let mut engine = Engine {
+        sales: JoinCountEngine::new(&plan, DELIVERY_LIMITS).map_err(|_| "sales engine")?,
+        filtered: Some(
+            JoinCountEngine::new(&plan, DELIVERY_LIMITS).map_err(|_| "filtered engine")?,
+        ),
+        schemas,
+        counters: Default::default(),
+    };
+    let mut state = State::new_overlap(SOURCE.into(), 5);
+    state.init_application(rock_sql::ApplicationQuery::Left);
+    state.init_delivery("test")?;
+    let mut initial = state.apply(
+        &mut engine,
+        &Tx {
+            xid: 0,
+            lsn: SourceEnd(1),
+            bytes: 0,
+            changes: vec![
+                Change {
+                    old: None,
+                    new: Some(Row::C(1, "North".into())),
+                    note: None,
+                },
+                Change {
+                    old: None,
+                    new: Some(Row::O(1, 1, 42)),
+                    note: None,
+                },
+            ],
+        },
+    )?;
+    initial.put(
+        b"owner",
+        recovery_tail::owner_value(DELIVERY_PATH, 1, recovery_tail::Continuation::Normal, 1080),
+    );
+    super::append(&db, initial).await?;
+
+    for slot in 0..=1 {
+        assert!(
+            delivery_control(&db, &mut state, &format!("grant {slot} 1 1"))
+                .await?
+                .1
+        );
+    }
+    let (registered, changed) = delivery_control(&db, &mut state, "sub 0 0 1 register").await?;
+    assert!(changed);
+    let snapshot_end = pull_end(
+        &mut state,
+        0,
+        registered["token"]
+            .as_str()
+            .ok_or("missing snapshot token")?,
+    )?;
+    assert!(
+        delivery_control(&db, &mut state, "sub 1 0 1 register")
+            .await?
+            .1
+    );
+
+    let a = vec![
+        update(Row::C(1, "North".into()), Row::C(1, "West".into())),
+        update(Row::O(1, 1, 42), Row::O(1, 1, 100)),
+    ];
+    let b = vec![
+        update(Row::C(1, "West".into()), Row::C(1, "North".into())),
+        update(Row::O(1, 1, 100), Row::O(1, 1, 42)),
+    ];
+    let c = a.clone();
+    for (sequence, changes) in [(2, a), (3, b), (4, c)] {
+        let batch = state.apply_bound(&mut engine, &tx(sequence, changes), SOURCE, 1)?;
+        super::append(&db, batch).await?;
+    }
+    assert!(state.lag_three(0, subscription::now()?)?);
+    assert!(state.lag_three(1, subscription::now()?)?);
+
+    let ack = format!("sub 0 1 2 ack {snapshot_end}");
+    let (result, changed) = delivery_control(&db, &mut state, &ack).await?;
+    assert_eq!(result["status"], "acked");
+    assert!(changed);
+    assert!(state.lag_three(0, subscription::now()?)?);
+    // The acknowledgement is durable above. Reset the owner-local Turns hint,
+    // as after a crash that lost the in-memory pending acknowledgement.
+    let mut turns = subscription::Turns::default();
+    let first = Instant::now();
+    let retry_ack = ack.replacen("sub 0 1 2", "sub 00 01 02", 1);
+    let (retry, retry_changed) = delivery_control(&db, &mut state, &retry_ack).await?;
+    assert_eq!(retry["status"], "acked");
+    assert!(!retry_changed);
+    turns.acknowledged(&state, 0, 2, first, subscription::now()?)?;
+    assert!(
+        !turns.input_allowed(&state, first + Duration::from_secs(1), subscription::now()?)?,
+        "a queued D must wait while the responsive reader can pull A"
+    );
+
+    let (retry, changed) = delivery_control(&db, &mut state, &ack).await?;
+    assert_eq!(retry["status"], "acked");
+    assert!(!changed);
+    let retry_at = first + Duration::from_millis(1900);
+    turns.acknowledged(&state, 0, 2, retry_at, subscription::now()?)?;
+    assert!(turns.responding(retry_at));
+    assert!(
+        !turns.responding(first + Duration::from_secs(2)),
+        "an exact retry must not renew the two-second grace"
+    );
+    let after_grace = first + Duration::from_millis(2100);
+    turns.acknowledged(&state, 0, 2, after_grace, subscription::now()?)?;
+    assert!(!turns.responding(after_grace));
+
+    let a_end = pull_end(&mut state, 0, &snapshot_end)?;
+    let (result, changed) =
+        delivery_control(&db, &mut state, &format!("sub 0 1 3 ack {a_end}")).await?;
+    assert_eq!(result["status"], "acked");
+    assert!(changed);
+    turns.acknowledged(
+        &state,
+        0,
+        3,
+        first + Duration::from_millis(1950),
+        subscription::now()?,
+    )?;
+    assert!(!state.lag_three(0, subscription::now()?)?);
+    assert!(turns.input_allowed(
+        &state,
+        first + Duration::from_millis(1999),
+        subscription::now()?,
+    )?);
+
+    let batch = state.apply_bound(
+        &mut engine,
+        &tx(
+            5,
+            vec![
+                update(Row::C(1, "West".into()), Row::C(1, "North".into())),
+                update(Row::O(1, 1, 100), Row::O(1, 1, 42)),
+            ],
+        ),
+        SOURCE,
+        1,
+    )?;
+    super::append(&db, batch).await?;
+    assert_eq!(
+        state
+            .delivery_request("sub 0 1 0 status", subscription::now()?)?
+            .0["status"],
+        "tail",
+        "the responsive slot keeps advancing"
+    );
+    assert_eq!(
+        state
+            .delivery_request("sub 1 1 0 status", subscription::now()?)?
+            .0["error"],
+        "RS_CURSOR_EXPIRED",
+        "the disconnected slot alone expires at the fourth successor"
+    );
+    Ok(())
 }
 
 #[tokio::test]

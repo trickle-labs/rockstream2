@@ -202,6 +202,27 @@ use std::time::{Duration, Instant};
 pub(super) struct Turns {
     ready: [Option<String>; 3],
     grace: [Option<Instant>; 3],
+    graced: [Option<u64>; 3],
+}
+
+fn ack_identity(cmd: &str) -> Outcome<(usize, u64)> {
+    let mut fields = cmd.split(' ');
+    if fields.next() != Some("sub") {
+        return Err("invalid acknowledgement command".into());
+    }
+    let index = fields
+        .next()
+        .and_then(|slot| slot.parse::<usize>().ok())
+        .ok_or("invalid acknowledgement slot")?;
+    fields.next().ok_or("invalid acknowledgement generation")?;
+    let request_id = fields
+        .next()
+        .and_then(|request| request.parse::<u64>().ok())
+        .ok_or("invalid acknowledgement request")?;
+    if fields.next() != Some("ack") {
+        return Err("invalid acknowledgement command".into());
+    }
+    Ok((index, request_id))
 }
 
 impl Turns {
@@ -234,6 +255,10 @@ impl Turns {
             cmd
         };
         let result = request(a, s, cmd).await?;
+        if result["status"] == "acked" {
+            let (index, request_id) = ack_identity(cmd)?;
+            self.acknowledged(s, index, request_id, Instant::now(), now()?)?;
+        }
         if result["status"] != "pending" {
             return Ok(result);
         }
@@ -255,11 +280,15 @@ impl Turns {
             return Ok(());
         }
         let mut acknowledged = [false; 3];
-        for (index, held) in self.ready.iter_mut().enumerate() {
-            if let Some(ack) = held.take() {
+        for index in 0..self.ready.len() {
+            if let Some(ack) = self.ready[index].take() {
                 let result = request(a, s, &ack).await?;
                 if result["status"] == "acked" {
-                    acknowledged[index] = s.lag_three(index, now()?)?;
+                    let (ack_slot, request_id) = ack_identity(&ack)?;
+                    if ack_slot != index {
+                        return Err("invalid acknowledgement slot".into());
+                    }
+                    acknowledged[index] = self.observe_ack(s, index, request_id, now()?)?;
                 } else if result["error"].is_null() {
                     return Err("unresolved delivery control".into());
                 }
@@ -283,8 +312,48 @@ impl Turns {
         Ok(())
     }
 
+    fn observe_ack(&mut self, s: &State, index: usize, request_id: u64, ms: u64) -> Outcome<bool> {
+        let graced = self
+            .graced
+            .get_mut(index)
+            .ok_or("bad acknowledgement slot")?;
+        let newly_seen = *graced != Some(request_id);
+        *graced = Some(request_id);
+        if newly_seen {
+            s.lag_three(index, ms)
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub(super) fn acknowledged(
+        &mut self,
+        s: &State,
+        index: usize,
+        request_id: u64,
+        at: Instant,
+        ms: u64,
+    ) -> Outcome<()> {
+        if self.observe_ack(s, index, request_id, ms)? {
+            let mut acknowledged = [false; 3];
+            acknowledged[index] = true;
+            self.start_grace(acknowledged, at)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn responding(&self, at: Instant) -> bool {
         self.grace.iter().flatten().any(|until| at < *until)
+    }
+
+    pub(super) fn input_allowed(&mut self, s: &State, at: Instant, ms: u64) -> Outcome<bool> {
+        for (index, until) in self.grace.iter_mut().enumerate() {
+            if until.is_some_and(|t| at < t) && s.lag_three(index, ms)? {
+                return Ok(false);
+            }
+            *until = None;
+        }
+        Ok(true)
     }
 
     pub(super) async fn before_input(&mut self, a: &Authority, s: &mut State) -> Outcome<bool> {
@@ -300,13 +369,7 @@ impl Turns {
             }
         }
         self.settle(a, s).await?;
-        for (index, until) in self.grace.iter_mut().enumerate() {
-            if until.is_some_and(|t| Instant::now() < t) && s.lag_three(index, now()?)? {
-                return Ok(false);
-            }
-            *until = None;
-        }
-        Ok(true)
+        self.input_allowed(s, Instant::now(), now()?)
     }
 }
 
