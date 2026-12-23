@@ -213,6 +213,9 @@ class Run(base.Run):
                         os.killpg(child.pid, signal.SIGKILL)
                     except ProcessLookupError:
                         pass
+                    except PermissionError:
+                        if child.poll() is None:
+                            raise
 
                 def expire_group():
                     deadline_hit.set()
