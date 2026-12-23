@@ -53,6 +53,30 @@ class FixtureTests(unittest.TestCase):
                         raise RuntimeError("case failed")
                 self.assertEqual(dict(os.environ), original)
 
+    def test_snapshot_crash_waits_for_idle_after_observed_catchup(self):
+        proof = fixture.replacement
+        run, child = Mock(), Mock()
+        run.request = {"epoch": 1}
+        run.snapshot.return_value = {"cut": 10}
+        run.slot_status.return_value = {"positions": [None] * 3}
+        order = []
+        run.observe.side_effect = lambda *_: order.append("observed")
+        run.inspect.side_effect = lambda *_: order.append("inspect")
+
+        @contextmanager
+        def process(mode, fault, kill):
+            self.assertEqual((mode, fault, kill), ("resnapshot", "snapshot", True))
+            yield Mock(return_value={"ready": 10}), child
+            order.append("kill")
+
+        run.process = process
+        with (patch.object(proof, "gate"), patch.object(proof.base, "line", return_value="SEEDED {}"),
+              patch.object(proof, "record"), patch.object(proof, "verify_inspection", return_value=2),
+              patch.object(proof, "stop_at_idle", side_effect=lambda *_: order.append("idle")) as idle):
+            proof.replace(run, {}, concurrent=False)
+            self.assertEqual(order, ["observed", "idle", "kill", "inspect"])
+            idle.assert_called_once_with(child, run.bucket)
+
     def test_manual_stop_waits_for_worker_and_proxy(self):
         proof = fixture.replacement
         child, bucket = Mock(pid=42), Mock()

@@ -790,6 +790,8 @@ def replace(run, prior, concurrent=True):
         require(time.monotonic() - start <= 20, "resnapshot deadline")
         run.observe(ask, expected)
         record("caught_up", seconds=time.monotonic() - start, cut=expected["cut"])
+        # This crash tests the committed cut. Keep GC replies out of the kill window.
+        stop_at_idle(child, run.bucket)
     run.inspect(expected)
     return expected
 
