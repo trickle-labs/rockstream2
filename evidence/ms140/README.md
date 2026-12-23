@@ -71,3 +71,45 @@ Run the offline checks with
 `python3 -B -m unittest discover -s scripts -p 'native_ms140*_tests.py'`.
 They exercise the driver with synthetic responses. Only an actual live run can
 establish process, storage and cleanup behavior.
+
+## One observed run
+
+[Run 1](sales-1.jsonl) exercised
+[8e2e359c](https://github.com/trickle-labs/rockstream2/commit/8e2e359c0a1508e10919591ce966c20c4dccdcef)
+on 2026-12-23. The [checker](check.py) pins source, binary, fixture settings,
+image and input trace. Recheck the sanitized observation and its negative
+controls from the repository root.
+
+```sh
+python3 -B evidence/ms140/check.py evidence/ms140/sales-1.jsonl
+python3 -B evidence/ms140/tests.py
+```
+
+The supervisor saw eight complete source cuts. Both clients applied A and C
+as distinct changes. After losing the first worker, cold inspection and
+drain of the inspection process took 850 ms. The slow consumer was still
+protected at lag three and expired at lag four, 4,542 ms after the start
+of registration. The healthy consumer applied one unchanged envelope
+twice at the transport boundary with one logical effect.
+
+| Observation | Objects | Bytes |
+| --- | ---: | ---: |
+| Individual high-water marks through close | 43 | 54,709 |
+| Specified settlement before cold survivor replay | 15 | 22,680 |
+| After cold replay, cancellation, another build and shutdown | 20 | 22,944 |
+
+The 191 observed mutations comprise 109 successful uploads, 81 multi-delete
+requests and one delivered conditional conflict on existing manifest 10.
+The 1,098-byte object remained unchanged. Eleven objects carried the obsolete
+A marker. One was still protected at settlement and disappeared on the next
+open before the surviving reader completed. Six close inventories reconciled.
+The fixture counted 986 requests including 15 control requests. Teardown
+removed the fixture. Independent inspection found no labeled resources,
+remaining worker, key directory or occupied owner port.
+
+This is one settlement sample. The final inventory includes additional work.
+The first run did not exercise capacity cancellation inside the fifth input
+to a build. A subsequent [regression](../../crates/rock-cli/src/native/state/lifecycle/tests.rs)
+reproduced a rejected registration after that cancellation. The correction
+retains which transaction selected the cancellation across subsequent controls.
+The live observation applies only to the linked revision and schedule.
