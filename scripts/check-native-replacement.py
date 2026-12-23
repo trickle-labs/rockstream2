@@ -148,11 +148,11 @@ def verify_inspection(value, expected, count):
 def stop_at_idle(child, bucket):
     # Freeze only manual crash cases. Intentional in-flight faults must keep their timing.
     deadline = time.monotonic() + 1
-    child.send_signal(signal.SIGSTOP)
-    stopped = False
-    idle = False
+    signalled = stopped = False
+    idle_at = None
+    handlers = operations = None
     while time.monotonic() < deadline:
-        if not stopped:
+        if signalled and not stopped:
             pid, status = os.waitpid(child.pid, os.WUNTRACED | os.WNOHANG)
             if pid:
                 if not os.WIFSTOPPED(status):
@@ -160,15 +160,24 @@ def stop_at_idle(child, bucket):
                     raise AssertionError("worker exited before manual crash")
                 equal(os.WSTOPSIG(status), signal.SIGSTOP)
                 stopped = True
-        if stopped:
+        if not signalled or stopped:
             stats = bucket.stats()
             require(not stats["transport_failure_total"], "transport failure before manual crash")
-            quiet = not stats["wire_handler_iterations"] and not stats["operations_inflight"]
-            if idle and quiet:
-                record("manual_stop", requests=stats["requests"])
-                return
-            idle = quiet
+            handlers, operations = stats["wire_handler_iterations"], stats["operations_inflight"]
+            # A stopped client cannot finish sending a partially written request.
+            quiet = None if handlers or operations else stats["requests"]
+            if quiet is not None and idle_at == quiet:
+                if stopped:
+                    record("manual_stop", requests=quiet, before=before)
+                    return
+                before = quiet
+                child.send_signal(signal.SIGSTOP)
+                signalled = True
+                quiet = None
+            idle_at = quiet
         time.sleep(0.02)
+    record("manual_timeout", signalled=signalled, stopped=stopped,
+           handlers=handlers, operations=operations)
     raise AssertionError("manual crash did not reach idle proxy")
 
 

@@ -57,14 +57,17 @@ class FixtureTests(unittest.TestCase):
         proof = fixture.replacement
         child, bucket = Mock(pid=42), Mock()
         idle = dict(wire_handler_iterations=0, operations_inflight=0, transport_failure_total=0, requests=3)
-        bucket.stats.side_effect = [dict(idle, wire_handler_iterations=1), idle, idle]
+        bucket.stats.side_effect = [dict(idle, wire_handler_iterations=1),
+                                    dict(idle, requests=2), idle, idle,
+                                    dict(idle, operations_inflight=1), idle, idle]
+        child.send_signal.side_effect = lambda _: self.assertEqual(bucket.stats.call_count, 4)
         stopped = (proof.signal.SIGSTOP << 8) | 0x7f
         with (patch.object(os, "waitpid", side_effect=[(0, 0), (42, stopped), (42, stopped), (42, stopped)]),
               patch.object(proof, "record") as record, patch.object(proof.time, "sleep")):
             proof.stop_at_idle(child, bucket)
             child.send_signal.assert_called_once_with(proof.signal.SIGSTOP)
-            record.assert_called_once_with("manual_stop", requests=3)
-            self.assertEqual(bucket.stats.call_count, 3)
+            record.assert_called_once_with("manual_stop", requests=3, before=3)
+            self.assertEqual(bucket.stats.call_count, 7)
             bucket.stats.side_effect = [dict(idle, transport_failure_total=1)]
             with self.assertRaisesRegex(AssertionError, "transport failure"):
                 proof.stop_at_idle(child, bucket)
@@ -72,7 +75,15 @@ class FixtureTests(unittest.TestCase):
                 bucket.stats.side_effect = [dict(idle, operations_inflight=1)]
                 with self.assertRaisesRegex(AssertionError, "idle proxy"):
                     proof.stop_at_idle(child, bucket)
-            self.assertEqual(record.call_count, 1)
+            self.assertEqual(record.call_count, 2)
+            record.assert_called_with("manual_timeout", signalled=False, stopped=False, handlers=0, operations=1)
+            child.send_signal.assert_called_once_with(proof.signal.SIGSTOP)
+            child.send_signal.side_effect = None
+            with patch.object(proof.time, "monotonic", side_effect=[0, 0.1, 0.2, 0.3, 1.1]):
+                bucket.stats.side_effect = [idle, idle, dict(idle, wire_handler_iterations=1)]
+                with self.assertRaisesRegex(AssertionError, "idle proxy"):
+                    proof.stop_at_idle(child, bucket)
+            record.assert_called_with("manual_timeout", signalled=True, stopped=True, handlers=1, operations=0)
 
     def test_online_cutoff_drives_two_flushes_but_requires_completed_job(self):
         proof = fixture.replacement
