@@ -2472,10 +2472,10 @@ def continue_after_physical_boundary(
         equal(ask(), {"ready": current["cut"]})
         references = ask("references")
         assert_protected_references(run, references)
-        if expected_ready_tail_before is not None:
+        if expected_ready_tail_after is not None:
             equal(
                 references["recovery"],
-                {"continuation": "Low", "ready_tail": expected_ready_tail_before},
+                {"continuation": "Low", "ready_tail": expected_ready_tail_after},
             )
         if expected_refs is not None:
             assert_checkpoint_state(expected_refs, expected_checkpoint_state(references))
