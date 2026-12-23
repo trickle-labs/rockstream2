@@ -156,10 +156,23 @@ if __name__ == "__main__":
     parser.add_argument("--source-revision", required=True)
     parser.add_argument("--source-tree-sha256", required=True)
     parser.add_argument("--count", type=int, choices=(0, 5), required=True)
+    parser.add_argument("--site", default="w5", choices=(
+        "w5", "pressure", "expiry", "retention", "reclaim",
+        "before-build", "build-durable", "backfill", "catchup", "before-activate",
+        "activate-submitted", "activate-durable", "cancel-submitted", "cancel-durable",
+        "drop-submitted", "drop-durable"))
     args = parser.parse_args()
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(sig, interrupted)
     with fixture(args.source_revision, args.source_tree_sha256, args.binary,
                  args.binary_sha256, args.count, "lifecycle") as resources:
         signal.signal(signal.SIGALRM, resources[1].timeout)
-        exercise(*resources)
+        resources[2].record("scenario_start", site=args.site)
+        if args.site == "w5":
+            exercise(*resources)
+        elif args.site in ("pressure", "expiry", "retention", "reclaim"):
+            import native_lifecycle_pressure
+            native_lifecycle_pressure.exercise(*resources, args.site)
+        else:
+            import native_lifecycle_faults
+            native_lifecycle_faults.exercise(*resources, args.site)

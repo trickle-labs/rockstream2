@@ -2541,7 +2541,8 @@ def seed_inventory(run, objects, byte_count, cutoff_ms, eligible_objects=None, e
         require(remaining - eligible_bytes <= newer_count * (2 << 20), "newer fixture payload capacity")
     else:
         require(remaining <= additions * (2 << 20), "physical fixture object payload capacity")
-    prefix = f"ms110-v3/{run.bucket.name}/compacted/"
+    namespace = "ms120-v1" if run.case == "lifecycle" else "ms110-v3"
+    prefix = f"{namespace}/{run.bucket.name}/compacted/"
     ids = {Path(key).stem for key in before if key.startswith(prefix)}
     eligible, newer = [], None
     future_ms = max(cutoff_ms + 60_000, int(time.time() * 1000) + 3_600_000)

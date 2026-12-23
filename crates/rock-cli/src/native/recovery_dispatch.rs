@@ -151,7 +151,13 @@ impl HttpService for Dispatch {
         }
         let put_bytes = put.map(|(_, n)| n);
         // Errors and cancellation never refund an attempt or confirm a write.
+        #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+        let deleting = matches!(request.method().as_str(), "DELETE" | "POST");
         let response = self.inner.execute(request).await?;
+        #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+        if deleting && response.status().is_success() {
+            super::hit("reclaim").map_err(|_| denied(self.charge.as_ref()))?;
+        }
         let charge = self.charge.clone();
         if let Some(length) = response.headers().get("content-length")
             && length
