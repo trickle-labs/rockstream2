@@ -175,14 +175,29 @@ class Tests(unittest.TestCase):
     def test_observed_cost_fields(self):
         rows = fixture('absent-0', 'one')
         rows.insert(4, {'event': 'worker_exit_sample', 'peak_rss_bytes': 100, 'cpu_seconds': 2.5})
-        rows.insert(5, {'event': 'ms140_pull', 'slot': 9, 'ns': 100, 'encoded_json_bytes': 12})
+        rows.insert(5, {'event': 'ms140_pull', 'slot': 9, 'ns': 100, 'latency_ns': 20, 'encoded_json_bytes': 12})
         rows.insert(6, {'event': 'ms140_unit_bytes', 'slot': 9, 'ns': 150, 'snapshot': True, 'duplicate': False, 'encoded_json_bytes': 10})
+        next(r for r in rows if r['event'] == 'ms140_economics_measure')['object_counters'] = {'peak_count': 46, 'peak_bytes': 400}
         result = report.reduce_case(rows, 'absent-0')
+        self.assertEqual(result['proxy_peak_objects'], 46)
+        self.assertEqual(result['proxy_peak_bytes'], 400)
         self.assertEqual(result['worker_exit_peak_rss_bytes'], 100)
         self.assertEqual(result['worker_exit_cpu_seconds'], 2.5)
-        self.assertEqual(result['snapshot_first_pull_to_unit_ns']['values'], [50])
+        self.assertEqual(result['snapshot_first_pull_to_unit_ns']['values'], [70])
         self.assertEqual(result['observed_inventory_peak_objects'], 2)
         self.assertNotIn('ns/compacted/', json.dumps(result))
+
+    def test_expiry_probes_excluded_from_snapshot_timing(self):
+        rows = fixture('expiry-0', 'one')
+        pos = 4
+        rows[pos:pos] = [
+            {'event': 'ms140_pull', 'slot': 0, 'ns': 100, 'latency_ns': 10, 'encoded_json_bytes': 1},
+            {'event': 'ms140_unit_bytes', 'slot': 0, 'ns': 120, 'snapshot': True, 'duplicate': False, 'encoded_json_bytes': 1},
+            {'event': 'ms140_pull', 'slot': 0, 'ns': 200, 'latency_ns': 10, 'encoded_json_bytes': 1},
+            {'event': 'ms140_pull', 'slot': 0, 'ns': 3000, 'latency_ns': 10, 'encoded_json_bytes': 1},
+            {'event': 'ms140_unit_bytes', 'slot': 0, 'ns': 3020, 'snapshot': True, 'duplicate': False, 'encoded_json_bytes': 1},
+        ]
+        self.assertEqual(report.reduce_case(rows, 'expiry-0')['snapshot_first_pull_to_unit_ns']['values'], [30])
 
     def test_cpu_and_mutations(self):
         rows = fixture('absent-0', 'one')

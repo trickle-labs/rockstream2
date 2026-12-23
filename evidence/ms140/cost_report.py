@@ -350,15 +350,21 @@ def reduce_case(rows, expected):
     inventories = [r.get(k) for r in rows for k in ('inventory', 'inventory_start', 'inventory_after', 'inventory_before')
                    if inventory(r.get(k))]
     exits = [r for r in rows if r['event'] == 'worker_exit_sample']
+    proxy_stats = [r.get('object_counters') for r in measures] + [r.get('stats') for r in closes]
+    proxy_stats = [v for v in proxy_stats if type(v) is dict]
     snapshot_times = []
     for i, row in enumerate(rows):
         if row['event'] == 'ms140_unit_bytes' and row.get('snapshot') is True:
             pulls_before = [p for p in rows[:i] if p['event'] == 'ms140_pull' and p.get('slot') == row.get('slot')]
             previous = [p for p in rows[:i] if p['event'] == 'ms140_unit_bytes' and p.get('slot') == row.get('slot')]
+            if arm == 'expiry' and previous:
+                continue
             boundary = rows.index(previous[-1]) if previous else -1
             pulls_before = [p for p in pulls_before if rows.index(p) > boundary]
-            if pulls_before and nonnegative_int(row.get('ns')) and nonnegative_int(pulls_before[0].get('ns')):
-                snapshot_times.append(row['ns'] - pulls_before[0]['ns'])
+            if (pulls_before and nonnegative_int(row.get('ns')) and nonnegative_int(pulls_before[0].get('ns'))
+                    and nonnegative_int(pulls_before[0].get('latency_ns'))
+                    and row['ns'] >= pulls_before[0]['ns'] >= pulls_before[0]['latency_ns']):
+                snapshot_times.append(row['ns'] - pulls_before[0]['ns'] + pulls_before[0]['latency_ns'])
     start_measure = [r.get('monotonic_ns') for r in measures if r.get('phase') == 'window_start' and r.get('window') == 1]
     end_measure = [r.get('monotonic_ns') for r in measures if r.get('phase') == 'drain_end' and r.get('window') == 3]
     span = end_measure[0] - start_measure[0] if len(start_measure) == len(end_measure) == 1 and nonnegative_int(start_measure[0]) and nonnegative_int(end_measure[0]) and end_measure[0] > start_measure[0] else None
@@ -376,6 +382,8 @@ def reduce_case(rows, expected):
             'drain_elapsed_ns': drain_times,
             'measurement_through_final_drain_ns': span,
             'published_transactions_per_second_through_drain': len(transactions) * 1e9 / span if span else None,
+            'proxy_peak_objects': max((v['peak_count'] for v in proxy_stats if nonnegative_int(v.get('peak_count'))), default=None),
+            'proxy_peak_bytes': max((v['peak_bytes'] for v in proxy_stats if nonnegative_int(v.get('peak_bytes'))), default=None),
             'observed_inventory_peak_objects': max((len(v) for v in inventories), default=None),
             'observed_inventory_peak_bytes': max((sum(v.values()) for v in inventories), default=None),
             'terminal_inventory_objects': len(closes[-1]['inventory']) if closes and inventory(closes[-1].get('inventory')) else None,
@@ -383,6 +391,7 @@ def reduce_case(rows, expected):
             'worker_exit_peak_rss_bytes': max((r['peak_rss_bytes'] for r in exits), default=None),
             'worker_exit_cpu_seconds': sum(r['cpu_seconds'] for r in exits) if exits else None,
             'snapshot_first_pull_to_unit_ns': distribution(snapshot_times),
+            'expiry_resnapshot_transfer_times': 'unavailable: rejected pulls cannot be distinguished from accepted pulls' if arm == 'expiry' else None,
             'recovery_record_to_first_verified_update_ns': first_update,
             'duration_ns': summary.get('elapsed_ns') if number(summary.get('elapsed_ns')) else None,
             'window_elapsed_ns': [r.get('elapsed_ns') if number(r.get('elapsed_ns')) else None for r in windows],
