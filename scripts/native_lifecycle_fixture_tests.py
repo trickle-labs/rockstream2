@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import native_lifecycle_fixture as fixture
 
@@ -52,6 +52,27 @@ class FixtureTests(unittest.TestCase):
                     with fixture.local_endpoint():
                         raise RuntimeError("case failed")
                 self.assertEqual(dict(os.environ), original)
+
+    def test_manual_stop_waits_for_worker_and_proxy(self):
+        proof = fixture.replacement
+        child, bucket = Mock(pid=42), Mock()
+        idle = dict(wire_handler_iterations=0, operations_inflight=0, transport_failure_total=0, requests=3)
+        bucket.stats.side_effect = [dict(idle, wire_handler_iterations=1), idle, idle]
+        stopped = (proof.signal.SIGSTOP << 8) | 0x7f
+        with (patch.object(os, "waitpid", side_effect=[(0, 0), (42, stopped), (42, stopped), (42, stopped)]),
+              patch.object(proof, "record") as record, patch.object(proof.time, "sleep")):
+            proof.stop_at_idle(child, bucket)
+            child.send_signal.assert_called_once_with(proof.signal.SIGSTOP)
+            record.assert_called_once_with("manual_stop", requests=3)
+            self.assertEqual(bucket.stats.call_count, 3)
+            bucket.stats.side_effect = [dict(idle, transport_failure_total=1)]
+            with self.assertRaisesRegex(AssertionError, "transport failure"):
+                proof.stop_at_idle(child, bucket)
+            with patch.object(proof.time, "monotonic", side_effect=[0, 0.5, 1.1]):
+                bucket.stats.side_effect = [dict(idle, operations_inflight=1)]
+                with self.assertRaisesRegex(AssertionError, "idle proxy"):
+                    proof.stop_at_idle(child, bucket)
+            self.assertEqual(record.call_count, 1)
 
     def test_peer_refused_before_launch(self):
         with tempfile.TemporaryDirectory() as tmp:

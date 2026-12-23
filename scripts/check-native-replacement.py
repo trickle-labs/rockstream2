@@ -145,6 +145,33 @@ def verify_inspection(value, expected, count):
     return epoch
 
 
+def stop_at_idle(child, bucket):
+    # Freeze only manual crash cases. Intentional in-flight faults must keep their timing.
+    deadline = time.monotonic() + 1
+    child.send_signal(signal.SIGSTOP)
+    stopped = False
+    idle = False
+    while time.monotonic() < deadline:
+        if not stopped:
+            pid, status = os.waitpid(child.pid, os.WUNTRACED | os.WNOHANG)
+            if pid:
+                if not os.WIFSTOPPED(status):
+                    child.returncode = os.waitstatus_to_exitcode(status)
+                    raise AssertionError("worker exited before manual crash")
+                equal(os.WSTOPSIG(status), signal.SIGSTOP)
+                stopped = True
+        if stopped:
+            stats = bucket.stats()
+            require(not stats["transport_failure_total"], "transport failure before manual crash")
+            quiet = not stats["wire_handler_iterations"] and not stats["operations_inflight"]
+            if idle and quiet:
+                record("manual_stop", requests=stats["requests"])
+                return
+            idle = quiet
+        time.sleep(0.02)
+    raise AssertionError("manual crash did not reach idle proxy")
+
+
 class Run(base.Run):
     def __init__(self, run, count, case):
         super().__init__(run.binary, run.root, run.sql, run.bucket)
@@ -273,6 +300,9 @@ class Run(base.Run):
                 return result
 
             yield bounded_ask, child
+            if (self.case == "lifecycle" and kwargs.get("kill") and kwargs.get("fault") == "manual"
+                    and not kwargs.get("delayed")):
+                stop_at_idle(child, self.bucket)
         self.check_budget()
 
     def reject(self, reason, mode="resume", exclusive=True):
