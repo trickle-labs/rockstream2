@@ -89,3 +89,6 @@ pub(super) async fn command(a: &Authority, s: &mut State, c: Control) -> Outcome
     }
     Ok(s.status())
 }
+
+#[cfg(test)]
+mod tests;
