@@ -1925,6 +1925,12 @@ impl Budget {
         };
         let post_owner_tail = if terminal {
             0
+        } else if carried_tail
+            && continuation == super::recovery_tail::Continuation::Normal
+            && (63..=66).contains(&files)
+            && successor_tail == HIGH_DRAIN_ENTRY_TAIL
+        {
+            HIGH_DRAIN_ENTRY_TAIL
         } else if carried_tail {
             successor_tail
                 .checked_sub(
@@ -6639,6 +6645,38 @@ mod tests {
             let demand = IdDemand::normal_for_tail_with_cleanup(rows, 0, files, false)?;
             assert_eq!(demand, high_1637.plus(round)?);
             check_exact_and_one_short(demand)?;
+        }
+        // Normal/1637 at 63..=66 keeps ready_tail=1637 and protects High/1637 instead of 1453.
+        for files in 63..=66 {
+            let demand =
+                IdDemand::normal_for_tail_with_cleanup(rows, HIGH_DRAIN_ENTRY_TAIL, files, false)?;
+            assert_eq!(demand, high_1637);
+            check_exact_and_one_short(demand)?;
+            let control = Budget::new(PATH);
+            control.attach_ids(id_highwater_with_headroom(demand), demand)?;
+            let writer = control.clone().activate_transition_with_cleanup(
+                Cost::default(),
+                64,
+                false,
+                u64::MAX,
+                files,
+                false,
+                Normal,
+                Normal,
+                HIGH_DRAIN_ENTRY_TAIL,
+                false,
+            )?;
+            assert_eq!(writer.ready_tail()?, HIGH_DRAIN_ENTRY_TAIL);
+            let floor = control
+                .ledger
+                .lock()
+                .map_err(|_| "storage accounting")?
+                .ids
+                .ok_or("missing IDs")?
+                .successor
+                .ok_or("missing High/1637 successor floor")?;
+            assert_eq!(floor.manifest, high_1637.manifest_revisions);
+            assert_eq!(floor.sorted_run, high_1637.sorted_run_ids);
         }
         Ok(())
     }
