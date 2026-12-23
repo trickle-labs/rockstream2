@@ -104,7 +104,7 @@ pub(super) struct Lifecycle {
     source_revision: u64,
     // A replacement can change the active plan without publishing a new envelope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    replaced_plan: Option<Generation>,
+    replaced_plan: Option<(u64, Generation)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delivery_revision: Option<u64>,
     before: Parent,
@@ -167,7 +167,6 @@ impl Lifecycle {
             .ok_or("native revision exhausted")?;
         if data {
             self.source_revision = self.revision;
-            self.replaced_plan = None;
         }
         Ok(())
     }
@@ -552,20 +551,27 @@ impl State {
         let (Some(active), Some(intent)) = (l.active(), &l.last) else {
             return false;
         };
-        let at = match intent.phase {
-            Phase::Active(at) => at,
-            Phase::Pending(_) | Phase::Cancelled(..) => intent.start,
-            Phase::Dropped => return false,
-        };
         let current = active.generation.0;
-        if let Some(old) = l.replaced_plan {
-            if old.0 >= current || at != self.boundary() || l.source_revision >= l.revision {
-                return false;
+        let Some((switch, old)) = l.replaced_plan else {
+            return physical == current
+                && !(matches!(intent.phase, Phase::Active(_)) && intent.parent.is_some());
+        };
+        let valid = match intent.phase {
+            Phase::Active(at) => {
+                switch == at.sequence && intent.parent.is_some_and(|p| old.0 <= p.generation.0)
             }
-            return sequence != at.sequence || physical == old.0;
-        }
-        // Earlier activations may already have compacted out of the selected history.
-        sequence < self.sequence.0 && sequence <= at.sequence || physical == current
+            Phase::Pending(_) | Phase::Cancelled(..) => switch <= intent.start.sequence,
+            Phase::Dropped => false,
+        };
+        valid
+            && switch != 0
+            && old.0 > 0
+            && old.0 < current
+            && match sequence.cmp(&switch) {
+                std::cmp::Ordering::Less => physical <= old.0,
+                std::cmp::Ordering::Equal => physical == old.0,
+                std::cmp::Ordering::Greater => physical == current,
+            }
     }
     pub(super) fn physical_generation(&self) -> Option<u64> {
         self.lifecycle.as_ref()?.active().map(|a| a.generation.0)
@@ -970,6 +976,7 @@ impl State {
         };
         if b.before != a.parent()
             || b.delivery_revision != a.delivery_revision
+            || a.active() == b.active() && a.replaced_plan != b.replaced_plan
             || !self.same_source(prior, a, b)
             || !self.delivery_follows(prior, "lifecycle")
         {
@@ -1018,6 +1025,7 @@ impl State {
             && a.pending().is_none()
             && b.pending().is_none()
             && a.last == b.last
+            && a.replaced_plan == b.replaced_plan
             && a.coverage == b.coverage
             && a.same_result(b)
             && self.same_source(prior, a, b)
@@ -1029,6 +1037,7 @@ impl State {
             return self.online() == prior.online();
         };
         if a.query() != b.query()
+            || a.replaced_plan != b.replaced_plan
             || b.before != a.parent()
             || b.source_revision != b.revision
             || b.delivery_revision != a.delivery_revision
@@ -1332,8 +1341,12 @@ impl State {
                 l.rows.clone_from(candidate.counts());
                 l.app.clone_from(&candidate.app);
                 l.live = Some(candidate);
-                if view_delivery && let Some(old) = r.parent {
-                    l.replaced_plan.get_or_insert(old.generation);
+                // Multiple switches at one cut keep the original envelope's plan.
+                if view_delivery
+                    && let Some(old) = r.parent
+                    && l.replaced_plan.is_none_or(|(cut, _)| cut != at.sequence)
+                {
+                    l.replaced_plan = Some((at.sequence, old.generation));
                 }
                 r.phase = Phase::Active(at);
             }

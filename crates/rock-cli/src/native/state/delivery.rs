@@ -396,6 +396,12 @@ impl State {
         };
         if a.target != b.target
             || a.query != b.query
+            || b.target == Target::View
+                && prior.physical_generation().is_some_and(|active| {
+                    b.history
+                        .iter()
+                        .any(|v| v.delivery_sequence.0 > prior.sequence.0 && v.physical.0 < active)
+                })
             || !b.pin.follows(a, b, kind == "gap")
             || a.installation != b.installation
             || a.ms > b.ms

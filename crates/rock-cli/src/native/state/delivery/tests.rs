@@ -466,8 +466,40 @@ fn replacement_changes_physical_identity_on_the_next_publication() -> Outcome<()
     collapsed.check_selected_parent(&parent, "test", 1)?;
     let history = &mut collapsed.delivery.as_mut().unwrap().history;
     assert_eq!(history.len(), 3);
+    let new = history[1].physical;
     history[1].physical = old;
     assert!(collapsed.validate_delivery("test", Target::View).is_err());
+    let history = &mut collapsed.delivery.as_mut().unwrap().history;
+    history[1].physical = new;
+    history[0].physical = new;
+    let relabeled_snapshot = collapsed.validate_delivery("test", Target::View).is_ok();
+
+    s.select(Build(3, 2, SourceEnd(3)), 1)?;
+    s.control_batch()?;
+    let mut later = recover(&s)?;
+    later.check_selected_parent(&parent, "test", 1)?;
+    later.delivery.as_mut().unwrap().history[1].physical = old;
+    assert_eq!(
+        (
+            relabeled_snapshot,
+            later.validate_delivery("test", Target::View).is_ok(),
+            later.check_selected_parent(&parent, "test", 1).is_ok()
+        ),
+        (false, false, false)
+    );
+    // A later switch at the same cut must preserve the first envelope there.
+    for id in [3, 4] {
+        if id == 4 {
+            s.select(Build(4, 3, SourceEnd(3)), 1)?;
+            s.control_batch()?;
+        }
+        assert!(s.run_step(1, true)?);
+        s.select(Activate(id, SourceEnd(3)), 1)?;
+        s.control_batch()?;
+        let published = recover(&s)?;
+        published.validate_delivery("test", Target::View)?;
+        assert_eq!(published.delivery.as_ref().unwrap().head()?.physical, new);
+    }
     Ok(())
 }
 
