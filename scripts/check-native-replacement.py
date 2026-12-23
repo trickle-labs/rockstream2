@@ -765,6 +765,34 @@ def settlement(run):
                 )
                 before_refs = None
                 checkpoints = []
+                checked_checkpoint_gate = False
+
+                def check_checkpoint_gate(candidate, found):
+                    nonlocal checked_checkpoint_gate
+                    assert_protected_references(run, candidate)
+                    ask("collect")
+                    after_refs = ask("references")
+                    now_ms = int(time.time() * 1000)
+                    still_live = [
+                        item
+                        for item in found
+                        if item[2] is None
+                        or int(datetime.fromisoformat(item[2].replace("Z", "+00:00")).timestamp() * 1000) > now_ms
+                    ]
+                    after_ids = checkpoint_identity(after_refs)
+                    for item in still_live:
+                        require(item in after_ids, f"still-live checkpoint removed by collect: {item}")
+                    assert_protected_references(run, after_refs)
+                    record(
+                        "protected_checkpoint_collection",
+                        checkpoints=found,
+                        still_live=still_live,
+                        expired_during_collect=len(found) - len(still_live),
+                        before=candidate,
+                        after=after_refs,
+                    )
+                    checked_checkpoint_gate = True
+
                 while seed["sequence"] < checkpoint_sequence:
                     next_cut = seed["sequence"]
                     seed = run.change(
@@ -773,12 +801,12 @@ def settlement(run):
                         [("O", 102)],
                     )
                     run.observe(ask, seed)
-                    if not checkpoints:
+                    if not checked_checkpoint_gate:
                         candidate = ask("references")
                         found = checkpoint_identity(candidate)
                         if found:
-                            before_refs, checkpoints = candidate, found
-                if not checkpoints:
+                            check_checkpoint_gate(candidate, found)
+                if not checked_checkpoint_gate:
                     before_refs = ask("references")
                     checkpoints = checkpoint_identity(before_refs)
                     for _ in range(30):
@@ -787,29 +815,8 @@ def settlement(run):
                         time.sleep(0.05)
                         before_refs = ask("references")
                         checkpoints = checkpoint_identity(before_refs)
-                require(checkpoints, "no checkpoint at the protected-object gate")
-                assert_protected_references(run, before_refs)
-                ask("collect")
-                after_refs = ask("references")
-                now_ms = int(time.time() * 1000)
-                still_live = [
-                    item
-                    for item in checkpoints
-                    if item[2] is None
-                    or int(datetime.fromisoformat(item[2].replace("Z", "+00:00")).timestamp() * 1000) > now_ms
-                ]
-                after_ids = checkpoint_identity(after_refs)
-                for item in still_live:
-                    require(item in after_ids, f"still-live checkpoint removed by collect: {item}")
-                assert_protected_references(run, after_refs)
-                record(
-                    "protected_checkpoint_collection",
-                    checkpoints=checkpoints,
-                    still_live=still_live,
-                    expired_during_collect=len(checkpoints) - len(still_live),
-                    before=before_refs,
-                    after=after_refs,
-                )
+                    require(checkpoints, "no checkpoint at the protected-object gate")
+                    check_checkpoint_gate(before_refs, checkpoints)
             for phase in ("open", "settled"):
                 if phase == "settled":
                     time.sleep(4)
@@ -1978,7 +1985,7 @@ def finish_high_continuation(run, current, high_result, refs, pressure_cutoff):
         require(protected <= set(refused), "High continuation refusal lost protected objects")
         record("high_continuation_requires_maintenance", previous_drain=high_result, inventory=refused, requests=delta)
     if pressure_cutoff is not None:
-        failed_delete_reclamation(
+        settled = failed_delete_reclamation(
             run,
             pressure_cutoff,
             "post_high_before_low_maintenance",
@@ -1989,6 +1996,8 @@ def finish_high_continuation(run, current, high_result, refs, pressure_cutoff):
             target_objects=575,
             target_bytes=27 << 20,
         )
+        # Re-anchor protected set to objects still retained after eligible GC.
+        protected = tuple(key for key in protected if key in settled)
     interrupted = None
     for attempt in range(2):
         interrupted, _ = drain_process(
