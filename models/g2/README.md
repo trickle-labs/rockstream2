@@ -98,6 +98,41 @@ separate evidence. Progress requires successful exclusion, storage and capacity.
 [MS-110](https://github.com/trickle-labs/rockstream2/issues/713) still requires
 production trace replay and the real PostgreSQL and Silo process cases.
 
+## MS-120 lifecycle proposal
+
+[The lifecycle model](lifecycle.qnt) is a bounded safety model for the
+[authorized MS-120 slice](../../docs/design/consistency-and-storage.md#online-view-lifecycle-ms-120).
+`check.sh` runs its directed witnesses and 1,000 TypeScript-backend samples of
+at most 20 steps with seed 557. The witnesses cover a pinned build cut and one
+retained transaction, cancellation in the source commit that exceeds retention,
+equal-result source advancement invalidating verification, restart under a new
+owner, stale-worker rejection, lost activation reply and idempotent outcome
+readback, drop/recreation with non-reused operation generations, reader-copy
+protection, and the terminal capacity reserve.
+
+| Model action / witness | Guard obligation for production and independent replay |
+| --- | --- |
+| `admit`, `buildPinTest` | Require the next installation-scoped operation, exact active parent, invisible candidate, pinned start cut and a funded fixed reservation before growth. |
+| `sourceCommit`, `retentionTest` | Retain the complete ordered transaction and exact continuation while within the suffix bound; atomically record cancellation with the source commit when it would exceed retention. |
+| `verify`, `equalRowsStaleTest` | Bind verification to owner, operation, catalog parent, source incarnation/sequence/end/receipt, plan, result and continuation. Recheck under serialization; any head advance invalidates proof even when rows compare equal. |
+| `restart`, `restartOwnerTest` | Recover the same intent, reservation and retained suffix from authority, replay from S, discard volatile progress/proof and reject old-owner steps. |
+| `cancel`, `cancelTest`, `missingTerminalReserveTest` | Persist one terminal outcome, remove only build protection and retain the admitted active generation. Admission/extension must preserve enough capacity for cancellation. |
+| `activate`, `lostReplyTest`, `duplicateTerminalTest` | Select once, make reply visible only after durable selection, and resolve a lost reply from the retained outcome without a second effect. |
+| `drop`, `beginRead`, `collect`, `dropProtectionTest` | Require expected active identity and no build; bar new references atomically while copied readers retain exact generation/cut/rows until release. |
+| Mutation traces | `staleEqualBypass`, `staleOwnerBypass`, `retentionGap`, `missingTerminalReserve`, `lateCompletion`, `duplicateTerminal`, `dropPinned`, `earlyActivation`, and `wrongParentBypass` each remove a guard and must violate `safe`. |
+
+The abstraction has one source incarnation, one active generation, one pending
+build, one reader, a one-transaction retained suffix, one pending terminal
+reservation and small deterministic counters. Object slots stand for aggregate
+capacity only. It assumes complete ordered source commits, atomic durable head
+updates, correct identity checks, genuine owner exclusion, and durable
+outcome/readback. It does not model SQL evaluation, partial object writes,
+SlateDB/WAL behavior, real resource bytes or rates, multiple readers/groups,
+source acknowledgement timing, clock uncertainty, or runtime implementation
+refinement. A passing bounded model is not implementation conformance or an
+unbounded proof; actual PostgreSQL/Silo faults and replay against production
+guards remain required by #737.
+
 ## M2 publication
 
 [ADR 0004](../../docs/adr/0004-arrangement-storage.md) selects a durable

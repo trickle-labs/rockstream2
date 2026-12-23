@@ -1,0 +1,577 @@
+//! Bounded physical state for MS-106's second query, regional `COUNT(*)`.
+//!
+//! A view owns complete customer and order images, including orders without a
+//! matching customer. `Indexed` adds a customer-keyed order access path;
+//! `Scan` finds the orders of changed customers by a bounded source scan.
+//! Both plans use the same checked endpoint arithmetic.
+//!
+//! Resource envelope per call:
+//! - at most 32 current source rows and 32 ordered changes;
+//! - at most 64 source rows in the private candidate while changes are staged;
+//! - customer regions are at most 32 UTF-8 bytes, and borrowed change notes are
+//!   limited to 16 KiB total;
+//! - apply keeps at most 32 old plus 64 candidate image entries, 32 old plus
+//!   64 candidate order-index entries, 32 changed customer IDs and 64 affected
+//!   order IDs. The candidate count map can transiently hold 64 entries while
+//!   the old map holds 32; regional deltas hold at most 64 entries;
+//! - `Scan` inspects at most 64 old/final source rows to find orders of changed
+//!   customers. `Indexed` performs at most 64 customer-key probes and visits
+//!   at most 64 indexed order IDs. Both then inspect at most 64 affected order
+//!   IDs and 128 old/new order endpoints (plus a customer lookup for each
+//!   matching endpoint). A conservative apply ceiling is 2,048 ordered
+//!   map/set operations; each structure has at most 64 entries and region keys
+//!   compare at most 32 bytes, so key comparison work is at most 4 MiB per
+//!   call. Verification
+//!   reconstructs the index in at most 32 inserts and checks at most 32×32 =
+//!   1,024 customer/order pairs, plus fewer than 128 map/set operations.
+//!
+//! Variable payload retained by one image map is at most 32×40 = 1,280 bytes
+//! (8-byte customer ID plus a 32-byte region, or three 8-byte order fields).
+//! During apply, the old and candidate source maps therefore retain at most
+//! 1,280 + 64×40 = 3,840 payload bytes. Candidate index IDs are bounded by 64
+//! pairs (1,024 bytes), affected-ID sets by 96 IDs (768 bytes), and 64
+//! regional delta keys by 64×32 = 2,048 string bytes plus 512 bytes of i64
+//! values. Old and candidate count maps together hold at most 96 keys (3,072
+//! string bytes) and 768 bytes of i64 values. The input note payload is
+//! borrowed and capped at 16 KiB; the input changes also carry at most 64 row
+//! images (2,560 payload bytes). Verification borrows at most 32 source rows
+//! and reconstructs at most 32 index entries, 32 customer refs, 32 order refs
+//! and 32 grouped rows. These are payload bounds; the owner must
+//! include bounded B-tree node and allocator overhead in the aggregate
+//! reservation. No call performs work proportional to more than the fixed
+//! 32-row fixture and its 32-change turn.
+
+use super::{Change, Outcome, Row};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+const MAX_CURRENT_ROWS: usize = 32;
+const MAX_CHANGES: usize = 32;
+const MAX_TRANSIENT_ROWS: usize = MAX_CURRENT_ROWS + MAX_CHANGES;
+const MAX_NOTE_BYTES: usize = 16 * 1024;
+
+type Images = BTreeMap<[u8; 9], Row>;
+type OrdersByCustomer = BTreeMap<i64, BTreeSet<i64>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Plan {
+    Scan,
+    Indexed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct View {
+    plan: Plan,
+    images: Images,
+    orders_by_customer: Option<OrdersByCustomer>,
+    counts: BTreeMap<String, i64>,
+}
+
+impl View {
+    pub(super) fn new(plan: Plan) -> Self {
+        Self {
+            plan,
+            images: BTreeMap::new(),
+            orders_by_customer: (plan == Plan::Indexed).then(BTreeMap::new),
+            counts: BTreeMap::new(),
+        }
+    }
+
+    /// Apply one ordered source transaction atomically to this private view.
+    /// Each change must preserve its primary key; repeated changes to that key
+    /// are valid when each old image matches the preceding endpoint.
+    pub(super) fn apply(&mut self, changes: &[Change]) -> Outcome<()> {
+        if changes.len() > MAX_CHANGES {
+            return Err("view change limit".into());
+        }
+        if self.images.len() > MAX_CURRENT_ROWS {
+            return Err("view current image limit".into());
+        }
+        if !matches!(
+            (&self.orders_by_customer, self.plan),
+            (None, Plan::Scan) | (Some(_), Plan::Indexed)
+        ) {
+            return Err("view plan index shape".into());
+        }
+
+        let mut candidate = self.clone();
+        let mut note_bytes = 0usize;
+        let mut changed_customers = BTreeSet::new();
+        let mut changed_orders = BTreeSet::new();
+
+        for change in changes {
+            let change_note_bytes = match &change.note {
+                Some((old, new)) => old
+                    .as_ref()
+                    .map_or(0, String::len)
+                    .checked_add(new.as_ref().map_or(0, String::len))
+                    .ok_or("view note byte overflow")?,
+                None => 0,
+            };
+            note_bytes = note_bytes
+                .checked_add(change_note_bytes)
+                .ok_or("view note byte overflow")?;
+            if note_bytes > MAX_NOTE_BYTES {
+                return Err("view note byte limit".into());
+            }
+
+            let (old_row, new_row) = match (&change.old, &change.new) {
+                (None, None) => return Err("empty view change".into()),
+                (Some(old), Some(new)) if old.key() != new.key() => {
+                    return Err("view primary key changed".into());
+                }
+                (old, new) => (old.as_ref(), new.as_ref()),
+            };
+            for row in old_row.into_iter().chain(new_row) {
+                row.validate()?;
+                match row {
+                    Row::C(id, _) => {
+                        changed_customers.insert(*id);
+                    }
+                    Row::O(id, _, _) => {
+                        changed_orders.insert(*id);
+                    }
+                }
+            }
+
+            if let Some(old) = &change.old {
+                if candidate.images.remove(&old.key()).as_ref() != Some(old) {
+                    return Err("view old image mismatch".into());
+                }
+                if let Row::O(id, customer_id, _) = old {
+                    remove_index_entry(&mut candidate.orders_by_customer, *customer_id, *id)?;
+                }
+            }
+            if let Some(new) = &change.new {
+                if candidate.images.len() >= MAX_TRANSIENT_ROWS {
+                    return Err("view transient image limit".into());
+                }
+                if candidate.images.insert(new.key(), new.clone()).is_some() {
+                    return Err("view duplicate image".into());
+                }
+                if let Row::O(id, customer_id, _) = new {
+                    insert_index_entry(&mut candidate.orders_by_customer, *customer_id, *id)?;
+                }
+            }
+        }
+
+        if candidate.images.len() > MAX_CURRENT_ROWS {
+            return Err("view current image limit".into());
+        }
+
+        let mut affected_orders = changed_orders;
+        affected_orders.retain(|id| {
+            self.images.contains_key(&order_key(*id))
+                || candidate.images.contains_key(&order_key(*id))
+        });
+        match self.plan {
+            Plan::Scan => {
+                collect_customer_orders(&self.images, &changed_customers, &mut affected_orders);
+                collect_customer_orders(
+                    &candidate.images,
+                    &changed_customers,
+                    &mut affected_orders,
+                );
+            }
+            Plan::Indexed => {
+                collect_indexed_orders(
+                    self.orders_by_customer.as_ref(),
+                    &changed_customers,
+                    &mut affected_orders,
+                );
+                collect_indexed_orders(
+                    candidate.orders_by_customer.as_ref(),
+                    &changed_customers,
+                    &mut affected_orders,
+                );
+            }
+        }
+
+        let mut regional_delta = BTreeMap::new();
+        for order_id in affected_orders {
+            for (view, weight) in [(&*self, -1), (&candidate, 1)] {
+                if let Some(Row::O(_, customer_id, _)) = view.images.get(&order_key(order_id))
+                    && let Some(Row::C(_, region)) = view.images.get(&customer_key(*customer_id))
+                {
+                    add_delta(&mut regional_delta, region, weight)?;
+                }
+            }
+        }
+
+        for (region, delta) in regional_delta {
+            let prior = candidate.counts.get(&region).copied().unwrap_or(0);
+            let next = prior.checked_add(delta).ok_or("view count overflow")?;
+            if next < 0 {
+                return Err("view count underflow".into());
+            }
+            if next == 0 {
+                candidate.counts.remove(&region);
+            } else {
+                candidate.counts.insert(region, next);
+            }
+        }
+        if candidate.counts.len() > MAX_CURRENT_ROWS {
+            return Err("view group limit".into());
+        }
+
+        *self = candidate;
+        Ok(())
+    }
+
+    /// Reconstruct from canonical full images using an independent nested-loop
+    /// join, including unmatched orders, and compare every maintained structure.
+    pub(super) fn verify(&self, images: &BTreeMap<[u8; 9], Row>) -> Outcome<()> {
+        if images.len() > MAX_CURRENT_ROWS || self.images.len() > MAX_CURRENT_ROWS {
+            return Err("view verification image limit".into());
+        }
+
+        let mut expected_index = OrdersByCustomer::new();
+        for (key, row) in images {
+            row.validate()?;
+            if key != &row.key() {
+                return Err("view noncanonical image key".into());
+            }
+            if let Row::O(id, customer_id, _) = row {
+                expected_index.entry(*customer_id).or_default().insert(*id);
+            }
+        }
+        if &self.images != images {
+            return Err("view canonical images differ".into());
+        }
+        Self::verify_counts(images.values(), &self.counts)?;
+        match (&self.orders_by_customer, self.plan) {
+            (Some(index), Plan::Indexed) if *index == expected_index => {}
+            (None, Plan::Scan) => {}
+            _ => return Err("view order index differs from reconstruction".into()),
+        }
+        Ok(())
+    }
+
+    pub(super) fn verify_counts<'a>(
+        images: impl ExactSizeIterator<Item = &'a Row> + Clone,
+        counts: &BTreeMap<String, i64>,
+    ) -> Outcome<()> {
+        if images.len() > MAX_CURRENT_ROWS {
+            return Err("view verification image limit".into());
+        }
+        let mut expected = BTreeMap::new();
+        for order in images.clone() {
+            let Row::O(_, customer, _) = order else {
+                continue;
+            };
+            for row in images.clone() {
+                if let Row::C(id, region) = row
+                    && id == customer
+                {
+                    let count = expected.entry(region.clone()).or_insert(0i64);
+                    *count = count
+                        .checked_add(1)
+                        .ok_or("view verification count overflow")?;
+                }
+            }
+        }
+        if counts != &expected {
+            return Err("view counts differ from reconstruction".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn counts(&self) -> &BTreeMap<String, i64> {
+        &self.counts
+    }
+
+    pub(super) fn plan(&self) -> Plan {
+        self.plan
+    }
+}
+
+fn customer_key(id: i64) -> [u8; 9] {
+    let mut key = [b'C'; 9];
+    key[1..].copy_from_slice(&id.to_be_bytes());
+    key
+}
+
+fn order_key(id: i64) -> [u8; 9] {
+    let mut key = [b'O'; 9];
+    key[1..].copy_from_slice(&id.to_be_bytes());
+    key
+}
+
+fn insert_index_entry(
+    index: &mut Option<OrdersByCustomer>,
+    customer_id: i64,
+    order_id: i64,
+) -> Outcome<()> {
+    if let Some(index) = index
+        && !index.entry(customer_id).or_default().insert(order_id)
+    {
+        return Err("duplicate view order index entry".into());
+    }
+    Ok(())
+}
+
+fn remove_index_entry(
+    index: &mut Option<OrdersByCustomer>,
+    customer_id: i64,
+    order_id: i64,
+) -> Outcome<()> {
+    if let Some(index) = index {
+        let orders = index
+            .get_mut(&customer_id)
+            .ok_or("missing view order index")?;
+        if !orders.remove(&order_id) {
+            return Err("missing view order index entry".into());
+        }
+        if orders.is_empty() {
+            index.remove(&customer_id);
+        }
+    }
+    Ok(())
+}
+
+fn collect_customer_orders(images: &Images, customers: &BTreeSet<i64>, orders: &mut BTreeSet<i64>) {
+    for row in images.values() {
+        if let Row::O(id, customer_id, _) = row
+            && customers.contains(customer_id)
+        {
+            orders.insert(*id);
+        }
+    }
+}
+
+fn collect_indexed_orders(
+    index: Option<&OrdersByCustomer>,
+    customers: &BTreeSet<i64>,
+    orders: &mut BTreeSet<i64>,
+) {
+    if let Some(index) = index {
+        for customer_id in customers {
+            if let Some(ids) = index.get(customer_id) {
+                orders.extend(ids);
+            }
+        }
+    }
+}
+
+fn add_delta(deltas: &mut BTreeMap<String, i64>, region: &str, weight: i64) -> Outcome<()> {
+    let next = deltas
+        .get(region)
+        .copied()
+        .unwrap_or(0)
+        .checked_add(weight)
+        .ok_or("view regional delta overflow")?;
+    if next == 0 {
+        deltas.remove(region);
+    } else {
+        deltas.insert(region.to_owned(), next);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn change(old: Option<Row>, new: Option<Row>) -> Change {
+        Change {
+            old,
+            new,
+            note: None,
+        }
+    }
+
+    fn images(rows: impl IntoIterator<Item = Row>) -> Images {
+        let mut images = Images::new();
+        for row in rows {
+            assert!(images.insert(row.key(), row).is_none());
+        }
+        images
+    }
+
+    fn count(view: &View, region: &str) -> i64 {
+        view.counts().get(region).copied().unwrap_or(0)
+    }
+
+    #[test]
+    fn plans_retain_unmatched_orders_for_later_customer_insert_and_delete() -> Outcome<()> {
+        for plan in [Plan::Scan, Plan::Indexed] {
+            let order = Row::O(4, 9, -500);
+            let mut view = View::new(plan);
+            view.apply(&[change(None, Some(order.clone()))])?;
+            let current = images([order.clone()]);
+            view.verify(&current)?;
+            assert!(view.counts().is_empty());
+
+            let customer = Row::C(9, "North".into());
+            view.apply(&[change(None, Some(customer.clone()))])?;
+            let current = images([customer.clone(), order.clone()]);
+            view.verify(&current)?;
+            assert_eq!(count(&view, "North"), 1);
+
+            view.apply(&[change(Some(customer), None)])?;
+            view.verify(&images([order]))?;
+            assert!(view.counts().is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn plans_apply_signed_crossing_and_simultaneous_moves_once_per_endpoint() -> Outcome<()> {
+        for plan in [Plan::Scan, Plan::Indexed] {
+            let c1 = Row::C(1, "North".into());
+            let c2 = Row::C(2, "South".into());
+            let c3 = Row::C(3, "East".into());
+            let o10 = Row::O(10, 1, 7);
+            let o20 = Row::O(20, 2, -1);
+            let initial = images([c1.clone(), c2.clone(), c3.clone(), o10.clone(), o20.clone()]);
+            let mut view = View::new(plan);
+            view.apply(&[
+                change(None, Some(c1.clone())),
+                change(None, Some(c2.clone())),
+                change(None, Some(c3.clone())),
+                change(None, Some(o10.clone())),
+                change(None, Some(o20.clone())),
+            ])?;
+            view.verify(&initial)?;
+
+            let negative = Row::O(10, 1, -7);
+            view.apply(&[change(Some(o10), Some(negative.clone()))])?;
+            view.verify(&images([
+                c1.clone(),
+                c2.clone(),
+                c3.clone(),
+                negative.clone(),
+                o20.clone(),
+            ]))?;
+            assert_eq!(count(&view, "North"), 1, "negative amount still joins");
+
+            let moved_c1 = Row::C(1, "West".into());
+            let moved_c2 = Row::C(2, "North".into());
+            let moved_o10 = Row::O(10, 2, 0);
+            let repeated_o10 = Row::O(10, 3, -9);
+            view.apply(&[
+                change(Some(c1), Some(moved_c1.clone())),
+                change(Some(c2), Some(moved_c2.clone())),
+                change(Some(negative), Some(moved_o10.clone())),
+                change(Some(moved_o10), Some(repeated_o10.clone())),
+            ])?;
+            let expected = images([moved_c1, moved_c2, c3, repeated_o10, o20]);
+            view.verify(&expected)?;
+            assert_eq!(view.counts().len(), 2);
+            assert_eq!(count(&view, "North"), 1);
+            assert_eq!(count(&view, "East"), 1);
+            assert_eq!(view.plan(), plan);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn both_plans_follow_the_same_alternate_continuation() -> Outcome<()> {
+        let mut views = [View::new(Plan::Scan), View::new(Plan::Indexed)];
+        let history = [
+            vec![
+                change(None, Some(Row::O(1, 8, 3))),
+                change(None, Some(Row::C(8, "A".into()))),
+            ],
+            vec![
+                change(Some(Row::C(8, "A".into())), Some(Row::C(8, "B".into()))),
+                change(Some(Row::O(1, 8, 3)), Some(Row::O(1, 9, 3))),
+            ],
+            vec![change(None, Some(Row::C(9, "B".into())))],
+            vec![change(Some(Row::O(1, 9, 3)), None)],
+        ];
+
+        for changes in history {
+            for view in &mut views {
+                view.apply(&changes)?;
+            }
+            let source = [views[0].images.clone()];
+            assert_eq!(views[0].counts(), views[1].counts());
+            views[0].verify(&source[0])?;
+            views[1].verify(&source[0])?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_verification_rejects_corrupt_and_unmatched_entries() -> Outcome<()> {
+        let order = Row::O(12, 99, 0);
+        let source = images([order.clone()]);
+        let mut view = View::new(Plan::Indexed);
+        view.apply(&[change(None, Some(order))])?;
+        view.verify(&source)?;
+        view.orders_by_customer.as_mut().unwrap().clear();
+        assert!(view.verify(&source).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_batch_keeps_the_original_endpoint() -> Outcome<()> {
+        let customer = Row::C(1, "North".into());
+        let order = Row::O(1, 1, 10);
+        let source = images([customer.clone(), order.clone()]);
+        let mut view = View::new(Plan::Indexed);
+        view.apply(&[
+            change(None, Some(customer.clone())),
+            change(None, Some(order.clone())),
+        ])?;
+        let before = view.clone();
+        let moved = Row::C(1, "South".into());
+        let result = view.apply(&[
+            change(Some(customer), Some(moved)),
+            change(Some(Row::O(1, 1, 11)), Some(Row::O(1, 1, 12))),
+        ]);
+        assert!(result.is_err());
+        assert_eq!(view, before);
+        view.verify(&source)?;
+        Ok(())
+    }
+
+    #[test]
+    fn exact_row_and_change_limits_are_admitted_and_one_over_is_rejected() -> Outcome<()> {
+        let mut rows = Vec::new();
+        for id in 0..16 {
+            rows.push(Row::C(id, format!("R{id}")));
+        }
+        for id in 0..16 {
+            rows.push(Row::O(id, id, -id));
+        }
+        let seed: Vec<_> = rows
+            .iter()
+            .cloned()
+            .map(|row| change(None, Some(row)))
+            .collect();
+        assert_eq!(seed.len(), MAX_CHANGES);
+
+        let mut view = View::new(Plan::Indexed);
+        view.apply(&seed)?;
+        let source = images(rows.clone());
+        view.verify(&source)?;
+        assert_eq!(source.len(), MAX_CURRENT_ROWS);
+
+        let extra = Row::O(16, 0, 1);
+        assert!(view.apply(&[change(None, Some(extra.clone()))]).is_err());
+        assert_eq!(view.images, source);
+        view.verify(&source)?;
+
+        let mut too_many = View::new(Plan::Scan);
+        let changes: Vec<_> = (0..=MAX_CHANGES)
+            .map(|id| change(None, Some(Row::C(id as i64, "x".into()))))
+            .collect();
+        assert!(too_many.apply(&changes).is_err());
+        assert!(too_many.images.is_empty());
+
+        let mut overfull = source.clone();
+        overfull.insert(extra.key(), extra);
+        assert!(view.verify(&overfull).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn plan_serde_uses_lowercase_discriminators() -> Outcome<()> {
+        assert_eq!(serde_json::to_string(&Plan::Scan)?, "\"scan\"");
+        assert_eq!(serde_json::to_string(&Plan::Indexed)?, "\"indexed\"");
+        Ok(())
+    }
+}

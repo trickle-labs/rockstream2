@@ -314,6 +314,29 @@ pub(super) fn binding(id: &str) -> Result<(u8, &str, &str, u64)> {
     Ok((version, origin, name, base.parse().map_err(msg)?))
 }
 
+// The MS-110 additive column can appear before any orders message.
+fn catalog_mapping(native: bool, online: bool, attributes: usize) -> Result<u8> {
+    if online {
+        require(native && attributes == 5, "online source mapping")?;
+    }
+    Ok(if !native {
+        0
+    } else if attributes == 6 {
+        2
+    } else {
+        1
+    })
+}
+
+#[test]
+fn online_mapping_is_fixed_even_without_an_orders_event() {
+    assert_eq!(catalog_mapping(true, true, 5).unwrap(), 1);
+    assert!(catalog_mapping(true, true, 6).is_err());
+    assert!(catalog_mapping(false, true, 5).is_err());
+    assert_eq!(catalog_mapping(true, false, 6).unwrap(), 2);
+    assert_eq!(catalog_mapping(false, false, 5).unwrap(), 0);
+}
+
 fn read_catalog(sql: &mut Connection, native: bool) -> Result<(String, [u32; 2], u8)> {
     let [db, pubid] = sql.one(
         r#"
@@ -348,13 +371,7 @@ fn read_catalog(sql: &mut Connection, native: bool) -> Result<(String, [u32; 2],
           AND (a.atttypid<>25 OR a.attcollation='"C"'::regcollation)
         ORDER BY c.relname,a.attnum LIMIT 6"#,
     )?;
-    let mapping = if !native {
-        0
-    } else if rows.len() == 6 {
-        2
-    } else {
-        1
-    };
+    let mapping = catalog_mapping(native, super::online_profile().map_err(msg)?, rows.len())?;
     let mut rel = [0; 2];
     let mut actual = rows.iter();
     for i in 0..2 {

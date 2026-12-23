@@ -52,6 +52,15 @@ trap 'rm -rf "$work"' EXIT
         ordinaryOverflow unconfirmed oldOwner newWal; do
         test -s "maintenance-${case}Test.json" || { echo "missing maintenance case: $case" >&2; exit 1; }
     done
+    "$quint" test "$models/lifecycle.qnt" --backend typescript --seed 557 --out-itf 'lifecycle-{test}.json'
+    for case in buildPin retention equalRowsStale restartOwner cancel lostReply \
+        dropProtection recreate staleEqualBypass staleOwnerBypass retentionGap \
+        missingTerminalReserve duplicateTerminal lateCompletion dropPinned earlyActivation \
+        wrongParentBypass; do
+        test -s "lifecycle-${case}Test.json" || { echo "missing lifecycle case: $case" >&2; exit 1; }
+    done
+    "$quint" run "$models/lifecycle.qnt" --backend typescript --invariant safe \
+        --max-samples 1000 --max-steps 20 --seed 557 --verbosity 1
     "$quint" test "$models/branch.qnt" --backend typescript --seed 557 --out-itf '{test}.json'
     test -s ambiguousDivergenceTest.json || { echo "missing B0 ambiguous divergence trace" >&2; exit 1; }
     test -s ambiguousDivergenceBeforeCasTest.json || { echo "missing B0 pre-CAS divergence retry trace" >&2; exit 1; }

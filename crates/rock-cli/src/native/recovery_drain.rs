@@ -217,7 +217,18 @@ pub(super) async fn drain(
     {
         return Err("unconfirmed drain".into());
     }
-    recovery_tail::verify_drain(store.as_ref(), path, &manifest, &images, continuation).await?;
+    let work = path
+        .starts_with("ms120-v1/")
+        .then_some(&mut engine.counters);
+    recovery_tail::verify_drain_with_work(
+        store.as_ref(),
+        path,
+        &manifest,
+        &images,
+        continuation,
+        work,
+    )
+    .await?;
     #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
     eprintln!(
         "DRAIN COMPLETE files={} epoch={} replay_after={} last_l0_seq={} next_wal={} continuation={:?} ready_tail={} checkpoints={}",
@@ -249,7 +260,7 @@ async fn flush_owner(
         return Err("incomplete WAL replay".into());
     }
     let state = State::restore_mode(db, engine, mode).await?;
-    if state.binding_source().is_none() {
+    if state.binding_source().is_none() || state.online() != path.starts_with("ms120-v1/") {
         return Err("source format mismatch".into());
     }
     drop(state);
@@ -1117,5 +1128,371 @@ mod tests {
             ));
         }
         Ok(())
+    }
+
+    mod ms120_l0_reservation {
+        use super::*;
+        use crate::native::state::lifecycle::{Control, Decision};
+        use std::time::Duration;
+
+        const NEGATIVE_PATH: &str = "ms120-v1/l0-eight-negative";
+        const POSITIVE_PATH: &str = "ms120-v1/l0-four-positive";
+        const BOOT: &str = "ms110:1:13:1:postgres:2:wfpub:3:4:5:wfslot:1";
+
+        fn no_compactor(mut settings: Settings) -> Settings {
+            settings.compactor_options = None;
+            settings.garbage_collector_options = None;
+            settings.flush_interval = None;
+            settings
+        }
+
+        fn engine<'a>(
+            plan: &'a rock_algebra::Plan,
+            schemas: &[rock_meta::RelationSchema; 2],
+        ) -> Engine<'a> {
+            Engine {
+                sales: JoinCountEngine::new(plan, LIMITS).unwrap(),
+                filtered: None,
+                schemas: schemas.clone(),
+                counters: Default::default(),
+            }
+        }
+
+        async fn inventory_at(
+            store: &dyn ObjectStore,
+            path: &str,
+        ) -> Outcome<super::super::super::recovery_budget::Cost> {
+            let mut list = store.list(Some(&format!("{path}/").into()));
+            let mut total = super::super::super::recovery_budget::Cost::default();
+            while let Some(item) = list.try_next().await? {
+                total.objects += 1;
+                total.bytes = total
+                    .bytes
+                    .checked_add(item.size)
+                    .ok_or("inventory overflow")?;
+            }
+            Ok(total)
+        }
+
+        async fn flush_durable(db: &Db, batch: slatedb::WriteBatch) -> Outcome<()> {
+            let handle = db.write(batch).await?;
+            db.flush_with_options(FlushOptions {
+                flush_type: FlushType::MemTable,
+            })
+            .await?;
+            handle.await_durable().await?;
+            Ok(())
+        }
+
+        async fn seed_pending(
+            store: Arc<dyn ObjectStore>,
+            path: &str,
+            table_limit: usize,
+            stock_settings: Settings,
+        ) -> Outcome<(VersionedManifest, recovery_tail::Verified)> {
+            let (plan, schemas) = crate::w1g_profile()?;
+            let mut kernel = engine(&plan, &schemas);
+            let db = Db::builder(path, store.clone())
+                .with_db_cache_disabled()
+                .with_settings(stock_settings.clone())
+                .build()
+                .await?;
+            let mut state = State::new(BOOT.into());
+            state.init_lifecycle();
+            let mut seed = state.apply(
+                &mut kernel,
+                &crate::native::Tx {
+                    lsn: crate::native::SourceEnd(1),
+                    xid: 0,
+                    bytes: 0,
+                    changes: vec![
+                        crate::native::Change {
+                            old: None,
+                            new: Some(crate::native::Row::C(1, "North".into())),
+                            note: None,
+                        },
+                        crate::native::Change {
+                            old: None,
+                            new: Some(crate::native::Row::O(7, 1, 50)),
+                            note: None,
+                        },
+                    ],
+                },
+            )?;
+            let first_epoch = db.manifest().writer_epoch();
+            seed.put(
+                b"owner",
+                recovery_tail::owner_value(
+                    path,
+                    first_epoch,
+                    recovery_tail::Continuation::Normal,
+                    super::super::super::recovery_budget::NORMAL_FRESH_READY_TAIL,
+                ),
+            );
+            flush_durable(&db, seed).await?;
+            assert_eq!(db.manifest().l0().len(), 1);
+
+            let build = Control::Build(1, 0, state.cut);
+            assert!(matches!(state.decide(build, first_epoch), Decision::Start));
+            state.select(build, first_epoch)?;
+            let head = state.control_batch()?;
+            flush_durable(&db, head).await?;
+            assert_eq!(db.manifest().l0().len(), 2);
+            db.close_with_options(CloseOptions { flush_type: None })
+                .await?;
+
+            let mut last_epoch = first_epoch;
+            for expected in 3..=table_limit {
+                let owner = Db::builder(path, store.clone())
+                    .with_db_cache_disabled()
+                    .with_settings(stock_settings.clone())
+                    .build()
+                    .await?;
+                let epoch = owner.manifest().writer_epoch();
+                assert!(epoch > last_epoch);
+                let mut update = slatedb::WriteBatch::new();
+                update.put(
+                    b"owner",
+                    recovery_tail::owner_value(
+                        path,
+                        epoch,
+                        recovery_tail::Continuation::Low,
+                        super::super::super::recovery_budget::LOW_DRAIN_TAIL,
+                    ),
+                );
+                flush_durable(&owner, update).await?;
+                assert_eq!(owner.manifest().l0().len(), expected);
+                last_epoch = epoch;
+                owner
+                    .close_with_options(CloseOptions { flush_type: None })
+                    .await?;
+            }
+            let manifest = Admin::builder(path, store.clone())
+                .build()
+                .read_manifest(None)
+                .await?
+                .ok_or("missing pending manifest")?;
+            assert_eq!(manifest.l0().len(), table_limit);
+            let verified = recovery_tail::verify(store, path, &manifest).await?;
+            assert_eq!(verified.continuation, recovery_tail::Continuation::Low);
+            assert_eq!(
+                verified.ready_tail,
+                super::super::super::recovery_budget::LOW_DRAIN_TAIL
+            );
+            assert!(verified.files <= 68);
+            Ok((manifest, verified))
+        }
+
+        fn drain_budget(
+            path: &str,
+            files: usize,
+            prior_drains: u64,
+            inventory: super::super::super::recovery_budget::Cost,
+        ) -> Outcome<(Budget, u64)> {
+            use super::super::super::recovery_budget::{
+                Budget, IdDemand, IdHighwater, LOW_DRAIN_TAIL,
+            };
+            use recovery_tail::Continuation::Low;
+
+            let remaining = LOW_DRAIN_TAIL
+                .checked_sub(prior_drains.checked_mul(62).ok_or("drain tail")?)
+                .ok_or("drain tail")?;
+            let writer = Budget::new(path).activate_drain_retry_stage(
+                inventory,
+                0,
+                remaining,
+                files,
+                prior_drains,
+                false,
+                Low,
+                Low,
+                LOW_DRAIN_TAIL,
+            )?;
+            let attempts = 3u64.checked_sub(prior_drains).ok_or("drain attempts")?;
+            writer.attach_ids(
+                IdHighwater::new(0, 0, 0, 0, 0, 0, 0),
+                IdDemand::low_for_tail_with_drains_and_cleanup(
+                    recovery_tail::MAX_BATCH_ROWS,
+                    LOW_DRAIN_TAIL,
+                    attempts,
+                    false,
+                )?,
+            )?;
+            let ready_tail = writer.ready_tail()?;
+            Ok((writer, ready_tail))
+        }
+
+        async fn drain_once(
+            store: Arc<dyn ObjectStore>,
+            path: &str,
+            manifest: &VersionedManifest,
+            verified: &recovery_tail::Verified,
+            writer: Budget,
+            ready_tail: u64,
+        ) -> Outcome<()> {
+            let (plan, schemas) = crate::w1g_profile()?;
+            let mut kernel = engine(&plan, &schemas);
+            drain(
+                store,
+                path,
+                no_compactor(crate::native::db::settings(true)),
+                manifest,
+                verified,
+                ready_tail,
+                writer,
+                &mut kernel,
+                None,
+            )
+            .await
+        }
+
+        async fn post_replay_interruption(
+            store: Arc<dyn ObjectStore>,
+            path: &str,
+        ) -> Outcome<(VersionedManifest, recovery_tail::Verified)> {
+            let db = Db::builder(path, store.clone())
+                .with_db_cache_disabled()
+                .with_settings(no_compactor(crate::native::db::settings(true)))
+                .build()
+                .await?;
+            let epoch = db.manifest().writer_epoch();
+            let mut owner = slatedb::WriteBatch::new();
+            owner.put(
+                b"owner",
+                recovery_tail::owner_value(
+                    path,
+                    epoch,
+                    recovery_tail::Continuation::Low,
+                    super::super::super::recovery_budget::LOW_DRAIN_TAIL,
+                ),
+            );
+            let handle = db.write(owner).await?;
+            db.flush_with_options(FlushOptions {
+                flush_type: FlushType::Wal,
+            })
+            .await?;
+            handle.await_durable().await?;
+            db.close_with_options(CloseOptions { flush_type: None })
+                .await?;
+            let manifest = Admin::builder(path, store.clone())
+                .build()
+                .read_manifest(None)
+                .await?
+                .ok_or("missing post-replay interrupted manifest")?;
+            let verified = recovery_tail::verify(store, path, &manifest).await?;
+            Ok((manifest, verified))
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn eight_l0_is_blocked_but_four_stock_slots_allow_interrupted_pending_drain()
+        -> Outcome<()> {
+            use super::super::super::recovery_budget::LOW_DRAIN_TAIL;
+
+            // Reproduce the old, unreserved online writer: eight overlapping
+            // L0s plus no compactor leave the mandatory owner flush blocked.
+            let negative_store = Arc::new(InMemory::new());
+            let legacy = no_compactor(crate::native::db::settings(true));
+            assert_eq!(legacy.l0_max_ssts, 8);
+            let (negative_manifest, negative_verified) =
+                seed_pending(negative_store.clone(), NEGATIVE_PATH, 8, legacy).await?;
+            let (negative_budget, negative_ready) = drain_budget(
+                NEGATIVE_PATH,
+                negative_verified.files,
+                0,
+                inventory_at(negative_store.as_ref(), NEGATIVE_PATH).await?,
+            )?;
+            let blocked = tokio::time::timeout(
+                Duration::from_millis(300),
+                drain_once(
+                    negative_store,
+                    NEGATIVE_PATH,
+                    &negative_manifest,
+                    &negative_verified,
+                    negative_budget,
+                    negative_ready,
+                ),
+            )
+            .await;
+            assert!(
+                blocked.is_err(),
+                "legacy eight-L0 owner flush unexpectedly completed"
+            );
+
+            // Online stock writers reserve four of the eight L0 slots. Keep
+            // compaction disabled so this proves room for the mandatory drain.
+            let positive_store = Arc::new(InMemory::new());
+            let stock = no_compactor(crate::native::db::writer_settings(true, POSITIVE_PATH));
+            assert_eq!((stock.l0_max_ssts, stock.l0_max_ssts_per_key), (4, 4));
+            assert!(stock.compactor_options.is_none());
+            let (prior, seed_verified) =
+                seed_pending(positive_store.clone(), POSITIVE_PATH, 4, stock.clone()).await?;
+            assert_eq!(prior.l0().len(), 4);
+            assert_eq!(seed_verified.continuation, recovery_tail::Continuation::Low);
+            assert_eq!(seed_verified.ready_tail, LOW_DRAIN_TAIL);
+            let (interrupted_manifest, retry_verified) =
+                post_replay_interruption(positive_store.clone(), POSITIVE_PATH).await?;
+            assert_eq!(interrupted_manifest.l0().len(), 4);
+            assert_eq!(
+                retry_verified.continuation,
+                recovery_tail::Continuation::Low
+            );
+            assert_eq!(retry_verified.ready_tail, LOW_DRAIN_TAIL);
+
+            let (retry_budget, ready_tail) = drain_budget(
+                POSITIVE_PATH,
+                retry_verified.files,
+                1,
+                inventory_at(positive_store.as_ref(), POSITIVE_PATH).await?,
+            )?;
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                drain_once(
+                    positive_store.clone(),
+                    POSITIVE_PATH,
+                    &interrupted_manifest,
+                    &retry_verified,
+                    retry_budget,
+                    ready_tail,
+                ),
+            )
+            .await??;
+
+            let recovered_manifest = Admin::builder(POSITIVE_PATH, positive_store.clone())
+                .build()
+                .read_manifest(None)
+                .await?
+                .ok_or("missing recovered manifest")?;
+            let recovered =
+                recovery_tail::verify(positive_store.clone(), POSITIVE_PATH, &recovered_manifest)
+                    .await?;
+            assert_eq!(recovered.continuation, recovery_tail::Continuation::Low);
+            assert_eq!(recovered.ready_tail, ready_tail);
+            assert_eq!(recovered.epoch, recovered_manifest.writer_epoch());
+
+            let recovered_db = Db::builder(POSITIVE_PATH, positive_store)
+                .with_db_cache_disabled()
+                .with_settings(no_compactor(crate::native::db::settings(true)))
+                .with_expected_epoch(recovered_manifest.writer_epoch())
+                .build()
+                .await?;
+            let owner = recovered_db
+                .get(b"owner")
+                .await?
+                .ok_or("missing drained owner")?;
+            let (path, epoch, continuation, tail) = recovery_tail::decode_owner(&owner)?;
+            assert_eq!(path, POSITIVE_PATH);
+            assert_eq!(epoch, recovered_manifest.writer_epoch());
+            assert_eq!(continuation, recovery_tail::Continuation::Low);
+            assert_eq!(tail, ready_tail);
+
+            let (plan, schemas) = crate::w1g_profile()?;
+            let mut hydrated_engine = engine(&plan, &schemas);
+            let hydrated = State::restore_mode(&recovered_db, &mut hydrated_engine, None).await?;
+            assert_eq!(hydrated.status()["status"], "pending");
+            assert_eq!(hydrated.status()["operation"], 1);
+            assert_eq!(hydrated.cut, crate::native::SourceEnd(1));
+            recovered_db.close().await?;
+            Ok(())
+        }
     }
 }

@@ -11,6 +11,7 @@ use serde_json::{from_slice, json, to_vec};
 use slatedb::{Db, WriteBatch};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) mod lifecycle;
 mod replacement;
 use replacement::Binding;
 
@@ -361,6 +362,10 @@ pub(super) struct State {
     overlap: Option<Overlap>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     binding: Option<Binding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lifecycle: Option<lifecycle::Lifecycle>,
+    #[serde(skip)]
+    wal_sizes: [usize; 3],
     #[serde(skip)]
     pub source: String,
     #[serde(skip)]
@@ -373,7 +378,7 @@ pub(super) struct State {
     paired: BTreeMap<i64, (i64, i64)>,
 }
 
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Overlap {
     mode: u8,
@@ -396,6 +401,17 @@ fn key(table: u8, id: i64) -> [u8; 9] {
 }
 
 impl Row {
+    pub(super) fn validate(&self) -> Outcome<()> {
+        match self {
+            Self::C(_, s) if s.len() <= 32 && !s.contains('\0') => {}
+            Self::O(_, _, n) => {
+                amount(*n)?;
+            }
+            _ => return Err("invalid source image".into()),
+        }
+        Ok(())
+    }
+
     pub(super) fn key(&self) -> [u8; 9] {
         match self {
             Self::C(id, _) => key(b'C', *id),
@@ -405,6 +421,13 @@ impl Row {
 }
 
 impl State {
+    fn catalog_name(&self, name: &str) -> String {
+        if self.online() {
+            format!("{name}/region-count-v1")
+        } else {
+            name.to_owned()
+        }
+    }
     pub fn new(source: String) -> Self {
         Self {
             source,
@@ -487,7 +510,11 @@ impl State {
         {
             return Err("invalid boundary receipt".into());
         }
-        Self::validate_notes(changes, !initial && self.mapping_version() == 2)?;
+        Self::validate_mutations(changes, initial, !initial && self.mapping_version() == 2)
+    }
+
+    fn validate_mutations(changes: &[Change], initial: bool, mapped: bool) -> Outcome<()> {
+        Self::validate_notes(changes, mapped)?;
         for change in changes {
             match (&change.old, &change.new) {
                 (None, None) => return Err("empty mutation".into()),
@@ -498,13 +525,7 @@ impl State {
                 _ => {}
             }
             for row in change.old.iter().chain(&change.new) {
-                match row {
-                    Row::C(_, s) if s.len() <= 32 && !s.contains('\0') => {}
-                    Row::O(_, _, n) => {
-                        amount(*n)?;
-                    }
-                    _ => return Err("invalid source image".into()),
-                }
+                row.validate()?;
             }
         }
         Ok(())
@@ -556,7 +577,8 @@ impl State {
             } else {
                 (CATALOG, crate::VIEW_SQL)
             };
-            let catalog = to_vec(&(catalog, sql, &self.source))?;
+            let name = self.catalog_name(catalog);
+            let catalog = to_vec(&(name, sql, &self.source))?;
             if catalog.len() > MAX_RECORD {
                 return Err("catalog capacity".into());
             }
@@ -634,13 +656,15 @@ impl State {
         if self.binding.is_some() {
             self.check_maps()?;
         }
-        let head = to_vec(&(&*self, self.counts()))?;
+        self.advance_view(parent)?;
+        self.validate_lifecycle(self.counts())?;
+        let mut head = to_vec(&(&*self, self.counts()))?;
+        if self.pending() && head.len() > self.head_limit() {
+            self.cancel_in_source_batch()?;
+            head = to_vec(&(&*self, self.counts()))?;
+        }
         engine.counters.head_bytes(head.len())?;
-        let head_limit = if self.overlap.is_some() {
-            MAX_OVERLAP_HEAD
-        } else {
-            MAX_HEAD
-        };
+        let head_limit = self.head_limit();
         if head.len() > head_limit {
             return Err("head capacity".into());
         }
@@ -892,6 +916,7 @@ impl State {
         {
             return Err("invalid head encoding or counts".into());
         }
+        state.validate_lifecycle(counts)?;
         let selected_request = request
             .map(|request| state.selected(request))
             .transpose()?
@@ -906,7 +931,7 @@ impl State {
         while let Some(entry) = scan.next().await? {
             let k = entry.key.as_ref();
             let v = entry.value.as_ref();
-            if request.is_some() {
+            if request.is_some() || state.online() {
                 engine
                     .counters
                     .charge_read_work(record_restore_work(k.len(), v.len())?)?;
@@ -931,7 +956,7 @@ impl State {
                     } else {
                         (CATALOG, crate::VIEW_SQL)
                     };
-                    if (catalog.as_str(), sql.as_str()) != expected {
+                    if catalog != state.catalog_name(expected.0) || sql != expected.1 {
                         return Err("incompatible catalog".into());
                     }
                     state.source = source;
@@ -965,6 +990,7 @@ impl State {
         state.restore_binding(owner.as_deref())?;
         state.validate_boundary()?;
         state.verify(engine)?;
+        state.restore_view()?;
         if selected_request {
             // Keep the work cap active through the complete selected-state
             // scan and verification; subsequent ordinary work starts after it.
@@ -987,25 +1013,38 @@ impl State {
         Self::restore_mode_for_request(db, engine, Some(mode), Some(request)).await
     }
 
-    fn verify(&self, engine: &mut Engine<'_>) -> Outcome<()> {
-        // Check the receipt against the final image, including repeated updates.
-        engine.counters.recovery(self.images.len(), 0)?;
-        let mut prior = self.images.clone();
+    // Reverse the complete receipt before applying the committed row limit.
+    fn verify_receipt(&self, mut prior: BTreeMap<[u8; 9], Row>) -> Outcome<()> {
         for change in self.receipt.2.iter().rev() {
-            if let Some(row) = &change.new {
-                engine.counters.recovery(1, 0)?;
-                if prior.remove(&row.key()).as_ref() != Some(row) {
-                    return Err("receipt postimage".into());
-                }
+            if let Some(row) = &change.new
+                && prior.remove(&row.key()).as_ref() != Some(row)
+            {
+                return Err("receipt postimage".into());
             }
             if let Some(row) = &change.old {
-                engine.counters.recovery(1, 0)?;
                 restore_receipt_preimage(&mut prior, row)?;
             }
         }
-        if prior.len() > MAX_ROWS || (self.sequence.0 == 1 && !prior.is_empty()) {
+        let limit = if self.online() {
+            lifecycle::ROWS
+        } else {
+            MAX_ROWS
+        };
+        if prior.len() > limit || (self.sequence.0 == 1 && !prior.is_empty()) {
             return Err("receipt parent".into());
         }
+        Ok(())
+    }
+
+    fn verify(&self, engine: &mut Engine<'_>) -> Outcome<()> {
+        engine.counters.recovery(self.images.len(), 0)?;
+        for change in &self.receipt.2 {
+            engine.counters.recovery(
+                usize::from(change.new.is_some()) + usize::from(change.old.is_some()),
+                0,
+            )?;
+        }
+        self.verify_receipt(self.images.clone())?;
         // Rebuild in bounded chunks. Replaying one row at a time repeatedly
         // probes a growing arrangement, while one full batch has quadratic
         // cross-input work and can exceed the per-kernel reserve.
@@ -1019,7 +1058,9 @@ impl State {
             })
             .collect();
         engine.counters.recovery(changes.len(), 0)?;
-        for batch in changes.chunks(HYDRATION_BATCH) {
+        // At 32 rows the two joins cost less with single inserts,
+        // including distinct maximally escaped regions.
+        for batch in changes.chunks(if self.online() { 1 } else { HYDRATION_BATCH }) {
             engine.advance(batch)?;
             if self.overlap.as_ref().is_some_and(|o| o.mode == 5) {
                 engine.advance_filtered(batch)?;

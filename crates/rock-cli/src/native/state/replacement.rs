@@ -31,7 +31,7 @@ struct Frozen {
     failed: usize,
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Binding {
     source: String,
@@ -160,6 +160,44 @@ impl State {
         self.sequence.0 == 1 && self.binding.as_ref().is_some_and(|b| !b.gaps.is_empty())
     }
 
+    pub(super) fn preserves_groups(&self, prior: &Self, multiple_inputs: bool) -> bool {
+        let preserved = |before, after, good, same_result| match (before, after) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a == b && same_result,
+            // Across multiple inputs the first failure can be anywhere strictly after the old cut.
+            (None, Some(b)) if multiple_inputs => {
+                prior.cut <= good
+                    && good < b
+                    && b <= self.cut
+                    && (good != prior.cut || same_result && b < self.cut)
+            }
+            (None, Some(b)) => b == self.cut && same_result,
+            _ => false,
+        };
+        if !preserved(
+            prior.failed,
+            self.failed,
+            self.orders_cut,
+            prior.orders_cut == self.orders_cut
+                && (!self.online() || prior.wal_sizes[2] == self.wal_sizes[2]),
+        ) {
+            return false;
+        }
+        match (&prior.overlap, &self.overlap) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.mode == b.mode
+                    && preserved(
+                        a.r3_failed,
+                        b.r3_failed,
+                        b.r3_cut,
+                        a.r3_cut == b.r3_cut && a.r3 == b.r3,
+                    )
+            }
+            _ => false,
+        }
+    }
+
     // Compare the durable heads directly. A later manifest-only activation
     // can raise the manifest epoch without changing the selected owner.
     pub(in crate::native) fn matches_parent(
@@ -171,7 +209,8 @@ impl State {
         let (Some(old), Some(new)) = (&prior.binding, &self.binding) else {
             return false;
         };
-        if self.receipt.0 != self.cut
+        if !self.matches_extension(prior)
+            || self.receipt.0 != self.cut
             || (self.receipt.1 == 0) != self.replacement_seed()
             || Self::validate_notes(
                 &self.receipt.2,
@@ -181,29 +220,8 @@ impl State {
         {
             return false;
         }
-        let preserved = |before, after, same_result| match (before, after) {
-            (None, None) => true,
-            (Some(a), Some(b)) => a == b && same_result,
-            (None, Some(b)) => b == self.cut && same_result,
-            _ => false,
-        };
-        if !preserved(
-            prior.failed,
-            self.failed,
-            prior.orders_cut == self.orders_cut,
-        ) {
+        if !self.preserves_groups(prior, false) {
             return false;
-        }
-        match (&prior.overlap, &self.overlap) {
-            (None, None) => {}
-            (Some(a), Some(b))
-                if a.mode == b.mode
-                    && preserved(
-                        a.r3_failed,
-                        b.r3_failed,
-                        a.r3_cut == b.r3_cut && a.r3 == b.r3,
-                    ) => {}
-            _ => return false,
         }
         if !self.replacement_seed() {
             return prior.sequence.0.checked_add(1) == Some(self.sequence.0)
@@ -292,7 +310,8 @@ impl State {
     ) -> Outcome<WriteBatch> {
         // Check identity before consulting even an equal-end receipt.
         let b = self.binding.as_mut().ok_or("missing binding")?;
-        if b.source != source
+        if self.lifecycle.is_some() && mapping != 1
+            || b.source != source
             || mapping < b.mapping
             || (tx.lsn == self.cut && mapping != b.mapping)
             || mapping > 2
@@ -503,6 +522,17 @@ impl State {
         Ok(())
     }
 
+    pub(super) fn online_seed(&self) -> Outcome<SourceEnd> {
+        let b = self.binding.as_ref().ok_or("missing online binding")?;
+        let (1, _, "wfslot", end) = binding(&b.source)? else {
+            return Err("invalid online binding".into());
+        };
+        if b.mapping != 1 || !b.gaps.is_empty() || b.orders.is_some() || b.r3.is_some() {
+            return Err("invalid online binding".into());
+        }
+        Ok(SourceEnd(end))
+    }
+
     pub(super) fn restore_binding(&mut self, owner: Option<&[u8]>) -> Outcome<()> {
         let Some(b) = &self.binding else {
             return if self.source.starts_with("ms110:") {
@@ -514,7 +544,11 @@ impl State {
         let (installation, writer, _, _) =
             super::super::recovery_tail::decode_owner(owner.ok_or("missing owner")?)?;
         let bucket = installation
-            .strip_prefix("ms110-v3/")
+            .strip_prefix(if self.online() {
+                "ms120-v1/"
+            } else {
+                "ms110-v3/"
+            })
             .ok_or("invalid owner")?;
         if bucket.is_empty()
             || bucket.contains('/')
@@ -571,6 +605,9 @@ impl State {
     }
 
     pub(in crate::native) fn read(&self, cmd: &str) -> serde_json::Value {
+        if self.online() && cmd == "view" {
+            return self.view();
+        }
         let mut result = self.result(cmd);
         if self.binding.is_some()
             && (result.get("rows").is_some() || result.get("failed").is_some())

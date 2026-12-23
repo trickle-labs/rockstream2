@@ -1,0 +1,1173 @@
+//! MS-120. The writer discards scratch on any uncertain outcome.
+use super::*;
+pub(in crate::native) mod preflight;
+use crate::native::view::{Plan, View};
+use serde::{Deserialize, Serialize};
+use serde_json::Value as Json;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub(super) const ROWS: usize = 32;
+const TAIL: usize = 4;
+const TURN: usize = 4;
+const WINDOW_MS: u64 = 20_000;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Operation(u64);
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Generation(u64);
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Selected {
+    generation: Generation,
+    plan: Plan,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(in crate::native) enum Reason {
+    Operator,
+    Timeout,
+    Capacity,
+    Evaluation,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Boundary {
+    sequence: u64,
+    end: SourceEnd,
+    xid: u32,
+}
+
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Delta {
+    parent: SourceEnd,
+    next: Boundary,
+    #[serde(deserialize_with = "bounded_sequence::<_, _, ROWS>")]
+    changes: Vec<Change>,
+}
+
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Build {
+    started_ms: u64,
+    #[serde(deserialize_with = "bounded_sequence::<_, _, ROWS>")]
+    snapshot: Vec<Row>,
+    #[serde(deserialize_with = "bounded_sequence::<_, _, TAIL>")]
+    tail: Vec<Delta>,
+}
+
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Phase {
+    Pending(Build),
+    Active(Boundary),
+    Cancelled(Boundary, Reason),
+    Dropped,
+}
+
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Intent {
+    id: Operation,
+    parent: Option<Selected>,
+    start: Boundary,
+    phase: Phase,
+}
+impl Intent {
+    fn target(&self) -> Selected {
+        Selected {
+            generation: Generation(self.id.0),
+            plan: match self.parent.map(|p| p.plan) {
+                Some(Plan::Scan) => Plan::Indexed,
+                _ => Plan::Scan,
+            },
+        }
+    }
+    fn active(&self) -> Option<Selected> {
+        match self.phase {
+            Phase::Pending(_) | Phase::Cancelled(..) => self.parent,
+            Phase::Active(_) => Some(self.target()),
+            Phase::Dropped => None,
+        }
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Lifecycle {
+    revision: u64,
+    source_revision: u64,
+    before: Parent,
+    #[serde(deserialize_with = "bounded_sequence::<_, _, ROWS>")]
+    coverage: Vec<Row>,
+    #[serde(skip)]
+    owner: u64,
+    last: Option<Intent>,
+    #[serde(deserialize_with = "bounded_result_map")]
+    rows: BTreeMap<String, i64>,
+    #[serde(skip)]
+    live: Option<View>,
+    #[serde(skip)]
+    work: usize,
+    #[serde(skip)]
+    scratch: Option<Scratch>,
+}
+
+// A MemTable flush may collapse successive versions. Keep only the
+// predecessor facts needed to validate the retained transition.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Parent {
+    revision: u64,
+    operation: Operation,
+    active: Option<Selected>,
+    pending: bool,
+}
+
+impl Lifecycle {
+    fn parent(&self) -> Parent {
+        Parent {
+            revision: self.revision,
+            operation: self.id(),
+            active: self.active(),
+            pending: self.pending().is_some(),
+        }
+    }
+    fn begin(&mut self, data: bool) -> Outcome<()> {
+        self.before = self.parent();
+        self.revision = self
+            .revision
+            .max(self.owner)
+            .checked_add(1)
+            .ok_or("native revision exhausted")?;
+        if data {
+            self.source_revision = self.revision;
+        }
+        Ok(())
+    }
+    // Count only revisions after the surviving predecessor. Capacity cancellation can
+    // share an input revision only if that input was consumed during this build.
+    fn separate_finish(&self, since: u64) -> bool {
+        self.last.as_ref().is_some_and(|r| match r.phase {
+            Phase::Active(_) => true,
+            Phase::Cancelled(at, why) => {
+                why != Reason::Capacity
+                    || self.source_revision != self.revision
+                    || at.sequence <= since.max(r.start.sequence)
+            }
+            _ => false,
+        })
+    }
+    fn legal(&self, point: Boundary) -> bool {
+        let p = self.before;
+        if self.revision <= p.revision
+            || self.source_revision == 0
+            || self.source_revision > self.revision
+        {
+            return false;
+        }
+        if self.revision == 1 {
+            return p == Parent::default() && self.last.is_none() && point.sequence == 1;
+        }
+        if p.revision == 0 {
+            return false;
+        }
+        if (point.sequence == 1) != (self.source_revision == 1)
+            || self.source_revision < point.sequence
+            || self
+                .revision
+                .checked_sub(point.sequence)
+                .and_then(|n| n.checked_sub(u64::from(self.separate_finish(0))))
+                .is_none_or(|slots| self.id().0 > slots)
+        {
+            return false;
+        }
+        if self.revision == self.source_revision {
+            if self.id() != p.operation || self.active() != p.active {
+                return false;
+            }
+            let Some(r) = &self.last else {
+                return !p.pending;
+            };
+            // Source commits can extend, cancel for capacity, or carry an older outcome.
+            return r.start.sequence < point.sequence
+                && match &r.phase {
+                    Phase::Pending(b) => p.pending && !b.tail.is_empty(),
+                    Phase::Cancelled(at, Reason::Capacity) if p.pending => *at == point,
+                    Phase::Cancelled(at, _) | Phase::Active(at) => {
+                        !p.pending && at.sequence < point.sequence
+                    }
+                    Phase::Dropped => !p.pending,
+                };
+        }
+        let Some(r) = &self.last else { return false };
+        r.parent == p.active
+            && self.source_revision <= p.revision
+            && match &r.phase {
+                Phase::Pending(_) | Phase::Dropped => {
+                    !p.pending && p.operation.0.checked_add(1) == Some(r.id.0) && r.start == point
+                }
+                Phase::Cancelled(at, _) | Phase::Active(at) => {
+                    // Without updates the preceding logical head was admission itself.
+                    p.pending
+                        && r.id == p.operation
+                        && *at == point
+                        && (r.start == point) == (p.revision > self.source_revision)
+                }
+            }
+    }
+}
+
+impl Lifecycle {
+    // Compaction can skip states but cannot revise a request or revive an old binding.
+    fn follows(&self, prev: &Self, upper: Boundary) -> bool {
+        if self.before.operation.0 < prev.id().0 {
+            return false;
+        }
+        if self.id() == prev.id() {
+            let Some(before) = prev.pending() else {
+                return self.last == prev.last;
+            };
+            let (Some(old), Some(new)) = (&prev.last, &self.last) else {
+                return false;
+            };
+            return new.start == old.start
+                && new.parent == old.parent
+                && match &new.phase {
+                    Phase::Pending(after) => after.extends(before),
+                    Phase::Active(at) | Phase::Cancelled(at, _) => upper.precedes(*at),
+                    Phase::Dropped => false,
+                };
+        }
+        let Some(new) = &self.last else { return false };
+        upper.precedes(new.start)
+            && (upper != new.start
+                || self
+                    .pending()
+                    .is_none_or(|build| build.snapshot == prev.coverage))
+            && (new.parent == prev.active()
+                || prev.last.as_ref().is_some_and(|old| {
+                    matches!(old.phase, Phase::Pending(_)) && new.parent == Some(old.target())
+                })
+                || (prev.id().0.checked_add(1) != Some(new.id.0)
+                    && new.parent.is_none_or(|p| p.generation.0 > prev.id().0)))
+    }
+}
+
+impl Build {
+    fn extends(&self, prior: &Self) -> bool {
+        self.started_ms == prior.started_ms
+            && self.snapshot == prior.snapshot
+            && self.tail.starts_with(&prior.tail)
+    }
+}
+
+// Validate all old images, including unmatched orders, against retained coverage.
+fn replay<'a>(
+    rows: &'a [Row],
+    transactions: impl Iterator<Item = &'a [Change]>,
+    expected: &[Row],
+) -> bool {
+    let mut images: BTreeMap<_, _> = rows.iter().map(|r| (r.key(), r)).collect();
+    if images.len() != rows.len() {
+        return false;
+    }
+    for changes in transactions {
+        for change in changes {
+            if let Some(old) = &change.old
+                && images.remove(&old.key()) != Some(old)
+            {
+                return false;
+            }
+            if let Some(new) = &change.new
+                && images.insert(new.key(), new).is_some()
+            {
+                return false;
+            }
+        }
+        if images.len() > ROWS {
+            return false;
+        }
+    }
+    images.into_values().eq(expected)
+}
+
+impl State {
+    pub(in crate::native) fn set_owner_sequence(&mut self, seq: u64) {
+        if let Some(l) = &mut self.lifecycle {
+            l.owner = seq;
+        }
+    }
+    pub(in crate::native) fn check_revision(&self, seq: u64) -> Outcome<()> {
+        if self.lifecycle.as_ref().is_some_and(|l| l.revision != seq) {
+            return Err("wrong native head revision".into());
+        }
+        Ok(())
+    }
+    pub(in crate::native) fn check_selected_parent(
+        &self,
+        prior: &Self,
+        installation: &str,
+        epoch: u64,
+    ) -> Outcome<()> {
+        let l = self.lifecycle.as_ref().ok_or("missing lifecycle")?;
+        let prev = prior
+            .lifecycle
+            .as_ref()
+            .ok_or("missing previous lifecycle")?;
+        if l.before.revision < prev.revision || l.source_revision < prev.source_revision {
+            return Err("regressing selected head".into());
+        }
+        let valid = if l.before.revision == prev.revision {
+            if l.source_revision == l.revision {
+                self.matches_parent(prior, installation, epoch)
+            } else {
+                self.matches_control(prior)
+            }
+        } else {
+            self.follows_source(prior, prev, l) && l.follows(prev, prior.boundary())
+        };
+        if !valid {
+            return Err("discontinuous selected head".into());
+        }
+        Ok(())
+    }
+    pub(in crate::native) fn source_revision(&self) -> Option<u64> {
+        self.lifecycle.as_ref().map(|l| l.source_revision)
+    }
+
+    fn check_live(&self) -> Outcome<()> {
+        let Some(l) = &self.lifecycle else {
+            return Ok(());
+        };
+        if !self.images.values().eq(&l.coverage)
+            || l.active().map(|a| a.plan) != l.live.as_ref().map(View::plan)
+        {
+            return Err("wrong live continuation".into());
+        }
+        if let Some(live) = &l.live {
+            live.verify(&self.images)?;
+            if live.counts() != &l.rows {
+                return Err("wrong live rows".into());
+            }
+        }
+        Ok(())
+    }
+}
+struct Scratch {
+    view: View,
+    copied: usize,
+    applied: usize,
+    verified: Option<(u64, Operation, Boundary)>,
+}
+
+fn clock() -> Option<u64> {
+    u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_millis(),
+    )
+    .ok()
+}
+
+fn inserts(rows: impl Iterator<Item = Row>) -> Vec<Change> {
+    rows.map(|r| Change {
+        old: None,
+        new: Some(r),
+        note: None,
+    })
+    .collect()
+}
+
+impl Lifecycle {
+    fn active(&self) -> Option<Selected> {
+        self.last.as_ref().and_then(Intent::active)
+    }
+    fn pending(&self) -> Option<&Build> {
+        match &self.last.as_ref()?.phase {
+            Phase::Pending(b) => Some(b),
+            _ => None,
+        }
+    }
+    fn id(&self) -> Operation {
+        self.last.as_ref().map_or(Operation(0), |r| r.id)
+    }
+    fn cancel(&mut self, at: Boundary, reason: Reason) -> Outcome<()> {
+        let r = self.last.as_mut().ok_or("no build")?;
+        if !matches!(r.phase, Phase::Pending(_)) {
+            return Err("stale cancellation".into());
+        }
+        r.phase = Phase::Cancelled(at, reason);
+        self.scratch = None;
+        Ok(())
+    }
+}
+
+impl Build {
+    fn expired(&self, now: Option<u64>) -> bool {
+        now.and_then(|t| t.checked_sub(self.started_ms))
+            .is_none_or(|age| age >= WINDOW_MS)
+    }
+    fn fits(&self, changes: usize) -> bool {
+        self.tail.len() < TAIL
+            && self
+                .tail
+                .iter()
+                .try_fold(changes, |n, d| n.checked_add(d.changes.len()))
+                .is_some_and(|n| n <= ROWS)
+    }
+}
+impl Build {
+    fn validate(&self, mut point: Boundary, state: &State) -> Outcome<()> {
+        if self.started_ms.checked_add(WINDOW_MS).is_none()
+            || self.snapshot.windows(2).any(|w| w[0].key() >= w[1].key())
+        {
+            return Err("invalid build snapshot".into());
+        }
+        for row in &self.snapshot {
+            row.validate()?;
+        }
+        let mut remaining = ROWS;
+        for d in &self.tail {
+            remaining = remaining
+                .checked_sub(d.changes.len())
+                .ok_or("tail capacity")?;
+            if d.parent != point.end
+                || d.next.end <= point.end
+                || d.next.xid == 0
+                || point.sequence.checked_add(1) != Some(d.next.sequence)
+                || d.changes.is_empty()
+            {
+                return Err("discontinuous build".into());
+            }
+            if !state.group_cuts_fit(point, d.next) {
+                return Err("frozen group contradicts retained input".into());
+            }
+            State::validate_mutations(&d.changes, false, false)?;
+            point = d.next;
+        }
+        if point != state.boundary()
+            || self
+                .tail
+                .last()
+                .is_some_and(|d| d.changes != state.receipt.2)
+        {
+            return Err("missing build input".into());
+        }
+        Ok(())
+    }
+}
+impl State {
+    fn boundary(&self) -> Boundary {
+        Boundary {
+            sequence: self.sequence.0,
+            end: self.cut,
+            xid: self.receipt.1,
+        }
+    }
+    pub(in crate::native) fn init_lifecycle(&mut self) {
+        self.lifecycle = Some(Lifecycle::default());
+    }
+    pub(in crate::native) fn online(&self) -> bool {
+        self.lifecycle.is_some()
+    }
+    pub(in crate::native) fn pristine(&self) -> bool {
+        self.lifecycle.as_ref().is_none_or(|l| l.last.is_none())
+    }
+    pub(in crate::native) fn remember_sizes(&mut self, sizes: [usize; 3]) {
+        self.wal_sizes = sizes;
+    }
+    pub(in crate::native) fn pending(&self) -> bool {
+        self.lifecycle
+            .as_ref()
+            .is_some_and(|l| l.pending().is_some())
+    }
+    pub(in crate::native) fn needs_step(&self) -> bool {
+        self.pending()
+            && self
+                .lifecycle
+                .as_ref()
+                .and_then(|l| l.scratch.as_ref())
+                .is_none_or(|s| s.verified.is_none())
+    }
+    pub(in crate::native) fn expired(&self) -> bool {
+        self.lifecycle
+            .as_ref()
+            .and_then(Lifecycle::pending)
+            .is_some_and(|b| b.expired(clock()))
+    }
+
+    pub(super) fn view(&self) -> Json {
+        let Some(l) = &self.lifecycle else {
+            return json!({"error":"unsupported command"});
+        };
+        let Some(a) = l.active() else {
+            return json!({"error":"absent"});
+        };
+        json!({"generation":a.generation,"plan":a.plan,"cut":self.cut,"sequence":self.sequence,"rows":l.rows})
+    }
+
+    pub(in crate::native) fn record_activation_work(&mut self, work: usize) -> Outcome<()> {
+        self.lifecycle.as_mut().ok_or("missing online head")?.work = work;
+        Ok(())
+    }
+
+    pub(in crate::native) fn status(&self) -> Json {
+        let Some(l) = &self.lifecycle else {
+            return json!({"status":"rejected"});
+        };
+        let Some(r) = &l.last else {
+            return json!({"status":"absent"});
+        };
+        let (status, at, reason) = match &r.phase {
+            Phase::Dropped => ("dropped", r.start, None),
+            Phase::Cancelled(at, why) => ("cancelled", *at, Some(why)),
+            Phase::Active(at) => ("active", *at, None),
+            Phase::Pending(_) if l.scratch.as_ref().is_some_and(|s| s.verified.is_some()) => {
+                ("verified", self.boundary(), None)
+            }
+            Phase::Pending(_) => ("pending", self.boundary(), None),
+        };
+        let s = l.scratch.as_ref();
+        let b = l.pending();
+        json!({"activation_work":l.work,"status":status,"operation":r.id,"parent":r.parent,"active":l.active(),
+            "start":r.start,"at":at,"reason":reason,"copied":s.map_or(0,|s|s.copied),
+            "applied":s.map_or(0,|s|s.applied),"retained":b.map_or(0,|b|b.tail.len()),
+            "started_ms":b.map(|b|b.started_ms)})
+    }
+    pub(super) fn advance_view(&mut self, parent: SourceEnd) -> Outcome<()> {
+        let next = self.boundary();
+        let Some(l) = &mut self.lifecycle else {
+            return Ok(());
+        };
+        if self.images.len() > ROWS || self.receipt.2.len() > ROWS {
+            return Err("online source capacity".into());
+        }
+        l.begin(true)?;
+        l.coverage = self.images.values().cloned().collect();
+        if let Some(live) = &mut l.live {
+            live.apply(&self.receipt.2)?;
+            l.rows.clone_from(live.counts());
+        }
+        if let Some(Intent {
+            phase: Phase::Pending(b),
+            ..
+        }) = &mut l.last
+        {
+            if let Some(s) = &mut l.scratch {
+                s.verified = None;
+            }
+            if !b.fits(self.receipt.2.len()) {
+                l.cancel(next, Reason::Capacity)?;
+            } else {
+                b.tail.push(Delta {
+                    parent,
+                    next,
+                    changes: self.receipt.2.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn restore_view(&mut self) -> Outcome<()> {
+        self.validate_lifecycle(self.counts())?;
+        let Some(l) = &mut self.lifecycle else {
+            return Ok(());
+        };
+        if let Some(active) = l.active() {
+            let mut view = View::new(active.plan);
+            view.apply(&inserts(self.images.values().cloned()))?;
+            l.live = Some(view);
+        }
+        self.check_live()
+    }
+
+    // An obsolete active head can be followed by a drop and never hydrated.
+    pub(in crate::native) fn validate_recovered_head(&self, sizes: [usize; 3]) -> Outcome<()> {
+        self.validate_lifecycle(sizes)?;
+        if let Some(l) = &self.lifecycle {
+            self.verify_receipt(
+                l.coverage
+                    .iter()
+                    .map(|row| (row.key(), row.clone()))
+                    .collect(),
+            )?;
+            if l.active().is_some() {
+                View::verify_counts(l.coverage.iter(), &l.rows)?;
+            }
+        }
+        Ok(())
+    }
+
+    // A group's last good cut and first failure are consecutive transactions.
+    // Check every known interval, including individual retained changes.
+    fn group_cuts_fit(&self, from: Boundary, to: Boundary) -> bool {
+        let Some(n) = to.sequence.checked_sub(from.sequence) else {
+            return false;
+        };
+        let Some(mut max_steps) = to.end.0.checked_sub(from.end.0) else {
+            return false;
+        };
+        let mut pairs = [
+            self.failed.map(|f| (self.orders_cut, f)),
+            self.overlap
+                .as_ref()
+                .and_then(|o| o.r3_failed.map(|f| (o.r3_cut, f))),
+        ];
+        pairs.sort_unstable();
+        if pairs[0] == pairs[1] {
+            pairs[0] = None;
+        }
+        // At most two frozen pairs and three open gaps. Only gaps can absorb extra inputs.
+        let mut last = from.end;
+        let mut min_steps = 0;
+        for (good, failed) in pairs.into_iter().flatten() {
+            if failed <= from.end || good >= to.end {
+                continue;
+            }
+            if good < last || good >= failed || failed > to.end {
+                return false;
+            }
+            min_steps += 1 + u64::from(last < good);
+            // The disjoint open interiors cannot contain any other transaction end.
+            max_steps -= failed.0 - good.0 - 1;
+            last = failed;
+        }
+        min_steps += u64::from(last < to.end);
+        (min_steps..=max_steps).contains(&n)
+    }
+
+    pub(in crate::native) fn validate_lifecycle(&self, sizes: [usize; 3]) -> Outcome<()> {
+        let Some(l) = &self.lifecycle else {
+            return Ok(());
+        };
+        let seed = Boundary {
+            sequence: 1,
+            end: self.online_seed()?,
+            xid: 0,
+        };
+        if !l.legal(self.boundary())
+            || self.failed.is_none() && self.orders_cut != self.cut
+            || self
+                .overlap
+                .as_ref()
+                .is_some_and(|o| o.r3_failed.is_none() && o.r3_cut != self.cut)
+            || !self.group_cuts_fit(seed, self.boundary())
+            || self
+                .failed
+                .is_some_and(|f| !self.valid_failure(false, self.orders_cut, f))
+            || self.overlap.as_ref().is_some_and(|o| {
+                o.r3_failed
+                    .is_some_and(|f| !self.valid_failure(true, o.r3_cut, f))
+            })
+            || l.coverage.len() != sizes[0]
+            || l.coverage.windows(2).any(|w| w[0].key() >= w[1].key())
+            || sizes.into_iter().any(|n| n > ROWS)
+            || l.rows.len() > ROWS
+            || (l.active().is_none() && !l.rows.is_empty())
+            || self.overlap.as_ref().is_some_and(|o| {
+                o.mode != 5
+                    || [o.r2.len(), o.r3.len(), o.r4.len(), o.r5.len()]
+                        .into_iter()
+                        .any(|n| n > ROWS)
+            })
+        {
+            return Err("invalid online binding".into());
+        }
+        for row in &l.coverage {
+            row.validate()?;
+        }
+        if let Some(r) = &l.last {
+            let at = match &r.phase {
+                Phase::Pending(b) => {
+                    b.validate(r.start, self)?;
+                    if !replay(
+                        &b.snapshot,
+                        b.tail.iter().map(|d| d.changes.as_slice()),
+                        &l.coverage,
+                    ) {
+                        return Err("wrong build coverage".into());
+                    }
+                    self.boundary()
+                }
+                Phase::Cancelled(at, _) | Phase::Active(at) => *at,
+                Phase::Dropped if r.parent.is_some() => r.start,
+                Phase::Dropped => return Err("drop without generation".into()),
+            };
+            // Capacity cancellation can consume the first transaction that did not fit.
+            let limit = if l.source_revision == l.revision
+                && matches!(r.phase, Phase::Cancelled(_, Reason::Capacity))
+            {
+                TAIL + 1
+            } else {
+                TAIL
+            };
+            if r.id.0 == 0
+                || r.parent
+                    .is_some_and(|p| p.generation.0 == 0 || p.generation.0 >= r.id.0)
+                || !seed.precedes(r.start)
+                || at
+                    .sequence
+                    .checked_sub(r.start.sequence)
+                    .is_none_or(|n| n > limit as u64)
+                || !self.group_cuts_fit(seed, r.start)
+                || !self.group_cuts_fit(r.start, at)
+                || !self.group_cuts_fit(at, self.boundary())
+                || !r.start.precedes(at)
+                || !at.precedes(self.boundary())
+            {
+                return Err("invalid lifecycle outcome".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Boundary {
+    fn precedes(self, other: Self) -> bool {
+        (self.sequence == 1) == (self.xid == 0)
+            && (self == other || self.sequence < other.sequence && self.end < other.end)
+    }
+}
+impl State {
+    fn same_source(&self, prior: &Self, a: &Lifecycle, b: &Lifecycle) -> bool {
+        b.source_revision == a.source_revision
+            && b.coverage == a.coverage
+            && self.boundary() == prior.boundary()
+            && self.receipt == prior.receipt
+            && self.orders_cut == prior.orders_cut
+            && self.failed == prior.failed
+            && self.binding == prior.binding
+            && self.overlap == prior.overlap
+            && self.wal_sizes == prior.wal_sizes
+    }
+
+    fn follows_source(&self, prior: &Self, a: &Lifecycle, b: &Lifecycle) -> bool {
+        let Some(advance) = self.sequence.0.checked_sub(prior.sequence.0) else {
+            return false;
+        };
+        let Some(operations) = b.id().0.checked_sub(a.id().0) else {
+            return false;
+        };
+        let finish =
+            (operations != 0 || a.pending().is_some()) && b.separate_finish(prior.sequence.0);
+        if b.revision
+            .checked_sub(a.revision)
+            .and_then(|n| n.checked_sub(u64::from(finish)))
+            .and_then(|n| n.checked_sub(advance))
+            .is_none_or(|n| n < operations)
+        {
+            return false;
+        }
+        if b.source_revision == a.source_revision {
+            // With no intervening input, a gap needs a new operation.
+            return operations > 0 && self.same_source(prior, a, b);
+        }
+        // Validate the shortest surviving interval crossing this compaction gap.
+        let next = b.last.as_ref().map_or(self.boundary(), |r| {
+            if r.start.sequence > prior.sequence.0 {
+                return r.start;
+            }
+            match r.phase {
+                Phase::Active(at) | Phase::Cancelled(at, _) if at.sequence > prior.sequence.0 => at,
+                _ => self.boundary(),
+            }
+        });
+        if advance == 0
+            || self.cut <= prior.cut
+            || self.binding != prior.binding
+            || b.source_revision
+                .checked_sub(a.revision)
+                .is_none_or(|n| n < advance)
+            || !self.group_cuts_fit(prior.boundary(), next)
+            || !self.preserves_groups(prior, advance > 1)
+        {
+            return false;
+        }
+        advance != 1
+            || replay(
+                &a.coverage,
+                std::iter::once(self.receipt.2.as_slice()),
+                &b.coverage,
+            )
+    }
+
+    // A control batch changes only the lifecycle field. The size tuple
+    // describes the three external maps and must also remain unchanged.
+    pub(in crate::native) fn matches_control(&self, prior: &Self) -> bool {
+        let (Some(a), Some(b)) = (&prior.lifecycle, &self.lifecycle) else {
+            return false;
+        };
+        if b.before != a.parent() || !self.same_source(prior, a, b) {
+            return false;
+        }
+        let Some(new) = &b.last else { return false };
+        if let Some(old) = &a.last
+            && matches!(old.phase, Phase::Pending(_))
+        {
+            return new.id == old.id
+                && new.parent == old.parent
+                && new.start == old.start
+                && match new.phase {
+                    Phase::Cancelled(at, _) => at == self.boundary() && a.rows == b.rows,
+                    Phase::Active(at) => {
+                        at == self.boundary() && (old.parent.is_none() || a.rows == b.rows)
+                    }
+                    _ => false,
+                };
+        }
+        a.id().0.checked_add(1) == Some(new.id.0)
+            && new.parent == a.active()
+            && new.start == self.boundary()
+            && match &new.phase {
+                Phase::Pending(build) => {
+                    build.tail.is_empty()
+                        && build.snapshot.len() == self.wal_sizes[0]
+                        && a.rows == b.rows
+                }
+                Phase::Dropped => new.parent.is_some() && b.rows.is_empty(),
+                _ => false,
+            }
+    }
+
+    pub(super) fn matches_extension(&self, prior: &Self) -> bool {
+        let (Some(a), Some(b)) = (&prior.lifecycle, &self.lifecycle) else {
+            return self.online() == prior.online();
+        };
+        if b.before != a.parent()
+            || b.source_revision != b.revision
+            || !replay(
+                &a.coverage,
+                std::iter::once(self.receipt.2.as_slice()),
+                &b.coverage,
+            )
+        {
+            return false;
+        }
+        let Some(before) = a.pending() else {
+            return a.last == b.last;
+        };
+        let (Some(old), Some(new)) = (&a.last, &b.last) else {
+            return false;
+        };
+        if old.id != new.id || old.parent != new.parent || old.start != new.start {
+            return false;
+        }
+        match &new.phase {
+            Phase::Cancelled(at, Reason::Capacity) => *at == self.boundary(),
+            Phase::Pending(after) => {
+                after.extends(before)
+                    && after.tail.split_last().is_some_and(|(last, prefix)| {
+                        prefix.len() == before.tail.len()
+                            && last.parent == prior.cut
+                            && last.next == self.boundary()
+                            && last.changes == self.receipt.2
+                    })
+            }
+            _ => false,
+        }
+    }
+}
+#[derive(Clone, Copy)]
+pub(in crate::native) enum Control {
+    Build(u64, u64, SourceEnd),
+    Drop(u64, u64, SourceEnd),
+    Step(u64),
+    Verify(u64),
+    Activate(u64, SourceEnd),
+    Cancel(u64),
+    Status,
+}
+
+impl Control {
+    pub(in crate::native) fn parse(cmd: &str) -> Option<Self> {
+        let args: Vec<_> = cmd.split_ascii_whitespace().collect();
+        let num = |s: &str| s.parse::<u64>().ok();
+        Some(match args.as_slice() {
+            ["build", id, parent, cut] => Self::Build(num(id)?, num(parent)?, SourceEnd(num(cut)?)),
+            ["drop", id, parent, cut] => Self::Drop(num(id)?, num(parent)?, SourceEnd(num(cut)?)),
+            ["step", id] => Self::Step(num(id)?),
+            ["verify", id] => Self::Verify(num(id)?),
+            ["activate", id, cut] => Self::Activate(num(id)?, SourceEnd(num(cut)?)),
+            ["cancel", id] => Self::Cancel(num(id)?),
+            ["status"] => Self::Status,
+            _ => return None,
+        })
+    }
+}
+
+pub(in crate::native) enum Decision {
+    Reject,
+    Report,
+    Start,
+    Finish,
+    Progress(bool),
+}
+
+impl State {
+    pub(in crate::native) fn decide(&self, cmd: Control, epoch: u64) -> Decision {
+        use Decision::*;
+        let Some(l) = &self.lifecycle else {
+            return Reject;
+        };
+        match cmd {
+            Control::Status => Report,
+            Control::Build(id, parent, at) | Control::Drop(id, parent, at) => {
+                let drop = matches!(cmd, Control::Drop(..));
+                if let Some(r) = &l.last
+                    && r.id == Operation(id)
+                {
+                    return if r.parent.map_or(0, |p| p.generation.0) == parent
+                        && at == r.start.end
+                        && matches!(r.phase, Phase::Dropped) == drop
+                    {
+                        Report
+                    } else {
+                        Reject
+                    };
+                }
+                if l.pending().is_some()
+                    || l.id().0.checked_add(1) != Some(id)
+                    || self.cut != at
+                    || l.active().map_or(0, |p| p.generation.0) != parent
+                {
+                    return Reject;
+                }
+                if !drop {
+                    Start
+                } else if parent != 0 {
+                    Finish
+                } else {
+                    Reject
+                }
+            }
+            Control::Activate(id, cut) => {
+                let Some(r) = &l.last else { return Reject };
+                if Operation(id) != r.id {
+                    return Reject;
+                }
+                if matches!(r.phase,Phase::Active(at) if at.end==cut) {
+                    return Report;
+                }
+                if cut == self.cut
+                    && l.pending().is_some()
+                    && l.scratch.as_ref().and_then(|s| s.verified)
+                        == Some((epoch, r.id, self.boundary()))
+                {
+                    Finish
+                } else {
+                    Reject
+                }
+            }
+            Control::Cancel(id) if Operation(id) == l.id() && l.pending().is_some() => Finish,
+            Control::Cancel(id)
+                if Operation(id) == l.id()
+                    && l.last
+                        .as_ref()
+                        .is_some_and(|r| matches!(r.phase, Phase::Cancelled(..))) =>
+            {
+                Report
+            }
+            Control::Step(id) | Control::Verify(id)
+                if Operation(id) == l.id() && l.pending().is_some() =>
+            {
+                Progress(matches!(cmd, Control::Verify(_)))
+            }
+            _ => Reject,
+        }
+    }
+
+    fn progress(&mut self, epoch: u64, drain: bool) -> Outcome<()> {
+        let point = self.boundary();
+        let l = self.lifecycle.as_mut().ok_or("no lifecycle")?;
+        let r = l.last.as_ref().ok_or("no operation")?;
+        let Phase::Pending(b) = &r.phase else {
+            return Err("no pending intent".into());
+        };
+
+        let s = l.scratch.get_or_insert_with(|| Scratch {
+            view: View::new(r.target().plan),
+            copied: 0,
+            applied: 0,
+            verified: None,
+        });
+        for _ in 0..=ROWS.div_ceil(TURN) + TAIL {
+            if s.copied < b.snapshot.len() {
+                let to = s
+                    .copied
+                    .checked_add(TURN)
+                    .ok_or("snapshot offset")?
+                    .min(b.snapshot.len());
+                s.view
+                    .apply(&inserts(b.snapshot[s.copied..to].iter().cloned()))?;
+                s.copied = to;
+                #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+                crate::native::hit("backfill")?;
+            } else if let Some(d) = b.tail.get(s.applied) {
+                s.view.apply(&d.changes)?;
+                s.applied = s.applied.checked_add(1).ok_or("catchup offset")?;
+                #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+                crate::native::hit("catchup")?;
+            } else {
+                s.view.verify(&self.images)?;
+                if let Some(live) = &l.live
+                    && live.counts() != s.view.counts()
+                {
+                    return Err("unequal views".into());
+                }
+                if s.view.plan() != r.target().plan
+                    || s.applied != b.tail.len()
+                    || s.copied != b.snapshot.len()
+                {
+                    return Err("wrong candidate".into());
+                }
+                s.verified = Some((epoch, r.id, point));
+                return Ok(());
+            }
+            if !drain {
+                return Ok(());
+            }
+        }
+        Err("catchup limit".into())
+    }
+    pub(in crate::native) fn run_step(&mut self, epoch: u64, drain: bool) -> Outcome<bool> {
+        self.validate_lifecycle(self.counts())?;
+        self.check_live()?;
+        if self.progress(epoch, drain).is_err() {
+            self.abort_view(Reason::Evaluation)?;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    pub(super) fn cancel_in_source_batch(&mut self) -> Outcome<()> {
+        let at = self.boundary();
+        self.lifecycle
+            .as_mut()
+            .ok_or("missing intent")?
+            .cancel(at, Reason::Capacity)
+    }
+
+    pub(in crate::native) fn abort_view(&mut self, why: Reason) -> Outcome<()> {
+        let at = self.boundary();
+        let l = self.lifecycle.as_mut().ok_or("no lifecycle")?;
+        l.begin(false)?;
+        l.cancel(at, why)
+    }
+
+    pub(in crate::native) fn select(&mut self, cmd: Control, epoch: u64) -> Outcome<()> {
+        if !matches!(self.decide(cmd, epoch), Decision::Start | Decision::Finish) {
+            return Err("stale lifecycle control".into());
+        }
+        let at = self.boundary();
+        let l = self.lifecycle.as_mut().ok_or("no lifecycle")?;
+        l.begin(false)?;
+        match cmd {
+            Control::Build(id, ..) | Control::Drop(id, ..) => {
+                let parent = l.active();
+                let phase = if matches!(cmd, Control::Drop(..)) {
+                    l.live = None;
+                    l.rows.clear();
+                    Phase::Dropped
+                } else {
+                    Phase::Pending(Build {
+                        started_ms: clock().ok_or("clock unavailable")?,
+                        snapshot: self.images.values().cloned().collect(),
+                        tail: vec![],
+                    })
+                };
+                l.last = Some(Intent {
+                    id: Operation(id),
+                    parent,
+                    start: at,
+                    phase,
+                });
+            }
+            Control::Activate(..) => {
+                let r = l.last.as_mut().ok_or("missing intent")?;
+                let candidate = l.scratch.take().ok_or("missing candidate")?.view;
+                candidate.verify(&self.images)?;
+                if candidate.plan() != r.target().plan
+                    || l.live.as_ref().is_some_and(|live| {
+                        live.verify(&self.images).is_err()
+                            || live.counts() != candidate.counts()
+                            || live.counts() != &l.rows
+                    })
+                {
+                    return Err("invalid candidate".into());
+                }
+                l.rows.clone_from(candidate.counts());
+                l.live = Some(candidate);
+                r.phase = Phase::Active(at);
+            }
+            Control::Cancel(_) => l.cancel(at, Reason::Operator)?,
+            _ => return Err("not a selection".into()),
+        }
+        Ok(())
+    }
+
+    pub(in crate::native) fn control_batch(&self) -> Outcome<WriteBatch> {
+        self.validate_lifecycle(self.counts())?;
+        let mut batch = WriteBatch::new();
+        let bytes = to_vec(&(self, self.counts()))?;
+        if bytes.len() > self.head_limit() {
+            return Err("control head capacity".into());
+        }
+        batch.put(b"0head", bytes);
+        Ok(batch)
+    }
+
+    pub(in crate::native) fn head_limit(&self) -> usize {
+        if self.online() && self.overlap.is_some() {
+            ONLINE_HEAD
+        } else if self.overlap.is_some() {
+            MAX_OVERLAP_HEAD
+        } else {
+            MAX_HEAD
+        }
+    }
+}
+
+// Five maps, two source images, two 32-change receipts and the
+// bounded binding all fit below this narrower online overlap cap.
+pub(in crate::native) const ONLINE_HEAD: usize = 96 << 10;
+// Fixed reservation in units of 32 logical rows. Current + coverage + snapshot,
+// receipt + suffix old/new, two queued old/new, seven selected maps
+// and reader copies, two three-map views and one index directory.
+// Transient keys and staging are charged separately as workspace.
+const STATE_ROWS: usize = (3 + 4 + 4 + 14 + 6 + 1) * ROWS;
+const RESULT_ROWS: usize = (14 + 2) * ROWS;
+// Four records per row for tree nodes, payloads, batch and staging,
+// one session, four heads and temporary maps, queue and codecs.
+const MAP_BYTES: usize =
+    4 * MAX_RECORD * STATE_ROWS + crate::native::MAX_PIN_BYTES + 4 * MAX_OVERLAP_HEAD + (4 << 20);
+// At most 3 levels of 11 comparisons plus per-split moves (view.rs).
+const APPLY_WORK: usize = 2048 * (33 * 32 + 3 * 12 * 64 + 512);
+const VERIFY_WORK: usize = 128 * (33 * 32 + 3 * 12 * 64 + 512) + 1024 * 32;
+const _: () = {
+    use crate::native::{LIMITS, MS110_LIMITS};
+    assert!(STATE_ROWS + 2 * MS110_LIMITS.state_rows <= LIMITS.state_rows);
+    assert!(RESULT_ROWS + 2 * MS110_LIMITS.output_rows <= LIMITS.output_rows);
+    assert!(MAP_BYTES + 2 * MS110_LIMITS.bytes <= LIMITS.bytes);
+    assert!((ROWS.div_ceil(TURN) + TAIL) * APPLY_WORK + 2 * VERIFY_WORK <= LIMITS.work);
+    assert!(APPLY_WORK + 2 * MS110_LIMITS.work + 8_000_000 <= LIMITS.work);
+};
+pub(in crate::native) fn activation_work(fresh: bool) -> Outcome<usize> {
+    if fresh {
+        return Ok(8_000_000);
+    }
+    // 32 selected plus 32 transient rows, at most three B-tree levels.
+    let maps = 64 * MAX_RESTORE_MAP_LOOKUPS_PER_ROW * 33 * MAX_RESTORE_KEY_BYTES
+        + 64 * 33 * 48
+        + 64 * 33 * 9;
+    (APPLY_WORK + 2 * VERIFY_WORK)
+        .checked_add(maps + 7 * ONLINE_HEAD)
+        .ok_or_else(|| "view work overflow".into())
+}
+
+#[cfg(test)]
+mod tests;

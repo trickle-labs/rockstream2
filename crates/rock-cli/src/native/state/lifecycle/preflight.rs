@@ -1,0 +1,203 @@
+//! Bounded structural pass before decoding an online WAL head into State.
+use super::{ONLINE_HEAD, Outcome, ROWS, TAIL, bounded_sequence};
+use serde::Deserialize;
+use serde::de::{IgnoredAny, MapAccess, Visitor};
+use std::fmt;
+
+struct Map32;
+
+impl<'de> Deserialize<'de> for Map32 {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Count;
+        impl<'de> Visitor<'de> for Count {
+            type Value = Map32;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("map with at most 32 entries")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                for index in 0..=ROWS {
+                    if map.next_key::<IgnoredAny>()?.is_none() {
+                        return Ok(Map32);
+                    }
+                    if index == ROWS {
+                        return Err(serde::de::Error::custom("online map capacity"));
+                    }
+                    map.next_value::<IgnoredAny>()?;
+                }
+                unreachable!()
+            }
+        }
+        deserializer.deserialize_map(Count)
+    }
+}
+
+#[derive(Deserialize)]
+struct Head(StateHead, IgnoredAny);
+
+#[derive(Deserialize)]
+struct StateHead {
+    #[serde(default)]
+    overlap: Option<Overlap>,
+    #[serde(default)]
+    binding: Option<Binding>,
+    #[serde(default)]
+    lifecycle: Option<Lifecycle>,
+}
+
+#[derive(Deserialize)]
+struct Overlap {
+    r2: Map32,
+    r3: Map32,
+    r4: Map32,
+    r5: Map32,
+}
+
+#[derive(Deserialize)]
+struct Binding {
+    #[serde(deserialize_with = "bounded_sequence::<_, _, 0>")]
+    gaps: Vec<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct Lifecycle {
+    rows: Map32,
+    #[serde(default, deserialize_with = "bounded_sequence::<_, _, ROWS>")]
+    coverage: Vec<IgnoredAny>,
+    #[serde(default)]
+    last: Option<Intent>,
+}
+
+#[derive(Deserialize)]
+struct Intent {
+    phase: Phase,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Phase {
+    Pending(Build),
+    Active(IgnoredAny),
+    Cancelled(IgnoredAny),
+    Dropped,
+}
+
+#[derive(Deserialize)]
+struct Build {
+    #[serde(deserialize_with = "bounded_sequence::<_, _, ROWS>")]
+    snapshot: Vec<IgnoredAny>,
+    #[serde(deserialize_with = "bounded_sequence::<_, _, TAIL>")]
+    tail: Vec<Delta>,
+}
+
+#[derive(Deserialize)]
+struct Delta {
+    #[serde(deserialize_with = "bounded_sequence::<_, _, ROWS>")]
+    changes: Vec<IgnoredAny>,
+}
+
+pub(in crate::native) fn preflight(bytes: &[u8]) -> Outcome<()> {
+    if bytes.len() > ONLINE_HEAD {
+        return Err("oversized online head".into());
+    }
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    let Head(state, _) = Head::deserialize(&mut deserializer)?;
+    deserializer.end()?;
+    let Some(lifecycle) = state.lifecycle else {
+        return Err("head has no online lifecycle".into());
+    };
+    if state
+        .binding
+        .is_some_and(|binding| !binding.gaps.is_empty())
+    {
+        return Err("online binding gaps".into());
+    }
+    let _ = state
+        .overlap
+        .map(|overlap| (overlap.r2, overlap.r3, overlap.r4, overlap.r5));
+    let _ = (lifecycle.rows, lifecycle.coverage);
+    if let Some(Intent {
+        phase: Phase::Pending(build),
+    }) = lifecycle.last
+        && (build.snapshot.len() > ROWS
+            || build
+                .tail
+                .iter()
+                .try_fold(0usize, |sum, delta| sum.checked_add(delta.changes.len()))
+                .is_none_or(|sum| sum > ROWS))
+    {
+        return Err("online build capacity".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preflight;
+    use serde_json::{Value, json};
+
+    fn base() -> Value {
+        json!([{
+            "overlap": {"r2": {}, "r3": {}, "r4": {}, "r5": {}},
+            "binding": {"gaps": []},
+            "lifecycle": {"rows": {}, "coverage": [], "last": null}
+        }, [0, 0, 0]])
+    }
+
+    fn names(n: usize) -> Value {
+        let mut map = serde_json::Map::new();
+        for i in 0..n {
+            map.insert(format!("r{i}"), json!(1));
+        }
+        Value::Object(map)
+    }
+
+    fn pending(snapshot: usize, tail: &[usize]) -> Value {
+        json!({
+            "snapshot": (0..snapshot).map(|i| json!(["C", i, "N"])).collect::<Vec<_>>(),
+            "tail": tail.iter().map(|n| json!({"changes": (0..*n).map(|_| json!({})).collect::<Vec<_>>()})).collect::<Vec<_>>()
+        })
+    }
+
+    fn accepted(head: &Value) -> bool {
+        preflight(&serde_json::to_vec(head).unwrap()).is_ok()
+    }
+
+    #[test]
+    fn accepts_exact_online_limits() {
+        let mut head = base();
+        for key in ["r2", "r3", "r4", "r5"] {
+            head[0]["overlap"][key] = names(32);
+        }
+        head[0]["lifecycle"]["rows"] = names(32);
+        head[0]["lifecycle"]["coverage"] =
+            json!((0..32).map(|i| json!(["C", i, "N"])).collect::<Vec<_>>());
+        head[0]["lifecycle"]["last"] = json!({"phase":{"pending":pending(32, &[8, 8, 8, 8])}});
+        assert!(accepted(&head));
+    }
+
+    #[test]
+    fn rejects_individual_and_aggregate_overflow_and_binding_gaps() {
+        for key in ["r2", "r3", "r4", "r5"] {
+            let mut head = base();
+            head[0]["overlap"][key] = names(33);
+            assert!(!accepted(&head), "{key}");
+        }
+        let mut head = base();
+        head[0]["lifecycle"]["rows"] = names(33);
+        assert!(!accepted(&head));
+        head = base();
+        head[0]["lifecycle"]["coverage"] =
+            json!((0..33).map(|i| json!(["C", i, "N"])).collect::<Vec<_>>());
+        assert!(!accepted(&head));
+        head = base();
+        head[0]["lifecycle"]["last"] = json!({"phase":{"pending":pending(33, &[])}});
+        assert!(!accepted(&head));
+        head[0]["lifecycle"]["last"] = json!({"phase":{"pending":pending(0, &[0, 0, 0, 0, 0])}});
+        assert!(!accepted(&head));
+        head[0]["lifecycle"]["last"] = json!({"phase":{"pending":pending(0, &[9, 8, 8, 8])}});
+        assert!(!accepted(&head));
+        head = base();
+        head[0]["binding"]["gaps"] = json!([{}]);
+        assert!(!accepted(&head));
+    }
+}

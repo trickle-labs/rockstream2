@@ -145,6 +145,42 @@ def verify_inspection(value, expected, count):
     return epoch
 
 
+def stop_at_idle(child, bucket):
+    # Freeze only manual crash cases. Intentional in-flight faults must keep their timing.
+    deadline = time.monotonic() + 1
+    signalled = stopped = False
+    idle_at = None
+    handlers = operations = None
+    while time.monotonic() < deadline:
+        if signalled and not stopped:
+            pid, status = os.waitpid(child.pid, os.WUNTRACED | os.WNOHANG)
+            if pid:
+                if not os.WIFSTOPPED(status):
+                    child.returncode = os.waitstatus_to_exitcode(status)
+                    raise AssertionError("worker exited before manual crash")
+                equal(os.WSTOPSIG(status), signal.SIGSTOP)
+                stopped = True
+        if not signalled or stopped:
+            stats = bucket.stats()
+            require(not stats["transport_failure_total"], "transport failure before manual crash")
+            handlers, operations = stats["wire_handler_iterations"], stats["operations_inflight"]
+            # A stopped client cannot finish sending a partially written request.
+            quiet = None if handlers or operations else stats["requests"]
+            if quiet is not None and idle_at == quiet:
+                if stopped:
+                    record("manual_stop", requests=quiet, before=before)
+                    return
+                before = quiet
+                child.send_signal(signal.SIGSTOP)
+                signalled = True
+                quiet = None
+            idle_at = quiet
+        time.sleep(0.02)
+    record("manual_timeout", signalled=signalled, stopped=stopped,
+           handlers=handlers, operations=operations)
+    raise AssertionError("manual crash did not reach idle proxy")
+
+
 class Run(base.Run):
     def __init__(self, run, count, case):
         super().__init__(run.binary, run.root, run.sql, run.bucket)
@@ -187,6 +223,12 @@ class Run(base.Run):
         )
         with tempfile.TemporaryDirectory(dir="/private/tmp") as scratch:
             env = {"HOME": scratch, "TMPDIR": scratch, "ROCKSTREAM_NATIVE_MS110": "1"}
+            if self.case == "lifecycle":
+                env["ROCKSTREAM_NATIVE_MS120"] = "1"
+                del env["ROCKSTREAM_NATIVE_MS110"]
+            elif self.case in ("ms105-twin0", "ms105-twin1", "ms105-unavailable",
+                                "ms106-group-positive", "ms106-group-negative"):
+                del env["ROCKSTREAM_NATIVE_MS110"]
             if exclusive:
                 env["ROCKSTREAM_NATIVE_EXCLUSIVE"] = "confirmed"
             if self.count:
@@ -267,6 +309,9 @@ class Run(base.Run):
                 return result
 
             yield bounded_ask, child
+            if (self.case == "lifecycle" and kwargs.get("kill") and kwargs.get("fault") == "manual"
+                    and not kwargs.get("delayed")):
+                stop_at_idle(child, self.bucket)
         self.check_budget()
 
     def reject(self, reason, mode="resume", exclusive=True):
@@ -1589,7 +1634,8 @@ def drain_process(
         )
         equal(operation_class_delta["manifest"]["PUT"]["requests"], 1)
         new_objects = {key: size for key, size in interrupted_inventory.items() if key not in before}
-        manifest_prefix = f"ms110-v3/{run.bucket.name}/manifest/"
+        namespace = "ms120-v1" if run.case == "lifecycle" else "ms110-v3"
+        manifest_prefix = f"{namespace}/{run.bucket.name}/manifest/"
         before_manifest_ids = [
             int(Path(key).stem) for key in before if key.startswith(manifest_prefix)
         ]
@@ -2305,7 +2351,8 @@ def low577_recovery(run, source_revision, source_tree_sha256, binary_sha256, pg_
 
 
 def reference_keys(run, refs):
-    prefix = f"ms110-v3/{run.bucket.name}/"
+    namespace = "ms120-v1" if run.case == "lifecycle" else "ms110-v3"
+    prefix = f"{namespace}/{run.bucket.name}/"
     required = set()
     for manifest in [refs["head"], *refs["protected"]]:
         require(not manifest["segments"] and not manifest["external_dbs"], "unexpected reference")
@@ -2489,6 +2536,10 @@ def gc_boundary(run, current, ask=None):
             refs = ask("references")
             gc = refs["gc"]
             cutoff_ms = gc_cutoff_ms(gc, int(time.time() * 1000))
+            if run.case == "lifecycle":
+                record("gc_sample", attempt=attempt, cut=current["cut"], gc=gc,
+                       remaining_seconds=deadline-time.monotonic())
+                require(time.monotonic() <= deadline, "late compaction sample")
             if cutoff_ms is not None:
                 record(
                     "gc_cutoff_evidence",
@@ -2499,10 +2550,13 @@ def gc_boundary(run, current, ask=None):
                     reference_scope="cutoff sample only; post-cleanup references are checked separately",
                 )
                 return current, cutoff_ms
-            if attempt in (7, 15, 23):
+            # The online seed and active view already fill two of four
+            # L0 slots. Supply the same two updates before polling the job.
+            schedule = {0: 38, 1: 46} if run.case == "lifecycle" else {7: 38, 15: 46, 23: 54}
+            if attempt in schedule:
                 current = run.change(
                     current,
-                    f"UPDATE orders SET amount={31 + attempt} WHERE order_id=102;",
+                    f"UPDATE orders SET amount={schedule[attempt]} WHERE order_id=102;",
                     [("O", 102)],
                 )
                 run.observe(ask, current)
@@ -2538,7 +2592,8 @@ def seed_inventory(run, objects, byte_count, cutoff_ms, eligible_objects=None, e
         require(remaining - eligible_bytes <= newer_count * (2 << 20), "newer fixture payload capacity")
     else:
         require(remaining <= additions * (2 << 20), "physical fixture object payload capacity")
-    prefix = f"ms110-v3/{run.bucket.name}/compacted/"
+    namespace = "ms120-v1" if run.case == "lifecycle" else "ms110-v3"
+    prefix = f"{namespace}/{run.bucket.name}/compacted/"
     ids = {Path(key).stem for key in before if key.startswith(prefix)}
     eligible, newer = [], None
     future_ms = max(cutoff_ms + 60_000, int(time.time() * 1000) + 3_600_000)

@@ -3,6 +3,7 @@
 mod cdc;
 mod counters;
 mod db;
+mod online;
 #[cfg(test)]
 mod overlap_tests;
 mod recovery_budget;
@@ -12,9 +13,10 @@ mod recovery_tail;
 #[cfg(feature = "test-retry-notifications")]
 mod retry_notifications;
 mod state;
+mod view;
 
 use cdc::Source;
-use db::Authority;
+use db::{Authority, BatchKind};
 use rock_engine::{JoinCountEngine, Limits};
 use serde_json::{Value, json};
 use state::{Engine, Request, State};
@@ -153,10 +155,13 @@ impl Pin {
             Self::None if cmd == "begin" => {
                 // Copy the bounded group results. No native
                 // iterator or object reference lives across collection.
-                let values: Vec<_> = ["sales", "orders stale", "r2", "r3 stale", "r4", "r5"]
+                let mut values: Vec<_> = ["sales", "orders stale", "r2", "r3 stale", "r4", "r5"]
                     .iter()
                     .map(|cmd| state.read(cmd))
                     .collect();
+                if state.online() {
+                    values.push(state.read("view"));
+                }
                 if !snapshot_fits(&values) {
                     return json!({"error":"snapshot capacity"});
                 }
@@ -173,6 +178,7 @@ impl Pin {
                 "r3" | "r3 stale" => values[3].clone(),
                 "r4" => values[4].clone(),
                 "r5" => values[5].clone(),
+                "view" if state.online() => values[6].clone(),
                 "begin" => json!({"error":"already pinned"}),
                 _ => json!({"error":"unsupported command"}),
             },
@@ -189,7 +195,13 @@ fn measured_read(
     reader.expire(false);
     let held = matches!(reader, Pin::Held(..));
     let value = reader.read(state, cmd);
-    let rows = |v: &Value| v.get("rows").and_then(Value::as_array).map_or(0, Vec::len);
+    let rows = |v: &Value| {
+        v.get("rows").map_or(0, |rows| match rows {
+            Value::Array(a) => a.len(),
+            Value::Object(m) => m.len(),
+            _ => 0,
+        })
+    };
     let visits = if cmd == "begin" && !held {
         match reader {
             Pin::Held(_, values) => values.iter().try_fold(0usize, |n, v| {
@@ -243,6 +255,20 @@ fn inspection_result(
     }
 }
 
+fn online_profile() -> Outcome<bool> {
+    match env::var("ROCKSTREAM_NATIVE_MS120") {
+        Err(env::VarError::NotPresent) => Ok(false),
+        Ok(v)
+            if v == "1"
+                && env::var_os("ROCKSTREAM_NATIVE_MS110").is_none()
+                && env::var_os("ROCKSTREAM_NATIVE_TERMINAL").is_none() =>
+        {
+            Ok(true)
+        }
+        _ => Err("invalid online profile".into()),
+    }
+}
+
 pub(super) fn run() -> Outcome<()> {
     let overlap = match env::var("ROCKSTREAM_NATIVE_RESULTS") {
         Err(env::VarError::NotPresent) => None,
@@ -254,6 +280,9 @@ pub(super) fn run() -> Outcome<()> {
         }),
         Err(_) => return Err("invalid result count".into()),
     };
+    if online_profile()? && !matches!(overlap, None | Some(5)) {
+        return Err("online result count".into());
+    }
     let mut args = env::args_os().skip(2);
     let mode = args.next().ok_or("expected init, resume or inspect")?;
     let port = args
@@ -368,18 +397,25 @@ async fn start(
             schemas: schemas.clone(),
         })
     };
-    let limits = if env::var("ROCKSTREAM_NATIVE_MS110").as_deref() == Ok("1") {
+    let limits = if online_profile()? || env::var("ROCKSTREAM_NATIVE_MS110").as_deref() == Ok("1") {
         MS110_LIMITS
     } else {
         LIMITS
     };
     let mut engine = new_engine(limits)?;
+    let online = online_profile()?;
+    if online {
+        engine.counters.begin_work();
+        engine
+            .counters
+            .charge_work(state::lifecycle::activation_work(fresh)?)?;
+    }
     if drain {
         bounded("drain", db::drain(port, bucket, &mut engine, overlap)).await?;
         writeln!(io::stdout(), "{}", json!({"drained":true}))?;
         return Ok(());
     }
-    let initial_engine_work = if replacement.is_some() {
+    let initial_engine_work = if replacement.is_some() || online {
         engine.init_work()?
     } else {
         0
@@ -391,7 +427,7 @@ async fn start(
             bucket,
             fresh,
             overlap.is_some(),
-            replacement.is_some(),
+            replacement.is_some() || online,
             initial_engine_work,
             &mut engine.counters,
         ),
@@ -407,6 +443,9 @@ async fn start(
             Some(mode) => State::new_overlap(id, mode),
             None => State::new(id),
         };
+        if online_profile()? {
+            state.init_lifecycle();
+        }
         let batch = state.apply(&mut engine, &tx)?;
         (state, Some(source), batch)
     } else {
@@ -445,7 +484,9 @@ async fn start(
                 bounded("State::restore", State::restore(&authority.db, &mut engine)).await?
             }
         };
-        if authority.ms110() != state.binding_source().is_some() {
+        if state.online() != online_profile()?
+            || authority.ms110() != state.binding_source().is_some()
+        {
             return Err("source format mismatch".into());
         }
         (state, None, slatedb::WriteBatch::new())
@@ -463,10 +504,24 @@ async fn start(
             .validate_request(request, bucket, prior_epoch)
             .map_err(|_| "stale replacement request")?;
     }
+    if online {
+        state.record_activation_work(engine.counters.work_spent())?;
+        engine.counters.finish_activation();
+    }
     let seed_rows = state.batch_rows();
-    bounded("authority.commit", authority.commit(seed, true, seed_rows)).await?;
+    bounded(
+        "authority.commit",
+        authority.commit(seed, BatchKind::Owner, seed_rows),
+    )
+    .await?;
     bounded("authority.activate", authority.activate()).await?;
-    bounded("authority.collect", authority.collect()).await?;
+    if online {
+        state.set_owner_sequence(authority.db.snapshot()?.seq());
+    }
+    // Replay and activation are complete. Only an actual post-GC LIST
+    // can release old debt before renewing the pending reservation.
+    bounded("startup collection", authority.startup_collect()).await?;
+    online::recover(&authority, &mut state).await?;
     if let Some(request) = replacement
         && !state.selected(&request)?
     {
@@ -499,7 +554,7 @@ async fn start(
         let replacement_rows = next.batch_rows();
         bounded(
             "selection",
-            authority.commit(batch, false, replacement_rows),
+            authority.commit(batch, BatchKind::Data, replacement_rows),
         )
         .await?;
         #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
@@ -511,6 +566,7 @@ async fn start(
     if Instant::now() >= deadline {
         return Err("activation deadline".into());
     }
+    online::expire(&authority, &mut state).await?;
     if inspection.is_none() {
         let mut source = match source {
             Some(seed) => seed,
@@ -519,6 +575,7 @@ async fn start(
                     .await?
             }
         };
+        online::expire(&authority, &mut state).await?;
         if authority.ms110() {
             source.require_mapping(state.mapping_version())?;
         }
@@ -553,6 +610,10 @@ fn inspect(
 ) -> Outcome<Value> {
     let mut result = inspection_result(state, command, overlap, counts)?;
     if authority.ms110() {
+        if state.online() {
+            result["view"] = state.read("view");
+            result["lifecycle"] = state.status();
+        }
         result["epoch"] = json!(authority.epoch);
         result["lineage"] = state.lineage();
     }
@@ -616,6 +677,7 @@ async fn serve(
         }
     };
     let mut reader = Pin::None;
+    online::expire(authority, state).await?;
     let mut lag = source.retention()?;
     let mut maintenance = None;
     let mut monitored = Instant::now();
@@ -623,8 +685,11 @@ async fn serve(
     if authority.ms110() {
         // Do not acknowledge a source cut or emit READY unless the next
         // ordinary WAL batch can retain its full recovery reserve.
-        bounded("initial WAL admission", authority.admit()).await?;
+        if !state.pending() {
+            bounded("initial WAL admission", authority.admit()).await?;
+        }
     }
+    online::expire(authority, state).await?;
     source.ack(state.cut, Some(deadline))?;
     #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
     if state.replacement_seed() {
@@ -650,6 +715,7 @@ async fn serve(
     let (outbox, replies) = mpsc::sync_channel(1);
     // Slow clients cannot hold the writer or an expired snapshot.
     if authority.ms110() {
+        online::expire(authority, state).await?;
         ready_write(
             io::stdout(),
             format!("{}\n", json!({"ready":state.cut})).as_bytes(),
@@ -697,11 +763,32 @@ async fn serve(
         authority.check()?;
         if monitored.elapsed() >= Duration::from_secs(1) {
             lag = source.retention()?;
-            bounded("maintenance", authority.monitor(&mut maintenance)).await?;
+            if !state.pending() {
+                bounded("maintenance", authority.monitor(&mut maintenance)).await?;
+            }
             monitored = Instant::now();
         }
         reader.expire(false);
+        if state.pending() {
+            online::tick(authority, state).await?;
+        }
         match inbox.try_recv() {
+            Ok(ref cmd)
+                if state.online()
+                    && let Some(control) = state::lifecycle::Control::parse(cmd) =>
+            {
+                use state::lifecycle::Control;
+                if matches!(control, Control::Build(..) | Control::Activate(..)) {
+                    source.recheck(state.cut)?;
+                }
+                outbox.try_send(online::command(authority, state, control).await?)?;
+            }
+            Ok(cmd)
+                if state.pending()
+                    && matches!(cmd.as_str(), "references" | "maintain" | "collect") =>
+            {
+                outbox.try_send(json!({"error":"build pending"}))?;
+            }
             Ok(cmd) if cmd == "quit" => return Ok(()),
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
             Ok(cmd) if cmd == "references" && authority.ms110() => {
@@ -712,7 +799,11 @@ async fn serve(
                     bounded("authority.flush", authority.flush()).await?;
                 }
                 if cmd != "stats" {
-                    bounded("authority.collect", authority.collect()).await?;
+                    if state.online() {
+                        bounded("maintenance", authority.monitor(&mut maintenance)).await?;
+                    } else {
+                        bounded("authority.collect", authority.collect()).await?;
+                    }
                 }
                 let mut reply = bounded("authority.stats", authority.stats(state)).await?;
                 reply["queued"] = json!(source.queued());
@@ -747,7 +838,19 @@ async fn serve(
                 return Err("pending timeout".into());
             }
 
-            bounded("authority.admit", authority.admit()).await?;
+            if state.pending() {
+                if !bounded("extend build", authority.admit_pending()).await? {
+                    state.abort_view(state::lifecycle::Reason::Capacity)?;
+                    bounded(
+                        "cancel under pressure",
+                        authority.commit(state.control_batch()?, BatchKind::Cancel, 1),
+                    )
+                    .await?;
+                    bounded("authority.admit", authority.admit()).await?;
+                }
+            } else {
+                bounded("authority.admit", authority.admit()).await?;
+            }
             let prior = state.cut;
             let r3_failed = state.r3_failed();
             let batch = if authority.ms110() {
@@ -767,7 +870,7 @@ async fn serve(
             let batch_rows = state.batch_rows();
             bounded(
                 "authority.commit",
-                authority.commit(batch, false, batch_rows),
+                authority.commit(batch, BatchKind::Data, batch_rows),
             )
             .await?;
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
@@ -777,7 +880,13 @@ async fn serve(
                 env::var("ROCKSTREAM_NATIVE_FAULT").as_deref() == Ok("hold-checkpoints");
             #[cfg(not(all(debug_assertions, feature = "test-publication-gate")))]
             let hold_checkpoints = false;
-            if prior != state.cut && state.sequence.0.is_multiple_of(16) && !hold_checkpoints {
+            if state.online() && !state.pending() {
+                bounded("source checkpoint", online::checkpoint(&authority.db)).await?;
+            } else if !state.online()
+                && prior != state.cut
+                && state.sequence.0.is_multiple_of(16)
+                && !hold_checkpoints
+            {
                 bounded("authority.flush", authority.flush()).await?;
             }
             reader.expire(
@@ -785,6 +894,7 @@ async fn serve(
                     && (state.failed == Some(tx.lsn) || (!r3_failed && state.r3_failed())),
             );
             authority.check()?;
+            online::expire(authority, state).await?;
             source.ack(state.cut, None)?;
             if prior != state.cut
                 && let Some(socket) = &trace

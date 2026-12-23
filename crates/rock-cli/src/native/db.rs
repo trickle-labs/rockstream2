@@ -13,6 +13,10 @@ use serde_json::{Value, json};
 use slatedb::{
     Db, GarbageCollectorBuilder, Settings, WriteBatch,
     admin::Admin,
+    compactor::{
+        CompactionScheduler, CompactionSchedulerSupplier, CompactionSpec, CompactorStateView,
+        SizeTieredCompactionSchedulerSupplier, SourceId,
+    },
     config::{FlushOptions, FlushType, GarbageCollectorDirectoryOptions, GarbageCollectorOptions},
 };
 use std::{
@@ -20,6 +24,17 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+#[derive(Clone, Copy)]
+pub(super) enum BatchKind {
+    Owner,
+    Data,
+    Build,
+    Activate,
+    Cancel,
+    Drop,
+}
+
+const ONLINE_L0: usize = 4;
 const CHECKPOINT_LIFETIME: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
@@ -48,7 +63,7 @@ async fn inventory(store: &dyn ObjectStore, path: &str) -> Outcome<Inventory> {
         {
             total.compactions = total.compactions.max(id.parse()?);
         }
-        if path.starts_with("ms110-v3/") {
+        if path.starts_with("ms110-v3/") || path.starts_with("ms120-v1/") {
             if item.size > 2 << 20 {
                 return Err("oversize storage object".into());
             }
@@ -99,7 +114,7 @@ async fn inventory(store: &dyn ObjectStore, path: &str) -> Outcome<Inventory> {
     Ok(total)
 }
 
-fn settings(ms110: bool) -> Settings {
+pub(super) fn settings(ms110: bool) -> Settings {
     let tick = Duration::from_millis(250);
     let mut settings = Settings {
         flush_interval: None,
@@ -135,6 +150,113 @@ fn settings(ms110: bool) -> Settings {
         }
     }
     settings
+}
+
+pub(super) fn writer_settings(ms110: bool, path: &str) -> Settings {
+    let mut writer = settings(ms110);
+    if path.starts_with("ms120-v1/") {
+        // Only stock writers can compact. Keep the other four L0 slots
+        // available for recovery even when an activation is interrupted.
+        writer.l0_max_ssts = ONLINE_L0;
+        writer.l0_max_ssts_per_key = ONLINE_L0;
+        // Budget the heartbeat writes of a slow inherited merge. Reclaim
+        // a lost worker early enough to finish within the 12s flush limit.
+        if let Some(c) = &mut writer.compactor_options {
+            c.worker_heartbeat_timeout = Duration::from_secs(8);
+            if let Some(w) = &mut c.worker {
+                w.heartbeat_interval = Duration::from_secs(5);
+            }
+        }
+    }
+    writer
+}
+
+// The fresh online format has one tree and at most one sorted run.
+// Fold that run into each L0 merge, avoiding an independent consolidation
+// that could compete with the mandatory owner flush or terminal WAL.
+struct OnlineScheduler(Box<dyn CompactionScheduler>);
+
+struct OnlineSupplier;
+
+#[cfg(test)]
+mod compaction_test;
+
+impl CompactionSchedulerSupplier for OnlineSupplier {
+    fn compaction_scheduler(
+        &self,
+        options: &slatedb::config::CompactorOptions,
+    ) -> Box<dyn CompactionScheduler + Send + Sync> {
+        Box::new(OnlineScheduler(
+            SizeTieredCompactionSchedulerSupplier.compaction_scheduler(options),
+        ))
+    }
+}
+
+fn online_job(spec: &CompactionSpec) -> bool {
+    let sources = spec.sources();
+    let l0 = sources
+        .iter()
+        .take_while(|s| matches!(s, SourceId::SstView(_)))
+        .count();
+    spec.segment().is_empty()
+        && spec.destination() == Some(0)
+        && sources.len() <= 8
+        && l0 >= ONLINE_L0
+        && matches!(&sources[l0..], [] | [SourceId::SortedRun(0)])
+}
+
+impl CompactionScheduler for OnlineScheduler {
+    fn propose(&self, state: &CompactorStateView) -> Vec<CompactionSpec> {
+        let head = state.manifest();
+        if head.l0().len() < ONLINE_L0
+            || state
+                .compactions()
+                .is_some_and(|jobs| jobs.recent_compactions().any(|job| job.active()))
+        {
+            return vec![];
+        }
+        // Keep the oldest consecutive inputs within SlateDB's eight-source limit.
+        let skip = (head.l0().len() + head.compacted().len()).saturating_sub(8);
+        let inputs = head
+            .l0()
+            .iter()
+            .skip(skip)
+            .map(|v| SourceId::SstView(v.id))
+            .chain(head.compacted().iter().map(|r| SourceId::SortedRun(r.id)))
+            .collect();
+        let job = CompactionSpec::new(inputs, 0);
+        if online_job(&job) { vec![job] } else { vec![] }
+    }
+
+    fn validate(
+        &self,
+        state: &CompactorStateView,
+        spec: &CompactionSpec,
+    ) -> Result<(), slatedb::Error> {
+        self.0.validate(state, spec)
+    }
+}
+
+fn writer_builder(
+    path: String,
+    writer: Arc<dyn ObjectStore>,
+    budget: Option<&Budget>,
+) -> Outcome<slatedb::DbBuilder<String>> {
+    let mut settings = writer_settings(budget.is_some(), &path);
+    let mut builder = Db::builder(path.clone(), writer.clone());
+    if path.starts_with("ms120-v1/") {
+        budget.ok_or("missing online budget")?;
+        let compactor = slatedb::CompactorBuilder::new(path, writer)
+            .with_options(
+                settings
+                    .compactor_options
+                    .take()
+                    .ok_or("missing online compactor")?,
+            )
+            .with_scheduler_supplier(Arc::new(OnlineSupplier));
+        builder = builder.with_compactor_builder(compactor);
+    }
+    Ok(builder.with_settings(settings))
 }
 
 pub(super) struct Maintenance {
@@ -193,17 +315,21 @@ async fn prepare(
     drain: bool,
     evaluation: Option<&mut super::counters::Counters>,
 ) -> Outcome<Prepared> {
-    let version = match std::env::var("ROCKSTREAM_NATIVE_MS110") {
-        Ok(value) if value == "1" => "ms110-v3",
-        Err(std::env::VarError::NotPresent) if overlap => "ms106-v1",
-        Err(std::env::VarError::NotPresent) => "ms105-v1",
-        _ => return Err("invalid native format".into()),
+    let version = if super::online_profile()? {
+        "ms120-v1"
+    } else {
+        match std::env::var("ROCKSTREAM_NATIVE_MS110") {
+            Ok(value) if value == "1" => "ms110-v3",
+            Err(std::env::VarError::NotPresent) if overlap => "ms106-v1",
+            Err(std::env::VarError::NotPresent) => "ms105-v1",
+            _ => return Err("invalid native format".into()),
+        }
     };
-    if drain && version != "ms110-v3" {
+    if drain && !matches!(version, "ms110-v3" | "ms120-v1") {
         return Err("drain requires MS-110".into());
     }
     let path = format!("{version}/{bucket}");
-    let budget = (version == "ms110-v3").then(|| Budget::new(&path));
+    let budget = matches!(version, "ms110-v3" | "ms120-v1").then(|| Budget::new(&path));
     let store = match &budget {
         Some(b) => recovery_dispatch::store(port, bucket, Arc::new(b.clone()))?,
         None => super::super::silo_store(port, bucket, 1)?,
@@ -253,6 +379,16 @@ async fn prepare(
             {
                 return Err("inconsistent metadata".into());
             }
+            if version == "ms120-v1" {
+                let mut active = jobs.recent_compactions().filter(|job| job.active());
+                if manifest.compacted().len() > 1
+                    || manifest.compacted().iter().any(|r| r.id != 0)
+                    || active.next().is_some_and(|job| !online_job(job.spec()))
+                    || active.next().is_some()
+                {
+                    return Err("invalid online compaction".into());
+                }
+            }
             let verified = if let Some(work) = evaluation {
                 recovery_tail::verify_with_work(store.clone(), &path, &manifest, work).await?
             } else {
@@ -269,24 +405,9 @@ async fn prepare(
             epoch_gap = writer_epoch_gap(manifest.writer_epoch(), verified.epoch)?;
             ownerless_fences = verified.ownerless_fences;
             checkpoint_prune_id_needed = has_pending_checkpoint_prune(&manifest);
-            low_manifest_retry = !drain
-                && Budget::low_manifest_retry(
-                    verified.files,
-                    ownerless_fences,
-                    epoch_gap,
-                    continuation,
-                    verified.ready_tail,
-                );
-            if !drain
-                && continuation == recovery_tail::Continuation::Low
-                && verified.files <= 2
-                && (1..=super::recovery_budget::LOW_READY_TAIL).contains(&verified.ready_tail)
-                && ownerless_fences
-                    .checked_add(epoch_gap)
-                    .is_none_or(|total| total > 2)
-            {
-                return Err("Low retry exhausted".into());
-            }
+            // A Low stock retry can compact. Repeated optional owner-only drains
+            // would consume the L0 slots reserved for mandatory transitions.
+            low_manifest_retry = stock_retry(drain && version != "ms120-v1", &verified, epoch_gap)?;
             let low_recompute =
                 !drain && Budget::low_recomputes_tail(continuation, verified.ready_tail);
             let normal_recompute = !drain
@@ -606,6 +727,27 @@ fn identifier_reserve_failure(reason: &str) -> String {
     format!("{reason}; cleanup cannot replenish monotonic identifier headroom")
 }
 
+// The suffix may also contain data and lifecycle WALs. Count failed
+// opens from the proven trailing fences and manifest epoch gap alone.
+fn stock_retry(prefer_drain: bool, v: &recovery_tail::Verified, gap: u64) -> Outcome<bool> {
+    if v.continuation != recovery_tail::Continuation::Low
+        || !(1..=super::recovery_budget::LOW_READY_TAIL).contains(&v.ready_tail)
+    {
+        return Ok(false);
+    }
+    if v.ownerless_fences.checked_add(gap).is_none_or(|n| n > 2) {
+        return Err("Low retry exhausted".into());
+    }
+    Ok(!prefer_drain
+        && Budget::low_manifest_retry(
+            v.files,
+            v.ownerless_fences,
+            gap,
+            v.continuation,
+            v.ready_tail,
+        ))
+}
+
 fn requires_drain(
     files: usize,
     epoch_gap: u64,
@@ -665,7 +807,14 @@ pub(super) async fn drain(
     engine: &mut super::Engine<'_>,
     mode: Option<u8>,
 ) -> Outcome<()> {
-    let prepared = prepare(port, bucket, false, mode.is_some(), true, None).await?;
+    let evaluation = if super::online_profile()? {
+        let work = engine.init_work()?;
+        engine.counters.charge_work(work)?;
+        Some(&mut engine.counters)
+    } else {
+        None
+    };
+    let prepared = prepare(port, bucket, false, mode.is_some(), true, evaluation).await?;
     let (manifest, verified) = prepared.maintenance.ok_or("missing replay evidence")?;
     let ready_tail = prepared
         .budget
@@ -748,6 +897,48 @@ async fn wait_for_expiring_checkpoints(path: &str, store: Arc<dyn ObjectStore>) 
     Ok(true)
 }
 
+// INV-07/09. No application writes during collection. A checkpoint
+// and its merge can each beat a prune. Require no job and too few L0
+// inputs to propose another before spending the four control PUTs.
+async fn online_gc_ready(path: &str, store: Arc<dyn ObjectStore>) -> Outcome<bool> {
+    let admin = Admin::builder(path, store).build();
+    let head = admin
+        .read_manifest(None)
+        .await?
+        .ok_or("missing GC manifest")?;
+    if head.l0().len() >= ONLINE_L0
+        || admin
+            .read_compactions(None)
+            .await?
+            .ok_or("missing GC jobs")?
+            .recent_compactions()
+            .any(|job| job.active())
+    {
+        return Ok(false);
+    }
+    // Five GC tasks each check expiry. Charge at most one prune for
+    // already expired checkpoints and one later prune, plus both boundaries.
+    let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+    Ok(head.checkpoints().len() <= 2
+        || head
+            .checkpoints()
+            .iter()
+            .filter_map(|c| c.expire_time.as_ref())
+            .filter(|t| t.timestamp_millis() >= now)
+            .count()
+            <= 1)
+}
+
+async fn wait_for_online_gc(path: &str, store: Arc<dyn ObjectStore>) -> Outcome<()> {
+    for _ in 0..48 {
+        if online_gc_ready(path, store.clone()).await? {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    Err("startup GC deadline".into())
+}
+
 fn has_pending_checkpoint_prune(manifest: &slatedb::VersionedManifest) -> bool {
     manifest
         .checkpoints()
@@ -785,8 +976,7 @@ impl Authority {
         if let Some(budget) = &budget {
             budget.reserve_builder()?;
         }
-        let db = Db::builder(path.clone(), writer)
-            .with_settings(settings(budget.is_some()))
+        let db = writer_builder(path.clone(), writer, budget.as_ref())?
             .with_db_cache_disabled()
             .with_expected_epoch(expected)
             .build()
@@ -869,9 +1059,10 @@ impl Authority {
     pub async fn commit(
         &self,
         mut batch: WriteBatch,
-        activation: bool,
+        kind: BatchKind,
         batch_rows: usize,
     ) -> Outcome<()> {
+        let activation = matches!(kind, BatchKind::Owner);
         self.check()?;
         let commit_rows = bounded_commit_rows(batch_rows, activation)?;
         if activation {
@@ -887,10 +1078,30 @@ impl Authority {
             if let Some(budget) = &self.budget {
                 budget.reserve_sequence_rows(commit_rows)?;
             }
+            let expected = if self.path.starts_with("ms120-v1/") {
+                Some(
+                    self.db
+                        .snapshot()?
+                        .seq()
+                        .checked_add(1)
+                        .ok_or("native sequence exhausted")?,
+                )
+            } else {
+                None
+            };
             let handle = self.db.write(batch).await?;
+            if expected.is_some_and(|seq| seq != handle.seqnum()) {
+                return Err("unexpected native sequence".into());
+            }
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
             if !activation {
                 super::hit("before")?;
+                match kind {
+                    BatchKind::Activate => super::hit("activate-submitted")?,
+                    BatchKind::Cancel => super::hit("cancel-submitted")?,
+                    BatchKind::Drop => super::hit("drop-submitted")?,
+                    _ => {}
+                }
             }
             self.db.flush().await?;
             handle.await_durable().await?;
@@ -934,7 +1145,24 @@ impl Authority {
         Ok(())
     }
 
+    pub async fn startup_collect(&self) -> Outcome<()> {
+        if self.path.starts_with("ms120-v1/") {
+            wait_for_online_gc(&self.path, self.store.clone()).await?;
+        }
+        self.collect_idle().await
+    }
+
     pub async fn collect(&self) -> Outcome<()> {
+        // During service defer a busy pass instead of blocking readers.
+        if self.path.starts_with("ms120-v1/")
+            && !online_gc_ready(&self.path, self.store.clone()).await?
+        {
+            return self.check();
+        }
+        self.collect_idle().await
+    }
+
+    async fn collect_idle(&self) -> Outcome<()> {
         self.check()?;
         collect_once(&self.path, self.store.clone()).await;
         self.check()
@@ -975,6 +1203,21 @@ impl Authority {
     }
 
     pub async fn admit(&self) -> Outcome<()> {
+        self.admit_inner(false).await.map(|_| ())
+    }
+
+    pub fn terminal_wal(&self) -> Outcome<()> {
+        self.budget
+            .as_ref()
+            .ok_or("missing terminal reservation")?
+            .terminal_wal()
+    }
+
+    pub async fn admit_pending(&self) -> Outcome<bool> {
+        self.admit_inner(true).await
+    }
+
+    async fn admit_inner(&self, pending: bool) -> Outcome<bool> {
         #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
         if std::env::var("ROCKSTREAM_NATIVE_FAULT").as_deref() == Ok("initial-admission") {
             return Err("initial WAL admission test refusal".into());
@@ -983,7 +1226,9 @@ impl Authority {
         // can release the charge for failed or still in-flight deletions.
         let mut before = self.budget.as_ref().map(Budget::before_list).transpose()?;
         let mut total = inventory(self.store.as_ref(), &self.path).await?;
-        if total.cost.pressure() {
+        // Online startup has already collected. Do not spend a second
+        // control grant before the pending intent has been resolved.
+        if total.cost.pressure() && !self.path.starts_with("ms120-v1/") {
             self.collect().await?;
             before = self.budget.as_ref().map(Budget::before_list).transpose()?;
             total = inventory(self.store.as_ref(), &self.path).await?;
@@ -997,9 +1242,15 @@ impl Authority {
             if last - replay >= 64 || last.checked_add(133).is_none() {
                 return Err("replay reserve".into());
             }
+            if pending {
+                let funded = b.refresh_pending(start, total.cost, last + 1, last - replay)?;
+                self.check()?;
+                return Ok(funded);
+            }
             b.refresh(start, total.cost, Some(last + 1))?;
         }
-        self.check()
+        self.check()?;
+        Ok(false)
     }
 
     #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
@@ -1136,6 +1387,13 @@ impl Authority {
     }
 
     pub async fn stats(&self, state: &State) -> Outcome<Value> {
+        // Reads during a build cannot spend the protected LIST allowance.
+        if state.pending() {
+            return Ok(
+                json!({"cut":state.cut,"sequence":state.sequence,"floor":state.cut,
+                "receipts":1,"epoch":self.epoch,"lifecycle":state.status()}),
+            );
+        }
         let total = inventory(self.store.as_ref(), &self.path).await?;
         let manifest = self.db.manifest();
         Ok(
@@ -1326,6 +1584,53 @@ mod tests {
         assert!(drain_retry(0, 2, Low, 950));
         assert_eq!(drain_failure_count(0, 1, Low, 950), 1);
         assert_eq!(drain_failure_count(0, 2, Low, 950), 2);
+    }
+
+    #[test]
+    fn only_online_stock_withholds_the_drain_slots() {
+        for (ms110, path, limit) in [
+            (false, "ms105-v1/test", 8),
+            (false, "ms106-v1/test", 8),
+            (true, "ms110-v3/test", 8),
+            (true, "ms120-v1/test", 4),
+        ] {
+            let s = super::writer_settings(ms110, path);
+            assert_eq!((s.l0_max_ssts, s.l0_max_ssts_per_key), (limit, limit));
+            let c = s.compactor_options.unwrap();
+            let w = c.worker.unwrap();
+            assert_eq!(
+                c.worker_heartbeat_timeout.as_secs(),
+                if limit == 4 { 8 } else { 2 }
+            );
+            assert_eq!(
+                w.heartbeat_interval.as_millis(),
+                if limit == 4 { 5000 } else { 250 }
+            );
+        }
+        let drain = super::settings(true);
+        assert_eq!((drain.l0_max_ssts, drain.l0_max_ssts_per_key), (8, 8));
+    }
+
+    #[test]
+    fn low_exhaustion_cannot_fall_through_with_pending_data() {
+        for k in 0..=3 {
+            for g in 0..=3 {
+                let v = recovery_tail::Verified {
+                    files: 1 + k as usize,
+                    seq: 3,
+                    epoch: 1 + k,
+                    ownerless_fences: k,
+                    continuation: recovery_tail::Continuation::Low,
+                    ready_tail: 136,
+                };
+                if k + g > 2 {
+                    assert!(stock_retry(false, &v, g).is_err());
+                    assert!(stock_retry(true, &v, g).is_err());
+                } else {
+                    assert_eq!(stock_retry(false, &v, g).unwrap(), k + g > 0);
+                }
+            }
+        }
     }
 
     #[test]
