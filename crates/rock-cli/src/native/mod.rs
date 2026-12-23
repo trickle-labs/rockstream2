@@ -403,12 +403,19 @@ async fn start(
         LIMITS
     };
     let mut engine = new_engine(limits)?;
+    let online = online_profile()?;
+    if online {
+        engine.counters.begin_work();
+        engine
+            .counters
+            .charge_work(state::lifecycle::activation_work(fresh)?)?;
+    }
     if drain {
         bounded("drain", db::drain(port, bucket, &mut engine, overlap)).await?;
         writeln!(io::stdout(), "{}", json!({"drained":true}))?;
         return Ok(());
     }
-    let initial_engine_work = if replacement.is_some() {
+    let initial_engine_work = if replacement.is_some() || online {
         engine.init_work()?
     } else {
         0
@@ -420,7 +427,7 @@ async fn start(
             bucket,
             fresh,
             overlap.is_some(),
-            replacement.is_some(),
+            replacement.is_some() || online,
             initial_engine_work,
             &mut engine.counters,
         ),
@@ -496,6 +503,10 @@ async fn start(
         state
             .validate_request(request, bucket, prior_epoch)
             .map_err(|_| "stale replacement request")?;
+    }
+    if online {
+        state.record_activation_work(engine.counters.work_spent())?;
+        engine.counters.finish_activation();
     }
     let seed_rows = state.batch_rows();
     bounded("authority.commit", authority.commit(seed, true, seed_rows)).await?;
@@ -753,6 +764,15 @@ async fn serve(
                     && let Some(control) = state::lifecycle::Control::parse(cmd) =>
             {
                 outbox.try_send(online::command(authority, state, control).await?)?;
+            }
+            Ok(cmd)
+                if state.pending()
+                    && matches!(
+                        cmd.as_str(),
+                        "references" | "stats" | "maintain" | "collect"
+                    ) =>
+            {
+                outbox.try_send(json!({"error":"build pending"}))?;
             }
             Ok(cmd) if cmd == "quit" => return Ok(()),
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]

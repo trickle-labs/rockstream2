@@ -249,7 +249,7 @@ async fn flush_owner(
         return Err("incomplete WAL replay".into());
     }
     let state = State::restore_mode(db, engine, mode).await?;
-    if state.binding_source().is_none() {
+    if state.binding_source().is_none() || state.online() != path.starts_with("ms120-v1/") {
         return Err("source format mismatch".into());
     }
     drop(state);

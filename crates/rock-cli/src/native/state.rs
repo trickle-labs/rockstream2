@@ -907,6 +907,7 @@ impl State {
         {
             return Err("invalid head encoding or counts".into());
         }
+        state.validate_lifecycle(counts)?;
         let selected_request = request
             .map(|request| state.selected(request))
             .transpose()?
@@ -921,7 +922,7 @@ impl State {
         while let Some(entry) = scan.next().await? {
             let k = entry.key.as_ref();
             let v = entry.value.as_ref();
-            if request.is_some() {
+            if request.is_some() || state.online() {
                 engine
                     .counters
                     .charge_read_work(record_restore_work(k.len(), v.len())?)?;

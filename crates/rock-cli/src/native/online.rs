@@ -12,7 +12,7 @@ async fn commit(a: &Authority, s: &State) -> Outcome<()> {
 }
 
 async fn cancel(a: &Authority, s: &mut State, reason: Reason) -> Outcome<()> {
-    bounded("cancellation", a.admit()).await?;
+    a.terminal_wal()?;
     s.abort_view(reason)?;
     commit(a, s).await
 }
@@ -34,7 +34,7 @@ pub(super) async fn recover(a: &Authority, s: &mut State) -> Outcome<()> {
 
 async fn step(a: &Authority, s: &mut State, drain: bool) -> Outcome<()> {
     if !s.run_step(a.epoch, drain)? {
-        bounded("candidate failure", a.admit()).await?;
+        a.terminal_wal()?;
         commit(a, s).await?;
     }
     Ok(())
@@ -70,7 +70,11 @@ pub(super) async fn command(a: &Authority, s: &mut State, c: Control) -> Outcome
             commit(a, s).await?;
         }
         Decision::Finish => {
-            bounded("terminal admission", a.admit()).await?;
+            if s.pending() {
+                a.terminal_wal()?;
+            } else {
+                bounded("drop admission", a.admit()).await?;
+            }
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
             if matches!(c, Control::Activate(..)) {
                 super::hit("before-activate")?

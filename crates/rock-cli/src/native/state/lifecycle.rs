@@ -102,6 +102,8 @@ pub(super) struct Lifecycle {
     #[serde(skip)]
     live: Option<View>,
     #[serde(skip)]
+    work: usize,
+    #[serde(skip)]
     scratch: Option<Scratch>,
 }
 
@@ -253,6 +255,11 @@ impl State {
         json!({"generation":a.generation,"plan":a.plan,"cut":self.cut,"sequence":self.sequence,"rows":l.rows})
     }
 
+    pub(in crate::native) fn record_activation_work(&mut self, work: usize) -> Outcome<()> {
+        self.lifecycle.as_mut().ok_or("missing online head")?.work = work;
+        Ok(())
+    }
+
     pub(in crate::native) fn status(&self) -> Json {
         let Some(l) = &self.lifecycle else {
             return json!({"status":"rejected"});
@@ -271,7 +278,7 @@ impl State {
         };
         let s = l.scratch.as_ref();
         let b = l.pending();
-        json!({"status":status,"operation":r.id,"parent":r.parent,"active":l.active(),
+        json!({"activation_work":l.work,"status":status,"operation":r.id,"parent":r.parent,"active":l.active(),
             "start":r.start,"at":at,"reason":reason,"copied":s.map_or(0,|s|s.copied),
             "applied":s.map_or(0,|s|s.applied),"retained":b.map_or(0,|b|b.tail.len()),
             "started_ms":b.map(|b|b.started_ms)})
@@ -694,11 +701,41 @@ impl State {
         Ok(batch)
     }
 
-    pub(super) fn head_limit(&self) -> usize {
+    pub(in crate::native) fn head_limit(&self) -> usize {
         if self.overlap.is_some() {
             MAX_OVERLAP_HEAD
         } else {
             MAX_HEAD
         }
     }
+}
+
+// Fixed reservation in units of 32 logical rows. Current + snapshot,
+// receipt + suffix old/new, two queued old/new, seven selected maps
+// and reader copies, two three-map views and one index directory.
+// Transient keys and staging are charged separately as workspace.
+const STATE_ROWS: usize = (2 + 4 + 4 + 14 + 6 + 1) * ROWS;
+const RESULT_ROWS: usize = (14 + 2) * ROWS;
+// Four records per row for tree nodes, payloads, batch and staging,
+// one session, four heads and temporary maps, queue and codecs.
+const MAP_BYTES: usize =
+    4 * MAX_RECORD * STATE_ROWS + crate::native::MAX_PIN_BYTES + 4 * MAX_OVERLAP_HEAD + (4 << 20);
+// At most 3 levels of 11 comparisons plus per-split moves (view.rs).
+const APPLY_WORK: usize = 2048 * (33 * 32 + 3 * 12 * 64 + 512);
+const VERIFY_WORK: usize = 128 * (33 * 32 + 3 * 12 * 64 + 512) + 1024 * 32;
+const _: () = {
+    use crate::native::{LIMITS, MS110_LIMITS};
+    assert!(STATE_ROWS + 2 * MS110_LIMITS.state_rows <= LIMITS.state_rows);
+    assert!(RESULT_ROWS + 2 * MS110_LIMITS.output_rows <= LIMITS.output_rows);
+    assert!(MAP_BYTES + 2 * MS110_LIMITS.bytes <= LIMITS.bytes);
+    assert!((ROWS.div_ceil(TURN) + TAIL) * APPLY_WORK + 2 * VERIFY_WORK <= LIMITS.work);
+    assert!(APPLY_WORK + 2 * MS110_LIMITS.work + 8_000_000 <= LIMITS.work);
+};
+pub(in crate::native) fn activation_work(fresh: bool) -> Outcome<usize> {
+    if fresh {
+        return Ok(8_000_000);
+    }
+    (APPLY_WORK * (2 + TAIL) + 2 * VERIFY_WORK)
+        .checked_add(head_restore_work(MAX_OVERLAP_HEAD)?)
+        .ok_or_else(|| "view work overflow".into())
 }

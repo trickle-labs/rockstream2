@@ -3,6 +3,23 @@ use super::{Outcome, recovery_dispatch::Charge};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 const MIB: u64 = 1 << 20;
+const BUILD_WORK: Cost = Cost {
+    objects: 18,
+    bytes: MIB,
+};
+const OPEN_WORK: Cost = Cost {
+    objects: 14,
+    bytes: 3 * MIB / 4,
+};
+const ONLINE_GC: Cost = Cost {
+    objects: 4,
+    bytes: MIB / 4,
+};
+const DRAIN_WORK: Cost = Cost {
+    objects: 6,
+    bytes: MIB / 4,
+};
+const ONLINE_WAL: u64 = MIB / 2;
 const RECOVERY: Cost = Cost {
     objects: 64,
     bytes: 4 * MIB,
@@ -943,6 +960,7 @@ struct Ledger {
     work: Pool,
     control: Pool,
     append: Append,
+    terminal_wal: Option<u64>,
     attempts: u64,
     phase: Phase,
     dispatched: Cost,
@@ -1246,6 +1264,7 @@ impl Budget {
                 work: Pool::new(0, 0),
                 control: Pool::new(0, 0),
                 append: Append::Closed,
+                terminal_wal: None,
                 attempts: 0,
                 phase: Phase::Preflight,
                 dispatched: Cost::default(),
@@ -2148,11 +2167,20 @@ impl Budget {
             ledger.startup_complete = false;
             ledger.work = if ledger.prefix.starts_with("ms120-v1/") {
                 // Budget each partial startup even before the head is readable.
-                Pool::new(22, 3 * MIB / 2)
+                let cost = if maintenance { DRAIN_WORK } else { OPEN_WORK };
+                Pool::new(cost.objects, cost.bytes)
             } else {
                 Pool::new(RECOVERY_WORK_PUTS, 3 * MIB)
             };
-            ledger.control = Pool::new(CONTROL_PUTS, MIB / 2);
+            ledger.control = if ledger.prefix.starts_with("ms120-v1/") {
+                if maintenance {
+                    Pool::new(0, 0)
+                } else {
+                    Pool::new(ONLINE_GC.objects, ONLINE_GC.bytes)
+                }
+            } else {
+                Pool::new(CONTROL_PUTS, MIB / 2)
+            };
         }
         Ok(Self {
             control: false,
@@ -2181,6 +2209,24 @@ impl Budget {
     pub fn refresh(&self, before: Cost, inventory: Cost, next: Option<u64>) -> Outcome<()> {
         self.refresh_inner(before, inventory, next, None)
             .map(|_| ())
+    }
+
+    // Terminal commands spend a pre-funded WAL slot. Do not replenish
+    // background or GC pools until the old intent is durably resolved.
+    pub fn terminal_wal(&self) -> Outcome<()> {
+        let mut ledger = self.ledger.lock().map_err(|_| "storage accounting")?;
+        let reserved = ledger.terminal_wal.take().ok_or("missing terminal grant")?;
+        let id = match ledger.append {
+            Append::Closed => reserved,
+            // Reconstituted grant with no pending append in this worker.
+            Append::Batch { id, .. } if id.checked_add(1) == Some(reserved) => id,
+            _ => return Err("invalid terminal slot".into()),
+        };
+        ledger.append = Append::Batch {
+            id,
+            max_bytes: MIB / 2,
+        };
+        Ok(())
     }
 
     pub fn refresh_pending(
@@ -2251,39 +2297,86 @@ impl Budget {
         {
             return Err("storage pressure".into());
         }
-        // Replace the remaining grant atomically; no task owns a private copy.
-        ledger.work = Pool::new(ORDINARY_WORK_PUTS, 3 * MIB);
-        ledger.control = Pool::new(CONTROL_PUTS, MIB);
-        ledger.append = next.map_or(Append::Closed, |id| Append::Batch { id, max_bytes: MIB });
+        let online = ledger.prefix.starts_with("ms120-v1/");
+        if online && effective.pressure() && replay.is_none() {
+            return Err("storage pressure".into());
+        }
+        if let Some(replay) = replay {
+            if !online {
+                return Err("wrong budget profile".into());
+            }
+            let id = next.ok_or("missing pending slot")?;
+            if !pending_fits(effective, replay, ledger.ids)? {
+                // Cancellation only. No budget replenishment.
+                ledger.append = Append::Batch {
+                    id,
+                    max_bytes: MIB / 2,
+                };
+                ledger.terminal_wal = None;
+                ledger.startup_complete = true;
+                return Ok(false);
+            }
+            ledger.work = Pool::new(BUILD_WORK.objects, BUILD_WORK.bytes);
+            ledger.control = Pool::new(ONLINE_GC.objects, ONLINE_GC.bytes);
+            ledger.append = Append::Batch {
+                id,
+                max_bytes: MIB / 2,
+            };
+            ledger.terminal_wal = Some(id.checked_add(1).ok_or("terminal WAL overflow")?);
+        } else {
+            ledger.work = Pool::new(ORDINARY_WORK_PUTS, 3 * MIB);
+            ledger.control = Pool::new(CONTROL_PUTS, MIB);
+            ledger.append = next.map_or(Append::Closed, |id| Append::Batch { id, max_bytes: MIB });
+            ledger.terminal_wal = None;
+        }
         ledger.ordinary_spent = 0;
         ledger.startup_complete = true;
-        let Some(replay) = replay else {
-            return Ok(false);
-        };
-        if !ledger.prefix.starts_with("ms120-v1/") || !pending_fits(effective, replay, ledger.ids)?
-        {
-            return Ok(false);
-        }
-        // Subdivide this grant only after checking the entire continuation.
-        ledger.work = Pool::new(23, 3 * MIB / 2);
-        ledger.control = Pool::new(CONTROL_PUTS, MIB / 2);
-        Ok(true)
+        Ok(replay.is_some())
     }
 }
 
-// INV-07. A pending append can consume 32 PUTs / 3 MiB including background
-// and close. Each startup gets 22 work, 8 control and two WAL attempts
-// (1.5 + .5 + .5 MiB). Cover two interruptions plus a successful startup
-// and both cleanup attempts without deletion credit. Through 56+1+6 no
-// subsequent open sees a suffix above 61 before its own fence and owner.
-// A complete startup flushes through the owner before any ordinary append.
+// INV-07. Bound every prefix without deletion credit. A pending grant
+// includes both WAL slots. A stock open adds 14 work + 4 GC + 2 WAL,
+// a maintenance drain has no WAL. Include an interrupted terminal, two
+// interrupted opens, six maintenance attempts (including the Low
+// sentinel), cleanup and stock admission (7 grants). A successful drain
+// clears the suffix. Through 56 + pending + terminal + two failed opens
+// the next stock activation never enters the 63–64 higher reserve.
 fn pending_fits(effective: Cost, replay: u64, ids: Option<IdLedger>) -> Outcome<bool> {
+    const OPEN: Cost = Cost {
+        objects: OPEN_WORK.objects + ONLINE_GC.objects + 2,
+        bytes: OPEN_WORK.bytes + ONLINE_GC.bytes + ONLINE_WAL,
+    };
     const GROWTH: Cost = Cost {
-        objects: 32 + 3 * 32 + CLEANUP_RESERVE.objects,
-        bytes: 3 * MIB + 3 * (5 * MIB / 2) + CLEANUP_RESERVE.bytes,
+        objects: BUILD_WORK.objects
+            + ONLINE_GC.objects
+            + 2
+            + 3 * OPEN.objects
+            + 6 * DRAIN_WORK.objects
+            + CLEANUP_RESERVE.objects
+            + 1,
+        bytes: BUILD_WORK.bytes
+            + ONLINE_GC.bytes
+            + 2 * ONLINE_WAL
+            + 3 * OPEN.bytes
+            + 6 * DRAIN_WORK.bytes
+            + CLEANUP_RESERVE.bytes
+            + ONLINE_WAL,
     };
     let projected = effective.add(GROWTH).ok_or("pending storage overflow")?;
-    if replay > 56 || projected.pressure() || !projected.fits(HEADROOM, u64::MAX) {
+    let stock = HEADROOM.add(RECOVERY).ok_or("stock reserve")?;
+    // The final LIST can also include every concurrent startup PUT.
+    let terminal = projected
+        .add(Cost {
+            objects: 2 * OPEN.objects,
+            bytes: 2 * OPEN.bytes,
+        })
+        .ok_or("terminal reserve")?;
+    if replay > 56
+        || !projected.fits(stock, u64::MAX)
+        || terminal.pressure()
+        || !terminal.fits(HEADROOM, u64::MAX)
+    {
         return Ok(false);
     }
     let mut ids = ids.ok_or("missing online identifiers")?;
@@ -7002,6 +7095,201 @@ mod tests {
             assert_eq!(low_709.manifest_revisions, 34 * 184);
             assert_eq!(low_392.manifest_revisions, 27 * 184);
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod online_tests {
+    use super::*;
+
+    fn ids() -> Outcome<IdLedger> {
+        IdLedger::admitted(
+            IdHighwater::new(0, 0, 0, 0, 0, 0, 0),
+            IdDemand::fresh(super::super::recovery_tail::MAX_BATCH_ROWS)?,
+        )
+    }
+
+    #[test]
+    fn cannot_spend_control_or_work_pools_twice_to_cancel() -> Outcome<()> {
+        let control = Budget::new("ms120-v1/test");
+        control.attach_ids(IdHighwater::new(0, 0, 0, 0, 0, 0, 0), IdDemand::fresh(771)?)?;
+        let b = control
+            .clone()
+            .activate_fresh(Cost::default(), 0, u64::MAX, 0)?;
+        let zero = Cost::default();
+        assert!(b.refresh_pending(zero, zero, 57, 56)?);
+        assert!(b.charge(Some((
+            "ms120-v1/test/wal/00000000000000000057.sst",
+            MIB / 2
+        ))));
+        for _ in 0..18 {
+            assert!(b.charge(Some(("ms120-v1/test/compacted/test.sst", 1))));
+        }
+        for _ in 0..4 {
+            assert!(control.charge(Some(("ms120-v1/test/gc/manifest.boundary", 1))));
+        }
+        for _ in 4..1024 {
+            assert!(control.charge(None));
+        }
+        b.terminal_wal()?;
+        assert!(b.terminal_wal().is_err());
+        b.reserve_sequence_rows(1)?;
+        assert!(b.charge(Some((
+            "ms120-v1/test/wal/00000000000000000058.sst",
+            MIB / 2
+        ))));
+        let l = b.ledger.lock().unwrap();
+        assert_eq!(
+            (l.work.puts.objects, l.control.puts.objects, l.control.calls),
+            (0, 0, 0)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_refusal_includes_unconfirmed_writes() -> Outcome<()> {
+        let b = Budget::new("ms120-v1/test").activate_fresh(Cost::default(), 0, u64::MAX, 0)?;
+        assert!(b.charge(Some(("ms120-v1/test/compacted/test.sst", 1))));
+        for cost in [
+            Cost {
+                objects: 255,
+                bytes: 0,
+            },
+            Cost {
+                objects: 1,
+                bytes: 16 * MIB - 1,
+            },
+        ] {
+            assert!(b.refresh(Cost::default(), cost, Some(3)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn projection_includes_pending_append_close_recovery_and_failed_deletes() -> Outcome<()> {
+        let limit = Cost {
+            objects: 62,
+            bytes: 13 * MIB / 4 - 1,
+        };
+        assert!(pending_fits(limit, 56, Some(ids()?))?);
+        for cost in [
+            Cost {
+                objects: 63,
+                ..limit
+            },
+            Cost {
+                bytes: 13 * MIB / 4,
+                ..limit
+            },
+            Cost {
+                objects: 255,
+                bytes: 0,
+            },
+        ] {
+            assert!(!pending_fits(cost, 56, Some(ids()?))?);
+        }
+        assert!(!pending_fits(limit, 57, Some(ids()?))?);
+        assert!(
+            pending_fits(
+                Cost {
+                    objects: usize::MAX,
+                    bytes: 0
+                },
+                0,
+                Some(ids()?)
+            )
+            .is_err()
+        );
+        assert!(pending_fits(limit, 0, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn pending_needs_two_wal_ids_and_successor_per_counter() -> Outcome<()> {
+        let mut ledger = ids()?;
+        ledger.spendable.wal = 2;
+        assert!(pending_fits(Cost::default(), 0, Some(ledger))?);
+        ledger.spendable.wal = 1;
+        assert!(!pending_fits(Cost::default(), 0, Some(ledger))?);
+        // Component-wise independent values from the stage counts at
+        // MAX_BATCH_ROWS=771. Headroom excludes the 128 WAL lookup guard.
+        let mut exact = ids()?;
+        exact.remaining = IdSpend {
+            manifest: 3 * 8838,
+            compactions: 3 * 7911,
+            writer_epoch: 3 * 144,
+            compactor_epoch: 3 * 54,
+            sequence: 3 * 198176,
+            wal: 3 * 305,
+            sorted_run: 3 * 8019,
+        };
+        assert!(pending_fits(Cost::default(), 0, Some(exact))?);
+        for i in 0..7 {
+            let mut short = exact;
+            let r = &mut short.remaining;
+            *[
+                &mut r.manifest,
+                &mut r.compactions,
+                &mut r.writer_epoch,
+                &mut r.compactor_epoch,
+                &mut r.sequence,
+                &mut r.wal,
+                &mut r.sorted_run,
+            ][i] -= 1;
+            assert!(!pending_fits(Cost::default(), 0, Some(short))?);
+        }
+        let mut current = ids()?;
+        current.spendable = IdSpend {
+            manifest: 151,
+            compactions: 134,
+            sequence: 772,
+            wal: 2,
+            sorted_run: 134,
+            ..Default::default()
+        };
+        assert!(pending_fits(Cost::default(), 0, Some(current))?);
+        for i in 0..5 {
+            let mut short = current;
+            let r = &mut short.spendable;
+            *[
+                &mut r.manifest,
+                &mut r.compactions,
+                &mut r.sequence,
+                &mut r.wal,
+                &mut r.sorted_run,
+            ][i] -= 1;
+            assert!(!pending_fits(Cost::default(), 0, Some(short))?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pending_and_terminal_wal_can_both_dispatch_without_reclaim() -> Outcome<()> {
+        let b = Budget::new("ms120-v1/test");
+        b.attach_ids(
+            IdHighwater::new(0, 0, 0, 0, 0, 0, 0),
+            IdDemand::fresh(super::super::recovery_tail::MAX_BATCH_ROWS)?,
+        )?;
+        let b = b.activate_fresh(Cost::default(), 0, u64::MAX, 0)?;
+        let inventory = Cost {
+            objects: 62,
+            bytes: 13 * MIB / 4 - 1,
+        };
+        assert!(b.refresh_pending(Cost::default(), inventory, 57, 56)?);
+        b.reserve_sequence_rows(1)?;
+        assert!(b.charge(Some((
+            "ms120-v1/test/wal/00000000000000000057.sst",
+            MIB / 2
+        ))));
+        // Ambiguous WAL is still charged. Refuse extension, keep a terminal slot.
+        assert!(!b.refresh_pending(Cost::default(), inventory, 58, 57)?);
+        b.reserve_sequence_rows(1)?;
+        assert!(b.charge(Some((
+            "ms120-v1/test/wal/00000000000000000058.sst",
+            MIB / 2
+        ))));
+        assert!(!b.charge(Some(("ms120-v1/test/wal/00000000000000000059.sst", 1))));
         Ok(())
     }
 }

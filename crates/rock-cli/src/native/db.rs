@@ -203,7 +203,7 @@ async fn prepare(
             _ => return Err("invalid native format".into()),
         }
     };
-    if drain && version != "ms110-v3" {
+    if drain && !matches!(version, "ms110-v3" | "ms120-v1") {
         return Err("drain requires MS-110".into());
     }
     let path = format!("{version}/{bucket}");
@@ -669,7 +669,14 @@ pub(super) async fn drain(
     engine: &mut super::Engine<'_>,
     mode: Option<u8>,
 ) -> Outcome<()> {
-    let prepared = prepare(port, bucket, false, mode.is_some(), true, None).await?;
+    let evaluation = if super::online_profile()? {
+        let work = engine.init_work()?;
+        engine.counters.charge_work(work)?;
+        Some(&mut engine.counters)
+    } else {
+        None
+    };
+    let prepared = prepare(port, bucket, false, mode.is_some(), true, evaluation).await?;
     let (manifest, verified) = prepared.maintenance.ok_or("missing replay evidence")?;
     let ready_tail = prepared
         .budget
@@ -980,6 +987,13 @@ impl Authority {
 
     pub async fn admit(&self) -> Outcome<()> {
         self.admit_inner(false).await.map(|_| ())
+    }
+
+    pub fn terminal_wal(&self) -> Outcome<()> {
+        self.budget
+            .as_ref()
+            .ok_or("missing terminal reservation")?
+            .terminal_wal()
     }
 
     pub async fn admit_pending(&self) -> Outcome<bool> {
