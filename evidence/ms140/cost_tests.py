@@ -173,6 +173,12 @@ class Tests(unittest.TestCase):
                      'checks': {k: True for k in ('completed', 'marker_cut', 'job_cut', 'sole_unused', 'stored')}}
         rows.insert(rows.index(drain), watermark)
         self.assertEqual(report.reduce_case(rows, 'absent-0')['status'], 'observed')
+        frontier_only = copy.deepcopy(rows)
+        next(r for r in frontier_only if r['event'] == 'ms140_economics_references')['l0'] = []
+        result = report.reduce_case(frontier_only, 'absent-0')
+        self.assertTrue(result['compaction_and_l0_removal_observed'])
+        self.assertIn('settled prior L0 disappearance with compaction not established', result['issues'])
+        self.assertEqual(result['status'], 'incomplete')
         for mutation in ('delete', 'delete_poll', 'shift', 'completed', 'marker_cut', 'job_cut', 'sole_unused', 'stored'):
             broken = copy.deepcopy(rows)
             proof = next(r for r in broken if r['event'] == 'ms140_watermark_check')

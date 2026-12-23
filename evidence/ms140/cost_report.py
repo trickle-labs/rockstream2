@@ -187,6 +187,11 @@ def reclamation_evidence(rows, mutations, need):
                  for i, (old_l0, old_compacted, _, _) in enumerate(compactions)
                  for _, new_compacted, new_inventory, _ in compactions[i+1:])
     need(merged, 'compaction and physical prior L0 removal not established')
+    prior_l0_removed = any(new_compacted and any(
+        not any(k.endswith('/compacted/' + v + '.sst') for k in new_inventory) for v in old_l0)
+        for i, (old_l0, _, _, _) in enumerate(compactions)
+        for _, new_compacted, new_inventory, _ in compactions[i+1:])
+    need(prior_l0_removed, 'settled prior L0 disappearance with compaction not established')
     return result, merged
 
 
