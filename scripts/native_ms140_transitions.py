@@ -50,6 +50,8 @@ def _inspect(run, base, proof, state):
     run.drain()
     view, lifecycle = observed.pop('view'), observed.pop('lifecycle')
     proof.verify_inspection(observed, state, run.count)
+    proof.record('ms140_transition_inspection', phase=lifecycle.get('status'),
+                 operation=lifecycle.get('operation'), reason=lifecycle.get('reason'))
     proof.drain_process(run, expected_files=0, expected_continuation='Low',
                         expected_ready_tail=896, allow_prior_expiring=True)
     time.sleep(1.2)  # Let the prior writer's superseded objects reach minimum age.
@@ -182,6 +184,7 @@ def cancel_cold(run, base, proof):
             with run.process('init', fault='manual', kill=True) as (ask, _):
                 initial = _prepare(run, ask, equal, require)
                 client = _subscription(run, ask, proof, initial, directory)
+                _settle(run, ask, initial, equal, require)
                 _control(ask, f"build 2 1 {initial['cut']}", 'pending', require)
                 step = ask('step 2')
                 require(type(step) is dict and step.get('status') == 'pending',
@@ -206,6 +209,8 @@ def cancel_cold(run, base, proof):
                        copied=step.get('copied'), applied=step.get('applied'),
                        pending_ack=True, healthy_subscriber=client.generation)
 
+            # Startup collection has no deletion credit before minimum age.
+            time.sleep(1.2)
             observed_view, lifecycle = _inspect(run, base, proof, current)
             _view(lambda command: observed_view, current, sales(current), 1, 'scan')
             require(lifecycle.get('status') == 'pending' and lifecycle.get('operation') == 2,
