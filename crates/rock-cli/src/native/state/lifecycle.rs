@@ -832,19 +832,26 @@ impl State {
         let Some(operations) = b.id().0.checked_sub(a.id().0) else {
             return false;
         };
+        let Some(deliveries) = self
+            .delivery_revision()
+            .checked_sub(prior.delivery_revision())
+        else {
+            return false;
+        };
         let finish =
             (operations != 0 || a.pending().is_some()) && b.separate_finish(prior.sequence.0);
         if b.revision
             .checked_sub(a.revision)
             .and_then(|n| n.checked_sub(u64::from(finish)))
             .and_then(|n| n.checked_sub(advance))
+            .and_then(|n| n.checked_sub(deliveries))
             .is_none_or(|n| n < operations)
         {
             return false;
         }
         if b.source_revision == a.source_revision {
-            // With no intervening input, a gap needs a new operation.
-            return operations > 0 && self.same_source(prior, a, b);
+            // A compacted interval can contain only delivery operations.
+            return (operations > 0 || deliveries > 0) && self.same_source(prior, a, b);
         }
         // Validate the shortest surviving interval crossing this compaction gap.
         let next = b.last.as_ref().map_or(self.boundary(), |r| {
@@ -1180,7 +1187,11 @@ impl State {
     }
 
     pub(in crate::native) fn select(&mut self, cmd: Control, epoch: u64) -> Outcome<()> {
-        if !matches!(self.decide(cmd, epoch), Decision::Start | Decision::Finish) {
+        if self.delivering()
+            && matches!(cmd, Control::Build(..))
+            && self.delivery_active(crate::native::subscription::now()?)
+            || !matches!(self.decide(cmd, epoch), Decision::Start | Decision::Finish)
+        {
             return Err("stale lifecycle control".into());
         }
         let at = self.boundary();

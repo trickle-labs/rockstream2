@@ -536,7 +536,7 @@ fn charge_record(
                     if let Some(counters) = work.as_deref_mut() {
                         // Reverse up to 32 changes on 32 images and reconstruct up to 32 counts.
                         counters.charge_read_work(128 * MAX_HEAD_ENTRY_WORK + 32 * 32 * 32)?;
-                        if path.starts_with("ms130-v1/") {
+                        if path.starts_with("ms130-v1/") || path.starts_with("ms140-v1/") {
                             // Verification also deduplicates up to 32 projected keys.
                             counters.charge_read_work(32 * MAX_HEAD_ENTRY_WORK)?;
                         }
@@ -849,7 +849,6 @@ fn decode_head(path: &str, row: &RowEntry) -> Outcome<([usize; 3], Box<State>)> 
     {
         return Err("invalid WAL head".into());
     }
-    let mut state = state;
     state.remember_sizes(sizes);
     Ok((sizes, Box::new(state)))
 }

@@ -11,8 +11,10 @@ use serde_json::{from_slice, json, to_vec};
 use slatedb::{Db, WriteBatch};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod delivery;
 pub(super) mod lifecycle;
 mod replacement;
+mod seal;
 use replacement::Binding;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -364,6 +366,10 @@ pub(super) struct State {
     binding: Option<Binding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lifecycle: Option<lifecycle::Lifecycle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delivery: Option<delivery::Delivery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seal: Option<[u8; 32]>,
     #[serde(skip)]
     wal_sizes: [usize; 3],
     #[serde(skip)]
@@ -422,7 +428,9 @@ impl Row {
 
 impl State {
     fn catalog_name(&self, name: &str) -> String {
-        if let Some(q) = self.application_query() {
+        if self.delivering() {
+            format!("{name}/ms140-v1/left/sales")
+        } else if let Some(q) = self.application_query() {
             format!("{name}/application-v1/{}", q.id())
         } else if self.online() {
             format!("{name}/region-count-v1")
@@ -568,6 +576,16 @@ impl State {
                 Err("conflicting replay".into())
             };
         }
+        if self.delivering()
+            && tx.changes.iter().any(|change| {
+                change
+                    .note
+                    .as_ref()
+                    .is_some_and(|(old, new)| old.iter().chain(new.iter()).any(|s| s.len() > 32))
+            })
+        {
+            return Err("delivery note limit".into());
+        }
         let parent = self.cut;
         self.cut = tx.lsn;
         self.sequence.0 = self.sequence.0.checked_add(1).ok_or("sequence overflow")?;
@@ -607,7 +625,8 @@ impl State {
                 touched.insert(*id);
             }
         }
-        if self.images.len() > MAX_ROWS {
+        if self.images.len() > MAX_ROWS || self.delivering() && self.images.len() > lifecycle::ROWS
+        {
             return Err("source capacity".into());
         }
         let delta = engine.advance(&tx.changes)?.to_vec();
@@ -659,11 +678,14 @@ impl State {
             self.check_maps()?;
         }
         self.advance_view(parent)?;
+        if self.delivering() {
+            self.advance_delivery(super::subscription::now()?)?;
+        }
         self.validate_lifecycle(self.counts())?;
-        let mut head = to_vec(&(&*self, self.counts()))?;
+        let mut head = self.encode_head()?;
         if self.pending() && head.len() > self.head_limit() {
             self.cancel_in_source_batch()?;
-            head = to_vec(&(&*self, self.counts()))?;
+            head = self.encode_head()?;
         }
         engine.counters.head_bytes(head.len())?;
         let head_limit = self.head_limit();
@@ -918,6 +940,7 @@ impl State {
         {
             return Err("invalid head encoding or counts".into());
         }
+        state.verify_seal(counts)?;
         state.validate_lifecycle(counts)?;
         let selected_request = request
             .map(|request| state.selected(request))
@@ -993,6 +1016,9 @@ impl State {
         state.validate_boundary()?;
         state.verify(engine)?;
         state.restore_view()?;
+        if state.delivering() {
+            state.verify_delivery_sales()?;
+        }
         if selected_request {
             // Keep the work cap active through the complete selected-state
             // scan and verification; subsequent ordinary work starts after it.

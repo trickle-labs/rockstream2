@@ -28,6 +28,7 @@ use std::{
 pub(super) enum BatchKind {
     Owner,
     Data,
+    Delivery,
     Build,
     Activate,
     Cancel,
@@ -317,7 +318,9 @@ async fn prepare(
     evaluation: Option<&mut super::counters::Counters>,
 ) -> Outcome<Prepared> {
     let online = super::online_profile()?;
-    let version = if online {
+    let version = if super::subscription::enabled() {
+        "ms140-v1"
+    } else if online {
         if query.is_some() {
             "ms130-v1"
         } else {

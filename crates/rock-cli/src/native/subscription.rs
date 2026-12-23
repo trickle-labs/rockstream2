@@ -1,0 +1,113 @@
+//! MS-140 sales retention experiment. The private supervisor owns both
+//! ends of this test channel. There is no public authentication surface.
+use super::{Authority, BatchKind, Outcome, State, bounded, online};
+use ring::hmac;
+use serde_json::{Value, json};
+use std::io::Read;
+use std::os::unix::fs::MetadataExt;
+use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static KEY: OnceLock<hmac::Key> = OnceLock::new();
+
+pub(super) fn enabled() -> bool {
+    KEY.get().is_some()
+}
+
+#[cfg(test)]
+pub(super) fn test_key() {
+    TEST_KEY.get_or_init(|| hmac::Key::new(hmac::HMAC_SHA256, &[0x5a; 32]));
+}
+
+#[cfg(test)]
+static TEST_KEY: OnceLock<hmac::Key> = OnceLock::new();
+
+pub(super) fn delivery_key() -> Outcome<&'static hmac::Key> {
+    #[cfg(test)]
+    if let Some(key) = TEST_KEY.get() {
+        return Ok(key);
+    }
+    KEY.get()
+        .ok_or_else(|| "missing subscription configuration".into())
+}
+
+pub(super) fn configure(query: Option<rock_sql::ApplicationQuery>) -> Outcome<()> {
+    let Some(path) = std::env::var_os("ROCKSTREAM_NATIVE_MS140") else {
+        return Ok(());
+    };
+    if !cfg!(all(debug_assertions, feature = "test-publication-gate"))
+        || query != Some(rock_sql::ApplicationQuery::Left)
+    {
+        return Err("invalid subscription profile".into());
+    }
+    use rustix::fs::{Mode, OFlags, open};
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let mut file = std::fs::File::from(open(path, flags, Mode::empty())?);
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.mode() & 0o777 != 0o600 || meta.len() != 32 {
+        return Err("invalid subscription configuration".into());
+    }
+    let mut bytes = [0u8; 32];
+    file.read_exact(&mut bytes)?;
+    KEY.set(hmac::Key::new(hmac::HMAC_SHA256, &bytes))
+        .map_err(|_| "subscription configuration already set".into())
+}
+
+pub(super) fn now() -> Outcome<u64> {
+    use std::sync::Mutex;
+    static FLOOR: Mutex<u64> = Mutex::new(0);
+    let mut floor = FLOOR.lock().map_err(|_| "unknown delivery clock")?;
+    let ms = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+    if *floor > ms {
+        return Err("delivery clock regression".into());
+    }
+    *floor = ms;
+    Ok(ms)
+}
+
+// After the terminal write only a new ordinary grant may pay for the
+// checkpoint. Never refresh this grant during a pending build.
+pub(super) async fn barrier(a: &Authority) -> Outcome<()> {
+    a.admit().await?;
+    online::checkpoint(&a.db).await?;
+    let written = a.db.snapshot()?.seq();
+    let flushed = a.db.manifest().last_l0_seq();
+    if written.checked_sub(flushed).is_none_or(|n| n > 3) {
+        return Err("unfunded delivery checkpoint".into());
+    }
+    a.check()
+}
+
+pub(super) async fn request(a: &Authority, s: &mut State, cmd: &str) -> Outcome<Value> {
+    if s.pending() {
+        return Ok(json!({"error":"build pending"}));
+    }
+    let (result, changed) = s.delivery_request(cmd, now()?)?;
+    if changed {
+        bounded("delivery admission", barrier(a)).await?;
+        s.begin_delivery()?;
+        let batch = s.control_batch()?;
+        bounded("delivery commit", a.commit(batch, BatchKind::Delivery, 1)).await?;
+    }
+    a.check()?;
+    if serde_json::to_vec(&result)?.len() > 8192 {
+        return Err("delivery frame capacity".into());
+    }
+    if result.get("token").is_some() && !s.check_release(cmd, now()?)? {
+        return Ok(json!({"error":"RS_CURSOR_EXPIRED"}));
+    }
+    Ok(result)
+}
+
+// Static reservation for one turn. Charge 20 full head passes (encoders,
+// seal, copies, comparisons), 64 edits at the existing three-level tree
+// charge and 512 KiB for parsing, tokens and page construction.
+pub(super) const TURN_WORK: usize = 3_000_000;
+const _: () = {
+    use super::{DELIVERY_LIMITS, LIMITS, state::lifecycle::ONLINE_HEAD};
+    assert!(20 * ONLINE_HEAD + 64 * (33 * 32 + 3 * 12 * 64 + 512) + (512 << 10) <= TURN_WORK);
+    assert!(2 * DELIVERY_LIMITS.work + 8_000_000 + 7_929_856 + TURN_WORK <= LIMITS.work);
+    assert!(2 * DELIVERY_LIMITS.bytes + (12 << 20) + (4 << 20) <= LIMITS.bytes);
+    assert!(2 * DELIVERY_LIMITS.state_rows + 1024 + 512 <= LIMITS.state_rows);
+    assert!(2 * DELIVERY_LIMITS.output_rows + 512 + 384 <= LIMITS.output_rows);
+};

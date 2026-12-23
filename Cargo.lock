@@ -2153,6 +2153,7 @@ dependencies = [
  "pgwire",
  "postgres-protocol",
  "reqwest",
+ "ring",
  "rock-algebra",
  "rock-core",
  "rock-engine",
