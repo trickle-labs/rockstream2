@@ -265,12 +265,59 @@ fn tail_four_is_retained_and_fifth_cancels_without_exposing_a_view() -> Outcome<
     assert_eq!(state.status()["reason"], "capacity");
     assert_eq!(state.sequence.0, 6);
     assert_eq!(state.read("view"), json!({"error":"absent"}));
+    let at = state.boundary();
+    state.apply_bound(
+        &mut engine,
+        &tx(7, vec![insert(Row::O(17, 99, 10))]),
+        BOOT,
+        1,
+    )?;
     let mut cold = copied_head(&state)?;
     cold.validate_recovered_head(cold.counts())?;
-    let at = cold.boundary();
     let intent = cold.lifecycle.as_mut().unwrap().last.as_mut().unwrap();
     intent.phase = Phase::Cancelled(at, Reason::Operator);
-    assert!(cold.validate_recovered_head(cold.counts()).is_err());
+    assert_eq!(
+        cold.validate_recovered_head(cold.counts())
+            .unwrap_err()
+            .to_string(),
+        "invalid lifecycle outcome"
+    );
+    Ok(())
+}
+
+#[test]
+fn control_cancellation_cannot_have_consumed_a_fifth_transaction() -> Outcome<()> {
+    let (plan, schemas) = w1g_profile()?;
+    let mut hot = engine(&plan, &schemas);
+    let mut state = seed(&mut hot)?;
+    let seed = state.boundary();
+    for lsn in 2..=6 {
+        state.apply_bound(
+            &mut hot,
+            &tx(lsn, vec![insert(Row::O(lsn as i64, 99, 10))]),
+            BOOT,
+            1,
+        )?;
+        if lsn == 2 {
+            build(&mut state, 1)?;
+        }
+    }
+    state.abort_view(Reason::Capacity)?;
+    let mut cold = copied_head(&state)?;
+    cold.validate_recovered_head(cold.counts())?;
+    cold.lifecycle
+        .as_mut()
+        .unwrap()
+        .last
+        .as_mut()
+        .unwrap()
+        .start = seed;
+    assert_eq!(
+        cold.validate_recovered_head(cold.counts())
+            .unwrap_err()
+            .to_string(),
+        "invalid lifecycle outcome"
+    );
     Ok(())
 }
 

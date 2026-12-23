@@ -557,7 +557,9 @@ impl State {
                 Phase::Dropped => return Err("drop without generation".into()),
             };
             // Capacity cancellation can consume the first transaction that did not fit.
-            let limit = if matches!(r.phase, Phase::Cancelled(_, Reason::Capacity)) {
+            let limit = if l.source_revision == l.revision
+                && matches!(r.phase, Phase::Cancelled(_, Reason::Capacity))
+            {
                 TAIL + 1
             } else {
                 TAIL
