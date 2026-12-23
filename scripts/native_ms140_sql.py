@@ -193,7 +193,7 @@ def exercise_direct(run, base, proof, query):
     """Apply the same transactions to direct input and an independent SQL side oracle."""
     equal = base.equal
     sequence = 0
-    token = None
+    token = last_request = last_reply = None
 
     def state(cut):
         customers, orders = json.loads(run.sql('''SELECT json_build_array(
@@ -211,9 +211,10 @@ def exercise_direct(run, base, proof, query):
         return bag
 
     def write(ask, operations, sql=None):
-        nonlocal sequence
+        nonlocal sequence, last_request, last_reply
         sequence += 1
-        reply = ask(f'direct write {token} {sequence} ' + json.dumps(operations, separators=(',', ':')))
+        last_request = f'direct write {token} {sequence} ' + json.dumps(operations, separators=(',', ':'))
+        reply = last_reply = ask(last_request)
         if (type(reply) is not dict or reply.get('status') != 'accepted'
                 or type(reply.get('cut')) is not int or reply['cut'] != sequence + 1
                 or type(reply.get('token')) is not str or not reply['token']):
@@ -275,6 +276,12 @@ def exercise_direct(run, base, proof, query):
         ready = ask()
         equal(ready['ready'], current['cut'])
         equal(ready['generation_token'], token)
+        equal(ask(last_request), dict(last_reply, replayed=True))
+        equal(ask(last_request.replace('Zero', 'Mismatch')), {'error': 'conflicting identity'})
+        restored = ask(f'direct status {token}')
+        equal((restored['last_token'], restored['floor'], restored['cut']),
+              (last_reply['token'], sequence, current['cut']))
+        proof.record('ms140_direct_replay', query=query, floor=sequence, cut=current['cut'])
         before = check(ask, current)
         current = write(ask, [row('update','customers',1,region='West'), row('update','orders',106,customer_id=9,amount=1100),
                               row('delete','orders',102), row('delete','orders',105), row('insert','customers',3,region='Green')],

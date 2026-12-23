@@ -2398,7 +2398,8 @@ def low577_recovery(run, source_revision, source_tree_sha256, binary_sha256, pg_
 def reference_keys(run, refs):
     namespace = ("ms140-v2" if run.case == "ms140" else "ms130-v1" if run.case.startswith("ms130-")
                  else "ms120-v1" if run.case == "lifecycle" else "ms110-v3")
-    prefix = f"{namespace}/{run.bucket.name}/"
+    marker = "direct-" if run.case == "ms140" and getattr(run, "ms140_direct", False) else ""
+    prefix = f"{namespace}/{marker}{run.bucket.name}/"
     required = set()
     for manifest in [refs["head"], *refs["protected"]]:
         require(not manifest["segments"] and not manifest["external_dbs"], "unexpected reference")

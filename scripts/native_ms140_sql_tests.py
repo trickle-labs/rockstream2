@@ -134,7 +134,12 @@ class DirectRun(MatrixRun):
                     'cut': self.cut, 'last_token': 'w1.test'}
         if command.startswith('direct write '):
             _, _, token, number, changes = command.split(' ', 4)
+            if int(number) == self.writes:
+                if command != self.last_request:
+                    return {'error': 'conflicting identity'}
+                return {'status': 'accepted', 'cut': self.cut, 'token': 'w1.test', 'replayed': True}
             assert token == 'g1.test' and int(number) == self.writes + 1
+            self.last_request = command
             for item in json.loads(changes):
                 table = self.customers if item['table'] == 'customers' else self.orders
                 key = item['id']

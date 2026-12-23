@@ -149,7 +149,8 @@ class FixtureTests(unittest.TestCase):
         refs = {'head': {'segments': [], 'external_dbs': [], 'id': 7, 'l0': [], 'compacted': []}, 'protected': []}
         run = SimpleNamespace(case='ms140', bucket=SimpleNamespace(name='bucket'))
         self.assertEqual(fixture.replacement.reference_keys(run, refs), {'ms140-v2/bucket/manifest/00000000000000000007.manifest'})
-
+        run.ms140_direct = True
+        self.assertEqual(fixture.replacement.reference_keys(run, refs), {'ms140-v2/direct-bucket/manifest/00000000000000000007.manifest'})
 
 if __name__ == '__main__':
     unittest.main()
