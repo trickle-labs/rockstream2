@@ -5,18 +5,18 @@ use rock_engine::JoinCountEngine;
 const SOURCE: &str = "ms110:1:13:1:postgres:2:wfpub:3:4:5:wfslot:1";
 
 fn seed() -> Outcome<State> {
-    Ok(start()?.0)
+    Ok(start(&crate::w1g_profile()?.0)?.0)
 }
 
-fn start() -> Outcome<(State, Engine)> {
+fn start(plan: &crate::Plan) -> Outcome<(State, Engine<'_>)> {
     subscription::test_key();
     let mut s = State::new_overlap(SOURCE.into(), 5);
     s.init_application(rock_sql::ApplicationQuery::Left);
     s.init_delivery("test")?;
-    let (plan, schemas) = crate::w1g_profile()?;
+    let (_, schemas) = crate::w1g_profile()?;
     let mut engine = Engine {
-        sales: JoinCountEngine::new(&plan, DELIVERY_LIMITS).unwrap(),
-        filtered: Some(JoinCountEngine::new(&plan, DELIVERY_LIMITS).unwrap()),
+        sales: JoinCountEngine::new(plan, DELIVERY_LIMITS).unwrap(),
+        filtered: Some(JoinCountEngine::new(plan, DELIVERY_LIMITS).unwrap()),
         schemas,
         counters: Default::default(),
     };
@@ -146,7 +146,8 @@ fn snapshot_ack_requires_end_and_resolves_lost_reply() -> Outcome<()> {
 
 #[test]
 fn pin_survives_suffix_collection_then_releases_or_expires() -> Outcome<()> {
-    let (mut s, mut engine) = start()?;
+    let (plan, _) = crate::w1g_profile()?;
+    let (mut s, mut engine) = start(&plan)?;
     let ms = subscription::now()?;
     let parent = recover(&s)?;
     let first = command(&mut s, "protect 1", ms, true)?;
@@ -161,7 +162,7 @@ fn pin_survives_suffix_collection_then_releases_or_expires() -> Outcome<()> {
         command(&mut s, "protect 2", ms, false)?["error"],
         "pin capacity"
     );
-    s.apply(
+    s.apply_bound(
         &mut engine,
         &Tx {
             xid: 1,
@@ -173,6 +174,8 @@ fn pin_survives_suffix_collection_then_releases_or_expires() -> Outcome<()> {
                 note: None,
             }],
         },
+        SOURCE,
+        1,
     )?;
     let mut cold = recover(&s)?;
     assert!(cold.delivery.as_ref().unwrap().find(Position(1)).is_err());
