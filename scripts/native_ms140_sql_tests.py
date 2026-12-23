@@ -1,5 +1,11 @@
 """Offline semantic controls for the MS-140 SQL matrix."""
 import unittest
+import json
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from native_ms130_driver_tests import FakeRun as PriorRun
+from native_lifecycle_fixture import base
 from collections import Counter
 
 import native_ms140_sql as matrix
@@ -36,6 +42,56 @@ class OracleTests(unittest.TestCase):
                  'types': ['text'], 'scale': 2, 'rows': [[['A'], 1], [['A'], 1]]}
         with self.assertRaisesRegex(AssertionError, 'duplicate'):
             matrix.verify_view(value, 10, state, Counter({('A',): 2}), 2, 'indexed')
+
+
+class MatrixRun(PriorRun):
+    def bag(self):
+        return matrix.raw_bag(self.query, [[k, v] for k, v in self.customers.items()],
+                              [[k, *v] for k, v in self.orders.items()])
+
+    def sql(self, statement):
+        rows = [list(row) for row, weight in self.bag().items() for _ in range(weight)]
+        return json.dumps([list(matrix.TYPES[self.query - 1]), rows,
+                           [[k, v] for k, v in self.customers.items()],
+                           [[k, *v] for k, v in self.orders.items()]])
+
+    def view(self):
+        if self.generation is None:
+            return {'error': 'absent'}
+        return dict(generation=self.generation, plan=self.plan, cut=self.cut, sequence=self.sequence,
+                    query=self.query, types=list(matrix.TYPES[self.query - 1]), scale=2,
+                    rows=[[list(row), weight] for row, weight in self.bag().items()])
+
+    def change(self, prior, statement, keys, freeze=False):
+        if "region='West'" in statement:
+            assert prior == self.state()
+            self.customers[1] = 'West'
+            self.orders[106] = [9, 1100]
+            del self.orders[102], self.orders[105]
+            self.customers[3] = 'Green'
+            self.cut += 1
+            self.sequence += 1
+            return self.state()
+        return super().change(prior, statement, keys, freeze)
+
+
+class MatrixDriverTests(unittest.TestCase):
+    def test_all_cdc_definitions_recover_and_continue(self):
+        for query in range(1, 11):
+            with self.subTest(query=query):
+                run = MatrixRun(query)
+                def require(condition, message):
+                    if not condition:
+                        raise AssertionError(message)
+                proof = SimpleNamespace(record=lambda *a, **k: None, require=require,
+                                        verify_inspection=lambda value, state, count: base.equal(value, state),
+                                        drain_process=lambda *a, **k: None)
+                with patch.object(matrix.time, 'sleep'):
+                    matrix.exercise(run, base, proof, query, False)
+                self.assertEqual(run.ms140_target, 'view')
+                self.assertEqual(run.ms140_sql, matrix.SQL[query - 1])
+                self.assertEqual(run.processes, [('init', 'manual', True), ('resume', 'manual', False)])
+                self.assertEqual(run.generation, 2)
 
 
 if __name__ == '__main__':

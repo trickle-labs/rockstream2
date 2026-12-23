@@ -173,7 +173,7 @@ def exercise(run, base, proof, query_id, direct):
         run.observe(ask, state)
         before = view(ask, state, 'indexed', 2)
         # This update must alter every selected definition, proving future state survived recovery.
-        state = change(ask, state, "UPDATE customers SET region='West' WHERE customer_id=1; UPDATE orders SET customer_id=9 WHERE order_id=106; UPDATE orders SET amount=11 WHERE order_id=106; DELETE FROM orders WHERE order_id=102; DELETE FROM orders WHERE order_id=105; INSERT INTO customers VALUES (3,'Green');", [('C', 1), ('O', 106), ('O', 102), ('O', 105), ('C', 3)])
+        state = change(ask, state, "UPDATE customers SET region='West' WHERE customer_id=1; UPDATE orders SET customer_id=9, amount=11 WHERE order_id=106; DELETE FROM orders WHERE order_id=102; DELETE FROM orders WHERE order_id=105; INSERT INTO customers VALUES (3,'Green');", [('C', 1), ('O', 106), ('O', 102), ('O', 105), ('C', 3)])
         after = snapshot(run.sql, query_id, state['lineage']['images'])
         proof.require(before != after, 'continuation did not distinguish recovery')
         if query_id == 10:
