@@ -19,6 +19,8 @@ A = ("UPDATE customers SET region='South' WHERE customer_id=1;"
      "UPDATE orders SET amount=25 WHERE order_id=102;"
      "INSERT INTO orders VALUES (104,2,4); DELETE FROM orders WHERE order_id=103;")
 KEYS = [('C', 1), ('O', 102), ('O', 104), ('O', 103)]
+DELIVERY_STATS = ('delivery_record_bytes', 'delivery_versions', 'delivery_history_bytes',
+                  'delivery_metadata_bytes', 'delivery_live')
 
 
 def schedule():
@@ -28,26 +30,7 @@ def schedule():
 
 
 class Subscription(_driver.Subscription):
-    def mutate(self, ask, operation, token=None):
-        if operation != 'renew':
-            return super().mutate(ask, operation, token)
-        self.request += 1
-        started = time.monotonic_ns()
-        result = ask(f'sub {self.principal} {self.generation} {self.request} renew')
-        self.record('ms140_control', slot=self.principal, operation=operation, request=self.request,
-                    latency_ns=time.monotonic_ns()-started, success=result == {'status': 'renewed'})
-        return result
-
-    def register(self, ask):
-        expected = self.generation + 1
-        result = self.mutate(ask, 'register')
-        if (type(result) is not dict or set(result) != {'status', 'generation', 'token'}
-                or result['status'] != 'registered' or result['generation'] != expected
-                or type(result['token']) is not str or not result['token']):
-            raise AssertionError('registration failed')
-        self.generation = expected
-        self.token = result['token']
-        self.client = Client()
+    pass
 
 
 def exercise(run, base, proof, arm):
@@ -56,12 +39,21 @@ def exercise(run, base, proof, arm):
         raise ValueError('unknown economics arm')
     equal, require, record = base.equal, proof.require, proof.record
     count = {'one': 1, 'three': 3, 'slow': 1, 'recovery': 1, 'expiry': 1}.get(arm, 0)
-    clients = [Subscription(i, record) for i in range(count)]
+    clients = [Subscription(i, run.ms140_credentials[i], record) for i in range(count)]
     start = time.monotonic_ns()
     usage = resource.getrusage(resource.RUSAGE_SELF)
     b = base.B + 'INSERT INTO orders VALUES (103,2,7);'
+    commit_timestamps = run.sql('SHOW track_commit_timestamp') == 'on'
+    record('ms140_commit_clock', available=commit_timestamps, clock='PostgreSQL wall clock')
     record('ms140_economics_start', arm=arm, subscribers=count, warmup_start_ns=start)
     run.check_budget(20)
+    def sample(ask, phase, window, index=None):
+        stats = ask('stats')
+        require(all(type(stats.get(key)) is int and stats[key] >= 0 for key in DELIVERY_STATS),
+                'delivery accounting unavailable')
+        record('ms140_economics_delivery_state', arm=arm, phase=phase, window=window,
+               index=index, **{key: stats[key] for key in DELIVERY_STATS})
+
     with ExitStack() as stack:
         ask, _ = stack.enter_context(run.process('init', fault='manual', kill=arm == 'recovery'))
         ready = ask()
@@ -76,11 +68,13 @@ def exercise(run, base, proof, arm):
         registration = None
         renewal = None
         for client in clients:
+            equal(ask(f'grant {client.principal} 1 1'), {'status': 'granted', 'revision': 1})
             client.register(ask)
             registration = time.monotonic_ns()
             renewal = registration
             client.unit(ask, state, snapshot=True)
             client.ack(ask)
+        sample(ask, 'warmup', 0)
         next_offer = time.monotonic_ns()
         record('ms140_economics_warmup', arm=arm, elapsed_ns=next_offer-start, cut=state['cut'])
         for window in range(1, 4):
@@ -103,18 +97,27 @@ def exercise(run, base, proof, arm):
                             'subscription lifetime margin exceeded')
                 prior = state
                 state = run.change(prior, sql, KEYS)
-                published = time.monotonic_ns()
+                captured = time.monotonic_ns()
+                xid = state['lineage']['receipt'][1]
+                commit_ns = None
+                if commit_timestamps:
+                    raw = run.sql(f"SELECT (extract(epoch from pg_xact_commit_timestamp('{xid}'::xid))*1000000000)::numeric(30,0)")
+                    require(raw.isdigit(), 'source commit timestamp unavailable')
+                    commit_ns = int(raw)
                 run.observe(ask, state)
                 sales(state)
                 if arm != 'absent':
                     verify_view(ask('view'), query=1, generation=1, plan='scan',
                                 cut=state['cut'], sequence=state['sequence'], bag=snapshot(run.sql, 1))
                 read = time.monotonic_ns()
-                points.append(state)
+                read_wall = time.time_ns()
+                points.append((state, offered, commit_ns))
                 record('ms140_economics_transaction', arm=arm, window=window, index=index,
                        offered_ns=offered, schedule_miss_ns=miss, mutations=4,
                        cut=state['cut'], sequence=state['sequence'],
-                       source_capture_ns=published-offered, offer_to_verified_read_ns=read-offered)
+                       source_capture_ns=captured-offered, offer_to_verified_read_ns=read-offered,
+                       source_commit_unix_ns=commit_ns, verified_read_unix_ns=read_wall,
+                       commit_to_read_ns=None if commit_ns is None else read_wall-commit_ns)
                 if held is not None:
                     equal(ask(f'protected {window}'), held)
                 if arm == 'recovery' and window == 1 and index == 1:
@@ -144,21 +147,35 @@ def exercise(run, base, proof, arm):
                 if arm not in ('slow', 'expiry'):
                     for client in clients:
                         client.unit(ask, state)
+                        detected = time.monotonic_ns()
+                        detected_wall = time.time_ns()
                         client.ack(ask)
                         record('ms140_economics_delivery', window=window, index=index,
-                               slot=client.principal, offer_to_client_ns=time.monotonic_ns()-offered)
+                               slot=client.principal, offer_to_client_ns=detected-offered,
+                               client_unix_ns=detected_wall,
+                               commit_to_client_ns=None if commit_ns is None else detected_wall-commit_ns)
                 elif arm == 'slow' and index == 2:
-                    for point in points:
+                    for point, point_offered, point_commit in points:
                         replay_start = time.monotonic_ns()
                         clients[0].unit(ask, point)
+                        detected = time.monotonic_ns()
+                        detected_wall = time.time_ns()
                         clients[0].ack(ask)
                         record('ms140_economics_replay', window=window, cut=point['cut'],
-                               elapsed_ns=time.monotonic_ns()-replay_start)
+                               elapsed_ns=detected-replay_start, offer_to_client_ns=detected-point_offered,
+                               client_unix_ns=detected_wall,
+                               commit_to_client_ns=None if point_commit is None else detected_wall-point_commit)
                 elif arm == 'slow' and index == 3:
                     clients[0].unit(ask, state)
+                    detected = time.monotonic_ns()
+                    detected_wall = time.time_ns()
                     clients[0].ack(ask)
+                    record('ms140_economics_delivery', window=window, index=index, slot=0,
+                           offer_to_client_ns=detected-offered, client_unix_ns=detected_wall,
+                           commit_to_client_ns=None if commit_ns is None else detected_wall-commit_ns)
                 elif arm == 'expiry' and index == 3:
                     client = clients[0]
+                    expiry_start = time.monotonic_ns()
                     _driver.error(client.pull(ask, client.token), 'RS_CURSOR_EXPIRED')
                     # The fourth one-second offer occurs at least three seconds after registration;
                     # wait until the persisted five-second registration throttle has elapsed.
@@ -172,9 +189,11 @@ def exercise(run, base, proof, arm):
                     renewal = registration
                     client.unit(ask, state, snapshot=True)
                     client.ack(ask)
-                    record('ms140_economics_resnapshot', window=window, cut=state['cut'])
-            require(sales(points[0]) == sales(points[2]) and sales(points[1]) == initial
-                    and sales(points[3]) == initial and len({p['cut'] for p in points}) == 4,
+                    record('ms140_economics_resnapshot', window=window, cut=state['cut'],
+                           elapsed_ns=time.monotonic_ns()-expiry_start)
+                sample(ask, 'transaction', window, index)
+            require(sales(points[0][0]) == sales(points[2][0]) and sales(points[1][0]) == initial
+                    and sales(points[3][0]) == initial and len({p[0]['cut'] for p in points}) == 4,
                     'W5 equal bags or distinct cuts violated')
             if held is not None:
                 equal(ask(f'release {window}'), {'status': 'released', 'id': window})
@@ -185,6 +204,7 @@ def exercise(run, base, proof, arm):
                 renewal = time.monotonic_ns()
             before = run.bucket.inventory()
             after, debt = settle(run, ask, proof, window, before)
+            sample(ask, 'settled', window)
             record('ms140_economics_window', arm=arm, window=window,
                    elapsed_ns=time.monotonic_ns()-window_start, offered=4, published=4,
                    inventory_before=before, inventory_after=after, settled=debt)

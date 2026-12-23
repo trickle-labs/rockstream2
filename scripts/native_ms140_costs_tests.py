@@ -13,10 +13,15 @@ class FakeRun(EarlierRun):
         super().__init__()
         self.held = {}
 
+    def sql(self, statement):
+        if statement == 'SHOW track_commit_timestamp': return 'off'
+        return super().sql(statement)
+
     def check_budget(self, *args):
         pass
 
     def ask(self, command=None):
+        if command == 'stats': return {key: 0 for key in costs.DELIVERY_STATS}
         if command and command.startswith('protect '):
             number = int(command.split()[1])
             rows = [list(row) for row in sorted(costs.sales(self.state()))]
@@ -32,25 +37,27 @@ class FakeRun(EarlierRun):
 
 class ReuseRun(FakeRun):
     def ask(self, command=None):
-        if not command or not command.startswith('sub '):
+        if not command or not command.startswith('app '):
             return super().ask(command)
         parts = command.split()
-        principal, generation, request = map(int, parts[1:4])
-        operation = parts[4]
+        principal, generation, request = int(parts[1]), int(parts[3]), int(parts[4])
+        operation = parts[5]
+        if parts[2] != self.ms140_credentials[principal] or self.grants.get(principal) != 1:
+            return {'error': 'denied'}
         sub = self.subs.get(principal, {'generation': 0, 'request': 0})
         if operation == 'register':
             assert generation == sub['generation'] and request == sub['request'] + 1
             sub = {'generation': generation + 1, 'request': request, 'acked': None}
             self.subs[principal] = sub
             return {'status': 'registered', 'generation': sub['generation'],
-                    'token': self.issue(principal, len(self.history) - 1, 0, True)}
+                    'token': self.issue(principal, len(self.history) - 1, 0, True), 'binding': 'binding'}
         if generation != sub['generation']:
             return {'error': 'denied'}
         if operation in ('cancel', 'renew'):
             assert request == sub['request'] + 1
             sub['request'] = request
             return {'status': 'cancelled' if operation == 'cancel' else 'renewed'}
-        info = self.tokens.get(parts[5])
+        info = self.tokens.get(parts[6])
         if info is None or info[0] != principal or info[4] != generation:
             return {'error': 'denied'}
         _, position, offset, snapshot, _ = info
@@ -71,7 +78,8 @@ class ReuseRun(FakeRun):
                 'sequence': state['sequence'], 'cut': state['cut'],
                 'xid': state['lineage']['receipt'][1], 'ordinal': offset,
                 'rows': rows if offset == 1 else [],
-                'token': self.issue(principal, position, offset + 1, snapshot)}
+                'token': self.issue(principal, position, offset + 1, snapshot),
+                'binding': 'binding', 'member': 'sales' if offset == 1 else None, 'last': offset == 1}
 
     def issue(self, principal, position, offset, snapshot):
         token = super().issue(principal, position, offset, snapshot)
@@ -80,7 +88,7 @@ class ReuseRun(FakeRun):
 
 
 class FakeSubscription:
-    def __init__(self, principal, record):
+    def __init__(self, principal, credential, record):
         self.principal, self.record, self.generation, self.request = principal, record, 0, 0
         self.token = None
 
@@ -113,11 +121,11 @@ class CostsTests(unittest.TestCase):
         commands = []
         def ask(command):
             commands.append(command)
-            return {'status': 'registered', 'generation': len(commands), 'token': 'token'}
-        client = costs.Subscription(0, lambda *a, **kw: None)
+            return {'status': 'registered', 'generation': len(commands), 'token': 'token', 'binding': 'binding'}
+        client = costs.Subscription(0, 'secret', lambda *a, **kw: None)
         client.register(ask)
         client.register(ask)
-        self.assertEqual(commands, ['sub 0 0 1 register', 'sub 0 1 2 register'])
+        self.assertEqual(commands, ['app 0 secret 0 1 register', 'app 0 secret 1 2 register'])
         self.assertEqual(client.generation, 2)
 
     def test_all_arms_run_three_windows_without_bursts(self):
@@ -145,6 +153,7 @@ class CostsTests(unittest.TestCase):
                 self.assertTrue(all(b['offered_ns'] - a['offered_ns'] >= 1_000_000_000
                                     for a, b in zip(transactions, transactions[1:])))
                 self.assertEqual(len([1 for name, _ in events if name == 'ms140_economics_window']), 3)
+                self.assertEqual(len([1 for name, _ in events if name == 'ms140_economics_delivery_state']), 16)
                 self.assertEqual(len([1 for name, _ in events if name == 'ms140_economics_resnapshot']),
                                  3 if arm == 'expiry' else 0)
                 self.assertEqual(len([1 for name, _ in events if name == 'ms140_economics_recovery']),
@@ -165,6 +174,28 @@ class CostsTests(unittest.TestCase):
             costs.exercise(run, base, proof, 'expiry')
         self.assertEqual(run.subs[0]['generation'], 4)
         self.assertEqual(run.subs[0]['request'], 9)
+
+    def test_commit_timestamps_are_used(self):
+        run = FakeRun()
+        sql = run.sql
+        def timestamp_sql(statement):
+            if statement == 'SHOW track_commit_timestamp': return 'on'
+            if 'pg_xact_commit_timestamp' in statement: return '1000000000'
+            return sql(statement)
+        run.sql = timestamp_sql
+        events, now = [], [1_000_000_000]
+        def sleep(seconds): now[0] += round(seconds * 1_000_000_000)
+        def require(condition, message):
+            if not condition: raise AssertionError(message)
+        proof = SimpleNamespace(record=lambda name, **values: events.append((name, values)), require=require)
+        with (patch.object(costs, 'settle', return_value=({}, {})),
+              patch.object(costs.time, 'monotonic_ns', side_effect=lambda: now[0]),
+              patch.object(costs.time, 'time_ns', return_value=2_000_000_000),
+              patch.object(costs.time, 'sleep', side_effect=sleep)):
+            costs.exercise(run, base, proof, 'zero')
+        transactions = [v for name, v in events if name == 'ms140_economics_transaction']
+        self.assertEqual(len(transactions), 12)
+        self.assertTrue(all(v['commit_to_read_ns'] == 1_000_000_000 for v in transactions))
 
     def test_unknown_arm_refused(self):
         with self.assertRaises(ValueError):

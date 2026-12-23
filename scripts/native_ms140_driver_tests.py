@@ -19,6 +19,8 @@ spec.loader.exec_module(driver)
 class FakeRun(PriorRun):
     def __init__(self):
         super().__init__(1)
+        self.ms140_credentials = ['secret0', 'secret1', 'secret2']
+        self.grants = {}
         self.history = [self.state()]
         self.subs = {}
         self.tokens = {}
@@ -52,25 +54,33 @@ class FakeRun(PriorRun):
         return token
 
     def ask(self, command=None):
-        if not command or not command.startswith('sub '):
+        if command and command.startswith('grant '):
+            _, slot, revision, mask = command.split()
+            slot, revision, mask = int(slot), int(revision), int(mask)
+            self.grants[slot] = mask
+            if not mask and slot in self.subs: self.subs[slot]['active'] = False
+            return {'status': 'granted', 'revision': revision}
+        if not command or not command.startswith('app '):
             if command == 'references':
                 return {'head': {'compacted': [{'id': 1}]}, 'gc': {'compactions': [
                     {'status': 'Completed', 'destination': 1}]}, 'highwaters': {}}
             return super().ask(command)
         parts = command.split()
-        principal, generation, request = map(int, parts[1:4])
-        op = parts[4]
+        principal, generation, request = int(parts[1]), int(parts[3]), int(parts[4])
+        op = parts[5]
+        if parts[2] != self.ms140_credentials[principal] or self.grants.get(principal) != 1:
+            return {'error': 'denied'}
         if op == 'register':
             self.subs[principal] = {'acked': None, 'request': 1, 'active': True}
             return {'status': 'registered', 'generation': 1,
-                    'token': self.issue(principal, 0, 0, True)}
+                    'token': self.issue(principal, 0, 0, True), 'binding': 'binding'}
         sub = self.subs[principal]
         if generation != 1 or not sub['active']:
             return {'error': 'denied'}
         if op in ('revoke', 'cancel'):
             sub['active'] = False
             return {'status': 'revoked' if op == 'revoke' else 'cancelled'}
-        info = self.tokens.get(parts[5])
+        info = self.tokens.get(parts[6])
         if info is None or info[0] != principal:
             return {'error': 'denied'}
         _, position, offset, snapshot = info
@@ -93,7 +103,8 @@ class FakeRun(PriorRun):
         return {'kind': kind, 'snapshot': snapshot, 'sequence': state['sequence'], 'cut': state['cut'],
                 'xid': state['lineage']['receipt'][1], 'ordinal': offset,
                 'rows': rows if kind == 'rows' else [],
-                'token': self.issue(principal, position, offset + 1, snapshot)}
+                'token': self.issue(principal, position, offset + 1, snapshot),
+                'binding': 'binding', 'member': 'sales' if kind == 'rows' else None, 'last': kind == 'rows'}
 
     @contextmanager
     def worker(self, mode):

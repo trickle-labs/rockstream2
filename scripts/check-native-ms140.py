@@ -13,38 +13,42 @@ from native_ms140_oracle import boundary, sales
 
 
 class Subscription:
-    def __init__(self, principal, record):
+    def __init__(self, principal, credential, record):
         self.record = record
+        self.credential = credential
         self.principal = principal
         self.generation = 0
         self.request = 0
-        self.client = Client()
+        self.client = None
         self.token = None
 
     def mutate(self, ask, operation, token=None):
-        self.request += 1
-        command = f'sub {self.principal} {self.generation} {self.request} {operation}'
+        request = self.request + 1
+        command = f'app {self.principal} {self.credential} {self.generation} {request} {operation}'
         start = time.monotonic_ns()
         result = ask(command + (f' {token}' if token is not None else ''))
         self.record('ms140_control', slot=self.principal, operation=operation,
-                    request=self.request, latency_ns=time.monotonic_ns() - start,
+                    request=request, latency_ns=time.monotonic_ns() - start,
                     success=result.get('status') in ('registered', 'acked', 'cancelled', 'revoked'))
+        if 'error' not in result:
+            self.request = request
         return result
 
     def register(self, ask):
         result = self.mutate(ask, 'register')
-        if (type(result) is not dict or set(result) != {'status', 'generation', 'token'}
-                or result['status'] != 'registered' or result['generation'] != 1
-                or type(result['token']) is not str or not result['token']):
+        if (type(result) is not dict or set(result) != {'status', 'generation', 'token', 'binding'}
+                or result['status'] != 'registered' or result['generation'] != self.generation + 1
+                or any(type(result[k]) is not str or not result[k] for k in ('token', 'binding'))):
             raise AssertionError('registration failed')
         self.generation = result['generation']
         self.token = result['token']
+        self.client = Client(result['binding'])
 
     def pull(self, ask, token):
         start = time.monotonic_ns()
-        frame = ask(f'sub {self.principal} {self.generation} 0 pull {token}')
+        frame = ask(f'app {self.principal} {self.credential} {self.generation} 0 pull {token}')
         self.record('ms140_pull', slot=self.principal, latency_ns=time.monotonic_ns()-start,
-                    bytes=len(json.dumps(frame, separators=(',', ':')).encode()))
+                    encoded_json_bytes=len(json.dumps(frame, separators=(',', ':')).encode()))
         return frame
 
     def apply(self, token, state):
@@ -56,8 +60,11 @@ class Subscription:
 
     def unit(self, ask, state, snapshot=False, stop_after=None):
         token = self.token
+        encoded_bytes = 0
+        duplicate = self.client.boundary == boundary(state)
         for index in range(10):
             value = self.pull(ask, token)
+            encoded_bytes += len(json.dumps(value, separators=(',', ':')).encode())
             end = self.client.frame(value, boundary(state), snapshot)
             if value['kind'] == 'rows':
                 # The W5 workload fits one page. Check even the page discarded on loss.
@@ -75,6 +82,8 @@ class Subscription:
                 return token
             if end is not None:
                 self.apply(end, state)
+                self.record('ms140_unit_bytes', slot=self.principal, boundary=boundary(state),
+                            encoded_json_bytes=encoded_bytes, duplicate=duplicate, snapshot=snapshot)
                 return end
         raise AssertionError('frame limit exceeded')
 
@@ -84,7 +93,9 @@ class Subscription:
 
 
 def error(value, code=None):
-    if (type(value) is not dict or set(value) != {'error'}
+    if (type(value) is not dict or (set(value) != {'error'} and not
+            (value.get('error') == 'RS_CURSOR_EXPIRED' and set(value) ==
+             {'error', 'sqlstate', 'last', 'earliest', 'resnapshot'}))
             or type(value['error']) is not str or not value['error']
             or (code is not None and value['error'] != code)):
         raise AssertionError('expected explicit delivery error')
@@ -92,7 +103,7 @@ def error(value, code=None):
 
 def exercise(run, base, proof):
     equal, require, record = base.equal, proof.require, proof.record
-    slow, fast, revoked = (Subscription(i, record) for i in range(3))
+    slow, fast, revoked = (Subscription(i, run.ms140_credentials[i], record) for i in range(3))
     a = ("UPDATE customers SET region='South' WHERE customer_id=1;"
          "UPDATE orders SET amount=25 WHERE order_id=102;"
          "INSERT INTO orders VALUES (104,2,4); DELETE FROM orders WHERE order_id=103;")
@@ -118,11 +129,12 @@ def exercise(run, base, proof):
         registration_ms = time.time_ns() // 1_000_000
         started = time.monotonic_ns()
         for client in (slow, fast, revoked):
+            equal(ask(f'grant {client.principal} 1 1'), {'status': 'granted', 'revision': 1})
             client.register(ask)
-        equal(revoked.mutate(ask, 'revoke'), {'status': 'revoked'})
+        equal(ask('grant 2 2 0'), {'status': 'granted', 'revision': 2})
         error(revoked.pull(ask, revoked.token))
-        error(ask(f'sub 1 1 0 pull {slow.token}'))
-        error(ask(f'sub 0 2 0 pull {slow.token}'))
+        error(fast.pull(ask, slow.token))
+        error(ask(f'app 0 {slow.credential} 2 0 pull {slow.token}'))
         forged = slow.token[:-1] + ('A' if slow.token[-1] != 'A' else 'B')
         error(slow.pull(ask, forged))
         begin = slow.pull(ask, slow.token)
@@ -142,7 +154,7 @@ def exercise(run, base, proof):
         fast.unit(ask, s, True)
         fast.ack(ask)
         partial = slow.unit(ask, first, stop_after=1)
-        error(ask(f'sub 0 1 3 ack {partial}'))
+        error(slow.mutate(ask, 'ack', partial))
         record('ms140_partial', boundary=boundary(first), previous=slow.client.boundary,
                partial_ack_rejected=True, revoked_denied=True, wrong_scope_denied=True, tamper_denied=True)
         fast.unit(ask, first)
