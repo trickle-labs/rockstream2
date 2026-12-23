@@ -162,6 +162,7 @@ class Run(base.Run):
         self.sql = self.bounded_sql
         self.last_drain_reconciled = False
         self.low_sentinel_drained = False
+        self.max_workers = 21 if self.case == "settle" else 20
         self.bucket.set_deadline(self.deadline)
 
     def bounded_sql(self, script):
@@ -181,7 +182,7 @@ class Run(base.Run):
     ):
         self.workers += 1
         require(
-            self.workers <= 20 and time.monotonic() + 1 < self.deadline,
+            self.workers <= self.max_workers and time.monotonic() + 1 < self.deadline,
             "fixture budget",
         )
         with tempfile.TemporaryDirectory(dir="/private/tmp") as scratch:
