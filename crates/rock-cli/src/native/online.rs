@@ -35,7 +35,7 @@ async fn commit(a: &Authority, s: &State, kind: BatchKind) -> Outcome<()> {
     a.check()
 }
 
-async fn cancel(a: &Authority, s: &mut State, reason: Reason) -> Outcome<()> {
+pub(super) async fn cancel(a: &Authority, s: &mut State, reason: Reason) -> Outcome<()> {
     a.terminal_wal()?;
     s.abort_view(reason)?;
     commit(a, s, BatchKind::Cancel).await

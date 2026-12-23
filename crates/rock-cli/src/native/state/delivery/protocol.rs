@@ -152,13 +152,13 @@ impl State {
         ms: u64,
     ) -> Outcome<(Value, bool)> {
         let reject = |message: &str| Ok((error(message), false));
-        if self.pending() {
-            return reject("build pending");
-        }
         if cmd.len() > 2048 {
             return reject("delivery unavailable");
         }
         if let Some((op @ ("protect" | "protected" | "release"), arg)) = cmd.split_once(' ') {
+            if self.pending() && op != "protected" {
+                return reject("build pending");
+            }
             return self.pin_request(op, arg, ms);
         }
         let mut parts = cmd.split(' ');
@@ -233,6 +233,9 @@ impl State {
         if old.request.0.checked_add(1) != Some(request) {
             return reject("invalid request sequence");
         }
+        if self.pending() && matches!(action, Action::Register | Action::Renew) {
+            return reject("build pending");
+        }
         let upper = d.head()?.delivery_sequence;
         let Some(next) = old.transition(action, upper, ms) else {
             return reject("invalid transition");
@@ -244,6 +247,13 @@ impl State {
         .outcome(action, token)?;
         if result.get("error").is_some() {
             return Ok((result, false));
+        }
+        if self.pending() {
+            // Validated against this exact slot, position and end token. No effect yet.
+            return Ok((
+                json!({"status":"pending","slot":index,"terminal":action!=Action::Ack}),
+                false,
+            ));
         }
         let d = self.delivery.as_mut().ok_or("missing delivery")?;
         d.revision = d

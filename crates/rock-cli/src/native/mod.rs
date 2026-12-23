@@ -741,6 +741,8 @@ async fn serve(
         }
     };
     let mut reader = Pin::None;
+    let mut turns = subscription::Turns::default();
+    let mut waiting = None;
     online::expire(authority, state).await?;
     let mut lag = source.retention()?;
     let mut maintenance = None;
@@ -848,6 +850,7 @@ async fn serve(
         if state.pending() {
             online::tick(authority, state).await?;
         }
+        turns.settle(authority, state).await?;
         match inbox.try_recv() {
             Ok(cmd)
                 if state.delivering()
@@ -856,7 +859,7 @@ async fn serve(
                         Some(("sub" | "protect" | "protected" | "release", _))
                     ) =>
             {
-                outbox.try_send(subscription::request(authority, state, &cmd).await?)?;
+                outbox.try_send(turns.handle(authority, state, &cmd).await?)?;
             }
             Ok(cmd) if cmd.len() >= 64 => {
                 outbox.try_send(json!({"error":"command too long"}))?;
@@ -869,14 +872,7 @@ async fn serve(
                 if matches!(control, Control::Build(..) | Control::Activate(..)) {
                     source.recheck(state.cut)?;
                 }
-                if state.delivering()
-                    && matches!(control, Control::Build(..))
-                    && state.delivery_active(subscription::now()?)
-                {
-                    outbox.try_send(json!({"status":"rejected"}))?;
-                } else {
-                    outbox.try_send(online::command(authority, state, control).await?)?;
-                }
+                outbox.try_send(online::command(authority, state, control).await?)?;
             }
             Ok(cmd)
                 if state.pending()
@@ -920,7 +916,14 @@ async fn serve(
             Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
             Err(mpsc::TryRecvError::Empty) => {}
         }
-        if let Some(tx) = source.next(0)? {
+        if waiting.is_none() {
+            waiting = source.next(0)?;
+        }
+        if waiting.is_some() && !turns.before_input(authority, state).await? {
+            thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+        if let Some(tx) = waiting.take() {
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
             if env::var("ROCKSTREAM_NATIVE_FAULT").as_deref() == Ok("pending") {
                 eprintln!("HIT pending");

@@ -79,9 +79,6 @@ pub(super) async fn barrier(a: &Authority) -> Outcome<()> {
 }
 
 pub(super) async fn request(a: &Authority, s: &mut State, cmd: &str) -> Outcome<Value> {
-    if s.pending() {
-        return Ok(json!({"error":"build pending"}));
-    }
     let (result, changed) = s.delivery_request(cmd, now()?)?;
     if changed {
         bounded("delivery admission", barrier(a)).await?;
@@ -114,3 +111,78 @@ const _: () = {
     assert!(2 * DELIVERY_LIMITS.state_rows + 1024 + 512 <= LIMITS.state_rows);
     assert!(2 * DELIVERY_LIMITS.output_rows + 512 + 384 <= LIMITS.output_rows);
 };
+
+use std::time::{Duration, Instant};
+
+/// Ready acknowledgements stay private and unconfirmed until an ordinary
+/// grant pays for them. A crash loses only the hint. The client retries.
+#[derive(Default)]
+pub(super) struct Turns {
+    ready: [Option<String>; 3],
+    grace: [Option<Instant>; 3],
+}
+
+impl Turns {
+    pub(super) async fn handle(
+        &mut self,
+        a: &Authority,
+        s: &mut State,
+        cmd: &str,
+    ) -> Outcome<Value> {
+        let result = request(a, s, cmd).await?;
+        if result["status"] != "pending" {
+            return Ok(result);
+        }
+        if result["terminal"] == true {
+            online::cancel(a, s, super::state::lifecycle::Reason::Capacity).await?;
+            return request(a, s, cmd).await;
+        }
+        let index = usize::try_from(result["slot"].as_u64().ok_or("missing pending slot")?)?;
+        let ready = self.ready.get_mut(index).ok_or("bad pending slot")?;
+        if ready.as_ref().is_some_and(|held| held != cmd) {
+            return Ok(json!({"error":"acknowledgement pending"}));
+        }
+        *ready = Some(cmd.to_owned());
+        Ok(json!({"status":"pending"}))
+    }
+
+    pub(super) async fn settle(&mut self, a: &Authority, s: &mut State) -> Outcome<()> {
+        if s.pending() {
+            return Ok(());
+        }
+        for (index, held) in self.ready.iter_mut().enumerate() {
+            if let Some(ack) = held.take() {
+                let result = request(a, s, &ack).await?;
+                if result["status"] == "acked" && s.lag_three(index, now()?)? {
+                    // Snapshot acknowledgement freed no lag. Allow one bounded response window.
+                    self.grace[index] = Some(Instant::now() + Duration::from_secs(2));
+                } else if result["status"] != "acked" && result["error"].is_null() {
+                    return Err("unresolved delivery control".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn before_input(&mut self, a: &Authority, s: &mut State) -> Outcome<bool> {
+        if !s.delivering() {
+            return Ok(true);
+        }
+        if s.pending() {
+            for (index, held) in self.ready.iter().enumerate() {
+                if held.is_some() && s.lag_three(index, now()?)? {
+                    online::cancel(a, s, super::state::lifecycle::Reason::Capacity).await?;
+                    break;
+                }
+            }
+        }
+        self.settle(a, s).await?;
+        for (index, until) in self.grace.iter_mut().enumerate() {
+            if until.is_some_and(|t| Instant::now() < t) && s.lag_three(index, now()?)? {
+                return Ok(false);
+            }
+            *until = None;
+        }
+        Ok(true)
+    }
+}

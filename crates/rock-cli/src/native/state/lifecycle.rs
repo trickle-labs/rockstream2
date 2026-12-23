@@ -1223,11 +1223,7 @@ impl State {
     }
 
     pub(in crate::native) fn select(&mut self, cmd: Control, epoch: u64) -> Outcome<()> {
-        if self.delivering()
-            && matches!(cmd, Control::Build(..))
-            && self.delivery_active(crate::native::subscription::now()?)
-            || !matches!(self.decide(cmd, epoch), Decision::Start | Decision::Finish)
-        {
+        if !matches!(self.decide(cmd, epoch), Decision::Start | Decision::Finish) {
             return Err("stale lifecycle control".into());
         }
         let at = self.boundary();

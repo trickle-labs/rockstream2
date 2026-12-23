@@ -162,10 +162,15 @@ impl State {
         Ok(s.live() && !s.expired(ms))
     }
 
-    pub(in crate::native) fn delivery_active(&self, ms: u64) -> bool {
-        self.delivery
-            .as_ref()
-            .is_some_and(|d| ms < d.ms || d.slots.iter().any(|s| s.live() && !s.expired(ms)))
+    pub(in crate::native) fn lag_three(&self, index: usize, ms: u64) -> Outcome<bool> {
+        let d = self.delivery.as_ref().ok_or("missing delivery")?;
+        if ms < d.ms {
+            return Err("delivery clock regression".into());
+        }
+        let slot = d.slots.get(index).ok_or("missing slot")?;
+        Ok(slot.live()
+            && !slot.expired(ms)
+            && d.head()?.delivery_sequence.0.checked_sub(slot.cursor.0) == Some(3))
     }
 
     pub(in crate::native) fn advance_delivery(&mut self, ms: u64) -> Outcome<()> {

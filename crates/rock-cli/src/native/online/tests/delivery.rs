@@ -131,9 +131,11 @@ async fn delivery_control(db: &Db, state: &mut State, cmd: &str) -> Outcome<(Val
 }
 
 async fn lifecycle_control(db: &Db, state: &mut State, cmd: Control) -> Outcome<()> {
+    if !state.pending() {
+        checkpoint(db).await?;
+    }
     state.select(cmd, 1)?;
-    super::append(db, state.control_batch()?).await?;
-    checkpoint(db).await
+    super::append(db, state.control_batch()?).await
 }
 
 #[tokio::test]
@@ -263,7 +265,7 @@ async fn delivery_bounds_survive_controls_versions_expiry_and_cold_hydration() -
     }
     recovery_tail::verify(store.clone(), DELIVERY_PATH, &db.manifest()).await?;
     let before_active_build = serde_json::to_value(&state)?;
-    assert!(state.select(Control::Build(3, 2, SourceEnd(4)), 1).is_err());
+    assert!(state.select(Control::Build(3, 1, SourceEnd(4)), 1).is_err());
     assert_eq!(serde_json::to_value(&state)?, before_active_build);
 
     // Four complete positions S/A/B/C stay distinct even though A and C carry
@@ -280,7 +282,12 @@ async fn delivery_bounds_survive_controls_versions_expiry_and_cold_hydration() -
     let mut engine = make_engine();
     state = State::restore_mode(&db, &mut engine, Some(5)).await?;
     assert_eq!(state.sequence.0, 4);
+    // A valid build can now overlap all slots and an independent durable copy.
+    let (pin, changed) = delivery_control(&db, &mut state, "protect 1").await?;
+    assert!(changed);
+    assert_eq!(pin["rows"], baseline);
     let a = tx(5, excess.changes[..2].to_vec());
+    lifecycle_control(&db, &mut state, Control::Build(3, 2, SourceEnd(4))).await?;
     let b = tx(6, move_all(2, 1, 200, 100)[..2].to_vec());
     let c = tx(7, a.changes.clone());
     let d = tx(8, move_all(2, 1, 200, 100)[..2].to_vec());
@@ -293,7 +300,7 @@ async fn delivery_bounds_survive_controls_versions_expiry_and_cold_hydration() -
                 .map_err(|e| format!("advance: {e}"))?,
         )
         .await?;
-        checkpoint(&db).await?;
+        assert!(state.pending());
         positions.push(state.read("sales")["rows"].clone());
     }
     let a_from_s = row_delta(&positions[0], &positions[1])?;
@@ -318,8 +325,9 @@ async fn delivery_bounds_survive_controls_versions_expiry_and_cold_hydration() -
     // single selected-table/WAL/hydration ledger still leave a buildable state.
     super::append(&db, state.apply_bound(&mut engine, &d, SOURCE, 1)?).await?;
     assert_eq!(state.read("sales")["rows"], baseline);
-    checkpoint(&db).await?;
-
+    assert!(state.run_step(1, true)?);
+    lifecycle_control(&db, &mut state, Control::Activate(3, SourceEnd(8))).await?;
+    // Recover at the terminal write, before the next ordinary checkpoint.
     let mut hydrated_engine = make_engine();
     hydrated_engine.counters.begin_work();
     let init_work = hydrated_engine.init_work()?;
@@ -337,7 +345,11 @@ async fn delivery_bounds_survive_controls_versions_expiry_and_cold_hydration() -
     )
     .await?;
     verified.check_definition(Some(rock_sql::ApplicationQuery::Left))?;
-    assert!(verified.files > 0);
+    assert!(
+        (6..=9).contains(&verified.files),
+        "unflushed count {}",
+        verified.files
+    );
     let spent = hydrated_engine.counters.work_spent();
     let restored = State::restore_mode(&db, &mut hydrated_engine, Some(5)).await?;
     assert_eq!(restored.read("sales")["rows"], baseline);
@@ -350,9 +362,13 @@ async fn delivery_bounds_survive_controls_versions_expiry_and_cold_hydration() -
     assert!(hydrated_engine.counters.charge_work(remaining + 1).is_err());
 
     state = restored;
-    lifecycle_control(&db, &mut state, Control::Build(3, 2, SourceEnd(8))).await?;
+    assert_eq!(
+        state.delivery_request("protected 1", subscription::now()?)?,
+        (pin, false)
+    );
+    lifecycle_control(&db, &mut state, Control::Build(4, 3, SourceEnd(8))).await?;
     assert!(state.run_step(1, true)?);
-    lifecycle_control(&db, &mut state, Control::Activate(3, SourceEnd(8))).await?;
+    lifecycle_control(&db, &mut state, Control::Activate(4, SourceEnd(8))).await?;
     assert_eq!(state.read("sales")["rows"], baseline);
     db.close().await?;
     Ok(())
