@@ -8,6 +8,7 @@ import re
 import stat
 import subprocess
 import time
+import traceback
 from contextlib import closing, contextmanager
 from http.client import HTTPConnection
 from pathlib import Path
@@ -62,7 +63,11 @@ def quiet_diagnostics():
     original_record = replacement.record
 
     def safe_record(event, **values):
-        values.pop("stderr", None)
+        text = values.pop("stderr", None)
+        if text is not None:
+            values["bytes"] = len(text.encode())
+            values["digest"] = hashlib.sha256(text.encode()).hexdigest()
+            values["sites"] = re.findall(r"^HIT ([a-z0-9-]{1,40})$", text, re.M)
         original_record(event, **values)
 
     try:
@@ -146,6 +151,8 @@ def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case):
             raise RuntimeError("another MS-110 or MS-120 fixture exists")
         fixture_id = uuid4().hex
         network_name, container_name = f"ms120-fixture-{fixture_id}", f"ms120-silo-{fixture_id}"
+        replacement.record("fixture_start", fixture_id=fixture_id, case=case, count=count,
+                           revision=revision, binary_sha256=binary_sha256)
         try:
             docker("image", "inspect", "--format", "{{.Id}}", replacement.SILO_IMAGE)
             docker("network", "create", "--driver", "bridge", "--label", f"{LABEL}={fixture_id}", network_name)
@@ -179,7 +186,11 @@ def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case):
                     run = replacement.Run(raw, count, case)
                     replacement.record_fixture_pin(run, case, revision, tree_sha256, binary_sha256, PG_SETTINGS)
                     yield run, base, replacement
-        except Exception:
+        except Exception as error:
+            frames = traceback.extract_tb(error.__traceback__, limit=-12)
+            replacement.record("failure", kind=type(error).__name__,
+                               locations=[(Path(f.filename).name, f.lineno, f.name) for f in frames])
             raise RuntimeError("fixture or case failed; raw diagnostics suppressed") from None
         finally:
             cleanup(fixture_id, container_name, network_name)
+            replacement.record("cleanup_verified", fixture_id=fixture_id)

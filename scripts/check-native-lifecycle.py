@@ -1,0 +1,135 @@
+"""MS-120 process replay on the bounded PostgreSQL and Silo fixture."""
+import argparse
+import json
+import signal
+import time
+from pathlib import Path
+
+from native_lifecycle_fixture import fixture
+from native_lifecycle_oracle import snapshot, verify_view
+
+
+def exercise(run, base, proof):
+    equal, record = base.equal, proof.record
+    a = base.A + "DELETE FROM orders WHERE order_id=103;"
+    b = base.B + "INSERT INTO orders VALUES (103,2,7);"
+    keys = [("C", 1), ("O", 102), ("O", 104), ("O", 103)]
+
+    def view(expected, generation, plan):
+        counts, positive = snapshot(run.sql)
+        start = time.monotonic_ns()
+        value = ask("view")
+        record("view", latency_ns=time.monotonic_ns() - start, value=value,
+               counts=counts, positive=positive)
+        verify_view(value, generation=generation, plan=plan, cut=expected["cut"],
+                    sequence=expected["sequence"], counts=counts)
+        if run.count == 5:
+            equal(ask("r4")["rows"], [list(pair) for pair in sorted(positive.items())])
+        return value
+
+    def control(command, outcome):
+        start = time.monotonic_ns()
+        got = ask(command)
+        record("control", command=command, latency_ns=time.monotonic_ns() - start, value=got)
+        equal(got["status"], outcome)
+
+    def advance(prior, statement, order):
+        start = time.monotonic_ns()
+        result = run.change(prior, statement, order)
+        run.observe(ask, result)
+        record("advanced", cut=result["cut"], elapsed_ns=time.monotonic_ns() - start,
+               mutations=len(order))
+        return result
+
+    with run.process("init", fault="manual", kill=True) as (ask, _):
+        ready = ask()
+        s = run.snapshot()
+        equal(ready, {"ready": s["cut"]})
+        run.observe(ask, s)
+        view(s, None, None)
+        control(f"build 1 0 {s['cut']}", "pending")
+        control("step 1", "pending")
+        first = advance(s, a, keys)
+        view(first, None, None)
+        control("verify 1", "verified")
+        equal(ask("begin"), {"ok": True})
+        control(f"activate 1 {first['cut']}", "active")
+        equal(ask("view"), {"error": "absent"})
+        equal(ask("end"), {"ok": True})
+        old = view(first, 1, "scan")
+        control(f"build 2 1 {first['cut']}", "pending")
+        control("verify 2", "verified")
+        middle = advance(first, b, keys)
+        view(middle, 1, "scan")
+        latest = advance(middle, a, keys)
+        current = view(latest, 1, "scan")
+        equal(old["rows"], current["rows"])
+        proof.require(first["cut"] != latest["cut"], "equal-cut fixture")
+        control(f"activate 2 {first['cut']}", "rejected")
+        control("verify 2", "verified")
+        equal(ask("begin"), {"ok": True})
+        control(f"activate 2 {latest['cut']}", "active")
+        equal(ask("view"), current)
+        equal(ask("end"), {"ok": True})
+        view(latest, 2, "indexed")
+        hidden = advance(latest, "INSERT INTO orders VALUES (105,9,-1);", [("O", 105)])
+        counts, positive = snapshot(run.sql)
+        equal(counts, positive)
+        view(hidden, 2, "indexed")
+    cold = time.monotonic_ns()
+    with run.worker("inspect-stale") as child:
+        value = json.loads(base.line(child.stdout))
+        equal(child.wait(timeout=20), 0)
+        equal(child.stdout.read(1), "")
+    run.drain()
+    observed = value.pop("view")
+    status = value.pop("lifecycle")
+    proof.verify_inspection(value, hidden, run.count)
+    equal(status["status"], "active")
+    verify_view(observed, generation=2, plan="indexed", cut=hidden["cut"],
+                sequence=hidden["sequence"], counts=counts)
+    record("cold", elapsed_ns=time.monotonic_ns() - cold, status=status, view=observed)
+    with run.process(fault="manual") as (ask, _):
+        equal(ask(), {"ready": hidden["cut"]})
+        run.observe(ask, hidden)
+        control(f"activate 2 {latest['cut']}", "active")
+        next_cut = advance(hidden, "INSERT INTO customers VALUES (9,'North');", [("C", 9)])
+        record("cold_next", elapsed_ns=time.monotonic_ns() - cold)
+        counts, positive = snapshot(run.sql)
+        proof.require(counts != positive, "predicate control")
+        before = view(next_cut, 2, "indexed")
+        cut = next_cut["cut"]
+        control(f"build 3 2 {cut}", "pending")
+        control("step 3", "pending")
+        control("cancel 3", "cancelled")
+        control(f"activate 3 {cut}", "rejected")
+        equal(ask("view"), before)
+        control(f"build 4 2 {cut}", "pending")
+        control("verify 4", "verified")
+        control(f"activate 4 {cut}", "active")
+        after = advance(next_cut, "DELETE FROM orders WHERE order_id=105;", [("O", 105)])
+        prior = view(after, 4, "scan")
+        equal(ask("begin"), {"ok": True})
+        control(f"drop 5 4 {after['cut']}", "dropped")
+        equal(ask("view"), prior)
+        control(f"build 6 0 {after['cut']}", "pending")
+        control("verify 6", "verified")
+        control(f"activate 6 {after['cut']}", "active")
+        equal(ask("view"), prior)
+        equal(ask("end"), {"ok": True})
+        view(after, 6, "scan")
+        run.observe(ask, after)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument("--binary-sha256", required=True)
+    parser.add_argument("--source-revision", required=True)
+    parser.add_argument("--source-tree-sha256", required=True)
+    parser.add_argument("--count", type=int, choices=(0, 5), required=True)
+    args = parser.parse_args()
+    with fixture(args.source_revision, args.source_tree_sha256, args.binary,
+                 args.binary_sha256, args.count, "lifecycle") as resources:
+        signal.signal(signal.SIGALRM, resources[1].timeout)
+        exercise(*resources)

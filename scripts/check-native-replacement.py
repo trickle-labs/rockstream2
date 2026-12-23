@@ -187,6 +187,9 @@ class Run(base.Run):
         )
         with tempfile.TemporaryDirectory(dir="/private/tmp") as scratch:
             env = {"HOME": scratch, "TMPDIR": scratch, "ROCKSTREAM_NATIVE_MS110": "1"}
+            if self.case == "lifecycle":
+                env["ROCKSTREAM_NATIVE_MS120"] = "1"
+                del env["ROCKSTREAM_NATIVE_MS110"]
             if exclusive:
                 env["ROCKSTREAM_NATIVE_EXCLUSIVE"] = "confirmed"
             if self.count:
