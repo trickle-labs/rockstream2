@@ -6,6 +6,7 @@ import json
 import os
 import re
 import stat
+import tempfile
 import subprocess
 import time
 import traceback
@@ -33,6 +34,26 @@ def docker(*args):
     if result.returncode:
         raise RuntimeError("Docker command failed")
     return result.stdout.strip()
+
+
+@contextmanager
+def local_endpoint():
+    # All inherited Docker and curl calls run in this single-purpose process.
+    endpoint = Path.home() / ".docker/run/docker.sock"
+    if not endpoint.is_socket() or endpoint.stat().st_uid != os.getuid():
+        raise RuntimeError("local Desktop socket unavailable")
+    original = dict(os.environ)
+    with tempfile.TemporaryDirectory(dir="/private/tmp") as home:
+        try:
+            os.environ.clear()
+            os.environ.update(PATH=original["PATH"], HOME=home, CURL_HOME=home,
+                              NO_PROXY="*", DOCKER_HOST=endpoint.as_uri(), LC_ALL="C", TZ="UTC")
+            if docker("info", "--format", "{{.OperatingSystem}} {{.ServerVersion}}") != "Docker Desktop 29.10.1":
+                raise RuntimeError("unexpected Docker daemon")
+            yield
+        finally:
+            os.environ.clear()
+            os.environ.update(original)
 
 
 @contextmanager
@@ -144,7 +165,7 @@ def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case):
     binary = binary.resolve(strict=True)
     if not binary.is_file() or hashlib.sha256(binary.read_bytes()).hexdigest() != binary_sha256:
         raise ValueError("binary pin mismatch")
-    with lock_fixture(), quiet_diagnostics():
+    with lock_fixture(), local_endpoint(), quiet_diagnostics():
         if replacement.source_pin(replacement.ROOT) != (revision, tree_sha256):
             raise ValueError("source pin changed before launch")
         if ids("container") or ids("network"):
@@ -171,7 +192,7 @@ def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case):
             port = int(bindings[0]["HostPort"])
             with replacement.backend(port, cid, fixture_id, require_internal=False) as store:
                 deadline = time.monotonic() + 30
-                while True:
+                for attempt in range(1, 31):
                     try:
                         with closing(HTTPConnection("127.0.0.1", port, timeout=1)) as conn:
                             conn.request("GET", "/minio/health/cluster")
@@ -182,6 +203,9 @@ def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case):
                     if time.monotonic() >= deadline:
                         raise RuntimeError("Silo readiness deadline")
                     time.sleep(0.25)
+                else:
+                    raise RuntimeError("Silo health request cap")
+                replacement.record("health", setup_requests=attempt)
                 with base.scenario(binary, store, case, bounded=True) as (raw, _):
                     run = replacement.Run(raw, count, case)
                     replacement.record_fixture_pin(run, case, revision, tree_sha256, binary_sha256, PG_SETTINGS)

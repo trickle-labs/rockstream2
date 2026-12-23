@@ -21,6 +21,7 @@ class FixtureTests(unittest.TestCase):
             binary.write_bytes(b"fixture")
             digest = hashlib.sha256(b"fixture").hexdigest()
             with (patch.object(fixture, "lock_fixture", unlocked),
+                  patch.object(fixture, "local_endpoint", unlocked),
                   patch.object(fixture.replacement, "source_pin", return_value=("a" * 40, "b" * 64)),
                   patch.object(fixture, "ids", return_value=["peer"]),
                   patch.object(fixture, "docker") as docker):
@@ -35,6 +36,7 @@ class FixtureTests(unittest.TestCase):
             binary.write_bytes(b"fixture")
             digest = hashlib.sha256(b"fixture").hexdigest()
             with (patch.object(fixture, "lock_fixture", unlocked),
+                  patch.object(fixture, "local_endpoint", unlocked),
                   patch.object(fixture.replacement, "source_pin", return_value=("a" * 40, "b" * 64)),
                   patch.object(fixture, "ids", return_value=[]),
                   patch.object(fixture, "docker", side_effect=["image", RuntimeError("failed")]),
@@ -74,6 +76,7 @@ class FixtureTests(unittest.TestCase):
             digest = hashlib.sha256(b"fixture").hexdigest()
             container = {"NetworkSettings": {"Ports": {"9000/tcp": [{"HostIp": "127.0.0.1", "HostPort": "1234"}]}}}
             with (patch.object(fixture, "lock_fixture", unlocked),
+                  patch.object(fixture, "local_endpoint", unlocked),
                   patch.object(fixture.replacement, "source_pin", return_value=("a" * 40, "b" * 64)),
                   patch.object(fixture, "ids", return_value=[]),
                   patch.object(fixture, "docker", side_effect=["image", "network", "c" * 64]),

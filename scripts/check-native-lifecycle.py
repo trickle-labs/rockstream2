@@ -11,7 +11,14 @@ from native_lifecycle_oracle import snapshot, verify_view
 
 def exercise(run, base, proof):
     equal, record = base.equal, proof.record
-    a = base.A + "DELETE FROM orders WHERE order_id=103;"
+    a = """
+        UPDATE customers SET region='South' WHERE customer_id=1;
+        UPDATE orders SET amount=25 WHERE order_id=102;
+        INSERT INTO orders VALUES (104,2,4);
+        DELETE FROM orders WHERE order_id=103;
+    """
+    seed_rows = [["North", 2, "3000"], ["South", 1, "700"]]
+    moved_rows = [["South", 3, "3900"]]
     b = base.B + "INSERT INTO orders VALUES (103,2,7);"
     keys = [("C", 1), ("O", 102), ("O", 104), ("O", 103)]
 
@@ -19,10 +26,10 @@ def exercise(run, base, proof):
         counts, positive = snapshot(run.sql)
         start = time.monotonic_ns()
         value = ask("view")
-        record("view", latency_ns=time.monotonic_ns() - start, value=value,
-               counts=counts, positive=positive)
+        elapsed = time.monotonic_ns() - start
         verify_view(value, generation=generation, plan=plan, cut=expected["cut"],
                     sequence=expected["sequence"], counts=counts)
+        record("view", latency_ns=elapsed, value=value, counts=counts, positive=positive)
         if run.count == 5:
             equal(ask("r4")["rows"], [list(pair) for pair in sorted(positive.items())])
         return value
@@ -30,8 +37,9 @@ def exercise(run, base, proof):
     def control(command, outcome):
         start = time.monotonic_ns()
         got = ask(command)
-        record("control", command=command, latency_ns=time.monotonic_ns() - start, value=got)
+        elapsed = time.monotonic_ns() - start
         equal(got["status"], outcome)
+        record("control", command=command, latency_ns=elapsed, status=outcome)
 
     def advance(prior, statement, order):
         start = time.monotonic_ns()
@@ -44,12 +52,14 @@ def exercise(run, base, proof):
     with run.process("init", fault="manual", kill=True) as (ask, _):
         ready = ask()
         s = run.snapshot()
+        equal(s["sales"]["rows"], seed_rows)
         equal(ready, {"ready": s["cut"]})
         run.observe(ask, s)
         view(s, None, None)
         control(f"build 1 0 {s['cut']}", "pending")
         control("step 1", "pending")
         first = advance(s, a, keys)
+        equal(first["sales"]["rows"], moved_rows)
         view(first, None, None)
         control("verify 1", "verified")
         equal(ask("begin"), {"ok": True})
@@ -60,12 +70,16 @@ def exercise(run, base, proof):
         control(f"build 2 1 {first['cut']}", "pending")
         control("verify 2", "verified")
         middle = advance(first, b, keys)
+        equal(middle["sales"]["rows"], seed_rows)
         view(middle, 1, "scan")
         latest = advance(middle, a, keys)
+        equal(latest["sales"]["rows"], moved_rows)
         current = view(latest, 1, "scan")
         equal(old["rows"], current["rows"])
         proof.require(first["cut"] != latest["cut"], "equal-cut fixture")
         control(f"activate 2 {first['cut']}", "rejected")
+        control(f"activate 2 {latest['cut']}", "rejected")
+        equal(ask("view"), current)
         control("verify 2", "verified")
         equal(ask("begin"), {"ok": True})
         control(f"activate 2 {latest['cut']}", "active")
@@ -81,14 +95,17 @@ def exercise(run, base, proof):
         value = json.loads(base.line(child.stdout))
         equal(child.wait(timeout=20), 0)
         equal(child.stdout.read(1), "")
+    inspection_ns = time.monotonic_ns() - cold
+    proof.require(inspection_ns <= 20_000_000_000, "cold inspection deadline")
     run.drain()
+    record("inspection", elapsed_ns=inspection_ns, drain_ns=time.monotonic_ns() - cold - inspection_ns)
     observed = value.pop("view")
     status = value.pop("lifecycle")
     proof.verify_inspection(value, hidden, run.count)
     equal(status["status"], "active")
     verify_view(observed, generation=2, plan="indexed", cut=hidden["cut"],
                 sequence=hidden["sequence"], counts=counts)
-    record("cold", elapsed_ns=time.monotonic_ns() - cold, status=status, view=observed)
+    record("cold", elapsed_ns=time.monotonic_ns() - cold, status=status["status"], view=observed)
     with run.process(fault="manual") as (ask, _):
         equal(ask(), {"ready": hidden["cut"]})
         run.observe(ask, hidden)
