@@ -1,5 +1,6 @@
 """Mock-only supervisor checks; these tests never invoke a service."""
 import hashlib
+import os
 import tempfile
 import unittest
 from contextlib import contextmanager
@@ -15,6 +16,36 @@ def unlocked():
 
 
 class FixtureTests(unittest.TestCase):
+    def test_local_endpoint_uses_unix_socket_and_restores_environment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            endpoint = home / ".docker/run/docker.sock"
+            endpoint.parent.mkdir(parents=True)
+            endpoint.touch()
+            original = {"PATH": "/usr/bin:/bin", "HOME": str(home), "HTTP_PROXY": "http://proxy.invalid",
+                        "DOCKER_HOST": "tcp://remote.invalid"}
+            with (patch.dict(os.environ, original, clear=True), patch.object(Path, "home", return_value=home),
+                  patch.object(Path, "is_socket", return_value=True), patch.object(fixture, "check_daemon") as check,
+                  patch.object(fixture.replacement, "silo_attestation") as attest,
+                  patch.object(fixture.replacement, "inspect_fixture_container", return_value=None) as inspect,
+                  patch.object(fixture.replacement, "fixture_network_ids", return_value=[]),
+                  patch.object(fixture.replacement, "record")):
+                with fixture.local_endpoint():
+                    self.assertEqual(os.environ["DOCKER_HOST"], "unix://" + str(endpoint))
+                    self.assertNotIn("HTTP_PROXY", os.environ)
+                    self.assertEqual(os.environ["NO_PROXY"], "*")
+                    self.assertNotEqual(os.environ["HOME"], str(home))
+                    check.assert_called_once()
+                    with fixture.replacement.backend(1234, "c" * 64, "a" * 32, require_internal=False):
+                        attest.assert_called_once_with("c" * 64, "a" * 32, 1234, require_internal=False)
+                        self.assertEqual(os.environ["DOCKER_HOST"], "unix://" + str(endpoint))
+                    inspect.assert_called_once_with("c" * 64)
+                self.assertEqual(dict(os.environ), original)
+                with self.assertRaisesRegex(RuntimeError, "case failed"):
+                    with fixture.local_endpoint():
+                        raise RuntimeError("case failed")
+                self.assertEqual(dict(os.environ), original)
+
     def test_peer_refused_before_launch(self):
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "binary"

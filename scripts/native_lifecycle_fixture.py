@@ -54,7 +54,7 @@ def local_endpoint():
         try:
             os.environ.clear()
             os.environ.update(PATH=original["PATH"], HOME=home, CURL_HOME=home,
-                              NO_PROXY="*", DOCKER_HOST=endpoint.as_uri(), LC_ALL="C", TZ="UTC")
+                              NO_PROXY="*", DOCKER_HOST=f"unix://{endpoint}", LC_ALL="C", TZ="UTC")
             check_daemon()
             yield
         finally:
