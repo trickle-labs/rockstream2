@@ -351,34 +351,34 @@ def lag_grace(run, base, proof):
                 stats = ask('stats')
                 equal(stats['cut'], current['cut'])
                 equal(cancelled.get('reason'), 'capacity')
-                response_ms = (time.monotonic_ns() - response_started + 999_999) // 1_000_000
-                require(response_ms <= 2000,
-                        f'responsive subscriber exceeded the two-second window: {response_ms} ms')
-
                 # Terminal resolution leaves the confirmed S and queued A positions
                 # distinguishable from a status that merely says Tail.
                 snapshot_at_resolution = _slot_status(ask, snapshot)
                 grace_at_resolution = _slot_status(ask, grace)
                 equal((snapshot_at_resolution.get('status'), snapshot_at_resolution.get('request'),
                        snapshot_at_resolution.get('last')),
-                      ('Snapshot', snapshot_request, None))
+                      ('Tail', snapshot_request + 1, initial['sequence']))
                 equal((grace_at_resolution.get('status'), grace_at_resolution.get('request'),
                        grace_at_resolution.get('last')),
-                      ('Tail', grace_request, 0))
+                      ('Tail', grace_request + 1, states[0]['sequence']))
 
                 snapshot.ack(ask)
                 snapshot_after_s = _slot_status(ask, snapshot)
                 equal((snapshot_after_s['status'], snapshot_after_s['request'],
-                       snapshot_after_s['last']), ('Tail', snapshot.request, 0))
+                       snapshot_after_s['last']), ('Tail', snapshot.request, initial['sequence']))
                 snapshot.unit(ask, states[0], sales(states[0]))
                 snapshot.ack(ask)
                 grace.ack(ask)
                 snapshot_after_a = _slot_status(ask, snapshot)
                 grace_after_a = _slot_status(ask, grace)
                 equal((snapshot_after_a['status'], snapshot_after_a['request'],
-                       snapshot_after_a['last']), ('Tail', snapshot.request, 1))
+                       snapshot_after_a['last']), ('Tail', snapshot.request, states[0]['sequence']))
                 equal((grace_after_a['status'], grace_after_a['request'],
-                       grace_after_a['last']), ('Tail', grace.request, 1))
+                       grace_after_a['last']), ('Tail', grace.request, states[0]['sequence']))
+                response_ms = (time.monotonic_ns() - response_started + 999_999) // 1_000_000
+                require(response_ms <= 2000,
+                        f'responsive subscriber exceeded the two-second window: {response_ms} ms')
+
                 record('ms140_transition_lag_cancelled', operation=2,
                        status=cancelled['status'], reason=cancelled['reason'],
                        head_before_d=boundary(current), d_queued=boundary(later),
@@ -407,9 +407,9 @@ def lag_grace(run, base, proof):
                 slot1 = _slot_status(ask, disconnected)
                 slot2 = _slot_status(ask, grace)
                 equal(slot0.get('status'), 'Tail')
-                equal(slot0.get('last'), len(states) + 1)
+                equal(slot0.get('last'), later['sequence'])
                 equal(slot2.get('status'), 'Tail')
-                equal(slot2.get('last'), len(states) + 1)
+                equal(slot2.get('last'), later['sequence'])
                 require(type(slot1) is dict and slot1.get('error') == 'RS_CURSOR_EXPIRED',
                         f'disconnected sibling did not expire independently: {slot1!r}')
                 expired = disconnected.pull(ask, disconnected.token)

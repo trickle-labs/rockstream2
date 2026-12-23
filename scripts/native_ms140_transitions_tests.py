@@ -83,6 +83,9 @@ class FakeRun(CombinedRun):
             self.phase, self.build, self.verified = 'cancelled', None, None
             self.reason = self.cancel_reason
             self.cancelled_before_d = True
+            # before_input settles deferred acknowledgements before returning to the command loop.
+            for slot, generation, request, token in self.deferred_acks.values():
+                self.subs[slot].update(request=request, acked=self.tokens[token][2])
         else:
             self.publish(state)
         return state
@@ -198,7 +201,7 @@ class FakeRun(CombinedRun):
                             'last': sub['acked'], 'earliest': 1, 'resnapshot': True}
                 return {'status': 'Tail' if sub['acked'] is not None else 'Snapshot',
                         'generation': sub['generation'], 'request': sub['request'],
-                        'last': sub['acked']}
+                        'last': None if sub['acked'] is None else self.deliveries[sub['acked']]['sequence']}
             if operation == 'ack' and self.phase in ('pending', 'verified'):
                 self.commands.append(command)
                 self.deferred_acks[slot] = (slot, generation, request, words[6])
@@ -209,7 +212,8 @@ class FakeRun(CombinedRun):
                     return {'error': 'RS_CURSOR_EXPIRED', 'sqlstate': '55000',
                             'last': sub['acked'], 'earliest': 1, 'resnapshot': True}
             if operation == 'ack' and self.deferred_acks.get(slot) == (slot, generation, request, words[6]):
-                result = super().ask(command)
+                result = ({'status': 'acked'} if request == self.subs[slot]['request']
+                          else super().ask(command))
                 if result.get('status') == 'acked':
                     self.deferred_acks.pop(slot)
                 return result
@@ -328,21 +332,21 @@ class TransitionTests(unittest.TestCase):
         self.assertEqual((terminal['status'], terminal['reason']), ('cancelled', 'capacity'))
         self.assertEqual((terminal['snapshot_status_before_retry'],
                           terminal['snapshot_request_before_retry'],
-                          terminal['snapshot_last_before_retry']), ('Snapshot', 1, None))
+                          terminal['snapshot_last_before_retry']), ('Tail', 2, 1))
         self.assertEqual((terminal['grace_status_before_retry'],
                           terminal['grace_request_before_retry'],
-                          terminal['grace_last_before_retry']), ('Tail', 2, 0))
+                          terminal['grace_last_before_retry']), ('Tail', 3, 2))
         self.assertEqual((terminal['snapshot_request_after_s'],
                           terminal['snapshot_last_after_s'],
                           terminal['snapshot_request_after_a'],
                           terminal['snapshot_last_after_a'],
                           terminal['grace_request_after_a'],
                           terminal['grace_last_after_a']),
-                         (2, 0, 3, 1, 3, 1))
+                         (2, 1, 3, 2, 3, 2))
         self.assertEqual((result['slot0_status'], result['slot0_request'], result['slot0_last'],
                           result['slot2_status'], result['slot2_request'], result['slot2_last'],
                           result['slot1_error']),
-                         ('Tail', 6, 4, 'Tail', 6, 4, 'RS_CURSOR_EXPIRED'))
+                         ('Tail', 6, 5, 'Tail', 6, 5, 'RS_CURSOR_EXPIRED'))
         self.assertLessEqual(terminal['response_elapsed_ms'], 2000)
         self.assertLessEqual(result['effective_objects'], 26)
         self.assertFalse(any(sub['active'] and not run.slot_expired(sub)
