@@ -172,7 +172,7 @@ mod tests {
         atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
-    const WAL: &str = "ms110-v2/test/wal/00000000000000000001.sst";
+    const WAL: &str = "ms110-v3/test/wal/00000000000000000001.sst";
 
     #[derive(Debug, Default)]
     struct Ledger {
@@ -314,6 +314,113 @@ mod tests {
             ]
         );
         assert_eq!(*charge.confirmed.lock().unwrap(), [0, 3]);
+    }
+
+    #[tokio::test]
+    async fn cleanup_manifest_limit_is_enforced_at_the_dispatch_boundary() {
+        use super::super::{
+            recovery_budget::{Budget, Cost, LOW_DRAIN_TAIL, MAX_MANIFEST_BYTES},
+            recovery_tail::Continuation::Low,
+        };
+
+        static REPLIES: [Reply; 3] = [Status(200), Status(200), Status(200)];
+        let budget = Budget::new("ms110-v3/test");
+        budget
+            .cleanup_stage(
+                Cost::default(),
+                LOW_DRAIN_TAIL,
+                66,
+                true,
+                0,
+                false,
+                true,
+                false,
+                Low,
+                LOW_DRAIN_TAIL,
+            )
+            .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let client = Dispatch {
+            inner: HttpClient::new(Script {
+                calls: calls.clone(),
+                replies: &REPLIES,
+            }),
+            authority: "127.0.0.1:9000".into(),
+            bucket: "/test".into(),
+            charge: Arc::new(budget.clone()),
+        };
+        let store = crate::silo_builder(9000, "test", 1)
+            .unwrap()
+            .with_http_connector(client)
+            .build()
+            .unwrap();
+        let exact = Path::from("ms110-v3/test/manifest/00000000000000000001.manifest");
+        store
+            .put(
+                &exact,
+                vec![0; usize::try_from(MAX_MANIFEST_BYTES).unwrap()].into(),
+            )
+            .await
+            .unwrap();
+        store
+            .put(
+                &Path::from("ms110-v3/test/gc/manifest.boundary"),
+                vec![0; 20].into(),
+            )
+            .await
+            .unwrap();
+        store
+            .put(
+                &Path::from("ms110-v3/test/gc/compactions.boundary"),
+                vec![0; 20].into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert!(budget.check().is_ok());
+
+        static OVERSIZED_REPLIES: [Reply; 1] = [Status(200)];
+        let oversized_budget = Budget::new("ms110-v3/test");
+        oversized_budget
+            .cleanup_stage(
+                Cost::default(),
+                LOW_DRAIN_TAIL,
+                66,
+                true,
+                0,
+                false,
+                true,
+                false,
+                Low,
+                LOW_DRAIN_TAIL,
+            )
+            .unwrap();
+        let oversized_calls = Arc::new(AtomicUsize::new(0));
+        let oversized_client = Dispatch {
+            inner: HttpClient::new(Script {
+                calls: oversized_calls.clone(),
+                replies: &OVERSIZED_REPLIES,
+            }),
+            authority: "127.0.0.1:9000".into(),
+            bucket: "/test".into(),
+            charge: Arc::new(oversized_budget.clone()),
+        };
+        let oversized_store = crate::silo_builder(9000, "test", 1)
+            .unwrap()
+            .with_http_connector(oversized_client)
+            .build()
+            .unwrap();
+        assert!(
+            oversized_store
+                .put(
+                    &Path::from("ms110-v3/test/manifest/00000000000000000002.manifest"),
+                    vec![0; usize::try_from(MAX_MANIFEST_BYTES + 1).unwrap()].into()
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(oversized_calls.load(Ordering::SeqCst), 0);
+        assert!(oversized_budget.check().is_err());
     }
 
     #[tokio::test]

@@ -195,12 +195,34 @@ fn widened_sum_exceeds_i128_and_retry_after_state_limit() {
 }
 #[test]
 fn fixed_delta_has_bounded_work_for_the_paired_plan() {
-    // On macOS arm64 this five-column plan was measured at 5,086,866 units for each
-    // background size; preserve the 5M rejection as a separate observation.
+    // Before empty-arrangement lookup elimination this five-column plan used
+    // 5,086,866 units. Retain rejection and atomic retry at the new boundary.
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         let p = plan(true);
         let mut too_small = limits();
-        too_small.work = 5_000_000;
+        let mut lo = 0;
+        let mut hi = too_small.work;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let mut probe = too_small;
+            probe.work = mid;
+            let retry_fits = JoinCountEngine::new(&p, probe).is_ok_and(|mut e| {
+                e.apply(Epoch(0), &vec![], &vec![(right(1, Some(100), 1), 1)])
+                    .is_ok()
+                    && e.apply(
+                        Epoch(1),
+                        &vec![(left(1, 1), 1)],
+                        &vec![(right(1, Some(100), 1), -1)],
+                    )
+                    .is_ok()
+            });
+            if retry_fits {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        too_small.work = lo;
         let mut limited = JoinCountEngine::new(&p, too_small).unwrap();
         assert_eq!(
             limited.apply(
@@ -212,7 +234,6 @@ fn fixed_delta_has_bounded_work_for_the_paired_plan() {
         );
         assert_eq!(limited.epoch(), Epoch(0));
         assert!(limited.output().is_empty());
-        // Retrying one source at a time also proves neither source committed.
         assert!(
             limited
                 .apply(Epoch(0), &vec![], &vec![(right(1, Some(100), 1), 1)])

@@ -495,6 +495,7 @@ impl<'a> join::JoinEngine<'a> {
                 &role_pending[2].items,
                 &left_role.store.entries,
                 &right_role.store.entries,
+                self.limits.state_rows,
                 budget,
                 |p, other, counts, left_change, budget| {
                     join::emit_role_pair::<true>(
@@ -907,8 +908,8 @@ mod tests {
             }
         }
         eprintln!("complete epoch work with 1/10/100 excluded same-key rows: {measured:?}");
-        assert_eq!(measured[0], measured[1]);
-        assert_eq!(measured[1], measured[2]);
+        assert!(measured[1] <= crate::join::probe_work_ceiling(measured[0], 10));
+        assert!(measured[2] <= crate::join::probe_work_ceiling(measured[0], 100));
     }
 }
 

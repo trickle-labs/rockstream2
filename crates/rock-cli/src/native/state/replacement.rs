@@ -9,6 +9,8 @@ use crate::native::{
 // Reserve space in the smaller head for future receipts, including escaped
 // region names. Exhaustion refuses the next replacement before selection.
 const MAX_HISTORY: usize = MAX_HEAD / 2;
+// Every valid gap serializes to more than 64 bytes because operation IDs are fixed-width.
+const MAX_GAPS: usize = MAX_HISTORY / 64;
 
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,6 +36,7 @@ struct Frozen {
 pub(super) struct Binding {
     source: String,
     mapping: u8,
+    #[serde(deserialize_with = "super::bounded_sequence::<_, _, MAX_GAPS>")]
     gaps: Vec<Gap>,
     orders: Option<Frozen>,
     r3: Option<Frozen>,
@@ -296,7 +299,7 @@ impl State {
             || tx.xid == 0
             || (self.sequence.0 == 1 && tx.lsn == self.cut)
             || tx.bytes > 16 * 1024
-            || tx.changes.len() > 32
+            || tx.changes.len() > MAX_TX_CHANGES
         {
             return Err("invalid stream binding or transaction".into());
         }
@@ -386,13 +389,12 @@ impl State {
         id: String,
         seed: &Tx,
     ) -> Outcome<(Self, WriteBatch)> {
-        self.validate_request(&request, &request.installation, request.epoch)?;
         self.check_maps()?;
-        let (mapping, _, _, base) = binding(&id)?;
         let mode = self.overlap.as_ref().map(|o| o.mode);
+        let (mapping, _, _, base) = binding(&id)?;
         if seed.xid != 0
             || seed.lsn.0 != base
-            || seed.changes.len() > 32
+            || seed.changes.len() > MAX_TX_CHANGES
             || seed.bytes > 16 * 1024
             || engine.sales.epoch().0 != 0
             || engine.filtered.is_some() != (mode == Some(5))
@@ -401,7 +403,11 @@ impl State {
         {
             return Err("invalid replacement seed or engine".into());
         }
-        engine.counters.reserve_maps(self.replacement_budget(seed)?);
+        engine.counters.seed_work(engine.init_work()?)?;
+        engine
+            .counters
+            .reserve_maps(self.replacement_budget(seed)?)?;
+        self.validate_request(&request, &request.installation, request.epoch)?;
         let current = self.binding.as_ref().ok_or("missing binding")?;
         let gap = Gap {
             request,
@@ -450,6 +456,7 @@ impl State {
         prior: &Self,
         batch: &mut WriteBatch,
         counters: &mut Counters,
+        batch_rows: &mut usize,
     ) -> Outcome<()> {
         let b = self.binding.as_mut().ok_or("missing binding")?;
         let good = b.gaps.len().checked_sub(1).ok_or("missing gap")?;
@@ -475,18 +482,21 @@ impl State {
         counters.source(prior.images.len())?;
         for k in prior.images.keys() {
             if !self.images.contains_key(k) {
+                super::count_batch_row(batch_rows)?;
                 batch.delete(k);
             }
         }
         counters.result(0, prior.sales.len())?;
         for region in prior.sales.keys() {
             if !self.sales.contains_key(region) {
+                super::count_batch_row(batch_rows)?;
                 batch.delete(format!("S{region}"));
             }
         }
         counters.result(5, prior.paired.len())?;
         for id in prior.paired.keys() {
             if !self.paired.contains_key(id) {
+                super::count_batch_row(batch_rows)?;
                 batch.delete(key(b'P', *id));
             }
         }
@@ -501,13 +511,13 @@ impl State {
                 Ok(())
             };
         };
-        let (bucket, epoch) = std::str::from_utf8(owner.ok_or("missing owner")?)?
-            .strip_prefix("ms110-v2/")
-            .and_then(|s| s.split_once(':'))
+        let (installation, writer, _, _) =
+            super::super::recovery_tail::decode_owner(owner.ok_or("missing owner")?)?;
+        let bucket = installation
+            .strip_prefix("ms110-v3/")
             .ok_or("invalid owner")?;
-        let writer: u64 = epoch.parse()?;
         if bucket.is_empty()
-            || epoch != writer.to_string()
+            || bucket.contains('/')
             || self.sequence.0 == 1 && b.mapping != binding(&b.source)?.0
             || b.orders.is_some() && self.failed.is_none()
             || b.r3.is_some() && !self.r3_failed()

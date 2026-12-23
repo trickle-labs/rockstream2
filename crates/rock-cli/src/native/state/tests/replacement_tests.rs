@@ -20,6 +20,64 @@ fn source(req: &Request, seed: u64) -> String {
     )
 }
 
+#[test]
+fn replacement_counts_candidate_writes_and_retired_keys_against_one_batch_cap() -> Outcome<()> {
+    let binding = Binding::initial(BOOT)?;
+    let mut binding_value = serde_json::to_value(&binding)?;
+    binding_value["gaps"] = json!([{
+        "request": request(&State::new(BOOT.into()), 1),
+        "sequence": 0,
+        "mapping": 1,
+        "reason": "missing",
+        "seed": 1
+    }]);
+    let selected_binding: Binding = serde_json::from_value(binding_value)?;
+    let mut prior = State::new(BOOT.into());
+    prior.binding = Some(binding.clone());
+    for id in 0..MAX_ROWS {
+        prior
+            .images
+            .insert(key(b'C', id as i64), Row::C(id as i64, "N".into()));
+        prior.sales.insert(format!("R{id}"), (1, "1.00".into()));
+        prior.paired.insert(id as i64, (1, 100));
+    }
+    let candidate = |binding: Binding| {
+        let mut state = State::new(BOOT.into());
+        state.binding = Some(binding);
+        state
+    };
+    let mut counters = crate::native::counters::Counters::default();
+    for candidate_rows in [2, 3] {
+        let mut next = candidate(selected_binding.clone());
+        let mut batch = WriteBatch::new();
+        let mut rows = 0;
+        for id in 0..candidate_rows {
+            count_batch_row(&mut rows)?;
+            batch.put(format!("candidate-{id}"), b"x");
+        }
+        next.finish_replacement(&prior, &mut batch, &mut counters, &mut rows)?;
+        assert_eq!(rows, candidate_rows + 3 * MAX_ROWS);
+        assert!(rows <= MAX_COMMIT_ROWS);
+    }
+
+    let mut next = candidate(selected_binding);
+    let mut batch = WriteBatch::new();
+    let mut rows = 0;
+    for id in 0..4 {
+        count_batch_row(&mut rows)?;
+        batch.put(format!("candidate-{id}"), b"x");
+    }
+    assert_eq!(rows, 4);
+    assert_eq!(
+        next.finish_replacement(&prior, &mut batch, &mut counters, &mut rows)
+            .unwrap_err()
+            .to_string(),
+        "batch row bound"
+    );
+    assert_eq!(rows, MAX_COMMIT_ROWS);
+    Ok(())
+}
+
 fn snapshot(lsn: u64, rows: Vec<Row>) -> Tx {
     Tx {
         xid: 0,
@@ -30,7 +88,31 @@ fn snapshot(lsn: u64, rows: Vec<Row>) -> Tx {
 }
 
 async fn save(db: &Db, mut batch: WriteBatch, writer: u64) -> Outcome<()> {
-    batch.put(b"owner", format!("ms110-v2/{BUCKET}:{writer}"));
+    batch.put(
+        b"owner",
+        crate::native::recovery_tail::owner_value(
+            &format!("ms110-v3/{BUCKET}"),
+            writer,
+            crate::native::recovery_tail::Continuation::Normal,
+            0,
+        ),
+    );
+    db.write(batch).await?.await_durable().await?;
+    Ok(())
+}
+
+async fn save_work(db: &Db, mut batch: WriteBatch, owner: Option<(&str, u64)>) -> Outcome<()> {
+    if let Some((path, writer)) = owner {
+        batch.put(
+            b"owner",
+            crate::native::recovery_tail::owner_value(
+                path,
+                writer,
+                crate::native::recovery_tail::Continuation::Normal,
+                0,
+            ),
+        );
+    }
     db.write(batch).await?.await_durable().await?;
     Ok(())
 }
@@ -177,16 +259,17 @@ async fn replacement_retires_obsolete_pairs_and_refuses_wrong_custody() -> Outco
         )
         .is_err()
     );
-    assert!(
-        a.replacement(
-            &mut kernel(),
-            req.clone(),
-            "missing",
-            id.clone(),
-            &snapshot(4, vec![Row::O(8, 2, 72); 33])
-        )
-        .is_err()
+    let too_many = snapshot(
+        4,
+        (0..=i64::try_from(super::super::MAX_TX_CHANGES)?)
+            .map(|id| Row::C(id, "Extra".into()))
+            .collect(),
     );
+    let error = a
+        .replacement(&mut kernel(), req.clone(), "missing", id.clone(), &too_many)
+        .err()
+        .ok_or("accepted 33 replacement rows")?;
+    assert_eq!(error.to_string(), "invalid replacement seed or engine");
     assert!(
         a.replacement(
             &mut kernel(),
@@ -202,7 +285,7 @@ async fn replacement_retires_obsolete_pairs_and_refuses_wrong_custody() -> Outco
     let (_, batch) = a.replacement(&mut kernel(), req.clone(), "idle_timeout", id, &seed)?;
     db.write(batch).await?.await_durable().await?;
     assert!(State::restore(&db, &mut kernel()).await.is_err());
-    db.put(b"owner", b"ms110-v2/other:4")
+    db.put(b"owner", b"ms110-v3/other:4:n")
         .await?
         .await_durable()
         .await?;
@@ -257,7 +340,7 @@ fn bounded_history_rejects_reused_operations_and_detached_predecessors() -> Outc
                 invalid.source = BOOT.into();
                 assert!(
                     invalid
-                        .restore_binding(Some(b"ms110-v2/test-store:200"))
+                        .restore_binding(Some(b"ms110-v3/test-store:200"))
                         .is_err()
                 );
                 return Ok(());
@@ -398,7 +481,8 @@ async fn note_receipt_survives_reopen_and_rejects_changed_images() -> Outcome<()
 #[tokio::test]
 async fn warm_and_cold_admit_the_same_last_rows_after_selection() -> Outcome<()> {
     use crate::native::MS110_LIMITS;
-    let db = Db::open("capacity", Arc::new(InMemory::new())).await?;
+    let store = Arc::new(InMemory::new());
+    let db = Db::open("capacity", store.clone()).await?;
     let (plan, schemas) = w1g_profile()?;
     let kernel = || Engine {
         sales: JoinCountEngine::new(&plan, MS110_LIMITS).unwrap(),
@@ -427,11 +511,497 @@ async fn warm_and_cold_admit_the_same_last_rows_after_selection() -> Outcome<()>
     }
     let mut cold = kernel();
     let mut restored = State::restore_overlap(&db, &mut cold, 5).await?;
-    for (state, engine) in [(&mut b, &mut hot), (&mut restored, &mut cold)] {
-        state.apply_bound(engine, &rows(248, 8), &id, 2)?;
-        assert_eq!(state.images.len(), MAX_ROWS);
-        assert!(state.apply_bound(engine, &rows(256, 1), &id, 2).is_err());
-    }
+    let batch = b.apply_bound(&mut hot, &rows(248, 8), &id, 2)?;
+    assert_eq!(b.images.len(), MAX_ROWS);
+    save(&db, batch, 2).await?;
+    restored.apply_bound(&mut cold, &rows(248, 8), &id, 2)?;
+    assert_eq!(restored.images.len(), MAX_ROWS);
+    assert!(
+        restored
+            .apply_bound(&mut cold, &rows(256, 1), &id, 2)
+            .is_err()
+    );
+    let tx = transaction(
+        252,
+        vec![
+            insert(Row::C(999, "South".into())),
+            Change {
+                note: None,
+                old: Some(Row::C(0, "East".into())),
+                new: None,
+            },
+        ],
+    );
+    let batch = b.apply_bound(&mut hot, &tx, &id, 2)?;
+    assert_eq!(b.images.len(), MAX_ROWS);
+    save(&db, batch, 2).await?;
+    drop(restored);
+    drop(b);
+    drop(hot);
     db.close().await?;
+
+    let db = Db::open("capacity", store.clone()).await?;
+    let mut verified = kernel();
+    let mut cold_after = State::restore_overlap(&db, &mut verified, 5).await?;
+    assert_eq!(cold_after.images.len(), MAX_ROWS);
+    assert_eq!(
+        cold_after.images.get(&Row::C(999, "South".into()).key()),
+        Some(&Row::C(999, "South".into()))
+    );
+    assert!(
+        !cold_after
+            .images
+            .contains_key(&Row::C(0, "East".into()).key())
+    );
+    let next = transaction(
+        253,
+        vec![update(
+            Row::C(999, "South".into()),
+            Row::C(999, "West".into()),
+        )],
+    );
+    save(
+        &db,
+        cold_after.apply_bound(&mut verified, &next, &id, 2)?,
+        2,
+    )
+    .await?;
+    assert_eq!(
+        cold_after.images.get(&Row::C(999, "West".into()).key()),
+        Some(&Row::C(999, "West".into()))
+    );
+    drop(cold_after);
+    drop(verified);
+    db.close().await?;
+
+    let db = Db::open("capacity", store).await?;
+    let final_state = State::restore_overlap(&db, &mut kernel(), 5).await?;
+    assert_eq!(final_state.images.len(), MAX_ROWS);
+    assert_eq!(
+        final_state.images.get(&Row::C(999, "West".into()).key()),
+        Some(&Row::C(999, "West".into()))
+    );
+    db.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn replacement_256_row_restore_and_32_row_seed_preserve_frozen_results() -> Outcome<()> {
+    for mode in [1, 2, 5] {
+        replacement_256_row_restore_and_32_row_seed_preserve_frozen_results_in_mode(mode).await?;
+    }
+    Ok(())
+}
+
+async fn replacement_256_row_restore_and_32_row_seed_preserve_frozen_results_in_mode(
+    mode: u8,
+) -> Outcome<()> {
+    use crate::native::MS110_LIMITS;
+    let path = format!("ms110-v3/replacement-work-{mode}");
+    let store = Arc::new(InMemory::new());
+    let db = Db::open(path.clone(), store.clone()).await?;
+    let (plan, schemas) = w1g_profile()?;
+    let kernel = || Engine {
+        sales: JoinCountEngine::new(&plan, MS110_LIMITS).unwrap(),
+        filtered: (mode == 5).then(|| JoinCountEngine::new(&plan, MS110_LIMITS).unwrap()),
+        schemas: schemas.clone(),
+        counters: Default::default(),
+    };
+    let mut prior = State::new_overlap(BOOT.into(), mode);
+    let mut before = kernel();
+    let initial = snapshot(1, vec![Row::C(1, "North".into()), Row::O(101, 1, 1000)]);
+    save_work(&db, prior.apply(&mut before, &initial)?, Some((&path, 1))).await?;
+    for (lsn, start) in (2u64..).zip((2..=255).step_by(32)) {
+        let changes = (start..=(start + 31).min(255))
+            .map(|id| insert(Row::C(id as i64, "Extra".into())))
+            .collect();
+        let tx = transaction(lsn, changes);
+        save_work(&db, prior.apply_bound(&mut before, &tx, BOOT, 1)?, None).await?;
+    }
+    assert_eq!(prior.images.len(), 256);
+    let overflow = transaction(
+        10,
+        vec![update(Row::O(101, 1, 1000), Row::O(101, 1, 10000))],
+    );
+    save_work(
+        &db,
+        prior.apply_bound(&mut before, &overflow, BOOT, 1)?,
+        None,
+    )
+    .await?;
+    assert!(prior.failed.is_some());
+    let frozen_orders = prior.read("orders stale");
+    let frozen_r3 = (mode == 5).then(|| prior.read("r3 stale"));
+    let expected = prior.lineage();
+    let mut req = request(&prior, 1);
+    req.installation = path.strip_prefix("ms110-v3/").unwrap().into();
+    let id = source(&req, 2);
+    let mut rows = vec![Row::C(1, "North".into()), Row::C(2, "South".into())];
+    rows.extend((1001..=1026).map(|id| Row::C(id, "Extra".into())));
+    rows.extend([
+        Row::O(101, 1, 1000),
+        Row::O(102, 1, -300),
+        Row::O(103, 2, 700),
+        Row::O(105, 9, -200),
+    ]);
+    assert_eq!(rows.len(), 32);
+    let mut candidate_engine = kernel();
+    candidate_engine.counters.begin_work();
+    let manifest = db.manifest().clone();
+    let tail = crate::native::recovery_tail::verify_with_work(
+        store.clone(),
+        &path,
+        &manifest,
+        &mut candidate_engine.counters,
+    )
+    .await?;
+    assert!(tail.files <= 64);
+    let verified_tail_work = candidate_engine.counters.work_spent();
+    let restored =
+        State::restore_overlap_for_request(&db, &mut candidate_engine, mode, &req).await?;
+    let recovery_work = crate::native::LIMITS.work - candidate_engine.counters.work_limit();
+    let init_work = candidate_engine.init_work()?;
+    let mut counters = std::mem::take(&mut candidate_engine.counters);
+    drop(candidate_engine);
+    let mut candidate_engine =
+        crate::native::construct_after_seed(&mut counters, init_work, || Ok(kernel()))?;
+    if candidate_engine.take_init_work()? != init_work {
+        return Err("engine initialization work changed".into());
+    }
+    candidate_engine.counters = counters;
+    let (mut candidate, batch) = restored.replacement(
+        &mut candidate_engine,
+        req.clone(),
+        "missing",
+        id.clone(),
+        &snapshot(2, rows),
+    )?;
+    assert_eq!(
+        candidate.read("sales")["rows"],
+        json!([["North", 2, "700"], ["South", 1, "700"]])
+    );
+    assert_eq!(candidate.read("orders stale"), frozen_orders);
+    assert_eq!(candidate.read("orders"), json!({"error":"quarantined"}));
+    if mode >= 2 {
+        assert_eq!(
+            candidate.read("r2")["rows"],
+            json!([["North", 2], ["South", 1]])
+        );
+    }
+    if mode == 5 {
+        assert_eq!(candidate.read("r3"), json!({"error":"quarantined"}));
+        assert_eq!(
+            candidate.read("r3 stale"),
+            frozen_r3.as_ref().unwrap().clone()
+        );
+        assert_eq!(
+            candidate.read("r4")["rows"],
+            json!([["North", 1], ["South", 1]])
+        );
+        assert_eq!(
+            candidate.read("r5")["rows"],
+            json!([["North", "1000"], ["South", "700"]])
+        );
+    }
+    let total_work = crate::native::LIMITS.work - candidate_engine.counters.work_limit();
+    assert!(total_work < crate::native::LIMITS.work);
+    candidate_engine.counters.finish_activation();
+    eprintln!(
+        "256-row frozen cold recovery work={recovery_work}, verified tail work={verified_tail_work}, total replacement work={total_work}, counters={}",
+        candidate_engine.counters.json()["replacement"]
+    );
+    assert!(recovery_work < crate::native::LIMITS.work);
+    assert_eq!(prior.lineage(), expected);
+    save_work(&db, batch, Some((&path, 2))).await?;
+    let mut first = transaction(
+        3,
+        vec![
+            insert(Row::C(2000, "Extra".into())),
+            insert(Row::O(9999, 2000, 500)),
+        ],
+    );
+    first.changes[1].note = Some((None, None));
+    save_work(
+        &db,
+        candidate.apply_bound(&mut candidate_engine, &first, &id, 2)?,
+        None,
+    )
+    .await?;
+    assert_eq!(candidate.images.len(), 34);
+    drop(candidate_engine);
+    let mut retry_engine = kernel();
+    let mut recovered =
+        State::restore_overlap_for_request(&db, &mut retry_engine, mode, &req).await?;
+    assert!(recovered.selected(&req)?);
+    assert!(retry_engine.counters.json().get("replacement").is_none());
+    assert_eq!(retry_engine.counters.work_limit(), usize::MAX);
+    retry_engine.counters.finish_activation();
+    let mut update = transaction(4, vec![update(Row::O(101, 1, 1000), Row::O(101, 1, 1500))]);
+    update.changes[0].note = Some((None, None));
+    save_work(
+        &db,
+        recovered.apply_bound(&mut retry_engine, &update, &id, 2)?,
+        None,
+    )
+    .await?;
+    assert_eq!(
+        recovered.read("sales")["rows"],
+        json!([
+            ["Extra", 1, "500"],
+            ["North", 2, "1200"],
+            ["South", 1, "700"]
+        ])
+    );
+    assert_eq!(recovered.read("orders stale"), frozen_orders);
+    assert_eq!(recovered.read("orders"), json!({"error":"quarantined"}));
+    if mode >= 2 {
+        assert_eq!(
+            recovered.read("r2")["rows"],
+            json!([["Extra", 1], ["North", 2], ["South", 1]])
+        );
+    }
+    if mode == 5 {
+        assert_eq!(recovered.read("r3"), json!({"error":"quarantined"}));
+        assert_eq!(
+            recovered.read("r3 stale"),
+            frozen_r3.as_ref().unwrap().clone()
+        );
+        assert_eq!(
+            recovered.read("r4")["rows"],
+            json!([["Extra", 1], ["North", 1], ["South", 1]])
+        );
+        assert_eq!(
+            recovered.read("r5")["rows"],
+            json!([["Extra", "500"], ["North", "1500"], ["South", "700"]])
+        );
+    }
+    drop(retry_engine);
+    let cold = State::restore_overlap(&db, &mut kernel(), mode).await?;
+    assert_eq!(cold.lineage(), recovered.lineage());
+    db.close().await?;
+    Ok(())
+}
+
+#[test]
+fn replacement_work_budget_is_shared_and_precharged_at_exact_boundary() -> Outcome<()> {
+    use crate::native::{LIMITS, MS110_LIMITS, counters::MapCharge};
+    let (plan, schemas) = w1g_profile()?;
+    let kernel = || Engine {
+        sales: JoinCountEngine::new(&plan, MS110_LIMITS).unwrap(),
+        filtered: Some(JoinCountEngine::new(&plan, MS110_LIMITS).unwrap()),
+        schemas: schemas.clone(),
+        counters: Default::default(),
+    };
+    let changes = vec![
+        insert(Row::C(1, "North".into())),
+        insert(Row::O(7, 1, 1000)),
+    ];
+    for filtered in [false, true] {
+        let apply = |engine: &mut Engine<'_>| -> Outcome<()> {
+            if filtered {
+                engine.advance_filtered(&changes)?;
+            } else {
+                engine.advance(&changes)?;
+            }
+            Ok(())
+        };
+        let work = |engine: &Engine<'_>| {
+            if filtered {
+                engine.filtered.as_ref().unwrap().last_work()
+            } else {
+                engine.sales.last_work()
+            }
+        };
+        let mut baseline = kernel();
+        apply(&mut baseline)?;
+        let required = work(&baseline);
+        assert!(required > 1 && required < MS110_LIMITS.work);
+        let read_kernel = if filtered {
+            baseline.filtered.as_ref().unwrap()
+        } else {
+            &baseline.sales
+        };
+        let (rows, read_work) = read_kernel.current_results_bounded(usize::MAX);
+        let rows = rows.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(read_work > 0);
+        let (exact, exact_work) = read_kernel.current_results_bounded(read_work);
+        assert_eq!(exact.unwrap(), rows);
+        assert_eq!(exact_work, read_work);
+        let (under, charged) = read_kernel.current_results_bounded(read_work - 1);
+        assert_eq!(under.unwrap_err(), rock_engine::Error::WorkLimit);
+        assert!(charged < read_work);
+        for extra in [0, 1] {
+            let mut bounded = kernel();
+            bounded.counters.begin_work();
+            bounded.counters.reserve_maps(MapCharge {
+                state_rows: 0,
+                output_rows: 0,
+                bytes: 0,
+                work: LIMITS.work - required + extra,
+            })?;
+            let result = apply(&mut bounded);
+            if extra == 0 {
+                result?;
+                assert_eq!(bounded.counters.work_limit(), 0);
+                assert_eq!(work(&bounded), required);
+            } else {
+                assert_eq!(result.unwrap_err().to_string(), "W1-G admission: WorkLimit");
+                assert!(work(&bounded) < required);
+                assert_eq!(bounded.counters.work_limit(), required - 1 - work(&bounded));
+                let epoch = if filtered {
+                    bounded.filtered.as_ref().unwrap().epoch()
+                } else {
+                    bounded.sales.epoch()
+                };
+                assert_eq!(epoch.0, 0);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn cumulative_hydration_reopens_admitted_predecessors() -> Outcome<()> {
+    use crate::native::{LIMITS, MS110_LIMITS};
+    let (plan, schemas) = w1g_profile()?;
+    for count in [120, 248, 256] {
+        for mode in [1, 5] {
+            let mut prior = State::new_overlap(BOOT.into(), mode);
+            let mut writer = Engine {
+                sales: JoinCountEngine::new(&plan, LIMITS).unwrap(),
+                filtered: (mode == 5).then(|| JoinCountEngine::new(&plan, LIMITS).unwrap()),
+                schemas: schemas.clone(),
+                counters: Default::default(),
+            };
+            for id in 1..=count {
+                let tx = transaction(id as u64, vec![insert(Row::C(id, "N".into()))]);
+                if id == 1 {
+                    prior.apply(&mut writer, &tx)?;
+                } else {
+                    prior.apply_bound(&mut writer, &tx, BOOT, 1)?;
+                }
+            }
+            let expected = prior.lineage();
+            let mut reader = Engine {
+                sales: JoinCountEngine::new(&plan, MS110_LIMITS).unwrap(),
+                filtered: (mode == 5).then(|| JoinCountEngine::new(&plan, MS110_LIMITS).unwrap()),
+                schemas: schemas.clone(),
+                counters: Default::default(),
+            };
+            reader.counters.begin_hydration();
+            prior.verify(&mut reader)?;
+            let consumed = LIMITS.work - reader.counters.work_limit();
+            assert!(consumed < LIMITS.work, "{count} rows, mode {mode}");
+            assert_eq!(prior.lineage(), expected);
+            eprintln!("{count} rows, mode {mode}, hydration work {consumed}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cold_recovery_handles_maximum_many_region_and_fanout_images() -> Outcome<()> {
+    use crate::native::MS110_LIMITS;
+    for mode in [1, 5] {
+        for many_regions in [true, false] {
+            eprintln!("recover shape mode={mode}, many_regions={many_regions}");
+            let name = format!("restore-shape-{mode}-{many_regions}");
+            let db = Db::open(name.as_str(), Arc::new(InMemory::new())).await?;
+            let (plan, schemas) = w1g_profile()?;
+            let kernel = || Engine {
+                sales: JoinCountEngine::new(&plan, MS110_LIMITS).unwrap(),
+                filtered: (mode == 5).then(|| JoinCountEngine::new(&plan, MS110_LIMITS).unwrap()),
+                schemas: schemas.clone(),
+                counters: Default::default(),
+            };
+            let mut state = State::new_overlap(BOOT.into(), mode);
+            let mut engine = kernel();
+            let initial = if many_regions {
+                vec![Row::C(1, "R0".into()), Row::O(2000, 1, 100)]
+            } else {
+                vec![Row::C(1, "N".into()), Row::O(3000, 1, 100)]
+            };
+            save(&db, state.apply(&mut engine, &snapshot(1, initial))?, 1).await?;
+            let remaining = if many_regions {
+                (1..128)
+                    .flat_map(|i| {
+                        [
+                            insert(Row::C(i + 1, format!("R{i}"))),
+                            insert(Row::O(2000 + i, i + 1, 100)),
+                        ]
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                (1..255)
+                    .map(|i| insert(Row::O(3000 + i, 1, 100)))
+                    .collect::<Vec<_>>()
+            };
+            let mut lsn = 2;
+            for changes in remaining.chunks(8) {
+                let tx = transaction(lsn, changes.to_vec());
+                let batch = state
+                    .apply_bound(&mut engine, &tx, BOOT, 1)
+                    .map_err(|error| format!("live {many_regions} at {lsn}: {error}"))?;
+                save(&db, batch, 1).await?;
+                lsn += 1;
+            }
+            assert_eq!(state.images.len(), MAX_ROWS);
+            drop(engine);
+            let mut engine = kernel();
+            let mut recovered = State::restore_overlap(&db, &mut engine, mode)
+                .await
+                .map_err(|error| format!("restore {many_regions}: {error}"))?;
+            if many_regions {
+                let mut regions: Vec<_> = (0..128).map(|i| format!("R{i}")).collect();
+                regions.sort();
+                let sales: Vec<_> = regions.iter().map(|r| json!([r, 1, "100"])).collect();
+                assert_eq!(recovered.read("sales")["rows"], json!(sales));
+                if mode == 5 {
+                    let counts: Vec<_> = regions.iter().map(|r| json!([r, 1])).collect();
+                    let sums: Vec<_> = regions.iter().map(|r| json!([r, "100"])).collect();
+                    assert_eq!(recovered.read("r2")["rows"], json!(counts));
+                    assert_eq!(recovered.read("r3")["rows"], json!(sums));
+                    assert_eq!(recovered.read("r4")["rows"], json!(counts));
+                    assert_eq!(recovered.read("r5")["rows"], json!(sums));
+                }
+                let tx = transaction(
+                    lsn,
+                    vec![update(Row::O(2000, 1, 100), Row::O(2000, 1, 200))],
+                );
+                save(&db, recovered.apply_bound(&mut engine, &tx, BOOT, 1)?, 1).await?;
+                assert_eq!(recovered.read("sales")["rows"][0], json!(["R0", 1, "200"]));
+            } else {
+                assert_eq!(
+                    recovered.read("sales")["rows"],
+                    json!([["N", 255, "25500"]])
+                );
+                let frozen_r3 = recovered.read("r3 stale")["rows"].clone();
+                if mode == 5 {
+                    assert_eq!(recovered.read("r2")["rows"], json!([["N", 255]]));
+                    assert_eq!(recovered.read("r3"), json!({"error":"quarantined"}));
+                    assert_eq!(recovered.read("r4")["rows"], json!([["N", 255]]));
+                    assert_eq!(recovered.read("r5")["rows"], json!([["N", "25500"]]));
+                }
+                let tx = transaction(
+                    lsn,
+                    vec![update(Row::O(3254, 1, 100), Row::O(3254, 1, 200))],
+                );
+                save(&db, recovered.apply_bound(&mut engine, &tx, BOOT, 1)?, 1).await?;
+                assert_eq!(
+                    recovered.read("sales")["rows"],
+                    json!([["N", 255, "25600"]])
+                );
+                if mode == 5 {
+                    assert_eq!(recovered.read("r3 stale")["rows"], frozen_r3);
+                    assert_eq!(recovered.read("r3"), json!({"error":"quarantined"}));
+                }
+            }
+            drop(engine);
+            let cold = State::restore_overlap(&db, &mut kernel(), mode).await?;
+            assert_eq!(cold.lineage(), recovered.lineage());
+            db.close().await?;
+        }
+    }
     Ok(())
 }

@@ -1,7 +1,7 @@
 //! Direct-source COUNT over complete single-source epochs.
 use crate::join::{
-    Arrangement, Key, Prepared, RESULT_NODE, Stored, charge_probe, charge_result_probe, commit,
-    key_accounting, key_bytes, prepare,
+    Arrangement, Key, Prepared, RESULT_NODE, Stored, charge_probe, charge_result_probe_at_rows,
+    commit, key_accounting, key_bytes, prepare,
 };
 use crate::wide_sum::Wide;
 use crate::{
@@ -475,7 +475,7 @@ impl<'a> CountEngine<'a> {
                         .ok_or(Error::WorkLimit)?,
                 )?;
             }
-            charge_projected_result_probe(&mut budget, row, avg_mode)?;
+            charge_projected_result_probe(&mut budget, row, avg_mode, limits.state_rows)?;
             let charge = RESULT_NODE
                 .checked_add(row.allocated_bytes().ok_or(Error::ByteLimit)?)
                 .ok_or(Error::ByteLimit)?;
@@ -581,13 +581,26 @@ impl<'a> CountEngine<'a> {
     /// Complete current COUNT/SUM result state, independent of the last delta.
     /// AVG uses a distinct representation and has no row view here.
     pub fn current_results(&self) -> Result<Vec<(Row, i64)>, Error> {
+        self.current_results_bounded(usize::MAX).0
+    }
+
+    pub(crate) fn current_results_bounded(
+        &self,
+        remaining_work: usize,
+    ) -> (Result<Vec<(Row, i64)>, Error>, usize) {
+        let work_limit = self.limits.work.min(remaining_work);
+        let mut budget = Budget {
+            remaining_bytes: self.limits.bytes,
+            remaining_work: work_limit,
+        };
+        let result = self.current_results_with_budget(&mut budget);
+        (result, work_limit - budget.remaining_work)
+    }
+
+    fn current_results_with_budget(&self, budget: &mut Budget) -> Result<Vec<(Row, i64)>, Error> {
         if self.avg_mode || matches!(self.plan.node(), Node::OrderedAggregates { .. }) {
             return Err(Error::UnsupportedPlan);
         }
-        let mut budget = Budget {
-            remaining_bytes: self.limits.bytes,
-            remaining_work: self.limits.work,
-        };
         budget.bytes(self.plan_bytes)?;
         budget.bytes(self.state_bytes)?;
         if !self.results.is_empty() || self.groups.is_empty() {
@@ -598,7 +611,7 @@ impl<'a> CountEngine<'a> {
             budget.reserve(&mut rows, self.results.len())?;
             for (row, stored) in &self.results {
                 observe!(visits, 1);
-                charge_result_probe(&mut budget, row)?;
+                charge_result_probe_at_rows(budget, row, self.results.len())?;
                 rows.push((budget.copy_row(row)?, stored.count));
             }
             return Ok(rows);
@@ -612,7 +625,8 @@ impl<'a> CountEngine<'a> {
         let mut bytes = 0usize;
         for (key, group) in &self.groups {
             observe!(visits, 1);
-            charge_group(&mut budget, key)?;
+            // Current results walk retained groups directly; only map probes need charging.
+            charge_group_at_rows(budget, key, self.groups.len())?;
             if !self.indices.is_empty() && group.total == i256::ZERO {
                 continue;
             }
@@ -621,7 +635,7 @@ impl<'a> CountEngine<'a> {
                 let count = self.output_values(group.total, group.count, group.sum)?.0;
                 (
                     count,
-                    wide_value(self.sum_scale, wide.support, wide.sum, &mut budget)?,
+                    wide_value(self.sum_scale, wide.support, wide.sum, budget)?,
                 )
             } else {
                 self.output_values(group.total, group.count, group.sum)?
@@ -633,14 +647,14 @@ impl<'a> CountEngine<'a> {
                 1,
                 &mut rows,
                 &mut bytes,
-                &mut budget,
+                budget,
             )?;
             if rows.len() > self.limits.output_rows {
                 return Err(Error::OutputLimit);
             }
         }
         if let Some(outer) = self.output_plan {
-            rows = project_output(outer, &self.projection, rows, &mut budget)?.0;
+            rows = project_output(outer, &self.projection, rows, budget)?.0;
             if rows.len() > self.limits.output_rows {
                 return Err(Error::OutputLimit);
             }
@@ -711,13 +725,17 @@ impl<'a> CountEngine<'a> {
             &self.indices,
             None,
             &self.input,
+            self.state_rows,
             budget,
         )?;
         let mut state_rows = self.state_rows;
         let mut peak_rows = self.state_rows;
         let mut state_bytes = self.state_bytes;
         for item in &prepared {
-            charge_probe(budget, &item.key, &item.row)?;
+            let max_rows = state_rows
+                .checked_add(usize::from(item.old == 0 && item.new != 0))
+                .ok_or(Error::StateLimit)?;
+            charge_probe(budget, &item.key, &item.row, max_rows)?;
             if item.old == 0 && item.new != 0 {
                 state_rows = state_rows.checked_add(1).ok_or(Error::StateLimit)?;
                 peak_rows = peak_rows.checked_add(1).ok_or(Error::StateLimit)?;
@@ -1871,12 +1889,18 @@ impl<'a> CountEngine<'a> {
                     .ok_or(Error::WorkLimit)?;
                 budget.work(changes.len().checked_mul(per_row).ok_or(Error::WorkLimit)?)?;
             }
+            let result_rows = self
+                .results
+                .len()
+                .max(self.avg_results.len())
+                .checked_add(changes.len())
+                .ok_or(Error::StateLimit)?;
             budget.reserve(&mut results, changes.len())?;
             output = Vec::new();
             budget.reserve(&mut output, changes.len())?;
             output_bytes = 0;
             for change in changes {
-                charge_projected_result_probe(budget, &change.row, self.avg_mode)?;
+                charge_projected_result_probe(budget, &change.row, self.avg_mode, result_rows)?;
                 let avg_key = if self.avg_mode {
                     Some(AvgRow(budget.copy_row(&change.row)?))
                 } else {
@@ -1914,7 +1938,7 @@ impl<'a> CountEngine<'a> {
                     }
                     charge
                 };
-                charge_projected_result_probe(budget, &change.row, self.avg_mode)?;
+                charge_projected_result_probe(budget, &change.row, self.avg_mode, result_rows)?;
                 let row = budget.copy_row(&change.row)?;
                 output_bytes = output_bytes
                     .checked_add(row.allocated_bytes().ok_or(Error::ByteLimit)?)
@@ -2214,13 +2238,20 @@ fn charge_slot_group(budget: &mut Budget, key: &Key, compact: bool) -> Result<()
     budget.work(bytes.checked_mul(PROBE_STEPS).ok_or(Error::WorkLimit)?)
 }
 fn charge_group(budget: &mut Budget, key: &Key) -> Result<(), Error> {
+    charge_group_with_steps(budget, key, PROBE_STEPS)
+}
+fn charge_group_at_rows(budget: &mut Budget, key: &Key, rows: usize) -> Result<(), Error> {
+    let steps = (usize::BITS - rows.leading_zeros()) as usize * 22;
+    charge_group_with_steps(budget, key, steps)
+}
+fn charge_group_with_steps(budget: &mut Budget, key: &Key, steps: usize) -> Result<(), Error> {
     budget.work(key.len().checked_add(1).ok_or(Error::WorkLimit)?)?;
     let (allocated, numeric_count) = key_accounting(key)?;
     let bytes = allocated
         .checked_add(size_of::<(Key, Group)>() + size_of::<usize>())
         .and_then(|n| n.checked_add(rock_core::numeric_comparison_work_for_count(numeric_count)?))
         .ok_or(Error::WorkLimit)?;
-    budget.work(bytes.checked_mul(PROBE_STEPS).ok_or(Error::WorkLimit)?)
+    budget.work(bytes.checked_mul(steps).ok_or(Error::WorkLimit)?)
 }
 fn charge_wide_group(budget: &mut Budget, key: &Key) -> Result<(), Error> {
     budget.work(key.len().checked_add(1).ok_or(Error::WorkLimit)?)?;
@@ -2290,8 +2321,13 @@ fn aggregate_value(
     }
 }
 // AVG display scale is observable even when two numeric values compare equal.
-fn charge_projected_result_probe(budget: &mut Budget, row: &Row, avg: bool) -> Result<(), Error> {
-    charge_result_probe(budget, row)?;
+fn charge_projected_result_probe(
+    budget: &mut Budget,
+    row: &Row,
+    avg: bool,
+    rows: usize,
+) -> Result<(), Error> {
+    charge_result_probe_at_rows(budget, row, rows)?;
     if avg {
         // A value-equal AVG key performs a second bounded scan of both rows,
         // including each projected coefficient and scale.
@@ -2301,7 +2337,8 @@ fn charge_projected_result_probe(budget: &mut Budget, row: &Row, avg: bool) -> R
             .checked_mul(2 * size_of::<Value>())
             .and_then(|n| n.checked_add(1))
             .ok_or(Error::WorkLimit)?;
-        budget.work(extra.checked_mul(PROBE_STEPS).ok_or(Error::WorkLimit)?)?;
+        let steps = (usize::BITS - rows.leading_zeros()) as usize * 11;
+        budget.work(extra.checked_mul(steps).ok_or(Error::WorkLimit)?)?;
     }
     Ok(())
 }
@@ -2399,6 +2436,108 @@ mod tests {
     }
 
     #[test]
+    fn projected_result_probes_use_retained_cardinality_past_output_limit() {
+        use super::*;
+        use rock_algebra::Projection;
+        use rock_core::{Field, LogicalType};
+        let schema = Schema::new(vec![Field {
+            id: FieldId(1),
+            name: "g".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        }])
+        .unwrap();
+        let grouped = Plan::count(
+            Plan::source(RelationId(1), schema.clone()),
+            vec![FieldId(1)],
+            None,
+            FieldId(2),
+            "n".into(),
+        )
+        .unwrap();
+        let plan = Plan::project(
+            grouped,
+            vec![Projection {
+                id: FieldId(1),
+                name: "g".into(),
+                expr: Expr::Column(FieldId(1)),
+            }],
+        )
+        .unwrap();
+        let limits = Limits {
+            input_rows: 1,
+            state_rows: 64,
+            output_rows: 2,
+            bytes: 1_000_000,
+            work: 10_000_000,
+        };
+        let populate = |count| {
+            let mut engine = CountEngine::new(&plan, limits).unwrap();
+            for value in 0..count {
+                let row = Row::new(&schema, vec![Value::BigInt(value)]).unwrap();
+                engine
+                    .apply(Epoch(value as u64), RelationId(1), &vec![(row, 1)])
+                    .unwrap();
+                assert_eq!(engine.output().len(), 1);
+            }
+            engine
+        };
+        let output = |engine: &CountEngine<'_>| {
+            Row::new(
+                engine.plan.schema(),
+                vec![Value::BigInt(99), Value::BigInt(1)],
+            )
+            .unwrap()
+        };
+        let used = |engine: &CountEngine<'_>| {
+            let row = output(engine);
+            let bytes = row.allocated_bytes().unwrap();
+            let mut budget = Budget {
+                remaining_bytes: usize::MAX,
+                remaining_work: usize::MAX,
+            };
+            engine
+                .prepare_result_output(
+                    vec![(row, 1)],
+                    bytes,
+                    (engine.state_rows, engine.state_rows, engine.state_bytes),
+                    &mut budget,
+                )
+                .unwrap();
+            usize::MAX - budget.remaining_work
+        };
+        let small = populate(1);
+        let large = populate(16);
+        assert_eq!(small.results.len(), 1);
+        assert_eq!(large.results.len(), 16);
+        assert!(large.results.len() > limits.output_rows);
+        let small_work = used(&small);
+        let large_work = used(&large);
+        assert!(large_work > small_work);
+
+        let row = output(&large);
+        let bytes = row.allocated_bytes().unwrap();
+        let state = (large.state_rows, large.state_rows, large.state_bytes);
+        let mut budget = Budget {
+            remaining_bytes: usize::MAX,
+            remaining_work: large_work - 1,
+        };
+        assert!(matches!(
+            large.prepare_result_output(vec![(row.clone(), 1)], bytes, state, &mut budget),
+            Err(Error::WorkLimit)
+        ));
+        let mut budget = Budget {
+            remaining_bytes: usize::MAX,
+            remaining_work: large_work,
+        };
+        assert!(
+            large
+                .prepare_result_output(vec![(row, 1)], bytes, state, &mut budget)
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn avg_representation_probe_requires_additional_work() {
         use super::*;
         use rock_core::{Field, LogicalType, NumericInteger};
@@ -2423,14 +2562,14 @@ mod tests {
             remaining_bytes: usize::MAX,
             remaining_work: usize::MAX,
         };
-        charge_result_probe(&mut budget, &row).unwrap();
+        charge_result_probe_at_rows(&mut budget, &row, 1).unwrap();
         let ordinary = usize::MAX - budget.remaining_work;
         let mut budget = Budget {
             remaining_bytes: usize::MAX,
             remaining_work: ordinary,
         };
         assert_eq!(
-            charge_projected_result_probe(&mut budget, &row, true),
+            charge_projected_result_probe(&mut budget, &row, true, 1),
             Err(Error::WorkLimit)
         );
     }
@@ -2477,9 +2616,10 @@ mod tests {
             state_rows: 16,
             output_rows: 8,
             bytes: 1_000_000,
-            work: 10_000_000,
+            work: 1_000_000,
         };
         let mut engine = CountEngine::new(&plan, limits).unwrap();
+        engine.limits.work = 1;
         let row = Row::new(
             &schema,
             vec![
@@ -2503,6 +2643,151 @@ mod tests {
         assert_eq!(
             engine.apply(Epoch(1), RelationId(1), &vec![(row, -1)]),
             Err(Error::InvalidMultiplicity)
+        );
+    }
+
+    #[test]
+    fn excluded_numeric_source_row_still_charges_comparison_work() {
+        use super::*;
+        use rock_core::{Field, LogicalType, NumericInteger, scaled_numeric::ScaledNumeric};
+        let numeric_schema = Schema::new(vec![Field {
+            id: FieldId(1),
+            name: "n".into(),
+            data_type: LogicalType::Numeric,
+            nullable: false,
+        }])
+        .unwrap();
+        let integer_schema = Schema::new(vec![Field {
+            id: FieldId(1),
+            name: "n".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        }])
+        .unwrap();
+        let plan = |schema: Schema| {
+            Plan::count(
+                Plan::filter(
+                    Plan::source(RelationId(1), schema),
+                    Expr::Literal {
+                        value: Value::Boolean(false),
+                        data_type: LogicalType::Boolean,
+                    },
+                )
+                .unwrap(),
+                vec![],
+                None,
+                FieldId(2),
+                "n".into(),
+            )
+            .unwrap()
+        };
+        let numeric_plan = plan(numeric_schema.clone());
+        let integer_plan = plan(integer_schema.clone());
+        let numeric_row = |coefficient, scale| {
+            Row::new(
+                &numeric_schema,
+                vec![Value::Numeric(
+                    ScaledNumeric::new(NumericInteger::from(coefficient), scale).unwrap(),
+                )],
+            )
+            .unwrap()
+        };
+        let integer_row = |value| Row::new(&integer_schema, vec![Value::BigInt(value)]).unwrap();
+        let numeric_before: Vec<_> = (1..=8).map(|n| numeric_row(n, 0)).collect();
+        let integer_before: Vec<_> = (1..=8).map(integer_row).collect();
+        let numeric_target = numeric_row(100, 2);
+        let integer_target = integer_row(1);
+        let limits = Limits {
+            input_rows: 8,
+            state_rows: 16,
+            output_rows: 8,
+            bytes: 1_000_000,
+            work: 10_000_000,
+        };
+        let minimum_work = |plan: &Plan, before: &[Row], target: &Row| {
+            let mut low = 0;
+            let mut high = limits.work;
+            while low < high {
+                let work = low + (high - low) / 2;
+                let mut engine = CountEngine::new(plan, limits).unwrap();
+                engine
+                    .apply(
+                        Epoch(0),
+                        RelationId(1),
+                        &before.iter().cloned().map(|row| (row, 1)).collect(),
+                    )
+                    .unwrap();
+                engine.limits.work = work;
+                if engine
+                    .apply(Epoch(1), RelationId(1), &vec![(target.clone(), 1)])
+                    .is_ok()
+                {
+                    high = work;
+                } else {
+                    low = work + 1;
+                }
+            }
+            low
+        };
+        let numeric_work = minimum_work(&numeric_plan, &numeric_before, &numeric_target);
+        let integer_work = minimum_work(&integer_plan, &integer_before, &integer_target);
+        assert!(numeric_work > integer_work);
+
+        let mut numeric = CountEngine::new(&numeric_plan, limits).unwrap();
+        numeric
+            .apply(
+                Epoch(0),
+                RelationId(1),
+                &numeric_before.iter().cloned().map(|row| (row, 1)).collect(),
+            )
+            .unwrap();
+        numeric.limits.work = numeric_work - 1;
+        assert_eq!(
+            numeric.apply(Epoch(1), RelationId(1), &vec![(numeric_target.clone(), 1)]),
+            Err(Error::WorkLimit)
+        );
+        assert_eq!(numeric.epoch(), Epoch(1));
+        numeric.limits.work = limits.work;
+        assert!(
+            numeric
+                .apply(Epoch(1), RelationId(1), &vec![(numeric_target, 1)])
+                .unwrap()
+                .is_empty()
+        );
+        let mut integer = CountEngine::new(&integer_plan, limits).unwrap();
+        integer
+            .apply(
+                Epoch(0),
+                RelationId(1),
+                &integer_before.iter().cloned().map(|row| (row, 1)).collect(),
+            )
+            .unwrap();
+        integer.limits.work = numeric_work - 1;
+        assert!(
+            integer
+                .apply(Epoch(1), RelationId(1), &vec![(integer_target, 1)])
+                .is_ok()
+        );
+
+        let mut numeric_budget = Budget {
+            remaining_bytes: usize::MAX,
+            remaining_work: usize::MAX,
+        };
+        charge_probe(&mut numeric_budget, &Vec::new(), &numeric_row(100, 2), 8).unwrap();
+        let numeric_charge = usize::MAX - numeric_budget.remaining_work;
+        let mut integer_budget = Budget {
+            remaining_bytes: usize::MAX,
+            remaining_work: usize::MAX,
+        };
+        charge_probe(&mut integer_budget, &Vec::new(), &integer_row(1), 8).unwrap();
+        let integer_charge = usize::MAX - integer_budget.remaining_work;
+        let bytes_delta = numeric_row(100, 2).allocated_bytes().unwrap()
+            - integer_row(1).allocated_bytes().unwrap();
+        let comparison = rock_core::numeric_comparison_work_for_count(1).unwrap();
+        let steps = (usize::BITS - 8usize.leading_zeros()) as usize * 22;
+        assert_eq!(
+            numeric_charge - integer_charge,
+            (bytes_delta + comparison) * steps
         );
     }
     #[test]

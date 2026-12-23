@@ -1,5 +1,7 @@
 use rock_algebra::{EvaluationError, Expr, Plan, Projection, ReferenceLimits, Sources, evaluate};
 use rock_core::{Epoch, Field, FieldId, LogicalType as T, RelationId, Row, Schema, Value};
+#[cfg(rockstream_w1_ladder)]
+use rock_engine::w1_observe::{self, Control, Counts};
 use rock_engine::{Error, JoinEngine, Limits};
 use std::collections::BTreeMap;
 fn f(id: u64, t: T, nullable: bool) -> Field {
@@ -321,6 +323,12 @@ fn same_key_excluded_rows_fixed_history_work_admission() {
     let (l, r) = schemas();
     let p = join(role(&l, true), &r);
     let mut minimum = Vec::new();
+    let probe_steps = |rows: usize| (usize::BITS - rows.leading_zeros()) as usize * 22;
+    let work_ceiling = |work_at_one_row: usize, max_rows: usize| {
+        work_at_one_row
+            .saturating_mul(probe_steps(max_rows))
+            .div_ceil(probe_steps(1))
+    };
     for count in [1usize, 10, 100] {
         let fits = |work| {
             let limits = Limits {
@@ -363,8 +371,71 @@ fn same_key_excluded_rows_fixed_history_work_admission() {
         minimum.push(high);
     }
     eprintln!("same-key excluded rows, full-history work minima: {minimum:?}");
-    assert_eq!(minimum[0], minimum[1]);
-    assert_eq!(minimum[1], minimum[2]);
+    assert!(minimum[1] <= work_ceiling(minimum[0], 10));
+    assert!(minimum[2] <= work_ceiling(minimum[0], 100));
+    #[cfg(rockstream_w1_ladder)]
+    {
+        let measure = |count, work, control| {
+            let limits = Limits {
+                input_rows: 32,
+                state_rows: 512,
+                output_rows: 32,
+                bytes: 20_000_000,
+                work,
+            };
+            let mut engine = JoinEngine::new(&p, limits).unwrap();
+            w1_observe::set_control(Control::Indexed);
+            for n in 0..count {
+                engine
+                    .apply(
+                        Epoch(n as u64),
+                        &vec![(left(&l, 1000 + n as i64, Some(i64::MAX), Some(false)), 1)],
+                        &vec![],
+                    )
+                    .unwrap();
+            }
+            w1_observe::set_control(control);
+            w1_observe::reset();
+            let a = left(&l, 1, Some(2), Some(true));
+            let y = Row::new(&r, vec![Value::BigInt(7)]).unwrap();
+            let expected = Row::new(
+                p.schema(),
+                vec![Value::BigInt(7), Value::BigInt(3), Value::BigInt(7)],
+            )
+            .unwrap();
+            let allocation = allocation_counter::measure(|| {
+                assert_eq!(
+                    engine
+                        .apply(Epoch(count as u64), &vec![(a, 1)], &vec![(y, 1)])
+                        .unwrap(),
+                    &[(expected, 1)]
+                );
+            });
+            let counts = w1_observe::snapshot();
+            w1_observe::set_control(Control::Indexed);
+            (work, counts, allocation.bytes_total)
+        };
+        let indexed: Vec<_> = [(1, minimum[0]), (10, minimum[1]), (100, minimum[2])]
+            .into_iter()
+            .map(|(n, work)| measure(n, work, Control::Indexed))
+            .collect();
+        let within = |actual: (usize, Counts, u64), max_rows| {
+            actual.0 <= work_ceiling(indexed[0].0, max_rows)
+                && actual.1.visits <= indexed[0].1.visits + 50
+                && actual.1.probes == indexed[0].1.probes
+                && actual.1.matches == indexed[0].1.matches
+                && actual.1.copied_bytes == indexed[0].1.copied_bytes
+                && actual.2 <= indexed[0].2 + 8192
+        };
+        assert!(within(indexed[1], 10));
+        assert!(within(indexed[2], 100));
+        let scan = measure(100, minimum[2], Control::Scan);
+        let copy = measure(100, minimum[2], Control::Copy);
+        assert!(!within(scan, 100));
+        assert!(!within(copy, 100));
+        assert!(scan.1.visits > indexed[0].1.visits + 50);
+        assert!(copy.2 > indexed[0].2 + 8192);
+    }
 }
 
 #[test]

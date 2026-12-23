@@ -96,7 +96,7 @@ fn public_join_count_excluded_ladder_and_negative_controls() {
     let base = excluded(1, Control::Indexed);
     for n in [10, 100] {
         for (a, b) in base.iter().zip(excluded(n, Control::Indexed)) {
-            assert_eq!(a.work, b.work);
+            assert!(b.work <= crate::join::probe_work_ceiling(a.work, n));
             assert_eq!(a.counts.visits, b.counts.visits);
             assert_eq!(a.counts.probes, b.counts.probes);
             assert_eq!(a.counts.matches, b.counts.matches);

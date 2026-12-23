@@ -350,7 +350,26 @@ fn filter_and_projection_work_and_bytes_are_retryable() {
             if bytes {
                 bound.bytes = 11_500;
             } else {
-                bound.work = 4_727_718;
+                let mut lo = 0;
+                let mut hi = bound.work;
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let mut probe = bound;
+                    probe.work = mid;
+                    let direct_ok = JoinEngine::new(&base, probe).is_ok_and(|mut e| {
+                        e.apply(Epoch(0), &vec![(a.clone(), 1)], &vec![(b.clone(), 1)])
+                            .is_ok()
+                    });
+                    let partial_ok = JoinEngine::new(&p, probe).is_ok_and(|mut e| {
+                        e.apply(Epoch(0), &vec![(a.clone(), 1)], &vec![]).is_ok()
+                    });
+                    if direct_ok && partial_ok {
+                        hi = mid;
+                    } else {
+                        lo = mid + 1;
+                    }
+                }
+                bound.work = lo;
             }
             let mut direct = JoinEngine::new(&base, bound).unwrap();
             assert_eq!(

@@ -39,6 +39,7 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-threa
 tokio-postgres = "=0.7.19"
 
 [dev-dependencies]
+ulid = "=1.2.1"
 w1g-oracle = { path = "../w1g-oracle" }
 
 [lints.rust]

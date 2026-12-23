@@ -310,7 +310,25 @@ fn computed_key_work_and_byte_exhaustion_retry() {
             if bytes {
                 bound.bytes = 9_000;
             } else {
-                bound.work = 3_000_000;
+                // Calibrate to the exact single-input admission boundary.
+                let mut lo = 0;
+                let mut hi = bound.work;
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let mut probe = bound;
+                    probe.work = mid;
+                    let admitted = JoinEngine::new(&p, probe).is_ok_and(|mut engine| {
+                        engine
+                            .apply(Epoch(0), &vec![(a.clone(), 1)], &vec![])
+                            .is_ok()
+                    });
+                    if admitted {
+                        hi = mid;
+                    } else {
+                        lo = mid + 1;
+                    }
+                }
+                bound.work = lo;
             }
             let mut e = JoinEngine::new(&p, bound).unwrap();
             let err = if bytes {

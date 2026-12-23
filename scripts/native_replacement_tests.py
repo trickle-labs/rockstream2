@@ -1,9 +1,12 @@
 """Offline negative controls for the MS-110 real-process comparator."""
 
 import importlib.util
+import io
 import unittest
+from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
+from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location(
     "replacement", Path(__file__).with_name("check-native-replacement.py")
@@ -13,6 +16,141 @@ SPEC.loader.exec_module(driver)
 
 
 class ReplacementOracle(unittest.TestCase):
+    def test_interrupted_gate_exit_drains_and_records_inventory_before_reraising(self):
+        class Child:
+            stderr = object()
+            stdout = io.StringIO("child output")
+            returncode = 1
+            pid = 321
+
+            def poll(self):
+                return self.returncode
+
+        class Bucket:
+            def __init__(self):
+                self._exchange = lambda *args: (200, [], b"")
+                self.drained = False
+
+            def inventory(self):
+                return {"wal/before.sst": 1}
+
+            def inventory_snapshot(self):
+                return {"wal/after.sst": 2}
+
+            def stats(self):
+                return {
+                    "operations": {"GET": {"requests": 3}},
+                    "live_count": 1,
+                    "live_bytes": 2,
+                    "peak_count": 1,
+                    "peak_bytes": 2,
+                    "failed_deletes": 0,
+                    "transport_failures": {},
+                }
+
+        class Run:
+            case = "tail67-two"
+
+            def __init__(self):
+                self.bucket = Bucket()
+                self.child = Child()
+                self.process_unwound = False
+
+            @contextmanager
+            def process(self, *_args, **_kwargs):
+                try:
+                    yield None, self.child
+                finally:
+                    self.process_unwound = True
+
+            def drain(self):
+                if not self.process_unwound:
+                    raise AssertionError("drain ran before process unwind")
+                self.bucket.drained = True
+
+        run = Run()
+        original_exchange = run.bucket._exchange
+        events = []
+        with patch.object(driver.base, "line", side_effect=RuntimeError("EOF")), patch.object(
+            driver, "record", side_effect=lambda name, **fields: events.append((name, fields))
+        ):
+            with self.assertRaisesRegex(RuntimeError, "EOF"):
+                driver.interrupt_at(run, "resume", "owner-durable")
+        self.assertTrue(run.bucket.drained)
+        self.assertIs(run.bucket._exchange, original_exchange)
+        self.assertEqual([name for name, _ in events], ["fault_gate_process_exit", "fault_gate_failure_inventory"])
+        failure = events[-1][1]
+        self.assertEqual(failure["before"], {"wal/before.sst": 1})
+        self.assertEqual(failure["after"], {"wal/after.sst": 2})
+        self.assertTrue(failure["drain_completed"])
+        self.assertTrue(failure["inventory_reconciled"])
+        self.assertTrue(failure["inventory_verified_by_drain"])
+
+    def test_failed_object_trace_is_bounded_and_omits_bucket_identity(self):
+        def exchange(method, path, headers, body):
+            if path.endswith("error"):
+                raise OSError("transport")
+            return 404, [], b""
+
+        observe, failures, total = driver.observed_object_failures(exchange, limit=2)
+        for key in ("one.sst", "two.sst", "three.sst"):
+            observe("GET", f"/bucket-secret/ms110-v3/test/wal/{key}?versionId=hidden", {}, b"")
+        with self.assertRaisesRegex(OSError, "transport"):
+            observe("GET", "/bucket-secret/ms110-v3/test/wal/error", {}, b"")
+        self.assertEqual(total(), 4)
+        self.assertEqual(
+            failures,
+            [
+                {"method": "GET", "path": "ms110-v3/test/wal/three.sst", "status": 404},
+                {"method": "GET", "path": "ms110-v3/test/wal/error", "outcome": "OSError"},
+            ],
+        )
+
+    def test_silo_fixture_requires_its_own_local_bridge_and_only_peer(self):
+        container = "1" * 64
+        fixture = "2" * 32
+        network = {
+            "Name": "ms110-fixture",
+            "Internal": True,
+            "Scope": "local",
+            "Driver": "bridge",
+            "Labels": {"rockstream.ms110.fixture": fixture},
+            "Containers": {container: {}},
+        }
+        self.assertTrue(driver.fixture_network_matches(network, container, fixture))
+        for key, value in (
+            ("Name", "bridge"),
+            ("Internal", False),
+            ("Scope", "swarm"),
+            ("Driver", "overlay"),
+            ("Labels", {}),
+            ("Containers", {container: {}, "other": {}}),
+        ):
+            with self.subTest(key=key):
+                self.assertFalse(
+                    driver.fixture_network_matches(dict(network, **{key: value}), container, fixture)
+                )
+
+    def test_silo_fixture_requires_only_the_bounded_volatile_data_tmpfs(self):
+        container = {
+            "HostConfig": {"Tmpfs": {"/data": driver.SILO_DATA_TMPFS}},
+            "Mounts": [],
+        }
+        self.assertTrue(driver.silo_data_is_ephemeral(container))
+        for bad in (
+            {"HostConfig": {"Tmpfs": {}}, "Mounts": []},
+            {
+                "HostConfig": {"Tmpfs": {"/data": "rw,noexec,nosuid,size=134217727"}},
+                "Mounts": [],
+            },
+            {
+                "HostConfig": {"Tmpfs": {"/data": driver.SILO_DATA_TMPFS}},
+                "Mounts": [{"Type": "volume", "Destination": "/data"}],
+            },
+        ):
+            with self.subTest(container=bad):
+                self.assertFalse(driver.silo_data_is_ephemeral(bad))
+
     def test_receipt_preserves_order_and_detects_omitted_change(self):
         before = [{"C": [1, "West"]}, {"O": [8, 1, 900]}]
         after = [{"C": [2, "North"]}, {"O": [8, 1, -500]}]
@@ -70,6 +208,73 @@ class ReplacementOracle(unittest.TestCase):
 
             with self.subTest(position=field), self.assertRaisesRegex(AssertionError, "feedback ahead"):
                 driver.Run.feedback(Source(), 40)
+
+    def test_reference_highwater_sample_checks_available_object_evidence(self):
+        refs = {
+            "head": {
+                "id": 4,
+                "writer_epoch": 7,
+                "compactor_epoch": 10,
+                "last_l0_seq": 100,
+                "replay_after_wal_id": 50,
+                "compacted": [{"id": 2}, {"id": 5}],
+            },
+            "gc": {
+                "compactions_revision": 8,
+                "compactions_compactor_epoch": 11,
+                "compactions": [{"destination": 6}, {"destination": None}],
+            },
+            "inventory": {
+                "manifest_revision": 4,
+                "compactions_revision": 8,
+                "last_wal_id": 52,
+                "verified_suffix_files": 2,
+            },
+            "highwaters": {
+                "manifest_revision": 4,
+                "compactions_revision": 8,
+                "writer_epoch": 7,
+                "compactor_epoch": 11,
+                "sequence_row": 101,
+                "wal_id": 52,
+                "sorted_run_id": 6,
+            },
+        }
+        self.assertEqual(
+            driver.check_id_highwater_sample(refs), refs["highwaters"]
+        )
+        at_wal_boundary = deepcopy(refs)
+        at_wal_boundary["inventory"]["last_wal_id"] = 114
+        at_wal_boundary["inventory"]["verified_suffix_files"] = 64
+        at_wal_boundary["highwaters"]["wal_id"] = 114
+        driver.check_id_highwater_sample(at_wal_boundary)
+        for path, value in (
+            (("highwaters", "wal_id"), 49),
+            (("highwaters", "wal_id"), 53),
+            (("highwaters", "compactions_revision"), 9),
+            (("highwaters", "compactor_epoch"), 12),
+            (("highwaters", "sorted_run_id"), 5),
+            (("highwaters", "writer_epoch"), 8),
+            (("highwaters", "sequence_row"), -1),
+        ):
+            wrong = deepcopy(refs)
+            wrong[path[0]][path[1]] = value
+            with self.subTest(path=path), self.assertRaises(AssertionError):
+                driver.check_id_highwater_sample(wrong)
+        missing = deepcopy(refs)
+        del missing["highwaters"]["compactions_revision"]
+        with self.assertRaisesRegex(AssertionError, "missing ID highwaters"):
+            driver.check_id_highwater_sample(missing)
+        for field, value in (
+            ("manifest_revision", 5),
+            ("compactions_revision", 9),
+            ("last_wal_id", 53),
+            ("verified_suffix_files", 65),
+        ):
+            wrong = deepcopy(refs)
+            wrong["inventory"][field] = value
+            with self.subTest(sample=field), self.assertRaises(AssertionError):
+                driver.check_id_highwater_sample(wrong)
 
     def test_cold_read_detects_mixed_lineage_and_hidden_state(self):
         expected = {

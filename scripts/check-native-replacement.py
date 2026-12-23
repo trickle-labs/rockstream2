@@ -5,6 +5,7 @@ Linux image with an empty Silo on loopback and /private/tmp pointing to /tmp.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -12,17 +13,26 @@ import resource
 import select
 import signal
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
+sys.dont_write_bytecode = True
+
 import benchmark_native_overlap as overlap
-from native_silo import Store
+from native_silo import IMAGE as SILO_IMAGE, Store, fixture_ulid, gc_cutoff_ms, request, ulid_timestamp_ms
 
 base = overlap.checks
+ROOT = base.ROOT
 equal = base.equal
+MAX_MANIFEST_BYTES = (512 << 10) - 40
+SILO_DATA_TMPFS_BYTES = 128 << 20
+SILO_DATA_TMPFS = f"rw,noexec,nosuid,size={SILO_DATA_TMPFS_BYTES}"
 
 # Each streamed statement affects a single row. The key order below is the receipt oracle.
 A = """
@@ -136,15 +146,28 @@ def verify_inspection(value, expected, count):
 
 
 class Run(base.Run):
-    def __init__(self, run, count):
+    def __init__(self, run, count, case):
         super().__init__(run.binary, run.root, run.sql, run.bucket)
         self.count = count
+        self.case = case
         self.slot = "wfslot"
         self.request = None
         self.reason = "missing"
         self.started = time.monotonic()
+        self.deadline = self.started + 180
         self.workers = 0
         self.previous = run.bucket.stats()
+        self.expected_failed_deletes = 0
+        self._sql = self.sql
+        self.sql = self.bounded_sql
+        self.last_drain_reconciled = False
+        self.bucket.set_deadline(self.deadline)
+
+    def bounded_sql(self, script):
+        self.check_budget(10)
+        result = self._sql(script)
+        self.check_budget()
+        return result
 
     @contextmanager
     def worker(
@@ -157,7 +180,7 @@ class Run(base.Run):
     ):
         self.workers += 1
         require(
-            self.workers <= 20 and time.monotonic() - self.started < 180,
+            self.workers <= 20 and time.monotonic() + 1 < self.deadline,
             "fixture budget",
         )
         with tempfile.TemporaryDirectory(dir="/private/tmp") as scratch:
@@ -181,35 +204,83 @@ class Run(base.Run):
                 stdin=subprocess.PIPE,
                 stdout=output,
                 stderr=diagnostics,
+                start_new_session=True,
             ) as child:
+                deadline_hit = threading.Event()
+
+                def kill_group():
+                    try:
+                        os.killpg(child.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
+                def expire_group():
+                    deadline_hit.set()
+                    kill_group()
+
+                timer = threading.Timer(max(0, self.deadline - time.monotonic()), expire_group)
+                timer.daemon = True
+                timer.start()
                 try:
                     yield child
                 finally:
+                    timer.cancel()
                     if child.poll() is None:
-                        child.kill()
+                        kill_group()
                     child.wait(timeout=5)
+                    # Darwin reports bytes; Linux reports KiB. This cumulative maximum
+                    # conservatively includes workers that exited before this context.
+                    peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
                     if os.uname().sysname == "Linux":
-                        # The inherited exit line assumes Darwin bytes. Linux reports KiB.
-                        peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * 1024
-                        record("child_high_water", cumulative_peak_rss_bytes=peak)
-                        require(0 < peak <= 384 << 20, "child RSS over recovery limit")
+                        peak *= 1024
+                    record("child_high_water", cumulative_peak_rss_bytes=peak)
+                    require(0 < peak <= 384 << 20, "child RSS over recovery limit")
+                    require(
+                        not deadline_hit.is_set() and time.monotonic() < self.deadline,
+                        "fixture wall-clock deadline",
+                    )
+
+    @contextmanager
+    def process(self, *args, **kwargs):
+        self.check_budget(20)
+        with super().process(*args, **kwargs) as (ask, child):
+            def bounded_ask(command=None):
+                self.check_budget(20)
+                result = ask(command)
+                self.check_budget()
+                return result
+
+            yield bounded_ask, child
+        self.check_budget()
 
     def reject(self, reason, mode="resume", exclusive=True):
         start = time.monotonic()
         super().reject(reason, mode, exclusive)
+        self.check_budget()
         record("rejected", mode=mode, reason=reason, seconds=time.monotonic() - start)
 
     def drain(self):
+        self.last_drain_reconciled = False
         super().drain()
+        self.last_drain_reconciled = True
+        self.check_budget()
         stats = self.bucket.stats()
+        postgres_disk = self.check_postgres_disk()
+        previous_transport_total = self.previous.get("transport_failure_total", 0)
         record(
             "drain",
             attempts=overlap.delta(self.previous["operations"], stats["operations"]),
             wire=overlap.delta(self.previous["wire_operations"], stats["wire_operations"]),
+            request_budget=stats["request_budget"],
             live=[stats["live_count"], stats["live_bytes"]],
             peak=[stats["peak_count"], stats["peak_bytes"]],
             failed_deletes=stats["failed_deletes"],
             failures=stats["transport_failures"],
+            transport_failure_events=[
+                event for event in stats["transport_failure_events"]
+                if event["sequence"] > previous_transport_total
+            ],
+            postgres_disk=postgres_disk,
         )
         require(
             stats["peak_count"] < 768 and stats["peak_bytes"] < 48 << 20 and stats["requests"] <= 8192,
@@ -221,7 +292,39 @@ class Run(base.Run):
         )
         equal(stats["wire_handler_iterations"], 0)
         equal(stats["operations_inflight"], 0)
+        require(
+            stats["request_budget"]["total"] <= 8192
+            and stats["request_budget"]["product"] <= 8072
+            and stats["request_budget"]["control"] <= 120
+            and stats["request_budget"]["control"] - stats["request_budget"]["cleanup"] <= 88
+            and stats["request_budget"]["cleanup"] <= 32
+            and stats["failed_deletes"] == self.expected_failed_deletes,
+            "request or deletion budget",
+        )
+        if self.case in RECOVERY:
+            require(not stats["transport_failures"], "unexpected recovery transport failure")
         self.previous = stats
+
+    def check_budget(self, reserve_seconds=0):
+        require(
+            self.workers <= 20 and time.monotonic() + reserve_seconds < self.deadline,
+            "fixture budget",
+        )
+        stats = self.bucket.stats()
+        require(
+            stats["peak_count"] < 768
+            and stats["peak_bytes"] < 48 << 20
+            and stats["request_budget"]["total"] <= 8192
+            and stats["request_budget"]["product"] <= 8072
+            and stats["request_budget"]["control"] <= 120
+            and stats["request_budget"]["cleanup"] <= 32,
+            "physical or request budget",
+        )
+
+    def check_postgres_disk(self):
+        sizes = [path.stat().st_size for path in self.root.rglob("*") if path.is_file()]
+        require(sum(sizes) <= 512 << 20 and max(sizes, default=0) <= 64 << 20, "PostgreSQL disk budget")
+        return {"bytes": sum(sizes), "max_file_bytes": max(sizes, default=0)}
 
     def slot_status(self):
         require(re.fullmatch(r"wfslot(_[0-9a-f]{48})?", self.slot), "invalid fixture slot")
@@ -345,6 +448,7 @@ class Run(base.Run):
         return self.capture(cut, source, 1, gap, prior, mapping=mapping)
 
     def change(self, prior, dml, keys, freeze=False, mapping=1):
+        self.check_budget()
         def notes():
             return json.loads(
                 self.sql("SELECT coalesce(json_object_agg(order_id, to_jsonb(o)->'note'),'{}') FROM orders o")
@@ -361,7 +465,7 @@ class Run(base.Run):
             WHERE end_lsn-'0/0'={cut} AND resource_manager='Transaction' AND record_type='COMMIT'
         """)
         )
-        return self.capture(
+        result = self.capture(
             cut,
             prior["source"],
             prior["sequence"] + 1,
@@ -373,8 +477,11 @@ class Run(base.Run):
             mapping,
             (before, notes()) if mapping == 2 else None,
         )
+        self.check_budget()
+        return result
 
     def observe(self, ask, expected):
+        self.check_budget()
         cut = expected["cut"]
         self.feedback(cut)
         observed = {}
@@ -397,8 +504,10 @@ class Run(base.Run):
             stats["peak_queued"] <= 2 and stats["source_restart_lag"] <= 32 << 20,
             "queue or lag",
         )
+        self.check_budget()
 
     def inspect(self, expected):
+        self.check_budget()
         start = time.monotonic()
         with self.worker("inspect-stale") as child:
             value = json.loads(base.line(child.stdout))
@@ -409,12 +518,14 @@ class Run(base.Run):
         record("inspection", seconds=elapsed, actual=value)
         epoch = verify_inspection(value, expected, self.count)
         self.drain()
+        self.check_budget()
         return epoch
 
 
-def setup(run, healthy=False):
+@contextmanager
+def initialized_process(run, healthy=False, fault=None, kill=False):
     start = time.monotonic()
-    with run.process("init") as (ask, _):
+    with run.process("init", fault=fault, kill=kill) as (ask, _):
         ready = ask()
         record("initial_ready", seconds=time.monotonic() - start)
         require(time.monotonic() - start <= 20, "initial activation deadline")
@@ -428,7 +539,12 @@ def setup(run, healthy=False):
             freeze=not healthy,
         )
         run.observe(ask, a)
-    return a
+        yield a, ask
+
+
+def setup(run, healthy=False):
+    with initialized_process(run, healthy) as (a, _):
+        return a
 
 
 def request(installation, prior, epoch):
@@ -604,6 +720,38 @@ def settlement(run):
         with run.process() as (ask, _):
             equal(ask(), {"ready": seed["cut"]})
             run.observe(ask, seed)
+            if cycle == 0:
+                checkpoint_sequence = (seed["sequence"] // 16 + 1) * 16
+                while seed["sequence"] < checkpoint_sequence:
+                    next_cut = seed["sequence"]
+                    seed = run.change(
+                        seed,
+                        f"UPDATE orders SET amount={20 + next_cut % 50} WHERE order_id=102;",
+                        [("O", 102)],
+                    )
+                    run.observe(ask, seed)
+                before_refs = ask("references")
+                checkpoint_identity = lambda refs: sorted(
+                    (
+                        checkpoint["id"],
+                        checkpoint["manifest_id"],
+                        checkpoint["expire_time"],
+                    )
+                    for checkpoint in refs["head"]["checkpoints"]
+                )
+                checkpoints = checkpoint_identity(before_refs)
+                require(checkpoints, "no checkpoint at the protected-object gate")
+                assert_protected_references(run, before_refs)
+                ask("collect")
+                after_refs = ask("references")
+                equal(checkpoint_identity(after_refs), checkpoints)
+                assert_protected_references(run, after_refs)
+                record(
+                    "protected_checkpoint_collection",
+                    checkpoints=checkpoints,
+                    before=before_refs,
+                    after=after_refs,
+                )
             for phase in ("open", "settled"):
                 if phase == "settled":
                     time.sleep(4)
@@ -616,7 +764,7 @@ def settlement(run):
                     sorted(p["id"] for p in refs["protected"]),
                     sorted(p["manifest_id"] for p in head["checkpoints"]),
                 )
-                prefix = f"ms110-v2/{run.bucket.name}/"
+                prefix = f"ms110-v3/{run.bucket.name}/"
                 required = set()
                 for manifest in [head, *refs["protected"]]:
                     require(not manifest["segments"] and not manifest["external_dbs"], "unexpected reference")
@@ -821,6 +969,1746 @@ def replacement_guard(run, name):
         unchanged(run, c)
     else:
         raise AssertionError("unhandled replacement guard")
+
+
+def verified_wal_ids(run, replay_after, inventory=None):
+    inventory = run.bucket.inventory() if inventory is None else inventory
+    prefix = f"ms110-v3/{run.bucket.name}/wal/"
+    ids = sorted(
+        int(Path(key).stem)
+        for key in inventory
+        if key.startswith(prefix) and int(Path(key).stem) > replay_after
+    )
+    equal(ids, list(range(replay_after + 1, replay_after + len(ids) + 1)))
+    return ids
+
+
+def assert_fence_owner(run, inventory, ids):
+    prefix = f"ms110-v3/{run.bucket.name}/wal/"
+    require(len(ids) >= 2, "missing open fence and owner WAL")
+    equal(inventory[f"{prefix}{ids[-2]:020}.sst"], 0)
+    require(inventory[f"{prefix}{ids[-1]:020}.sst"] > 0, "empty owner WAL")
+
+
+def observed_object_failures(exchange, limit=64):
+    failures = []
+    total = 0
+
+    def observe(method, path, headers, body):
+        nonlocal total
+        try:
+            result = exchange(method, path, headers, body)
+        except Exception as error:
+            total += 1
+            failures.append({"method": method, "path": path.split("?", 1)[0].lstrip("/").partition("/")[2][:512],
+                             "outcome": type(error).__name__})
+            del failures[:-limit]
+            raise
+        if result is None or not 200 <= result[0] < 300:
+            total += 1
+            failures.append({"method": method, "path": path.split("?", 1)[0].lstrip("/").partition("/")[2][:512],
+                             "status": "lost" if result is None else result[0]})
+            del failures[:-limit]
+        return result
+
+    return observe, failures, lambda: total
+
+
+def interrupt_at(run, mode, fault, expected_epoch=None, protected=()):
+    before = run.bucket.inventory()
+    prior = run.bucket.stats()
+    start = time.monotonic()
+    failures = None
+    failure_total = None
+    original_exchange = run.bucket._exchange
+    observed_exchange, failures, failure_total = observed_object_failures(original_exchange)
+    run.bucket._exchange = observed_exchange
+    child = None
+    try:
+        try:
+            with run.process(mode, fault=fault, kill=True) as (_, child):
+                seen = []
+                while len(seen) < 32:
+                    try:
+                        line = base.line(child.stderr)
+                    except RuntimeError as error:
+                        if child.poll() is not None and child.stdout is not None:
+                            record(
+                                "fault_gate_process_exit",
+                                mode=mode,
+                                fault=fault,
+                                exit_code=child.returncode,
+                                stderr_lines=seen,
+                                stdout=child.stdout.read(),
+                                error=str(error),
+                                object_failures=failures,
+                                object_failure_total=failure_total(),
+                            )
+                        raise
+                    seen.append(line)
+                    if line == f"HIT {fault}":
+                        break
+                require(seen and seen[-1] == f"HIT {fault}", f"missed {fault} gate: {seen}")
+                require(child.poll() is None, f"worker exited before {fault} kill")
+                epoch = None
+                if expected_epoch is not None:
+                    matches = [re.fullmatch(r"OWNER_EPOCH (\d+)", line) for line in seen]
+                    matches = [match for match in matches if match is not None]
+                    require(len(matches) == 1, "missing interrupted-open manifest epoch")
+                    epoch = int(matches[0].group(1))
+                    require(epoch == expected_epoch + 1, "interrupted open did not advance writer epoch once")
+                record(
+                    "fault_gate",
+                    mode=mode,
+                    fault=fault,
+                    lines=seen,
+                    pid=child.pid,
+                    manifest_epoch_before=expected_epoch,
+                    manifest_epoch_after=epoch,
+                    object_failures=failures,
+                    object_failure_total=failure_total(),
+                )
+        except Exception as error:
+            drain_error = None
+            drained = False
+            if child is not None and child.poll() is not None:
+                try:
+                    run.drain()
+                    drained = True
+                except Exception as failure:
+                    drain_error = {"type": type(failure).__name__, "message": str(failure)[:256]}
+                try:
+                    stats = run.bucket.stats()
+                except Exception as failure:
+                    stats = {"unavailable": {"type": type(failure).__name__, "message": str(failure)[:256]}}
+                inventory_error = None
+                try:
+                    after = run.bucket.inventory_snapshot()
+                except Exception as failure:
+                    after = None
+                    inventory_error = {"type": type(failure).__name__, "message": str(failure)[:256]}
+                inventory_reconciled = getattr(run, "last_drain_reconciled", drained)
+                record(
+                    "fault_gate_failure_inventory",
+                    mode=mode,
+                    fault=fault,
+                    child_exit_code=child.returncode,
+                    before=before,
+                    after=after,
+                    drain_completed=drained,
+                    inventory_reconciled=inventory_reconciled,
+                    inventory_verified_by_drain=inventory_reconciled and after is not None,
+                    drain_error=drain_error,
+                    inventory_error=inventory_error,
+                    prior_operations=prior["operations"],
+                    operations=stats.get("operations"),
+                    live=[stats.get("live_count"), stats.get("live_bytes")],
+                    peak=[stats.get("peak_count"), stats.get("peak_bytes")],
+                    failed_deletes=stats.get("failed_deletes"),
+                    transport_failures=stats.get("transport_failures"),
+                    transport_failure_total_before=prior.get("transport_failure_total", 0),
+                    transport_failure_total_after=stats.get("transport_failure_total"),
+                    transport_failure_events=[
+                        event for event in stats.get("transport_failure_events", [])
+                        if event["sequence"] > prior.get("transport_failure_total", 0)
+                    ],
+                    object_failures=failures,
+                    object_failure_total=failure_total(),
+                    error_type=type(error).__name__,
+                    error=str(error)[:256],
+                )
+            raise
+    finally:
+        run.bucket._exchange = original_exchange
+    after = run.bucket.inventory()
+    required = set(protected)
+    require(required <= set(after), "interrupted open lost protected objects")
+    stats = run.bucket.stats()
+    record(
+        "interrupted_inventory",
+        mode=mode,
+        fault=fault,
+        seconds=time.monotonic() - start,
+        before=before,
+        after=after,
+        prior_operations=prior["operations"],
+        operations=stats["operations"],
+        live=[stats["live_count"], stats["live_bytes"]],
+        peak=[stats["peak_count"], stats["peak_bytes"]],
+        failed_deletes=stats["failed_deletes"],
+        transport_failures=stats["transport_failures"],
+        protected=sorted(required),
+    )
+    return after
+
+
+def manifest_only_open_gap(run, expected_epoch, protected=()):
+    before = run.bucket.inventory()
+    prior = run.bucket.stats()
+    run.bucket.arm("fence")
+    with run.worker("resume") as child:
+        run.bucket.wait()
+        _, diagnostics = child.communicate(timeout=10)
+        require(child.returncode != 0, "stock open survived a refused fence PUT")
+    run.bucket.release()
+    run.drain()
+    interrupted = run.bucket.inventory()
+    current = run.bucket.stats()
+    manifest_prefix = f"ms110-v3/{run.bucket.name}/manifest/"
+    before_ids = [
+        int(Path(key).stem) for key in before if key.startswith(manifest_prefix)
+    ]
+    after_ids = [
+        int(Path(key).stem) for key in interrupted if key.startswith(manifest_prefix)
+    ]
+    require(before_ids and after_ids, "missing manifest around refused fence PUT")
+    equal(max(after_ids), max(before_ids) + 1)
+    new_objects = {key: size for key, size in interrupted.items() if key not in before}
+    manifest_key = f"{manifest_prefix}{max(after_ids):020}.manifest"
+    require(
+        set(interrupted) == set(before) | {manifest_key}
+        and all(interrupted[key] == size for key, size in before.items())
+        and set(new_objects) == {manifest_key},
+        "manifest-only interruption left an unexpected object class",
+    )
+    required = set(protected)
+    require(required <= set(interrupted), "manifest-only interruption lost protected objects")
+    operation_delta = overlap.delta(prior["operations"], current["operations"])
+    class_delta = overlap.delta(prior["operations_by_class"], current["operations_by_class"])
+    equal(operation_delta["PUT"]["requests"], 2)
+    equal(operation_delta["PUT"]["statuses"], {"200": 1, "503": 1})
+    require(
+        all(operation_delta.get(kind, {}).get("requests", 0) == 0 for kind in ("DELETE", "MULTI_DELETE")),
+        "manifest-only interruption attempted deletion",
+    )
+    equal(class_delta["manifest"]["PUT"]["requests"], 1)
+    equal(class_delta["wal"]["PUT"]["statuses"], {"503": 1})
+    require(current["fences_failed"] == prior["fences_failed"] + 1,
+            "refused fence PUT was not observed exactly once")
+    with run.worker("inspect-stale") as child:
+        observed = json.loads(base.line(child.stdout))
+        equal(child.wait(timeout=20), 0)
+    equal(observed["epoch"], expected_epoch + 1)
+    run.drain()
+    settled = run.bucket.inventory()
+    equal(settled, interrupted)
+    record(
+        "stock_manifest_only_gap",
+        expected_epoch=expected_epoch,
+        observed_epoch=observed["epoch"],
+        manifest_id_before=max(before_ids),
+        manifest_id_after=max(after_ids),
+        new_objects=new_objects,
+        operation_delta=operation_delta,
+        operation_class_delta=class_delta,
+        interrupted_inventory=interrupted,
+        settled_inventory=settled,
+        diagnostics=diagnostics,
+    )
+    return settled
+
+
+def drain_state(line):
+    match = re.fullmatch(
+        r"DRAIN VERIFIED files=(\d+) after=(\d+) through=(\d+) seq=(\d+) "
+        r"manifest_epoch=(\d+) verified_epoch=(\d+) continuation=(Normal|High|Low) "
+        r"ready_tail=(\d+) "
+        r"checkpoints=([-\d:,]+)",
+        line,
+    )
+    require(match is not None, f"invalid verified drain line: {line}")
+    files, after, through, seq, manifest_epoch, verified_epoch = map(int, match.groups()[:6])
+    return (
+        files,
+        after,
+        through,
+        seq,
+        manifest_epoch,
+        verified_epoch,
+        match.group(7),
+        int(match.group(8)),
+        checkpoint_state(match.group(9)),
+    )
+
+
+def checkpoint_state(value):
+    if value == "-":
+        return {}
+    result = {}
+    for item in value.split(","):
+        checkpoint_id, manifest_id, expiry = item.split(":")
+        result[(int(checkpoint_id), int(manifest_id))] = None if expiry == "-" else int(expiry)
+    return result
+
+
+def expected_checkpoint_state(refs):
+    result = {}
+    for checkpoint in refs["head"]["checkpoints"]:
+        expire_time = checkpoint["expire_time"]
+        expiry = (
+            None
+            if expire_time is None
+            else int(datetime.fromisoformat(expire_time.replace("Z", "+00:00")).timestamp() * 1000)
+        )
+        result[(int(checkpoint["id"]), int(checkpoint["manifest_id"]))] = expiry
+    return result
+
+
+def assert_checkpoint_state(refs, observed, now_ms=None):
+    if refs is None:
+        return
+    now_ms = int(time.time() * 1000) if now_ms is None else now_ms
+    actual = checkpoint_state(observed) if isinstance(observed, str) else observed
+    expected = expected_checkpoint_state(refs)
+    for identity, expiry in actual.items():
+        require(identity in expected, "unexpected checkpoint reference appeared during drain")
+        equal(expiry, expected[identity])
+    for identity, expiry in expected.items():
+        if expiry is None or expiry > now_ms:
+            require(identity in actual, "still-live checkpoint reference was removed")
+            equal(actual[identity], expiry)
+
+
+def drain_process(
+    run,
+    fault=None,
+    expected_files=None,
+    protected=(),
+    expected_manifest_epoch=None,
+    expected_verified_epoch=None,
+    expected_continuation=None,
+    expected_replay_after=None,
+    expected_refs=None,
+    expected_ready_tail=None,
+):
+    before = run.bucket.inventory()
+    prior_stats = run.bucket.stats()
+    prior_operations = prior_stats["operations"]
+    start = time.monotonic()
+    result = None
+    with run.worker("drain", fault=fault) as child:
+        if fault:
+            seen = []
+            while len(seen) < 64:
+                line = base.line(child.stderr)
+                seen.append(line)
+                if line == f"HIT {fault}":
+                    break
+            require(seen and seen[-1] == f"HIT {fault}", f"missed {fault} gate: {seen}")
+            verified = next((line for line in seen if line.startswith("DRAIN VERIFIED ")), None)
+            require(verified is not None, "missing verified drain range")
+            (
+                files,
+                after,
+                through,
+                seq,
+                manifest_epoch,
+                verified_epoch,
+                continuation,
+                ready_tail,
+                checkpoints,
+            ) = drain_state(verified)
+            require(files == expected_files and through - after == files, "wrong verified drain range")
+            require(expected_replay_after is None or after == expected_replay_after, "wrong prior replay watermark")
+            assert_checkpoint_state(expected_refs, checkpoints)
+            require(
+                expected_manifest_epoch is None or manifest_epoch == expected_manifest_epoch,
+                "unexpected pre-drain manifest epoch",
+            )
+            require(
+                expected_verified_epoch is None or verified_epoch == expected_verified_epoch,
+                "unexpected verified epoch",
+            )
+            require(
+                expected_continuation is None or continuation == expected_continuation,
+                "unexpected selected continuation",
+            )
+            require(
+                expected_ready_tail is None or ready_tail == expected_ready_tail,
+                "unexpected selected recovery tail",
+            )
+            opened = next((line for line in seen if line.startswith("DRAIN OPENED ")), None)
+            require(opened is not None, "missing post-fence drain observation")
+            opened_match = re.fullmatch(
+                r"DRAIN OPENED prior_epoch=(\d+) writer_epoch=(\d+) files=(\d+) "
+                r"continuation=(Normal|High|Low) checkpoints=([-\d:,]+)",
+                opened,
+            )
+            require(opened_match is not None, f"invalid post-fence drain observation: {opened}")
+            prior_epoch, writer_epoch, opened_files = map(int, opened_match.groups()[:3])
+            require(writer_epoch == prior_epoch + 1 and opened_files == files, "wrong interrupted drain epoch")
+            require(opened_match.group(4) == continuation, "drain continuation changed during open")
+            assert_checkpoint_state(expected_refs, opened_match.group(5))
+            record(
+                "drain_fault_gate",
+                lines=seen,
+                files=files,
+                after=after,
+                through=through,
+                seq=seq,
+                manifest_epoch=manifest_epoch,
+                verified_epoch=verified_epoch,
+                continuation=continuation,
+                ready_tail=ready_tail,
+                post_open_epoch=writer_epoch,
+                pid=child.pid,
+            )
+            child.kill()
+        else:
+            output, diagnostics = child.communicate("", timeout=30)
+            equal(child.returncode, 0)
+            equal(json.loads(output), {"drained": True})
+            complete = next(
+                (line for line in diagnostics.splitlines() if line.startswith("DRAIN COMPLETE ")),
+                None,
+            )
+            require(complete is not None, "missing durable drain confirmation")
+            verified = next(
+                (line for line in diagnostics.splitlines() if line.startswith("DRAIN VERIFIED ")),
+                None,
+            )
+            require(verified is not None, "missing verified drain range")
+            (
+                verified_files,
+                after,
+                through,
+                verified_seq,
+                manifest_epoch,
+                verified_epoch,
+                continuation_before,
+                ready_tail,
+                checkpoints,
+            ) = drain_state(verified)
+            require(expected_replay_after is None or after == expected_replay_after, "wrong prior replay watermark")
+            assert_checkpoint_state(expected_refs, checkpoints)
+            require(
+                expected_manifest_epoch is None or manifest_epoch == expected_manifest_epoch,
+                "unexpected pre-drain manifest epoch",
+            )
+            require(
+                expected_verified_epoch is None or verified_epoch == expected_verified_epoch,
+                "unexpected verified epoch",
+            )
+            require(
+                expected_continuation is None or continuation_before == expected_continuation,
+                "unexpected selected continuation",
+            )
+            require(
+                expected_ready_tail is None or ready_tail == expected_ready_tail,
+                "unexpected selected recovery tail",
+            )
+            opened = next((line for line in diagnostics.splitlines() if line.startswith("DRAIN OPENED ")), None)
+            require(opened is not None, "missing post-fence drain observation")
+            opened_match = re.fullmatch(
+                r"DRAIN OPENED prior_epoch=(\d+) writer_epoch=(\d+) files=(\d+) "
+                r"continuation=(Normal|High|Low) checkpoints=([-\d:,]+)",
+                opened,
+            )
+            require(opened_match is not None, f"invalid post-fence drain observation: {opened}")
+            prior_epoch, writer_epoch, opened_files = map(int, opened_match.groups()[:3])
+            require(writer_epoch == prior_epoch + 1 and opened_files == verified_files, "wrong drain epoch")
+            require(opened_match.group(4) == continuation_before, "drain continuation changed during open")
+            assert_checkpoint_state(expected_refs, opened_match.group(5))
+            match = re.fullmatch(
+                r"DRAIN COMPLETE files=(\d+) epoch=(\d+) replay_after=(\d+) last_l0_seq=(\d+) "
+                r"next_wal=(\d+) continuation=(Normal|High|Low) ready_tail=(\d+) checkpoints=([-\d:,]+)",
+                complete,
+            )
+            require(match is not None, f"invalid drain confirmation: {complete}")
+            files, epoch, replay_after, last_l0_seq, next_wal = map(int, match.groups()[:5])
+            continuation = match.group(6)
+            ready_tail = int(match.group(7))
+            require(files == expected_files == verified_files and epoch > 0, "wrong drain confirmation identity")
+            require(
+                expected_manifest_epoch is None or epoch == expected_manifest_epoch + 1,
+                "wrong successful drain epoch",
+            )
+            require(through - after == files and replay_after == through, "wrong drained WAL watermark")
+            require(
+                expected_replay_after is None or replay_after == expected_replay_after + files,
+                "wrong final replay watermark",
+            )
+            assert_checkpoint_state(expected_refs, match.group(8))
+            require(next_wal == replay_after + 1 and last_l0_seq == verified_seq + 1, "wrong drain result")
+            record(
+                "drain_result",
+                output=output.strip(),
+                diagnostics=diagnostics,
+                files=files,
+                epoch=epoch,
+                replay_after=replay_after,
+                last_l0_seq=last_l0_seq,
+                next_wal=next_wal,
+                continuation=continuation,
+                ready_tail=ready_tail,
+                manifest_epoch_before=manifest_epoch,
+                owner_epoch_before=owner_epoch,
+                continuation_before=continuation_before,
+            )
+            result = {
+                "files": files,
+                "epoch": epoch,
+                "replay_after": replay_after,
+                "last_l0_seq": last_l0_seq,
+                "next_wal": next_wal,
+                "continuation": continuation,
+                "ready_tail": ready_tail,
+            }
+    run.drain()
+    interrupted_inventory = run.bucket.inventory()
+    interrupted_stats = run.bucket.stats()
+    operation_delta = overlap.delta(prior_operations, interrupted_stats["operations"])
+    operation_class_delta = overlap.delta(
+        prior_stats["operations_by_class"], interrupted_stats["operations_by_class"]
+    )
+    after = interrupted_inventory
+    required = set(protected)
+    require(required <= set(after), "drain interruption lost protected objects")
+    stats = run.bucket.stats()
+    if fault:
+        equal(operation_delta["PUT"]["requests"], 1)
+        equal(operation_delta["PUT"]["statuses"], {"200": 1})
+        require(
+            all(operation_delta.get(kind, {}).get("requests", 0) == 0 for kind in ("DELETE", "MULTI_DELETE")),
+            "interrupted drain attempted deletion",
+        )
+        equal(operation_class_delta["manifest"]["PUT"]["requests"], 1)
+        new_objects = {key: size for key, size in interrupted_inventory.items() if key not in before}
+        manifest_prefix = f"ms110-v3/{run.bucket.name}/manifest/"
+        before_manifest_ids = [
+            int(Path(key).stem) for key in before if key.startswith(manifest_prefix)
+        ]
+        after_manifest_ids = [
+            int(Path(key).stem) for key in interrupted_inventory if key.startswith(manifest_prefix)
+        ]
+        require(before_manifest_ids and after_manifest_ids, "missing drain manifest inventory")
+        equal(max(after_manifest_ids), max(before_manifest_ids) + 1)
+        manifest_key = f"{manifest_prefix}{max(after_manifest_ids):020}.manifest"
+        require(
+            set(interrupted_inventory) == set(before) | {manifest_key}
+            and all(interrupted_inventory[key] == size for key, size in before.items())
+            and set(new_objects) == {manifest_key},
+            "interrupted drain created an unexpected object class",
+        )
+    record(
+        "drain_inventory",
+        fault=fault,
+        seconds=time.monotonic() - start,
+        before=before,
+        interrupted_inventory=interrupted_inventory,
+        after=after,
+        operation_delta=operation_delta,
+        operation_class_delta=operation_class_delta,
+        new_objects=(new_objects if fault else None),
+        operations=stats["operations"],
+        live=[stats["live_count"], stats["live_bytes"]],
+        peak=[stats["peak_count"], stats["peak_bytes"]],
+        failed_deletes=stats["failed_deletes"],
+        transport_failures=stats["transport_failures"],
+        protected=sorted(required),
+    )
+    return after, result
+
+
+def source_pin(root):
+    source = subprocess.run(
+        ["git", "-C", root, "rev-parse", "HEAD"],
+        check=True,
+        text=True,
+        capture_output=True,
+    ).stdout.strip()
+    tree = subprocess.run(
+        ["git", "-C", root, "rev-parse", "HEAD^{tree}"],
+        check=True,
+        text=True,
+        capture_output=True,
+    ).stdout.strip()
+    diff = subprocess.run(
+        ["git", "-C", root, "diff", "--binary", "HEAD", "--"],
+        check=True,
+        capture_output=True,
+    ).stdout
+    untracked = subprocess.run(
+        ["git", "-C", root, "ls-files", "--others", "--exclude-standard", "-z"],
+        check=True,
+        capture_output=True,
+    ).stdout.split(b"\0")
+    digest = hashlib.sha256(bytes.fromhex(tree))
+    digest.update(diff)
+    for name in sorted(filter(None, untracked)):
+        path = Path(root, os.fsdecode(name))
+        digest.update(b"\0" + name + b"\0")
+        digest.update(os.fsencode(os.readlink(path)) if path.is_symlink() else path.read_bytes())
+    return source, digest.hexdigest()
+
+
+def record_fixture_pin(run, case, source_revision, source_tree_sha256, binary_sha256, pg_settings_sha256):
+    silo = getattr(run.bucket, "attestation", None)
+    require(silo is not None, "missing supervisor-owned Silo attestation")
+    source, tree = source_pin(ROOT)
+    binary_hash = hashlib.sha256(run.binary.read_bytes()).hexdigest()
+    pg_config = run.root / "pg" / "postgresql.conf"
+    observed_settings = {
+        name: run.sql(f"SHOW {name}")
+        for name in (
+            "autovacuum",
+            "listen_addresses",
+            "log_temp_files",
+            "max_connections",
+            "max_parallel_workers",
+            "max_replication_slots",
+            "max_wal_senders",
+            "max_wal_size",
+            "max_worker_processes",
+            "max_slot_wal_keep_size",
+            "port",
+            "shared_buffers",
+            "temp_file_limit",
+            "unix_socket_directories",
+            "unix_socket_permissions",
+            "wal_level",
+            "wal_sender_timeout",
+        )
+    }
+    require(observed_settings["unix_socket_directories"] == str(run.root), "wrong PostgreSQL socket path")
+    observed_settings["unix_socket_directories"] = "<fixture-root>"
+    settings_hash = hashlib.sha256(
+        json.dumps(observed_settings, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    require(binary_hash == binary_sha256, "binary hash mismatch")
+    require(settings_hash == pg_settings_sha256, "PostgreSQL settings hash mismatch")
+    require(source_revision == source, "source revision mismatch")
+    require(source_tree_sha256 == tree, "source tree hash mismatch")
+    starting_inventory = run.bucket.inventory()
+    equal(starting_inventory, {})
+    record(
+        "fixture_pin",
+        case=case,
+        source_revision=source_revision,
+        source_tree_sha256=source_tree_sha256,
+        binary_sha256=binary_hash,
+        postgresql_config_sha256=hashlib.sha256(pg_config.read_bytes()).hexdigest(),
+        postgresql_settings=observed_settings,
+        postgresql_settings_sha256=settings_hash,
+        postgresql_version=run.sql("SHOW server_version_num"),
+        silo_image=SILO_IMAGE,
+        silo=silo,
+        bucket=run.bucket.name,
+        starting_inventory=starting_inventory,
+        max_workers=20,
+        max_seconds=180,
+        max_requests=8192,
+        object_ceiling=768,
+        byte_ceiling=48 << 20,
+        outbound_egress="permitted by dedicated bridge; not filtered or measured",
+        containment_stop_is_failure=True,
+        cleanup_grace_seconds=5,
+        worker_rss_observation=384 << 20,
+    )
+    space = os.statvfs(run.root)
+    free = space.f_bavail * space.f_frsize
+    require(free >= 1 << 30, "insufficient PostgreSQL disk headroom")
+    record("postgres_disk_headroom", free_bytes=free, observed_cap=512 << 20, max_file_bytes=64 << 20)
+    run.check_postgres_disk()
+    require(run.sql("SHOW server_version_num") == "180007", "requires PostgreSQL 18.7")
+    equal(run.sql("SELECT count(*) FROM pg_replication_slots"), "0")
+    equal(
+        run.sql("SELECT string_agg(relname, ',' ORDER BY relname) FROM pg_class "
+                "WHERE relkind IN ('r','p') AND relnamespace='public'::regnamespace"),
+        "customers,orders",
+    )
+    equal(
+        run.sql("SELECT count(*) FROM ((SELECT customer_id,region FROM customers "
+                "EXCEPT ALL VALUES (1,'North'),(2,'South')) UNION ALL "
+                "(VALUES (1,'North'),(2,'South') EXCEPT ALL SELECT customer_id,region FROM customers)) d"),
+        "0",
+    )
+    equal(
+        run.sql("SELECT count(*) FROM ((SELECT order_id,customer_id,amount FROM orders "
+                "EXCEPT ALL VALUES (101,1,10.00::numeric),(102,1,20.00),(103,2,7.00)) UNION ALL "
+                "(VALUES (101,1,10.00::numeric),(102,1,20.00),(103,2,7.00) "
+                "EXCEPT ALL SELECT order_id,customer_id,amount FROM orders)) d"),
+        "0",
+    )
+    equal(
+        run.sql("SELECT string_agg(c.relname, ',' ORDER BY c.relname) "
+                "FROM pg_publication_tables p JOIN pg_class c ON c.relname=p.tablename "
+                "WHERE p.pubname='wfpub' AND p.schemaname='public'"),
+        "customers,orders",
+    )
+    equal(
+        run.sql("SELECT count(*) FROM pg_class WHERE relkind IN ('r','p') "
+                "AND relnamespace='public'::regnamespace AND relreplident <> 'f'"),
+        "0",
+    )
+
+
+def recovery_tail(run, target, source_revision, source_tree_sha256, binary_sha256, pg_settings_sha256):
+    require(target in (63, 64, 65, 66), "invalid recovery fixture boundary")
+    record_fixture_pin(
+        run,
+        run.case,
+        source_revision,
+        source_tree_sha256,
+        binary_sha256,
+        pg_settings_sha256,
+    )
+    pressure_cutoff = None
+    with initialized_process(run, healthy=True, fault="hold-checkpoints", kill=True) as (
+        initial,
+        ask,
+    ):
+        if run.case == "tail68pressure":
+            initial, pressure_cutoff = gc_boundary(run, initial, ask)
+        baseline = ask("stats")
+        replay_after = baseline["replay_after"]
+        initial_wal_ids = verified_wal_ids(run, replay_after)
+        require(1 <= len(initial_wal_ids) <= target, "initial WAL tail exceeds target")
+        if run.case != "tail68pressure":
+            equal(initial_wal_ids, [replay_after + 1])
+        current = initial
+        for index in range(len(initial_wal_ids), target):
+            current = run.change(
+                current,
+                f"UPDATE orders SET amount={21 + index % 50} WHERE order_id=102;",
+                [("O", 102)],
+            )
+            run.feedback(current["cut"])
+            run.check_budget()
+            if index % 8 == 7:
+                record("postgres_disk", **run.check_postgres_disk())
+        refs = ask("references")
+        equal(
+            refs["recovery"],
+            {"continuation": "Normal", "ready_tail": 1080},
+        )
+        protected = reference_keys(run, refs)
+        inventory = run.bucket.inventory()
+        staged = verified_wal_ids(run, replay_after, inventory)
+        equal(staged, list(range(replay_after + 1, replay_after + target + 1)))
+        equal(refs["head"]["replay_after_wal_id"], replay_after)
+        run.observe(ask, current)
+        record(
+            "staged_tail",
+            target=target,
+            replay_after=replay_after,
+            initial_wal_ids=initial_wal_ids,
+            wal_ids=staged,
+            inventory=inventory,
+            manifest=refs["head"],
+            manifest_epoch_before=baseline["epoch"],
+            protected=refs["protected"],
+            expected=current,
+        )
+    staged_after = run.bucket.inventory()
+    equal(verified_wal_ids(run, replay_after, staged_after), staged)
+
+    if run.case == "tail66gap":
+        gap = manifest_only_open_gap(run, baseline["epoch"], protected)
+        gap_ids = verified_wal_ids(run, replay_after, gap)
+        equal(gap_ids, staged)
+        record(
+            "writable_suffix_interruption_boundary",
+            files=len(gap_ids),
+            manifest_epoch_before=baseline["epoch"],
+            manifest_epoch_after=baseline["epoch"] + 1,
+            inventory=gap,
+        )
+        interrupted = None
+        for attempt in range(2):
+            interrupted, _ = drain_process(
+                run,
+                "drain-owner-before-flush",
+                len(gap_ids),
+                protected,
+                expected_manifest_epoch=baseline["epoch"] + attempt + 1,
+                expected_verified_epoch=baseline["epoch"],
+                expected_continuation="Normal",
+                expected_replay_after=replay_after,
+                expected_refs=refs,
+                expected_ready_tail=1080,
+            )
+            equal(verified_wal_ids(run, replay_after, interrupted), gap_ids)
+            record("interrupted_normal_suffix_drain", attempt=attempt + 1, inventory=interrupted)
+        drained, low_result = drain_process(
+            run,
+            expected_files=len(gap_ids),
+            protected=protected,
+            expected_manifest_epoch=baseline["epoch"] + 3,
+            expected_verified_epoch=baseline["epoch"],
+            expected_continuation="Normal",
+            expected_replay_after=replay_after,
+            expected_refs=refs,
+            expected_ready_tail=1080,
+        )
+        require(drained != interrupted, "successful high-suffix drain made no durable mutation")
+        require(
+            low_result["continuation"] == "Low"
+            and low_result["ready_tail"] == 709
+            and low_result["epoch"] == baseline["epoch"] + 4,
+            "Normal/66 drain did not preserve Low/709 continuation",
+        )
+        require_physical_reserve(run, "Normal_66_after_three_gap_drain", 576, 34 << 20)
+        recovered = continue_after_physical_boundary(
+            run,
+            current,
+            inspect_after=False,
+            dml="UPDATE orders SET amount=7 WHERE order_id=102;",
+            keys=[("O", 102)],
+            expected_refs=refs,
+        )
+        epoch = run.inspect(recovered)
+        require(epoch == low_result["epoch"] + 1, "recovered source epoch did not advance exactly once")
+        return
+
+    fresh_fence_only = run.case.startswith("tail67freshfence")
+    fence_only = fresh_fence_only or run.case.startswith("tail67fence")
+    if fresh_fence_only:
+        second = interrupt_at(run, "resume", "owner-before-write", baseline["epoch"], protected)
+        second_ids = verified_wal_ids(run, replay_after, second)
+        equal(second_ids, list(range(replay_after + 1, replay_after + target + 2)))
+        assert_fence_only(run, second, second_ids)
+        equal(len(second_ids), target + 1)
+        owner_epoch = baseline["epoch"]
+        owner_tail = 1080
+        second_manifest_epoch = baseline["epoch"] + 1
+        interruption = "fresh-owner-fence-only"
+    else:
+        first = interrupt_at(run, "resume", "owner-durable", baseline["epoch"], protected)
+        first_ids = verified_wal_ids(run, replay_after, first)
+        equal(first_ids, list(range(replay_after + 1, replay_after + target + 3)))
+        assert_fence_owner(run, first, first_ids)
+        if run.case in ("tail65", "tail66"):
+            equal(len(first_ids), target + 2)
+            record("writable_suffix_boundary", files=len(first_ids), inventory=first)
+            continue_after_physical_boundary(run, current)
+            return
+
+        second = interrupt_at(
+            run,
+            "resume",
+            "owner-before-write" if fence_only else "owner-durable",
+            baseline["epoch"] + 1,
+            protected,
+        )
+        second_ids = verified_wal_ids(run, replay_after, second)
+        extra_files = 3 if fence_only else 4
+        equal(second_ids, list(range(replay_after + 1, replay_after + target + extra_files + 1)))
+        if fence_only:
+            assert_fence_only(run, second, second_ids)
+        else:
+            assert_fence_owner(run, second, second_ids)
+        equal(len(second_ids), target + extra_files)
+        owner_epoch = baseline["epoch"] + (1 if fence_only else 2)
+        owner_tail = 1821 if fence_only else 1637
+        second_manifest_epoch = baseline["epoch"] + 2
+        interruption = "fence-only" if fence_only else "owner-durable"
+    record(
+        "second_interruption_boundary",
+        target=target,
+        wal_ids=second_ids,
+        prior_owner_epoch=owner_epoch,
+        prior_owner_tail=owner_tail,
+        manifest_epoch=second_manifest_epoch,
+        interruption=interruption,
+    )
+    verified_epoch = owner_epoch + (1 if fence_only else 0)
+
+    interrupted = None
+    for attempt in range(2):
+        interrupted, _ = drain_process(
+            run,
+            "drain-owner-before-flush",
+            len(second_ids),
+            protected,
+            expected_manifest_epoch=second_manifest_epoch + attempt,
+            expected_verified_epoch=verified_epoch,
+            expected_continuation="Normal",
+            expected_replay_after=replay_after,
+            expected_refs=refs,
+            expected_ready_tail=owner_tail,
+        )
+        equal(verified_wal_ids(run, replay_after, interrupted), second_ids)
+        record("interrupted_drain", attempt=attempt + 1, files=len(second_ids), inventory=interrupted)
+    drained, high_result = drain_process(
+        run,
+        expected_files=len(second_ids),
+        protected=protected,
+        expected_manifest_epoch=second_manifest_epoch + 2,
+        expected_verified_epoch=verified_epoch,
+        expected_continuation="Normal",
+        expected_replay_after=replay_after,
+        expected_refs=refs,
+        expected_ready_tail=owner_tail,
+    )
+    require(drained != interrupted, "successful drain made no durable mutation")
+    if run.case in (
+        "tail67",
+        "tail67fence",
+        "tail67fence-two",
+        "tail67freshfence",
+        "tail67freshfence-two",
+        "tail68",
+        "tail68pressure",
+        "tail67-two",
+        "tail68-two",
+    ):
+        finish_high_continuation(run, current, high_result, refs, pressure_cutoff)
+        return
+    with run.process("resume") as (ask, _):
+        equal(ask(), {"ready": current["cut"]})
+        assert_protected_references(run, ask("references"))
+        run.observe(ask, current)
+        next_state = run.change(
+            current,
+            "UPDATE orders SET amount=7 WHERE order_id=102;",
+            [("O", 102)],
+        )
+        run.observe(ask, next_state)
+    require(time.monotonic() - run.started < 180, "fixture execution budget")
+
+
+def assert_fence_only(run, inventory, ids):
+    require(bool(ids), "expected an unopened writer fence")
+    key = f"ms110-v3/{run.bucket.name}/wal/{ids[-1]:020}.sst"
+    equal(inventory[key], 0)
+
+
+def finish_high_continuation(run, current, high_result, refs, pressure_cutoff):
+    replay_after = high_result["replay_after"]
+    protected = reference_keys(run, refs)
+    require(high_result["continuation"] == "High", "high drain did not retain continuation")
+    require(high_result["ready_tail"] == 1451, "high drain did not persist the low-maintenance runway")
+    if pressure_cutoff is None:
+        before = run.bucket.inventory()
+        prior = run.bucket.stats()
+        run.reject("verified WAL or writer epoch requires exclusive native drain", mode="resume")
+        run.drain()
+        refused = run.bucket.inventory()
+        equal(refused, before)
+        delta = overlap.delta(prior["operations"], run.bucket.stats()["operations"])
+        require("PUT" not in delta and "DELETE" not in delta, "High continuation refusal mutated storage")
+        require(verified_wal_ids(run, replay_after, refused) == [], "High continuation changed WAL coverage")
+        require(protected <= set(refused), "High continuation refusal lost protected objects")
+        record("high_continuation_requires_maintenance", previous_drain=high_result, inventory=refused, requests=delta)
+    if pressure_cutoff is not None:
+        failed_delete_reclamation(
+            run,
+            pressure_cutoff,
+            "post_high_before_low_maintenance",
+            required_before=protected,
+            refs=refs,
+            inject_failure=True,
+            mode="drain",
+            target_objects=575,
+            target_bytes=27 << 20,
+        )
+    interrupted = None
+    for attempt in range(2):
+        interrupted, _ = drain_process(
+            run,
+            "drain-owner-before-flush",
+            0,
+            protected,
+            expected_manifest_epoch=high_result["epoch"] + attempt,
+            expected_verified_epoch=high_result["epoch"],
+            expected_continuation="High",
+            expected_replay_after=replay_after,
+            expected_refs=refs,
+            expected_ready_tail=1451,
+        )
+        equal(verified_wal_ids(run, replay_after, interrupted), [])
+        record("interrupted_low_gap_drain", attempt=attempt + 1, files=0, inventory=interrupted)
+    low_inventory, low_result = drain_process(
+        run,
+        expected_files=0,
+        protected=protected,
+        expected_manifest_epoch=high_result["epoch"] + 2,
+        expected_verified_epoch=high_result["epoch"],
+        expected_continuation="High",
+        expected_replay_after=replay_after,
+        expected_refs=refs,
+        expected_ready_tail=1451,
+    )
+    require(low_inventory != interrupted, "successful low-gap drain made no durable mutation")
+    require(
+        low_result["continuation"] == "Low"
+        and low_result["ready_tail"] == 1264
+        and low_result["epoch"] == high_result["epoch"] + 3
+        and low_result["replay_after"] == replay_after,
+        "low-gap drain did not commit the exact durable boundary",
+    )
+    equal(verified_wal_ids(run, low_result["replay_after"], low_inventory), [])
+    if pressure_cutoff is not None:
+        failed_delete_reclamation(
+            run,
+            pressure_cutoff,
+            "post_low_before_ready",
+            required_before=protected,
+            refs=refs,
+            mode="resume",
+            target_objects=700,
+            target_bytes=40 << 20,
+        )
+    require_physical_reserve(run, "first_low_stock_open", 576, 34 << 20)
+    first = continue_after_physical_boundary(
+        run,
+        current,
+        inspect_after=False,
+        expected_refs=refs,
+        expected_ready_tail_before=1264,
+        expected_ready_tail_after=1080,
+        stage="Low_1264_to_1080",
+    )
+    require_physical_reserve(run, "second_low_stock_open", 576, 34 << 20)
+    second = continue_after_physical_boundary(
+        run,
+        first,
+        inspect_after=False,
+        dml="UPDATE orders SET amount=9 WHERE order_id=103;",
+        keys=[("O", 103)],
+        expected_refs=refs,
+        expected_ready_tail_before=1080,
+        expected_ready_tail_after=896,
+        stage="Low_1080_to_896",
+    )
+    require_physical_reserve(
+        run,
+        "Low_896_sentinel",
+        318,
+        17 * (1 << 20) + (1 << 19),
+    )
+    if pressure_cutoff is None:
+        before = run.bucket.inventory()
+        prior = run.bucket.stats()
+        run.reject("verified WAL or writer epoch requires exclusive native drain", mode="resume")
+        run.drain()
+        refused = run.bucket.inventory()
+        equal(refused, before)
+        delta = overlap.delta(prior["operations"], run.bucket.stats()["operations"])
+        require("PUT" not in delta and "DELETE" not in delta, "Low sentinel refusal mutated storage")
+        record("low_sentinel_requires_drain", inventory=refused, requests=delta)
+    interrupted = None
+    for attempt in range(2):
+        interrupted, _ = drain_process(
+            run,
+            "drain-owner-before-flush",
+            0,
+            protected,
+            expected_continuation="Low",
+            expected_replay_after=None,
+            expected_refs=refs,
+        )
+        record("interrupted_low_sentinel_drain", attempt=attempt + 1, inventory=interrupted)
+    low_inventory, low_result = drain_process(
+        run,
+        expected_files=0,
+        protected=protected,
+        expected_continuation="Low",
+        expected_replay_after=None,
+        expected_refs=refs,
+    )
+    require(low_result["continuation"] == "Low" and low_result["ready_tail"] == 709,
+            "Low sentinel drain did not preserve the final ready tail")
+    require(low_inventory != interrupted, "successful Low sentinel drain made no durable mutation")
+    require_physical_reserve(run, "post_Low_709_reopen", 576, 34 << 20)
+    if pressure_cutoff is None:
+        run.inspect(second)
+    continue_after_physical_boundary(
+        run,
+        second,
+        inspect_after=False,
+        dml="UPDATE orders SET amount=8 WHERE order_id=102;",
+        keys=[("O", 102)],
+    )
+    require(time.monotonic() - run.started < 180, "fixture execution budget")
+
+
+def low577_recovery(run, source_revision, source_tree_sha256, binary_sha256, pg_settings_sha256):
+    record_fixture_pin(
+        run,
+        run.case,
+        source_revision,
+        source_tree_sha256,
+        binary_sha256,
+        pg_settings_sha256,
+    )
+    with initialized_process(run, healthy=True, fault="hold-checkpoints", kill=True) as (
+        current,
+        ask,
+    ):
+        baseline = ask("stats")
+        replay_after = baseline["replay_after"]
+        for index in range(64):
+            current = run.change(
+                current,
+                f"UPDATE orders SET amount={20 + index % 50} WHERE order_id=102;",
+                [("O", 102)],
+            )
+            run.feedback(current["cut"])
+            run.check_budget()
+        refs = ask("references")
+        equal(
+            refs["recovery"],
+            {"continuation": "Normal", "ready_tail": 1080},
+        )
+        protected = reference_keys(run, refs)
+        inventory = run.bucket.inventory()
+        staged = verified_wal_ids(run, replay_after, inventory)
+        equal(staged, list(range(replay_after + 1, replay_after + 65)))
+        run.observe(ask, current)
+        record(
+            "low577_staged_suffix",
+            replay_after=replay_after,
+            wal_ids=staged,
+            manifest_epoch=baseline["epoch"],
+            inventory=inventory,
+            references=refs,
+        )
+    staged_after = run.bucket.inventory()
+    equal(verified_wal_ids(run, replay_after, staged_after), staged)
+    low_inventory, low_result = drain_process(
+        run,
+        expected_files=64,
+        protected=protected,
+        expected_manifest_epoch=baseline["epoch"],
+        expected_verified_epoch=baseline["epoch"],
+        expected_continuation="Normal",
+        expected_replay_after=replay_after,
+        expected_refs=refs,
+        expected_ready_tail=1080,
+    )
+    require(
+        low_result["continuation"] == "Low"
+        and low_result["ready_tail"] == 709
+        and low_result["epoch"] == baseline["epoch"] + 1,
+        "clean 64-file drain did not persist the Low/709 owner",
+    )
+    equal(verified_wal_ids(run, low_result["replay_after"], low_inventory), [])
+
+    manifest_prefix = f"ms110-v3/{run.bucket.name}/manifest/"
+    manifest_ids = [
+        int(Path(key).stem) for key in low_inventory if key.startswith(manifest_prefix)
+    ]
+    require(manifest_ids, "Low/709 manifest inventory is empty")
+    prior_inventory = low_inventory
+    prior_manifest = max(manifest_ids)
+    for attempt in range(2):
+        interrupted = manifest_only_open_gap(
+            run,
+            low_result["epoch"] + attempt,
+            protected,
+        )
+        equal(verified_wal_ids(run, low_result["replay_after"], interrupted), [])
+        manifest_ids = [
+            int(Path(key).stem) for key in interrupted if key.startswith(manifest_prefix)
+        ]
+        current_manifest = max(manifest_ids)
+        equal(current_manifest, prior_manifest + 1)
+        new_objects = {key: size for key, size in interrupted.items() if key not in prior_inventory}
+        require(len(new_objects) == 1, "manifest-only retry did not create exactly one object")
+        require(
+            set(new_objects) == {f"{manifest_prefix}{current_manifest:020}.manifest"},
+            "manifest-only retry created an unaccounted object class",
+        )
+        record(
+            "low577_manifest_only_interruption",
+            attempt=attempt + 1,
+            manifest_id_before=prior_manifest,
+            manifest_id_after=current_manifest,
+            new_objects=new_objects,
+            inventory=interrupted,
+        )
+        prior_inventory = interrupted
+        prior_manifest = current_manifest
+
+    tails = (709, 392, 328, 264, 200, 136, 72, 392)
+    for attempt, (ready_tail, next_tail) in enumerate(zip(tails, tails[1:]), 1):
+        require_physical_reserve(
+            run,
+            f"Low_ready_tail_{ready_tail}_before_open_{attempt}",
+            576,
+            34 << 20,
+        )
+        next_state = continue_after_physical_boundary(
+            run,
+            current,
+            inspect_after=False,
+            dml=f"UPDATE orders SET amount={20 + attempt} WHERE order_id=102;",
+            keys=[("O", 102)],
+            expected_refs=refs,
+            expected_ready_tail_before=ready_tail,
+            expected_ready_tail_after=next_tail,
+            stage=f"low_ready_tail_{ready_tail}_open_{attempt}",
+        )
+        epoch = run.inspect(next_state)
+        equal(epoch, low_result["epoch"] + attempt + 1)
+        record(
+            "low_persisted_tail_successful_reopen",
+            attempt=attempt,
+            persisted_tail_before_open=ready_tail,
+            persisted_tail_after_open=next_tail,
+            epoch=epoch,
+            cut=next_state["cut"],
+            inventory=run.bucket.inventory(),
+        )
+        current = next_state
+    require(time.monotonic() - run.started < 180, "fixture execution budget")
+
+
+def reference_keys(run, refs):
+    prefix = f"ms110-v3/{run.bucket.name}/"
+    required = set()
+    for manifest in [refs["head"], *refs["protected"]]:
+        require(not manifest["segments"] and not manifest["external_dbs"], "unexpected reference")
+        required.add(prefix + f"manifest/{manifest['id']:020}.manifest")
+        views = manifest["l0"] + [view for run_ in manifest["compacted"] for view in run_["sst_views"]]
+        required.update(prefix + "compacted/" + view["sst"]["id"] + ".sst" for view in views)
+    return required
+
+
+def failed_delete_reclamation(
+    run,
+    cutoff_ms,
+    boundary,
+    required_before=(),
+    inject_failure=False,
+    refs=None,
+    mode="drain",
+    target_objects=575,
+    target_bytes=None,
+):
+    started = time.monotonic()
+    before = run.bucket.inventory()
+    require(set(required_before) <= set(before), "required refs missing before cleanup")
+    prefix = f"ms110-v3/{run.bucket.name}/manifest/"
+    before_manifest_id = max(int(Path(key).stem) for key in before if key.startswith(prefix))
+    expiring_checkpoint = refs is not None and any(
+        checkpoint["expire_time"] is not None for checkpoint in refs["head"]["checkpoints"]
+    )
+    if boundary == "post_high_before_low_maintenance":
+        require(expiring_checkpoint, "finite checkpoint required for expiry-prune evidence")
+    eligible, newer = seed_inventory(
+        run,
+        target_objects,
+        sum(before.values()) if target_bytes is None else target_bytes,
+        cutoff_ms,
+    )
+    seeded = run.bucket.inventory()
+    require(len(seeded) == target_objects and newer in seeded, "recovery debt fixture missed boundary")
+    time.sleep(1.1)
+    if inject_failure:
+        failures = run.bucket.stats()["failed_deletes"]
+        run.bucket.arm("deletes")
+        first = time.monotonic()
+        run.reject("after offline collection", mode=mode)
+        run.bucket.release()
+        run.bucket.drain()
+        failed = run.bucket.stats()["failed_deletes"] - failures
+        after_failure = run.bucket.inventory()
+        require(failed > 0, "failed deletion was not observed")
+        require(set(seeded) <= set(after_failure), "failed deletion removed retained debt")
+        equal({key: after_failure[key] for key in seeded}, seeded)
+        record(
+            "failed_delete_reserve",
+            boundary=boundary,
+            attempts=failed,
+            seeded=seeded,
+            after_failure=after_failure,
+            seconds=time.monotonic() - first,
+        )
+        run.expected_failed_deletes = run.bucket.stats()["failed_deletes"]
+        retry_start = time.monotonic()
+        run.reject("after offline collection", mode=mode)
+        run.bucket.drain()
+    else:
+        retry_start = time.monotonic()
+        run.reject("after offline collection", mode=mode)
+        run.bucket.drain()
+    settled = run.bucket.inventory()
+    settled_manifest_id = max(int(Path(key).stem) for key in settled if key.startswith(prefix))
+    if expiring_checkpoint:
+        require(settled_manifest_id > before_manifest_id, "expired checkpoints were not durably pruned")
+    require(not set(eligible) & set(settled), "eligible recovery debt remains")
+    require(newer in settled, "newer noneligible SST was reclaimed")
+    record(
+        "eligible_recovery_debt_reclaimed",
+        boundary=boundary,
+        mode=mode,
+        eligible=eligible,
+        newer=newer,
+        seeded=seeded,
+        settled=settled,
+        manifest_ids=[before_manifest_id, settled_manifest_id],
+        expired_checkpoint_pruned=expiring_checkpoint,
+        reclaimed_objects=len(set(eligible) - set(settled)),
+        settled_bytes=sum(settled.values()),
+        seconds=time.monotonic() - retry_start,
+        total_seconds=time.monotonic() - started,
+    )
+    return settled
+
+
+def check_id_highwater_sample(refs):
+    highwaters = refs.get("highwaters")
+    fields = {
+        "manifest_revision",
+        "compactions_revision",
+        "writer_epoch",
+        "compactor_epoch",
+        "sequence_row",
+        "wal_id",
+        "sorted_run_id",
+    }
+    require(type(highwaters) is dict and set(highwaters) == fields, "missing ID highwaters")
+    require(
+        all(type(value) is int and value >= 0 for value in highwaters.values()),
+        "invalid ID highwater",
+    )
+    head = refs["head"]
+    sample = refs.get("inventory")
+    sample_fields = {
+        "manifest_revision",
+        "compactions_revision",
+        "last_wal_id",
+        "verified_suffix_files",
+    }
+    require(
+        type(sample) is dict and set(sample) == sample_fields,
+        "missing reference inventory sample",
+    )
+    require(
+        all(type(value) is int and value >= 0 for value in sample.values()),
+        "invalid reference inventory sample",
+    )
+    require(sample["verified_suffix_files"] <= 64, "invalid verified suffix count")
+    equal(highwaters["manifest_revision"], head["id"])
+    equal(highwaters["manifest_revision"], sample["manifest_revision"])
+    equal(highwaters["writer_epoch"], head["writer_epoch"])
+    equal(
+        highwaters["compactor_epoch"],
+        max(head["compactor_epoch"], refs["gc"]["compactions_compactor_epoch"]),
+    )
+    # Sequence is reported by the same verified WAL replay used by admission;
+    # this diagnostic does not independently decode SlateDB WAL payloads.
+    require(highwaters["sequence_row"] >= head["last_l0_seq"], "sequence highwater")
+    equal(highwaters["compactions_revision"], refs["gc"]["compactions_revision"])
+    equal(highwaters["compactions_revision"], sample["compactions_revision"])
+    equal(
+        highwaters["wal_id"],
+        max(
+            head["replay_after_wal_id"] + sample["verified_suffix_files"],
+            sample["last_wal_id"],
+        ),
+    )
+    run_ids = [run["id"] for run in head["compacted"]]
+    run_ids.extend(
+        job["destination"] for job in refs["gc"]["compactions"] if job["destination"] is not None
+    )
+    equal(highwaters["sorted_run_id"], max(run_ids, default=0))
+    return highwaters
+
+
+def assert_protected_references(run, refs):
+    inventory = run.bucket.inventory()
+    highwaters = check_id_highwater_sample(refs)
+    required = reference_keys(run, refs)
+    manifest_sizes = {
+        key: size
+        for key, size in inventory.items()
+        if key.startswith(f"ms110-v3/{run.bucket.name}/manifest/")
+    }
+    require(all(size <= MAX_MANIFEST_BYTES for size in manifest_sizes.values()), "manifest byte cap")
+    require(required <= set(inventory), "lost protected object")
+    record(
+        "protected_reference_evidence",
+        highwaters=highwaters,
+        references=refs,
+        required=sorted(required),
+        manifest_sizes=manifest_sizes,
+        inventory=inventory,
+    )
+
+
+def gc_boundary(run, current, ask=None):
+    deadline = time.monotonic() + 10
+
+    def find_cutoff(ask, check_ready):
+        nonlocal current
+        if check_ready:
+            equal(ask(), {"ready": current["cut"]})
+        for attempt in range(40):
+            run.check_budget(20)
+            ask("maintain")
+            refs = ask("references")
+            gc = refs["gc"]
+            cutoff_ms = gc_cutoff_ms(gc, int(time.time() * 1000))
+            if cutoff_ms is not None:
+                record(
+                    "gc_cutoff_evidence",
+                    gc=gc,
+                    cutoff_ms=cutoff_ms,
+                    current_cut=current["cut"],
+                    references=sorted(reference_keys(run, refs)),
+                    reference_scope="cutoff sample only; post-cleanup references are checked separately",
+                )
+                return current, cutoff_ms
+            if attempt in (7, 15, 23):
+                current = run.change(
+                    current,
+                    f"UPDATE orders SET amount={31 + attempt} WHERE order_id=102;",
+                    [("O", 102)],
+                )
+                run.observe(ask, current)
+            if time.monotonic() + 0.25 > deadline:
+                break
+            time.sleep(0.25)
+        raise AssertionError("no completed compaction cutoff within 10 seconds")
+
+    if ask is not None:
+        return find_cutoff(ask, False)
+    with run.process("resume") as (worker, _):
+        return find_cutoff(worker, True)
+
+
+def seed_inventory(run, objects, byte_count, cutoff_ms, eligible_objects=None, eligible_bytes=0):
+    run.check_budget(10)
+    require(0 <= objects <= 700 and 0 <= byte_count <= 40 << 20, "physical fixture target")
+    before = run.bucket.inventory()
+    require(len(before) <= objects, "physical fixture object target below baseline")
+    current_bytes = sum(before.values())
+    require(current_bytes <= byte_count, "physical fixture byte target below baseline")
+    additions = objects - len(before)
+    remaining = byte_count - current_bytes
+    require(additions >= 2 and cutoff_ms > 0, "insufficient SST fixture space")
+    explicit_eligibility = eligible_objects is not None
+    if eligible_objects is None:
+        eligible_objects = additions - 1
+    require(0 <= eligible_objects < additions, "invalid eligible fixture count")
+    require(0 <= eligible_bytes <= remaining, "invalid eligible fixture bytes")
+    if explicit_eligibility:
+        newer_count = additions - eligible_objects
+        require(eligible_bytes <= eligible_objects * (2 << 20), "eligible fixture payload capacity")
+        require(remaining - eligible_bytes <= newer_count * (2 << 20), "newer fixture payload capacity")
+    else:
+        require(remaining <= additions * (2 << 20), "physical fixture object payload capacity")
+    prefix = f"ms110-v3/{run.bucket.name}/compacted/"
+    ids = {Path(key).stem for key in before if key.startswith(prefix)}
+    eligible, newer = [], None
+    future_ms = max(cutoff_ms + 60_000, int(time.time() * 1000) + 3_600_000)
+    require(future_ms < 1 << 48, "future fixture ULID timestamp overflow")
+    eligible_left = eligible_bytes
+    newer_left = remaining - eligible_bytes
+    for index in range(additions):
+        run.check_budget(10)
+        is_eligible = index < eligible_objects
+        value = None if is_eligible else (future_ms << 80) | (uuid4().int & ((1 << 80) - 1))
+        object_id = fixture_ulid(value)
+        require(object_id not in ids, "fixture ULID collision")
+        require(len(object_id) == 26 and object_id[0] <= "7", "noncanonical fixture ULID")
+        require(ulid_timestamp_ms(object_id) > cutoff_ms if value is not None else ulid_timestamp_ms(object_id) < cutoff_ms,
+                "fixture SST timestamp misses GC cutoff")
+        ids.add(object_id)
+        key = prefix + object_id + ".sst"
+        if explicit_eligibility:
+            if is_eligible:
+                size = min(2 << 20, eligible_left)
+                eligible_left -= size
+            else:
+                size = min(2 << 20, newer_left)
+                newer_left -= size
+        else:
+            size = min(2 << 20, remaining)
+        status, _, _, _ = request(
+            "PUT",
+            f"/{run.bucket.name}/{key}",
+            value=b"\0" * size,
+            base=f"http://127.0.0.1:{run.bucket.port}",
+        )
+        equal(status, 200)
+        run.check_budget()
+        remaining -= size
+        if is_eligible:
+            eligible.append(key)
+        elif index == additions - 1:
+            newer = key
+    equal(remaining, 0)
+    if explicit_eligibility:
+        equal(eligible_left, 0)
+        equal(newer_left, 0)
+    after = run.bucket.inventory()
+    require(len(after) == objects and sum(after.values()) == byte_count, "physical fixture boundary")
+    record(
+        "physical_inventory_seed",
+        inventory=after,
+        objects=len(after),
+        bytes=sum(after.values()),
+        cutoff_ms=cutoff_ms,
+        eligible=eligible,
+        newer=newer,
+    )
+    run.check_budget()
+    return eligible, newer
+
+
+def continue_after_physical_boundary(
+    run,
+    current,
+    inspect_after=True,
+    dml="UPDATE orders SET amount=7 WHERE order_id=102;",
+    keys=None,
+    expected_refs=None,
+    expected_ready_tail_before=None,
+    expected_ready_tail_after=None,
+    stage=None,
+):
+    with run.process("resume") as (ask, _):
+        equal(ask(), {"ready": current["cut"]})
+        references = ask("references")
+        assert_protected_references(run, references)
+        if expected_ready_tail_before is not None:
+            equal(
+                references["recovery"],
+                {"continuation": "Low", "ready_tail": expected_ready_tail_before},
+            )
+        if expected_refs is not None:
+            assert_checkpoint_state(expected_refs, expected_checkpoint_state(references))
+        if stage is not None:
+            record(
+                "reopen_ready_observation",
+                stage=stage,
+                stats=ask("stats"),
+                references=references,
+                inventory=run.bucket.inventory(),
+            )
+        run.observe(ask, current)
+        next_state = run.change(current, dml, keys or [("O", 102)])
+        run.observe(ask, next_state)
+        if stage is not None:
+            updated_references = ask("references")
+            assert_protected_references(run, updated_references)
+            if expected_ready_tail_after is not None:
+                equal(
+                    updated_references["recovery"],
+                    {"continuation": "Low", "ready_tail": expected_ready_tail_after},
+                )
+            if expected_refs is not None:
+                assert_checkpoint_state(
+                    expected_refs,
+                    expected_checkpoint_state(updated_references),
+                )
+            record(
+                "reopen_update_observation",
+                stage=stage,
+                stats=ask("stats"),
+                references=updated_references,
+                inventory=run.bucket.inventory(),
+            )
+    stats = run.bucket.stats()
+    record(
+        "continuation_update_storage",
+        cut=next_state["cut"],
+        inventory=run.bucket.inventory(),
+        operations=stats["operations"],
+        peak=[stats["peak_count"], stats["peak_bytes"]],
+        live=[stats["live_count"], stats["live_bytes"]],
+        failed_deletes=stats["failed_deletes"],
+    )
+    if inspect_after:
+        run.inspect(next_state)
+    return next_state
+
+
+def require_physical_reserve(run, stage, objects, byte_count):
+    inventory = run.bucket.inventory()
+    observed = (len(inventory), sum(inventory.values()))
+    projected = (observed[0] + objects, observed[1] + byte_count)
+    require(projected[0] < 768 and projected[1] < 48 << 20, f"{stage} physical reserve")
+    record(
+        "physical_reserve_before_recovery",
+        stage=stage,
+        inventory=inventory,
+        observed=list(observed),
+        reserve=[objects, byte_count],
+        projected=list(projected),
+    )
+
+
+def initial_admission(run):
+    initial = setup(run, healthy=True)
+    pending = run.change(
+        initial,
+        "UPDATE orders SET amount=31 WHERE order_id=102;",
+        [("O", 102)],
+    )
+    prior_feedback = run.slot_status()["confirmed"]
+    equal(prior_feedback, initial["cut"])
+    require(pending["cut"] > prior_feedback, "admission fixture has no pending WAL")
+    with run.worker("resume", fault="initial-admission") as child:
+        output, diagnostics = child.communicate("", timeout=20)
+        equal(child.returncode, 1)
+        equal(output, "")
+        require("initial WAL admission" in diagnostics, "admission refusal was not reported")
+    run.drain()
+    equal(run.slot_status()["confirmed"], prior_feedback)
+    run.inspect(initial)
+    with run.process("resume") as (ask, _):
+        equal(ask(), {"ready": initial["cut"]})
+        run.observe(ask, pending)
+        next_state = run.change(
+            pending,
+            "UPDATE orders SET amount=7 WHERE order_id=102;",
+            [("O", 102)],
+        )
+        run.observe(ask, next_state)
+    run.inspect(next_state)
+
+
+def physical_boundary(run, name, source_revision, source_tree_sha256, binary_sha256, pg_settings_sha256):
+    record_fixture_pin(
+        run, name, source_revision, source_tree_sha256, binary_sha256, pg_settings_sha256
+    )
+    current, cutoff_ms = gc_boundary(run, setup(run, healthy=True))
+    baseline = run.bucket.inventory()
+    if name in ("objects191_exact", "objects192_exact"):
+        target = 191 if name == "objects191_exact" else 192
+        eligible, newer = seed_inventory(
+            run,
+            target,
+            sum(baseline.values()),
+            cutoff_ms,
+            eligible_objects=0 if target == 191 else 1,
+        )
+        seeded = run.bucket.inventory()
+        require(len(seeded) == target, "object reserve fixture missed exact inventory")
+        if target == 191:
+            require(not eligible and newer in seeded, "191-object fixture is not protected")
+            record("object_admission_boundary", objects=target, inventory=seeded, admitted=True)
+            continue_after_physical_boundary(run, current)
+            return
+
+        require(len(eligible) == 1, "192-object fixture must have one collectible SST")
+        failures = run.bucket.stats()["failed_deletes"]
+        time.sleep(1.1)
+        run.bucket.arm("deletes")
+        run.reject("after offline collection")
+        run.bucket.release()
+        run.bucket.drain()
+        equal(run.bucket.inventory(), seeded)
+        require(run.bucket.stats()["failed_deletes"] > failures, "boundary deletion fault was missed")
+        record(
+            "failed_delete_reserve",
+            boundary="objects192",
+            attempts=run.bucket.stats()["failed_deletes"] - failures,
+            inventory=seeded,
+        )
+        run.expected_failed_deletes = run.bucket.stats()["failed_deletes"]
+        run.reject("after offline collection")
+        collected = run.bucket.inventory()
+        require(len(collected) == 191, "successful deletion did not release exactly one object credit")
+        require(eligible[0] not in collected and newer in collected, "wrong boundary object was deleted")
+        record("object_admission_boundary_reclaimed", inventory=collected)
+        continue_after_physical_boundary(run, current)
+        return
+    if name in ("bytes14m_minus1", "bytes14m_exact"):
+        target_bytes = (14 << 20) - (1 if name == "bytes14m_minus1" else 0)
+        require(sum(baseline.values()) < target_bytes, "byte reserve fixture baseline too large")
+        eligible, newer = seed_inventory(
+            run,
+            max(64, len(baseline)),
+            target_bytes,
+            cutoff_ms,
+            eligible_objects=0 if name == "bytes14m_minus1" else 1,
+            eligible_bytes=0 if name == "bytes14m_minus1" else 1,
+        )
+        seeded = run.bucket.inventory()
+        require(sum(seeded.values()) == target_bytes, "byte reserve fixture missed exact inventory")
+        if name == "bytes14m_minus1":
+            require(not eligible and newer in seeded, "14 MiB-minus-one fixture is not protected")
+            record("byte_admission_boundary", bytes=target_bytes, inventory=seeded, admitted=True)
+            continue_after_physical_boundary(run, current)
+            return
+
+        require(len(eligible) == 1, "14 MiB fixture must have one collectible byte")
+        failures = run.bucket.stats()["failed_deletes"]
+        time.sleep(1.1)
+        run.bucket.arm("deletes")
+        run.reject("after offline collection")
+        run.bucket.release()
+        run.bucket.drain()
+        equal(run.bucket.inventory(), seeded)
+        require(run.bucket.stats()["failed_deletes"] > failures, "byte-boundary deletion fault was missed")
+        record(
+            "failed_delete_reserve",
+            boundary="bytes14m",
+            attempts=run.bucket.stats()["failed_deletes"] - failures,
+            inventory=seeded,
+        )
+        run.expected_failed_deletes = run.bucket.stats()["failed_deletes"]
+        run.reject("after offline collection")
+        collected = run.bucket.inventory()
+        require(sum(collected.values()) == target_bytes - 1, "successful deletion did not release one byte")
+        require(eligible[0] not in collected and newer in collected, "wrong boundary object was deleted")
+        record("byte_admission_boundary_reclaimed", inventory=collected)
+        continue_after_physical_boundary(run, current)
+        return
+    if name == "objects255":
+        seed_inventory(run, 255, sum(baseline.values()), cutoff_ms)
+        before = run.bucket.inventory()
+        run.reject("after offline collection")
+        after = run.bucket.inventory()
+        require(len(after) < len(before), "pre-admission object debt was not reclaimed")
+        record("pre_admission_collection", before=before, after=after)
+        continue_after_physical_boundary(run, current)
+        return
+    if name == "objects256":
+        eligible, newer = seed_inventory(run, 256, sum(baseline.values()), cutoff_ms)
+        time.sleep(1.1)  # SlateDB's collector only deletes objects older than its one-second grace.
+        before = run.bucket.inventory()
+        failures = run.bucket.stats()["failed_deletes"]
+        run.bucket.arm("deletes")
+        run.reject("after offline collection")
+        run.bucket.release()
+        run.bucket.drain()
+        failed = run.bucket.stats()["failed_deletes"] - failures
+        require(failed > 0, "failed deletion was not observed")
+        equal(run.bucket.inventory(), before)
+        record("failed_delete_reserve", attempts=failed, inventory=before)
+        run.expected_failed_deletes = run.bucket.stats()["failed_deletes"]
+        run.reject("after offline collection")
+        after = run.bucket.inventory()
+        require(len(after) < len(before), "eligible debt was not reclaimed")
+        require(not set(eligible) & set(after), "eligible fixture SSTs remain")
+        require(newer in after, "newer noneligible SST was reclaimed")
+        record("eligible_debt_reclaimed", eligible=eligible, newer=newer, inventory=after)
+        run.inspect(current)
+        continue_after_physical_boundary(run, current)
+        return
+    if name in ("bytes18m_minus1", "bytes18m"):
+        target = (18 << 20) - (1 if name == "bytes18m_minus1" else 0)
+        eligible, newer = seed_inventory(run, max(64, len(baseline)), target, cutoff_ms)
+        if name == "bytes18m_minus1":
+            before = run.bucket.inventory()
+            run.reject("after offline collection")
+            after = run.bucket.inventory()
+            require(sum(after.values()) < sum(before.values()), "pre-admission byte debt was not reclaimed")
+            require(newer in after, "newer noneligible SST was reclaimed")
+            record("pre_admission_collection", before=before, after=after)
+            continue_after_physical_boundary(run, current)
+        else:
+            time.sleep(1.1)
+            before = run.bucket.inventory()
+            run.reject("after offline collection")
+            after = run.bucket.inventory()
+            require(len(after) < len(before) and sum(after.values()) < 18 << 20,
+                    "byte-boundary debt was not reclaimed")
+            require(not set(eligible) & set(after), "eligible fixture SSTs remain")
+            require(newer in after, "newer noneligible SST was reclaimed")
+            record("eligible_debt_reclaimed", eligible=eligible, newer=newer, inventory=after)
+            run.inspect(current)
+            continue_after_physical_boundary(run, current)
+        return
+    raise AssertionError("unhandled physical boundary")
 
 
 def ahead(run):
@@ -1037,6 +2925,35 @@ FAULTS = (
 
 TWINS = ("twin5a", "twin5b", "twin0a", "twin0b", "twin1a", "twin2a")
 GUARDS = ("rows32", "rows33", "slotlost", "unknown", "unavailable")
+TWO_GROUP_RECOVERY = (
+    "tail67-two",
+    "tail68-two",
+    "tail67fence-two",
+    "tail67freshfence-two",
+)
+RECOVERY = (
+    "tail65",
+    "tail66",
+    "tail66gap",
+    "tail67",
+    "tail67fence",
+    "tail67freshfence",
+    "tail68",
+    "tail68pressure",
+    *TWO_GROUP_RECOVERY,
+    "tail577",
+)
+PHYSICAL = (
+    "objects191_exact",
+    "objects192_exact",
+    "bytes14m_minus1",
+    "bytes14m_exact",
+    "objects255",
+    "objects256",
+    "bytes18m_minus1",
+    "bytes18m",
+)
+PINNED = ("admission",) + RECOVERY + PHYSICAL
 INVALIDATED = ("idle_timeout", "wal_removed")
 CASES = (
     "settle",
@@ -1044,6 +2961,9 @@ CASES = (
     *TWINS,
     *FAULTS,
     *GUARDS,
+    "admission",
+    *RECOVERY,
+    *PHYSICAL,
     "ahead",
     "bytes16384",
     "bytes16385",
@@ -1054,30 +2974,308 @@ CASES = (
 )
 
 
+def fixture_network_matches(network, container_id, fixture_id):
+    return (
+        network.get("Name") != "bridge"
+        and network.get("Internal") is True
+        and network.get("Scope") == "local"
+        and network.get("Driver") == "bridge"
+        and network.get("Labels", {}).get("rockstream.ms110.fixture") == fixture_id
+        and set((network.get("Containers") or {}).keys()) == {container_id}
+    )
+
+
+def silo_data_is_ephemeral(container):
+    return (
+        not container.get("Mounts")
+        and container.get("HostConfig", {}).get("Tmpfs") == {"/data": SILO_DATA_TMPFS}
+    )
+
+
+def silo_attestation(container_id, fixture_id, port):
+    require(re.fullmatch(r"[0-9a-f]{64}", container_id), "Silo container must use its full ID")
+    require(re.fullmatch(r"[0-9a-f]{32}", fixture_id), "invalid Silo fixture ID")
+    result = subprocess.run(
+        ["docker", "inspect", container_id],
+        check=True,
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+    containers = json.loads(result.stdout)
+    require(len(containers) == 1, "Silo container identity is ambiguous")
+    container = containers[0]
+    config = container["Config"]
+    host = container["HostConfig"]
+    require(container["Id"] == container_id and container["State"]["Running"], "Silo is not the pinned running container")
+    require(config["Image"] == SILO_IMAGE, "Silo image reference mismatch")
+    require(
+        config.get("Labels", {}).get("rockstream.ms110.fixture") == fixture_id,
+        "Silo fixture ownership label mismatch",
+    )
+    ports = container["NetworkSettings"].get("Ports") or {}
+    bindings = ports.get("9000/tcp") or []
+    require(
+        len(bindings) == 1
+        and bindings[0].get("HostIp") == "127.0.0.1"
+        and int(bindings[0].get("HostPort", "0")) == port
+        and set(ports) <= {"9000/tcp"},
+        "Silo endpoint is not an exclusive loopback port",
+    )
+    attached = container["NetworkSettings"].get("Networks") or {}
+    require(len(attached) == 1, "Silo must attach to one dedicated fixture bridge")
+    network_name, endpoint = next(iter(attached.items()))
+    network_result = subprocess.run(
+        ["docker", "network", "inspect", endpoint["NetworkID"]],
+        check=True,
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+    network = json.loads(network_result.stdout)[0]
+    # Docker Desktop cannot publish ports from an internal bridge network.
+    require(
+        fixture_network_matches(network, container_id, fixture_id),
+        "Silo network is not a dedicated fixture bridge",
+    )
+    labeled = subprocess.run(
+        ["docker", "ps", "-aq", "--no-trunc", "--filter", f"label=rockstream.ms110.fixture={fixture_id}"],
+        check=True,
+        text=True,
+        capture_output=True,
+        timeout=10,
+    ).stdout.splitlines()
+    require(labeled == [container_id], "fixture label is not unique to the pinned Silo")
+    require(host["Memory"] == 1 << 30 and host["MemorySwap"] == 1 << 30, "Silo memory limit mismatch")
+    require(host["NanoCpus"] == 2_000_000_000, "Silo CPU limit mismatch")
+    require(host["PidsLimit"] == 128, "Silo process limit mismatch")
+    require(
+        host["AutoRemove"] and silo_data_is_ephemeral(container),
+        "Silo data must use its bounded disposable tmpfs",
+    )
+    return {
+        "container_id": container_id,
+        "fixture_id": fixture_id,
+        "image_reference": config["Image"],
+        "image_id": container["Image"],
+        "loopback_port": port,
+        "network_id": endpoint["NetworkID"],
+        "network_name": network_name,
+        "network_internal": network["Internal"],
+        "network_peers": sorted((network.get("Containers") or {}).keys()),
+        "memory_bytes": host["Memory"],
+        "memory_swap_bytes": host["MemorySwap"],
+        "nano_cpus": host["NanoCpus"],
+        "pids_limit": host["PidsLimit"],
+        "auto_remove": host["AutoRemove"],
+        "data_tmpfs_bytes": SILO_DATA_TMPFS_BYTES,
+        "mounts": container.get("Mounts", []),
+    }
+
+
+def inspect_fixture_container(container_id):
+    result = subprocess.run(
+        ["docker", "inspect", container_id],
+        check=False,
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+    if result.returncode == 0:
+        containers = json.loads(result.stdout)
+        require(len(containers) == 1, "Silo container identity is ambiguous")
+        return containers[0]
+    diagnostic = f"{result.stdout}\n{result.stderr}".lower()
+    if "no such object" in diagnostic or "no such container" in diagnostic:
+        daemon = subprocess.run(
+            ["docker", "info"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+        require(daemon.returncode == 0, "Docker daemon is unavailable while checking Silo removal")
+        return None
+    raise AssertionError("Docker inspect failed while checking Silo fixture state")
+
+
+def inspect_fixture_network(network_id):
+    result = subprocess.run(
+        ["docker", "network", "inspect", network_id],
+        check=False,
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+    if result.returncode == 0:
+        networks = json.loads(result.stdout)
+        require(len(networks) == 1, "Silo network identity is ambiguous")
+        return networks[0]
+    diagnostic = f"{result.stdout}\n{result.stderr}".lower()
+    if "no such network" in diagnostic or "not found" in diagnostic:
+        daemon = subprocess.run(
+            ["docker", "info"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+        require(daemon.returncode == 0, "Docker daemon is unavailable while checking Silo network removal")
+        return None
+    raise AssertionError("Docker inspect failed while checking Silo network removal")
+
+
+def fixture_network_ids(fixture_id):
+    result = subprocess.run(
+        [
+            "docker",
+            "network",
+            "ls",
+            "-q",
+            "--no-trunc",
+            "--filter",
+            f"label=rockstream.ms110.fixture={fixture_id}",
+        ],
+        check=True,
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+    return result.stdout.splitlines()
+
+
 @contextmanager
-def backend(port):
+def backend(port, container_id=None, fixture_id=None):
     if port is None:
         with base.silo() as store:
             yield store
     else:
-        yield Store(port)
+        require(container_id is not None and fixture_id is not None, "pinned Silo needs container and fixture IDs")
+        attestation = None
+        try:
+            attestation = silo_attestation(container_id, fixture_id, port)
+            yield Store(port, attestation)
+        finally:
+            container = inspect_fixture_container(container_id)
+            if container is None:
+                record("silo_teardown", container_id=container_id, removed=True, reason="already absent")
+            else:
+                owned = (
+                    container.get("Id") == container_id
+                    and container.get("Config", {}).get("Labels", {}).get("rockstream.ms110.fixture")
+                    == fixture_id
+                )
+                require(owned, "refusing to stop a container without the pinned fixture label")
+                stop_status = "returned"
+                try:
+                    stopped = subprocess.run(
+                        ["docker", "stop", "--time=5", container_id],
+                        check=False,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE,
+                        timeout=10,
+                    )
+                    stop_status = stopped.returncode
+                except subprocess.TimeoutExpired:
+                    stop_status = "timeout"
+                remaining = inspect_fixture_container(container_id)
+                if remaining is not None:
+                    require(
+                        remaining.get("Id") == container_id
+                        and remaining.get("Config", {}).get("Labels", {}).get("rockstream.ms110.fixture")
+                        == fixture_id,
+                        "refusing to remove a container without the pinned fixture label",
+                    )
+                    try:
+                        subprocess.run(
+                            ["docker", "rm", "--force", container_id],
+                            check=False,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.PIPE,
+                            timeout=10,
+                        )
+                    except subprocess.TimeoutExpired:
+                        pass
+                    remaining = inspect_fixture_container(container_id)
+                removed = remaining is None
+                record("silo_teardown", container_id=container_id, removed=removed)
+                record("silo_stop", container_id=container_id, returncode=stop_status)
+                require(removed, "owned Silo container remained after teardown")
+            network_ids = fixture_network_ids(fixture_id)
+            require(len(network_ids) <= 1, "fixture network label is not unique")
+            if network_ids:
+                network_id = network_ids[0]
+                if attestation is not None:
+                    require(network_id == attestation["network_id"], "fixture network identity changed")
+                network = inspect_fixture_network(network_id)
+                if network is None:
+                    record("silo_network_teardown", network_id=network_id, removed=True, reason="already absent")
+                else:
+                    owned = (
+                        network.get("Id") == network_id
+                        and network.get("Labels", {}).get("rockstream.ms110.fixture") == fixture_id
+                        and network.get("Scope") == "local"
+                        and network.get("Driver") == "bridge"
+                        and network.get("Name") != "bridge"
+                        and not (network.get("Containers") or {})
+                    )
+                    require(owned, "refusing to remove a network without exact empty fixture ownership")
+                    try:
+                        subprocess.run(
+                            ["docker", "network", "rm", network_id],
+                            check=False,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.PIPE,
+                            timeout=10,
+                        )
+                    except subprocess.TimeoutExpired:
+                        pass
+                    remaining_network = inspect_fixture_network(network_id)
+                    record("silo_network_teardown", network_id=network_id, removed=remaining_network is None)
+                    require(remaining_network is None, "owned Silo network remained after teardown")
+            elif attestation is not None:
+                record(
+                    "silo_network_teardown",
+                    network_id=attestation["network_id"],
+                    removed=True,
+                    reason="already absent",
+                )
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", type=Path, required=True)
-    parser.add_argument("--case", choices=CASES, required=True)
-    parser.add_argument("--silo-port", type=int, choices=(9000,))
+    parser.add_argument("--binary", type=Path)
+    parser.add_argument("--case", choices=CASES)
+    parser.add_argument("--silo-port", type=int)
+    parser.add_argument("--silo-container-id")
+    parser.add_argument("--fixture-id")
+    parser.add_argument("--source-revision")
+    parser.add_argument("--source-tree-sha256")
+    parser.add_argument("--binary-sha256")
+    parser.add_argument("--pg-settings-sha256")
+    parser.add_argument("--print-source-pin", action="store_true")
     args = parser.parse_args()
+    if args.print_source_pin:
+        source, tree = source_pin(ROOT)
+        record("source_pin", source_revision=source, source_tree_sha256=tree)
+        return
+    require(args.binary is not None and args.case is not None, "--binary and --case are required")
     binary = args.binary.resolve(strict=True)
     signal.signal(signal.SIGALRM, base.timeout)
     name = args.case
-    count = int(name[4]) if name in TWINS else 5
+    if name in PINNED:
+        require(args.silo_port is not None, "pinned cases require supervisor-owned Silo")
+        require(args.silo_container_id is not None and args.fixture_id is not None, "pinned cases need Silo custody attestation")
+        require(
+            all((args.source_revision, args.source_tree_sha256, args.binary_sha256, args.pg_settings_sha256)),
+            "recovery case requires externally pinned source, binary and PostgreSQL settings",
+        )
+    count = 0 if name in TWO_GROUP_RECOVERY else int(name[4]) if name in TWINS else 5
     with (
-        backend(args.silo_port) as store,
-        base.scenario(binary, store, name) as (raw, _),
+        backend(args.silo_port, args.silo_container_id, args.fixture_id) as store,
+        base.scenario(binary, store, name, bounded=True) as (raw, _),
     ):
-        run = Run(raw, count)
+        run = Run(raw, count, name)
         equal(run.sql("SELECT count(*) FROM pg_replication_slots"), "0")
         if name in TWINS:
             continuation(run, -2 if name.endswith("a") else -7, repeat=name == "twin5a")
@@ -1089,6 +3287,43 @@ def main():
             interrupted(run, name)
         elif name in GUARDS:
             replacement_guard(run, name)
+        elif name == "admission":
+            record_fixture_pin(
+                run,
+                name,
+                args.source_revision,
+                args.source_tree_sha256,
+                args.binary_sha256,
+                args.pg_settings_sha256,
+            )
+            initial_admission(run)
+        elif name in RECOVERY:
+            if name == "tail577":
+                low577_recovery(
+                    run,
+                    args.source_revision,
+                    args.source_tree_sha256,
+                    args.binary_sha256,
+                    args.pg_settings_sha256,
+                )
+            else:
+                recovery_tail(
+                    run,
+                    63 if name in ("tail65", "tail67", "tail67-two") else 66 if name in ("tail66gap", "tail67freshfence", "tail67freshfence-two") else 64,
+                    args.source_revision,
+                    args.source_tree_sha256,
+                    args.binary_sha256,
+                    args.pg_settings_sha256,
+                )
+        elif name in PHYSICAL:
+            physical_boundary(
+                run,
+                name,
+                args.source_revision,
+                args.source_tree_sha256,
+                args.binary_sha256,
+                args.pg_settings_sha256,
+            )
         elif name == "ahead":
             ahead(run)
         elif name in ("bytes16384", "bytes16385"):

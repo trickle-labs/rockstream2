@@ -2,7 +2,9 @@
 //! the never-reused installation ID. No local cache or second commit record.
 use super::{
     Outcome, State,
-    recovery_budget::{Budget, Cost},
+    recovery_budget::{
+        Budget, Cost, HIGH_DRAIN_ENTRY_TAIL, IdDemand, IdHighwater, MAX_MANIFEST_BYTES,
+    },
     recovery_dispatch, recovery_tail,
 };
 use futures_util::TryStreamExt;
@@ -13,7 +15,12 @@ use slatedb::{
     admin::Admin,
     config::{FlushOptions, FlushType, GarbageCollectorDirectoryOptions, GarbageCollectorOptions},
 };
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+const CHECKPOINT_LIFETIME: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 struct Inventory {
@@ -41,7 +48,7 @@ async fn inventory(store: &dyn ObjectStore, path: &str) -> Outcome<Inventory> {
         {
             total.compactions = total.compactions.max(id.parse()?);
         }
-        if path.starts_with("ms110-v2/") {
+        if path.starts_with("ms110-v3/") {
             if item.size > 2 << 20 {
                 return Err("oversize storage object".into());
             }
@@ -59,6 +66,9 @@ async fn inventory(store: &dyn ObjectStore, path: &str) -> Outcome<Inventory> {
             match name.split_once('/') {
                 Some(("wal", _)) => total.last_wal = total.last_wal.max(revision("wal/", ".sst")?),
                 Some(("manifest", _)) => {
+                    if item.size > MAX_MANIFEST_BYTES {
+                        return Err("oversize manifest object".into());
+                    }
                     total.manifest = total.manifest.max(revision("manifest/", ".manifest")?)
                 }
                 Some(("compactions", _)) => {
@@ -113,7 +123,7 @@ fn settings(ms110: bool) -> Settings {
         c.worker_heartbeat_timeout = Duration::from_secs(2);
         c.commit_compacted_interval = tick;
         c.manifest_update_timeout = settings.manifest_update_timeout;
-        c.checkpoint_lifetime = Duration::from_secs(2);
+        c.checkpoint_lifetime = CHECKPOINT_LIFETIME;
         c.max_concurrent_compactions = 1;
         c.object_store_max_retries = Some(0);
         if let Some(w) = &mut c.worker {
@@ -132,6 +142,28 @@ pub(super) struct Maintenance {
     revision: u64,
 }
 
+fn bounded_commit_rows(batch_rows: usize, activation: bool) -> Outcome<usize> {
+    let rows = batch_rows
+        .checked_add(usize::from(activation))
+        .ok_or("batch row bound")?;
+    if rows > recovery_tail::MAX_BATCH_ROWS {
+        return Err("batch row bound".into());
+    }
+    Ok(rows)
+}
+
+fn precharge_initial_engine(
+    counters: &mut super::counters::Counters,
+    init_work: usize,
+    replacement: bool,
+) -> Outcome<()> {
+    if replacement {
+        counters.begin_work();
+        counters.charge_read_work(init_work)?;
+    }
+    Ok(())
+}
+
 pub(super) struct Authority {
     pub db: Db,
     pub(super) epoch: u64,
@@ -139,6 +171,7 @@ pub(super) struct Authority {
     path: String,
     budget: Option<Budget>,
     through: u64,
+    continuation: recovery_tail::Continuation,
 }
 
 struct Prepared {
@@ -148,6 +181,7 @@ struct Prepared {
     budget: Option<Budget>,
     expected: u64,
     through: u64,
+    continuation: recovery_tail::Continuation,
     maintenance: Option<(slatedb::VersionedManifest, recovery_tail::Verified)>,
 }
 
@@ -157,18 +191,19 @@ async fn prepare(
     fresh: bool,
     overlap: bool,
     drain: bool,
+    evaluation: Option<&mut super::counters::Counters>,
 ) -> Outcome<Prepared> {
     let version = match std::env::var("ROCKSTREAM_NATIVE_MS110") {
-        Ok(value) if value == "1" => "ms110-v2",
+        Ok(value) if value == "1" => "ms110-v3",
         Err(std::env::VarError::NotPresent) if overlap => "ms106-v1",
         Err(std::env::VarError::NotPresent) => "ms105-v1",
         _ => return Err("invalid native format".into()),
     };
-    if drain && version != "ms110-v2" {
+    if drain && version != "ms110-v3" {
         return Err("drain requires MS-110".into());
     }
     let path = format!("{version}/{bucket}");
-    let budget = (version == "ms110-v2").then(|| Budget::new(&path));
+    let budget = (version == "ms110-v3").then(|| Budget::new(&path));
     let store = match &budget {
         Some(b) => recovery_dispatch::store(port, bucket, Arc::new(b.clone()))?,
         None => super::super::silo_store(port, bucket, 1)?,
@@ -181,8 +216,18 @@ async fn prepare(
     // manifest and a contiguous replay range before claiming its epoch.
     let mut last_wal = 0;
     let mut files = 0;
+    let mut continuation = recovery_tail::Continuation::Normal;
+    let mut activation_continuation = recovery_tail::Continuation::Normal;
+    let mut prior_tail = 0;
+    let mut id_stage_tail = 0;
     let mut maintenance = None;
-    let mut remaining = u64::from(u32::MAX) - 2;
+    let mut maintenance_retry = false;
+    let mut drain_failures = 0;
+    let mut epoch_gap = 0;
+    let mut low_manifest_retry = false;
+    let mut checkpoint_prune_id_needed = false;
+    let remaining = u64::MAX;
+    let mut id_highwater = IdHighwater::new(0, 0, 0, 0, 0, 0, 0);
     let expected = if fresh {
         0
     } else {
@@ -207,13 +252,71 @@ async fn prepare(
             {
                 return Err("inconsistent metadata".into());
             }
-            let verified = recovery_tail::verify(store.clone(), &path, &manifest).await?;
+            let verified = if let Some(work) = evaluation {
+                recovery_tail::verify_with_work(store.clone(), &path, &manifest, work).await?
+            } else {
+                recovery_tail::verify(store.clone(), &path, &manifest).await?
+            };
             files = verified.files;
-            if (verified.files > 66) != drain {
+            continuation = verified.continuation;
+            prior_tail = verified.ready_tail;
+            id_stage_tail = verified.ready_tail;
+            activation_continuation =
+                Budget::transition_continuation(continuation, drain, verified.files);
+            epoch_gap = writer_epoch_gap(manifest.writer_epoch(), verified.epoch)?;
+            checkpoint_prune_id_needed = has_pending_checkpoint_prune(&manifest);
+            low_manifest_retry = !drain
+                && Budget::low_manifest_retry(
+                    verified.files,
+                    epoch_gap,
+                    continuation,
+                    verified.ready_tail,
+                );
+            let low_recompute =
+                !drain && Budget::low_recomputes_tail(continuation, verified.ready_tail);
+            let normal_recompute = !drain
+                && Budget::normal_recomputes_tail(
+                    continuation,
+                    verified.files,
+                    verified.ready_tail,
+                );
+            if low_recompute || normal_recompute {
+                // Rebuild both horizons from current inventory and durable identifier highwaters.
+                prior_tail = 0;
+                if normal_recompute || verified.ready_tail < 64 {
+                    id_stage_tail = 0;
+                }
+            }
+            if continuation == recovery_tail::Continuation::High && verified.files > 1 {
+                return Err("invalid high continuation".into());
+            }
+            maintenance_retry = drain_retry(
+                verified.files,
+                epoch_gap,
+                verified.continuation,
+                verified.ready_tail,
+            ) && !low_manifest_retry;
+            if maintenance_retry {
+                drain_failures = drain_failure_count(
+                    verified.files,
+                    epoch_gap,
+                    verified.continuation,
+                    verified.ready_tail,
+                );
+            }
+            let requires_drain = requires_drain(
+                verified.files,
+                epoch_gap,
+                verified.continuation,
+                verified.ready_tail,
+            ) && !low_manifest_retry;
+            if requires_drain != drain
+                && !(drain && early_drain_allowed(verified.files, epoch_gap, verified.continuation))
+            {
                 return Err(if drain {
-                    "drain requires 67 or 68 verified WAL files"
+                    "drain requires a 63–68 file suffix or an interrupted open"
                 } else {
-                    "verified WAL requires exclusive native drain"
+                    "verified WAL or writer epoch requires exclusive native drain"
                 }
                 .into());
             }
@@ -231,13 +334,17 @@ async fn prepare(
                 )
                 .max()
                 .unwrap_or(0);
-            // Every adopted revision, epoch, run or sequence consumes a PUT.
-            // Leave the native WAL search window and run successor intact.
-            remaining = u64::from((u32::MAX - run).saturating_sub(2))
-                .min(u64::MAX - manifest.id().max(jobs.id()))
-                .min(u64::MAX - epoch.max(manifest.compactor_epoch()))
-                .min(u64::MAX - verified.seq)
-                .min(u64::MAX - last_wal - 128);
+            // Admit each identifier namespace against its own durable headroom.
+            // The old scalar minimum made unrelated counters consume one another's reserve.
+            id_highwater = IdHighwater::new(
+                manifest.id(),
+                jobs.id(),
+                epoch,
+                manifest.compactor_epoch().max(jobs.compactor_epoch()),
+                verified.seq,
+                last_wal.max(total.last_wal),
+                u64::from(run),
+            );
             if drain {
                 maintenance = Some((manifest, verified));
             }
@@ -271,31 +378,152 @@ async fn prepare(
     };
     let budget = if let Some(control) = budget {
         let available = Budget::credits(total.cost, remaining);
-        let required = if drain { 3 } else { 4 };
-        let terminal = match std::env::var("ROCKSTREAM_NATIVE_TERMINAL") {
-            Err(std::env::VarError::NotPresent) => false,
-            Ok(v) if v == "confirmed" && available < required && !fresh => true,
-            _ => return Err("invalid terminal recovery".into()),
-        };
-        match control
-            .clone()
-            .activate(total.cost, last_wal, drain, remaining, files, terminal)
+        let required = Budget::minimum(files, drain, false).ok_or("invalid recovery suffix")?;
+        let terminal = terminal_recovery(
+            std::env::var("ROCKSTREAM_NATIVE_TERMINAL"),
+            available,
+            required,
+            fresh,
+            drain,
+        )?;
+        let demand = if terminal {
+            IdDemand::terminal_drain().with_cleanup_manifest(checkpoint_prune_id_needed)?
+        } else if low_manifest_retry {
+            IdDemand::low_for_tail_after_manifest_gaps_and_cleanup(
+                recovery_tail::MAX_BATCH_ROWS,
+                id_stage_tail,
+                epoch_gap,
+                checkpoint_prune_id_needed,
+            )?
+        } else if fresh {
+            IdDemand::fresh(recovery_tail::MAX_BATCH_ROWS)?
+        } else if continuation == recovery_tail::Continuation::High
+            || activation_continuation == recovery_tail::Continuation::High
         {
-            Ok(writer) => Some(writer),
-            Err(error)
-                if total.cost.pressure()
-                    && Budget::credits(Cost::default(), remaining) > available =>
-            {
-                // Excluded predecessors, validated authority and no writer. A
-                // cleanup-only invocation can discharge failed-delete debt
-                // without another epoch, fence or owner. Reopen only on a new
-                // invocation after the supervisor drains outstanding I/O.
-                control.cleanup(total.cost, remaining)?;
+            let high_tail = high_recovery_tail(continuation, files, prior_tail);
+            IdDemand::high(recovery_tail::MAX_BATCH_ROWS, high_tail, drain_failures)?
+                .with_cleanup_manifest(checkpoint_prune_id_needed)?
+        } else if drain {
+            let attempts = IdDemand::low_drain_attempts(id_stage_tail, required, drain_failures)?;
+            if continuation == recovery_tail::Continuation::Normal {
+                IdDemand::normal_drain_with_cleanup(
+                    recovery_tail::MAX_BATCH_ROWS,
+                    id_stage_tail,
+                    attempts,
+                    checkpoint_prune_id_needed,
+                )?
+            } else {
+                IdDemand::low_for_tail_with_drains_and_cleanup(
+                    recovery_tail::MAX_BATCH_ROWS,
+                    id_stage_tail,
+                    attempts,
+                    checkpoint_prune_id_needed,
+                )?
+            }
+        } else if continuation == recovery_tail::Continuation::Normal {
+            IdDemand::normal_for_tail_with_cleanup(
+                recovery_tail::MAX_BATCH_ROWS,
+                id_stage_tail,
+                files,
+                checkpoint_prune_id_needed,
+            )?
+        } else {
+            IdDemand::low_for_tail_with_cleanup(
+                recovery_tail::MAX_BATCH_ROWS,
+                id_stage_tail,
+                checkpoint_prune_id_needed,
+            )?
+        };
+        if let Err(error) = control.attach_ids(id_highwater, demand) {
+            // ID refusal cannot be repaired by checkpoint pruning: a
+            // deletion-only collection may release eligible objects, but it
+            // cannot advance a durable ID counter or change protected refs.
+            let refusal = identifier_reserve_failure(&error.to_string());
+            let cleanup = control.cleanup_stage(
+                total.cost,
+                remaining,
+                files,
+                drain,
+                if maintenance_retry { drain_failures } else { 0 },
+                terminal,
+                false,
+                fresh,
+                Budget::reserve_continuation(continuation, activation_continuation, drain),
+                prior_tail,
+            );
+            if cleanup.is_ok() {
                 collect_once(&path, store.clone()).await;
                 control.check()?;
                 let after = inventory(store.as_ref(), &path).await?;
                 return Err(format!(
-                    "{error} after offline collection: {} objects, {} bytes",
+                    "{refusal}; deletion-only collection left {} objects, {} bytes",
+                    after.cost.objects, after.cost.bytes
+                )
+                .into());
+            }
+            return Err(refusal.into());
+        }
+        let admission = if fresh {
+            control
+                .clone()
+                .activate_fresh(total.cost, last_wal, remaining, files)
+        } else if maintenance_retry {
+            control.clone().activate_drain_retry_stage_with_cleanup(
+                total.cost,
+                last_wal,
+                remaining,
+                files,
+                drain_failures,
+                terminal,
+                continuation,
+                activation_continuation,
+                prior_tail,
+                checkpoint_prune_id_needed,
+            )
+        } else {
+            control.clone().activate_transition_with_cleanup(
+                total.cost,
+                last_wal,
+                drain,
+                remaining,
+                files,
+                terminal,
+                continuation,
+                activation_continuation,
+                prior_tail,
+                checkpoint_prune_id_needed,
+            )
+        };
+        match admission {
+            Ok(writer) => Some(writer),
+            Err(error) if error.to_string() == "recovery reserve" => {
+                // Excluded predecessors, validated authority and no writer. A
+                // cleanup-only invocation may release old debt before the
+                // current activation grant. Reopen only on a new invocation
+                // after the supervisor drains outstanding I/O.
+                let manifest_prune = wait_for_expiring_checkpoints(&path, store.clone()).await?;
+                control.cleanup_stage(
+                    total.cost,
+                    remaining,
+                    files,
+                    drain,
+                    if maintenance_retry { drain_failures } else { 0 },
+                    terminal,
+                    manifest_prune,
+                    fresh,
+                    Budget::reserve_continuation(continuation, activation_continuation, drain),
+                    prior_tail,
+                )?;
+                collect_once(&path, store.clone()).await;
+                control.check()?;
+                let after = inventory(store.as_ref(), &path).await?;
+                let reason = if early_drain_allowed(files, 0, continuation) {
+                    "verified 63–66-file suffix requires exclusive native drain".to_owned()
+                } else {
+                    error.to_string()
+                };
+                return Err(format!(
+                    "{reason} after offline collection: {} objects, {} bytes",
                     after.cost.objects, after.cost.bytes
                 )
                 .into());
@@ -311,6 +539,18 @@ async fn prepare(
         Some(b) => recovery_dispatch::store(port, bucket, Arc::new(b.clone()))?,
         None => store.clone(),
     };
+    let continuation = if activation_continuation == recovery_tail::Continuation::Normal
+        && budget
+            .as_ref()
+            .map(Budget::ready_tail)
+            .transpose()?
+            .is_some_and(|tail| {
+                Budget::continuation_requires_drain(recovery_tail::Continuation::Low, tail)
+            }) {
+        recovery_tail::Continuation::Low
+    } else {
+        activation_continuation
+    };
     Ok(Prepared {
         path,
         store,
@@ -318,8 +558,89 @@ async fn prepare(
         budget,
         expected,
         through: last_wal,
+        continuation,
         maintenance,
     })
+}
+
+pub(super) fn terminal_recovery(
+    value: Result<String, std::env::VarError>,
+    available: usize,
+    required: usize,
+    fresh: bool,
+    maintenance: bool,
+) -> Outcome<bool> {
+    match value {
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Ok(v) if v == "confirmed" && available < required && !fresh && maintenance => Ok(true),
+        Ok(v) if v == "confirmed" && available < required && !fresh => {
+            Err("terminal recovery requires maintenance".into())
+        }
+        _ => Err("invalid terminal recovery".into()),
+    }
+}
+
+fn writer_epoch_gap(manifest_epoch: u64, verified_epoch: u64) -> Outcome<u64> {
+    manifest_epoch
+        .checked_sub(verified_epoch)
+        .ok_or_else(|| "inconsistent writer epoch".into())
+}
+
+fn identifier_reserve_failure(reason: &str) -> String {
+    format!("{reason}; cleanup cannot replenish monotonic identifier headroom")
+}
+
+fn requires_drain(
+    files: usize,
+    epoch_gap: u64,
+    continuation: recovery_tail::Continuation,
+    ready_tail: u64,
+) -> bool {
+    files > 66 || epoch_gap > 0 || Budget::continuation_requires_drain(continuation, ready_tail)
+}
+
+fn early_drain_allowed(
+    files: usize,
+    epoch_gap: u64,
+    continuation: recovery_tail::Continuation,
+) -> bool {
+    (63..=66).contains(&files)
+        && epoch_gap == 0
+        && matches!(
+            continuation,
+            recovery_tail::Continuation::Normal | recovery_tail::Continuation::Low
+        )
+}
+
+fn drain_retry(
+    files: usize,
+    epoch_gap: u64,
+    _continuation: recovery_tail::Continuation,
+    _ready_tail: u64,
+) -> bool {
+    // A durable epoch fence spends the attempt even when the opener was stock.
+    files <= 68 && epoch_gap > 0
+}
+
+fn drain_failure_count(
+    _files: usize,
+    epoch_gap: u64,
+    _continuation: recovery_tail::Continuation,
+    _ready_tail: u64,
+) -> u64 {
+    epoch_gap
+}
+
+fn high_recovery_tail(
+    continuation: recovery_tail::Continuation,
+    files: usize,
+    ready_tail: u64,
+) -> u64 {
+    if Budget::normal_fence_only_gap(continuation, files, ready_tail) {
+        HIGH_DRAIN_ENTRY_TAIL
+    } else {
+        ready_tail
+    }
 }
 
 pub(super) async fn drain(
@@ -328,14 +649,22 @@ pub(super) async fn drain(
     engine: &mut super::Engine<'_>,
     mode: Option<u8>,
 ) -> Outcome<()> {
-    let prepared = prepare(port, bucket, false, mode.is_some(), true).await?;
+    let prepared = prepare(port, bucket, false, mode.is_some(), true, None).await?;
     let (manifest, verified) = prepared.maintenance.ok_or("missing replay evidence")?;
+    let ready_tail = prepared
+        .budget
+        .as_ref()
+        .map(Budget::ready_tail)
+        .transpose()?
+        .unwrap_or(0);
     super::recovery_drain::drain(
         prepared.writer,
         &prepared.path,
         settings(true),
         &manifest,
         &verified,
+        ready_tail,
+        prepared.budget.clone().ok_or("missing drain budget")?,
         engine,
         mode,
     )
@@ -369,12 +698,63 @@ async fn collect_once(path: &str, store: Arc<dyn ObjectStore>) {
         .await;
 }
 
+async fn wait_for_expiring_checkpoints(path: &str, store: Arc<dyn ObjectStore>) -> Outcome<bool> {
+    let checkpoints = Admin::builder(path, store)
+        .build()
+        .list_checkpoints(None)
+        .await?;
+    let Some(expiry_ms) = checkpoints
+        .iter()
+        .filter_map(|checkpoint| {
+            checkpoint
+                .expire_time
+                .as_ref()
+                .map(|time| time.timestamp_millis())
+        })
+        .max()
+    else {
+        return Ok(false);
+    };
+    let now_ms = i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| "system clock")?
+            .as_millis(),
+    )?;
+    let wait_ms = expiry_ms.saturating_sub(now_ms);
+    let limit_ms = i64::try_from(CHECKPOINT_LIFETIME.as_millis())?;
+    if wait_ms > limit_ms {
+        return Err("checkpoint retention exceeds cleanup wait".into());
+    }
+    if wait_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(u64::try_from(wait_ms)?)).await;
+    }
+    Ok(true)
+}
+
+fn has_pending_checkpoint_prune(manifest: &slatedb::VersionedManifest) -> bool {
+    manifest
+        .checkpoints()
+        .iter()
+        .any(|checkpoint| checkpoint.expire_time.is_some())
+}
+
 impl Authority {
     pub(super) fn ms110(&self) -> bool {
         self.budget.is_some()
     }
 
-    pub async fn open(port: u16, bucket: &str, fresh: bool, overlap: bool) -> Outcome<Self> {
+    pub async fn open(
+        port: u16,
+        bucket: &str,
+        fresh: bool,
+        overlap: bool,
+        replacement: bool,
+        init_work: usize,
+        counters: &mut super::counters::Counters,
+    ) -> Outcome<Self> {
+        precharge_initial_engine(counters, init_work, replacement)?;
+        let evaluation = replacement.then_some(counters);
         let Prepared {
             path,
             store,
@@ -382,9 +762,13 @@ impl Authority {
             budget,
             expected,
             through,
+            continuation,
             ..
-        } = prepare(port, bucket, fresh, overlap, false).await?;
+        } = prepare(port, bucket, fresh, overlap, false, evaluation).await?;
         let epoch = expected.checked_add(1).ok_or("writer epoch exhausted")?;
+        if let Some(budget) = &budget {
+            budget.reserve_builder()?;
+        }
         let db = Db::builder(path.clone(), writer)
             .with_settings(settings(budget.is_some()))
             .with_db_cache_disabled()
@@ -398,14 +782,23 @@ impl Authority {
             path,
             budget,
             through,
+            continuation,
         };
         this.check()?;
         if !fresh {
             let owner = this.db.get(b"owner").await?.ok_or("missing owner")?;
-            let saved = std::str::from_utf8(&owner)?
-                .strip_prefix(&format!("{}:", this.path))
-                .ok_or("wrong store identity")?
-                .parse::<u64>()?;
+            let saved = if this.ms110() {
+                let (installation, saved, _, _) = recovery_tail::decode_owner(&owner)?;
+                if installation != this.path {
+                    return Err("invalid prior epoch".into());
+                }
+                saved
+            } else {
+                std::str::from_utf8(&owner)?
+                    .strip_prefix(&format!("{}:", this.path))
+                    .ok_or("wrong store identity")?
+                    .parse::<u64>()?
+            };
             // Failed opens may have fenced without writing an owner marker.
             if saved == 0 || saved > expected {
                 return Err("invalid prior epoch".into());
@@ -422,11 +815,11 @@ impl Authority {
                 .read_manifest(None)
                 .await?
                 .ok_or("missing activation manifest")?;
+            let owner = self.owner_value()?;
             if manifest.writer_epoch() != self.epoch
                 || manifest.replay_after_wal_id() < self.through + 1
                 || manifest.last_l0_seq() != self.db.snapshot()?.seq()
-                || self.db.get(b"owner").await?.as_deref()
-                    != Some(format!("{}:{}", self.path, self.epoch).as_bytes())
+                || self.db.get(b"owner").await?.as_deref() != Some(owner.as_bytes())
             {
                 return Err("unconfirmed activation".into());
             }
@@ -457,12 +850,27 @@ impl Authority {
         Ok(())
     }
 
-    pub async fn commit(&self, mut batch: WriteBatch, activation: bool) -> Outcome<()> {
+    pub async fn commit(
+        &self,
+        mut batch: WriteBatch,
+        activation: bool,
+        batch_rows: usize,
+    ) -> Outcome<()> {
         self.check()?;
+        let commit_rows = bounded_commit_rows(batch_rows, activation)?;
         if activation {
-            batch.put(b"owner", format!("{}:{}", self.path, self.epoch));
+            batch.put(b"owner", self.owner_value()?);
+            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+            if std::env::var("ROCKSTREAM_NATIVE_FAULT").as_deref() == Ok("owner-before-write") {
+                eprintln!("OWNER_EPOCH {}", self.epoch);
+            }
+            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+            super::hit("owner-before-write")?;
         }
         if !batch.is_empty() {
+            if let Some(budget) = &self.budget {
+                budget.reserve_sequence_rows(commit_rows)?;
+            }
             let handle = self.db.write(batch).await?;
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
             if !activation {
@@ -470,9 +878,35 @@ impl Authority {
             }
             self.db.flush().await?;
             handle.await_durable().await?;
+            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+            if activation {
+                if std::env::var("ROCKSTREAM_NATIVE_FAULT").as_deref() == Ok("owner-durable") {
+                    eprintln!("OWNER_EPOCH {}", self.epoch);
+                }
+                super::hit("owner-durable")?;
+            }
             self.check()?;
         }
         Ok(())
+    }
+
+    fn owner_value(&self) -> Outcome<String> {
+        if self.ms110() {
+            let ready_tail = self
+                .budget
+                .as_ref()
+                .map(Budget::ready_tail)
+                .transpose()?
+                .unwrap_or(0);
+            Ok(recovery_tail::owner_value(
+                &self.path,
+                self.epoch,
+                self.continuation,
+                ready_tail,
+            ))
+        } else {
+            Ok(format!("{}:{}", self.path, self.epoch))
+        }
     }
 
     pub async fn flush(&self) -> Outcome<()> {
@@ -497,7 +931,7 @@ impl Authority {
         if let (Some(b), Some(start)) = (&self.budget, before) {
             b.refresh(start, total.cost, None)?;
         }
-        if total.cost.pressure() {
+        if total.cost.pressure() && self.budget.is_none() {
             return Err("storage pressure".into());
         }
         // A failed job can return to Scheduled indefinitely, writing new
@@ -525,6 +959,10 @@ impl Authority {
     }
 
     pub async fn admit(&self) -> Outcome<()> {
+        #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+        if std::env::var("ROCKSTREAM_NATIVE_FAULT").as_deref() == Ok("initial-admission") {
+            return Err("initial WAL admission test refusal".into());
+        }
         // run_gc_once logs individual delete failures. Only actual inventory
         // can release the charge for failed or still in-flight deletions.
         let mut before = self.budget.as_ref().map(Budget::before_list).transpose()?;
@@ -533,7 +971,7 @@ impl Authority {
             self.collect().await?;
             before = self.budget.as_ref().map(Budget::before_list).transpose()?;
             total = inventory(self.store.as_ref(), &self.path).await?;
-            if total.cost.pressure() {
+            if total.cost.pressure() && self.budget.is_none() {
                 return Err("storage pressure".into());
             }
         }
@@ -564,8 +1002,107 @@ impl Authority {
                 .ok_or("missing protected manifest")?;
             protected.push(prior);
         }
+        let jobs = admin
+            .read_compactions(None)
+            .await?
+            .ok_or("missing compactions")?;
+        if jobs.compactor_epoch() > head.compactor_epoch() {
+            return Err("unverified reference sample".into());
+        }
+        let compaction_ids: Vec<_> = jobs.recent_compactions().map(|job| job.id()).collect();
+        let destination_ids: Vec<_> = jobs
+            .recent_compactions()
+            .filter_map(|job| job.spec().destination())
+            .collect();
+        let run_highwater = head
+            .compacted()
+            .iter()
+            .map(|run| run.id)
+            .chain(destination_ids.iter().copied())
+            .max()
+            .unwrap_or(0);
+        let total = inventory(self.store.as_ref(), &self.path).await?;
+        if head.id() != total.manifest || jobs.id() != total.compactions {
+            return Err("changing reference sample".into());
+        }
+        let verified = recovery_tail::verify(self.store.clone(), &self.path, &head).await?;
+        let sequence_highwater = verified.seq;
+        let recovery_continuation = match verified.continuation {
+            recovery_tail::Continuation::Normal => "Normal",
+            recovery_tail::Continuation::High => "High",
+            recovery_tail::Continuation::Low => "Low",
+        };
+        let wal_highwater = head
+            .replay_after_wal_id()
+            .checked_add(u64::try_from(verified.files)?)
+            .ok_or("WAL overflow")?
+            .max(total.last_wal);
+        let current_head = admin.read_manifest(None).await?.ok_or("missing manifest")?;
+        let current_jobs = admin
+            .read_compactions(None)
+            .await?
+            .ok_or("missing compactions")?;
+        if current_head.id() != head.id() || current_jobs.id() != jobs.id() {
+            return Err("changing reference sample".into());
+        }
+        let l0_ids: Vec<_> = head.l0().iter().map(|view| view.sst.id.value()).collect();
+        let compaction_jobs: Vec<_> = jobs
+            .recent_compactions()
+            .map(|job| {
+                json!({
+                    "id":job.id(),
+                    "status":job.status(),
+                    "destination":job.spec().destination()
+                })
+            })
+            .collect();
+        let newest_l0_ms = l0_ids
+            .iter()
+            .map(|id| id.timestamp_ms())
+            .max()
+            .or_else(|| {
+                head.last_compacted_l0_sst_view_id()
+                    .map(|id| id.timestamp_ms())
+            })
+            .unwrap_or(0);
+        let compaction_low_watermark_ms = compaction_ids
+            .iter()
+            .map(|id| id.timestamp_ms())
+            .min()
+            .unwrap_or(0);
         self.check()?;
-        Ok(json!({"head":head,"protected":protected}))
+        Ok(json!({
+            "head":head,
+            "protected":protected,
+            "highwaters":{
+                "manifest_revision":head.id(),
+                "compactions_revision":jobs.id(),
+                "writer_epoch":head.writer_epoch(),
+                "compactor_epoch":head.compactor_epoch().max(jobs.compactor_epoch()),
+                "sequence_row":sequence_highwater,
+                "wal_id":wal_highwater,
+                "sorted_run_id":run_highwater
+            },
+            "inventory":{
+                "manifest_revision":total.manifest,
+                "compactions_revision":total.compactions,
+                "last_wal_id":total.last_wal,
+                "verified_suffix_files":verified.files
+            },
+            "recovery":{
+                "continuation":recovery_continuation,
+                "ready_tail":verified.ready_tail
+            },
+            "gc":{
+                "min_age_ms":1000,
+                "compaction_low_watermark_ms":compaction_low_watermark_ms,
+                "compactions_revision":jobs.id(),
+                "compactions_compactor_epoch":jobs.compactor_epoch(),
+                "compactions":compaction_jobs,
+                "l0_ids":l0_ids,
+                "newest_l0_ms":newest_l0_ms
+            }
+        }))
     }
 
     pub async fn stats(&self, state: &State) -> Outcome<Value> {
@@ -582,13 +1119,195 @@ impl Authority {
 
 #[cfg(test)]
 mod tests {
+    use super::super::recovery_budget::LOW_DRAIN_TAIL;
+
+    #[test]
+    fn identifier_reserve_refusal_names_why_cleanup_cannot_recover_ids() {
+        assert_eq!(
+            super::identifier_reserve_failure("identifier reserve"),
+            "identifier reserve; cleanup cannot replenish monotonic identifier headroom"
+        );
+    }
+
+    #[test]
+    fn initial_engine_work_is_charged_before_prepare_and_only_for_replacement() {
+        let mut exact = super::super::counters::Counters::default();
+        super::precharge_initial_engine(&mut exact, 17, true).unwrap();
+        assert_eq!(exact.work_spent(), 17);
+
+        let mut ordinary = super::super::counters::Counters::default();
+        super::precharge_initial_engine(&mut ordinary, 17, false).unwrap();
+        assert_eq!(ordinary.work_spent(), 0);
+
+        let mut short = super::super::counters::Counters::default();
+        short.begin_work();
+        short.charge_work(super::super::LIMITS.work - 16).unwrap();
+        assert!(super::precharge_initial_engine(&mut short, 17, true).is_err());
+        assert_eq!(short.work_spent(), super::super::LIMITS.work - 16);
+    }
+
+    #[test]
+    fn authority_commit_counts_its_owner_row_inside_the_recovery_cap() {
+        assert_eq!(
+            super::bounded_commit_rows(super::recovery_tail::MAX_BATCH_ROWS - 1, true).unwrap(),
+            super::recovery_tail::MAX_BATCH_ROWS
+        );
+        assert_eq!(
+            super::bounded_commit_rows(super::recovery_tail::MAX_BATCH_ROWS, false).unwrap(),
+            super::recovery_tail::MAX_BATCH_ROWS
+        );
+        assert!(super::bounded_commit_rows(super::recovery_tail::MAX_BATCH_ROWS, true).is_err());
+        assert!(
+            super::bounded_commit_rows(super::recovery_tail::MAX_BATCH_ROWS + 1, false).is_err()
+        );
+    }
+
     use super::*;
     use object_store::memory::InMemory;
     use slatedb::config::CloseOptions;
 
+    #[test]
+    fn terminal_reserve_is_available_only_to_explicit_maintenance() {
+        assert!(
+            !terminal_recovery(Err(std::env::VarError::NotPresent), 3, 4, false, false).unwrap()
+        );
+        assert!(terminal_recovery(Ok("confirmed".into()), 3, 4, false, true).unwrap());
+        assert!(terminal_recovery(Ok("confirmed".into()), 3, 4, false, false).is_err());
+        assert!(terminal_recovery(Ok("confirmed".into()), 4, 4, false, true).is_err());
+        assert!(terminal_recovery(Ok("confirmed".into()), 3, 4, true, true).is_err());
+        assert!(terminal_recovery(Ok("invalid".into()), 3, 4, false, false).is_err());
+    }
+
+    #[test]
+    fn epoch_gaps_are_checked_without_rejecting_repeated_drain_interruption() {
+        assert_eq!(writer_epoch_gap(4, 4).unwrap(), 0);
+        assert_eq!(writer_epoch_gap(5, 4).unwrap(), 1);
+        assert_eq!(writer_epoch_gap(6, 4).unwrap(), 2);
+        assert_eq!(writer_epoch_gap(8, 4).unwrap(), 4);
+        assert!(writer_epoch_gap(3, 4).is_err());
+    }
+
+    #[test]
+    fn fresh_normal_tail_rebuilds_for_the_63_through_66_suffix() {
+        use recovery_tail::Continuation::{Low, Normal};
+        let tail = super::super::recovery_budget::NORMAL_FRESH_READY_TAIL;
+        for files in 63..=66 {
+            assert!(
+                super::super::recovery_budget::Budget::normal_recomputes_tail(Normal, files, tail)
+            );
+        }
+        assert!(!super::super::recovery_budget::Budget::normal_recomputes_tail(Normal, 62, tail));
+        assert!(!super::super::recovery_budget::Budget::normal_recomputes_tail(Normal, 67, tail));
+        assert!(!super::super::recovery_budget::Budget::normal_recomputes_tail(Low, 64, tail));
+    }
+
+    #[test]
+    fn a_manifest_only_open_gap_blocks_stock_before_its_next_fence() {
+        use recovery_tail::Continuation::{High, Low, Normal};
+        let normal_ready = super::super::recovery_budget::NORMAL_64_READY_TAIL;
+        let fresh_ready = super::super::recovery_budget::NORMAL_FRESH_READY_TAIL;
+        assert!(!requires_drain(66, 0, Normal, 0));
+        assert!(requires_drain(66, 1, Normal, 0));
+        assert!(drain_retry(66, 1, Normal, 0));
+        assert!(requires_drain(66, 2, Normal, 0));
+        assert!(drain_retry(66, 2, Normal, 0));
+        assert!(requires_drain(67, 0, Normal, 0));
+        assert!(early_drain_allowed(63, 0, Normal));
+        assert!(early_drain_allowed(64, 0, Normal));
+        assert!(early_drain_allowed(65, 0, Normal));
+        assert!(early_drain_allowed(66, 0, Normal));
+        assert!(!early_drain_allowed(62, 0, Normal));
+        assert!(!early_drain_allowed(67, 0, Normal));
+        assert!(!early_drain_allowed(66, 1, Normal));
+        assert!(early_drain_allowed(66, 0, Low));
+        assert!(!drain_retry(67, 0, Normal, 0));
+        assert!(drain_retry(67, 1, Normal, 0));
+        assert!(Budget::normal_fence_only_gap(Normal, 67, normal_ready));
+        assert_eq!(drain_failure_count(67, 0, Normal, normal_ready), 0);
+        assert_eq!(drain_failure_count(67, 1, Normal, normal_ready), 1);
+        assert_eq!(drain_failure_count(67, 3, Normal, normal_ready), 3);
+        assert_eq!(
+            high_recovery_tail(Normal, 67, normal_ready),
+            super::super::recovery_budget::HIGH_DRAIN_ENTRY_TAIL
+        );
+        assert_eq!(
+            IdDemand::high(
+                recovery_tail::MAX_BATCH_ROWS,
+                high_recovery_tail(Normal, 67, normal_ready),
+                0,
+            )
+            .unwrap(),
+            IdDemand::high(
+                recovery_tail::MAX_BATCH_ROWS,
+                super::super::recovery_budget::HIGH_DRAIN_ENTRY_TAIL,
+                0,
+            )
+            .unwrap()
+        );
+        assert!(Budget::normal_fence_only_gap(Normal, 67, fresh_ready));
+        assert_eq!(drain_failure_count(67, 1, Normal, fresh_ready), 1);
+        assert_eq!(
+            high_recovery_tail(Normal, 67, fresh_ready),
+            high_recovery_tail(Normal, 67, normal_ready)
+        );
+        assert!(!Budget::normal_fence_only_gap(Normal, 67, 1637));
+        assert!(!Budget::normal_fence_only_gap(Normal, 68, normal_ready));
+        assert!(!Budget::normal_fence_only_gap(Low, 67, normal_ready));
+        assert!(drain_retry(68, 2, Normal, 0));
+        assert!(requires_drain(0, 0, High, 0));
+        assert!(requires_drain(1, 0, High, 0));
+        assert!(!drain_retry(1, 0, High, 0));
+        assert!(drain_retry(1, 1, High, 0));
+        assert!(requires_drain(0, 1, High, 0));
+        assert!(drain_retry(0, 1, High, 0));
+        assert!(drain_retry(0, 2, High, 0));
+        assert!(drain_retry(0, 3, High, 0));
+        assert_eq!(drain_failure_count(1, 1, High, 0), 1);
+        assert_eq!(drain_failure_count(1, 3, High, 0), 3);
+        assert_eq!(drain_failure_count(0, 1, High, 0), 1);
+        assert_eq!(drain_failure_count(0, 3, High, 0), 3);
+        assert_eq!(drain_failure_count(66, 1, Normal, 0), 1);
+        assert_eq!(drain_failure_count(66, 3, Normal, 0), 3);
+        assert_eq!(drain_failure_count(67, 3, Normal, 0), 3);
+        assert!(requires_drain(0, 0, Low, LOW_DRAIN_TAIL));
+        assert!(drain_retry(0, 1, Low, LOW_DRAIN_TAIL));
+        assert_eq!(drain_failure_count(0, 2, Low, LOW_DRAIN_TAIL), 2);
+        for files in 0..=2 {
+            assert!(Budget::low_manifest_retry(files, 2, Low, 393));
+            assert!(requires_drain(files, 2, Low, 393));
+        }
+        for files in [0, 2] {
+            assert!(!Budget::low_manifest_retry(files, 2, Low, LOW_DRAIN_TAIL));
+            assert!(requires_drain(files, 2, Low, LOW_DRAIN_TAIL));
+        }
+        assert!(!Budget::low_manifest_retry(68, 2, Low, 393));
+        assert!(requires_drain(68, 2, Low, 393));
+        assert!(requires_drain(0, 1, Low, 950));
+        assert!(drain_retry(0, 1, Low, 950));
+        assert!(drain_retry(0, 2, Low, 950));
+        assert_eq!(drain_failure_count(0, 1, Low, 950), 1);
+        assert_eq!(drain_failure_count(0, 2, Low, 950), 2);
+    }
+
+    #[test]
+    fn fixture_sst_ids_match_the_pinned_ulid_parser() {
+        let value = 0x0123456789abcdef0123456789abcdefu128;
+        let encoded = ulid::Ulid::from(value).to_string();
+        assert_eq!(encoded, "014D2PF2DBSQQG28T5CY4TQKFF");
+        assert_eq!(
+            ulid::Ulid::from_string(&encoded).unwrap().to_string(),
+            encoded
+        );
+        let overflow = format!("8{}", "0".repeat(25));
+        assert_ne!(
+            ulid::Ulid::from_string(&overflow).unwrap().to_string(),
+            overflow
+        );
+    }
+
     #[tokio::test]
     async fn excluded_cleanup_releases_old_fences_but_preserves_replay() -> Outcome<()> {
-        let path = "ms110-v2/cleanup";
+        let path = "ms110-v3/cleanup";
         let store = Arc::new(InMemory::new());
         for i in 1..=3 {
             let db = Db::builder(path, store.clone())
@@ -596,7 +1315,11 @@ mod tests {
                 .build()
                 .await?;
             if i < 3 {
-                db.put(b"owner", format!("{path}:{i}")).await?;
+                db.put(
+                    b"owner",
+                    recovery_tail::owner_value(path, i, recovery_tail::Continuation::Normal, 0),
+                )
+                .await?;
                 db.flush().await?;
                 db.flush_with_options(FlushOptions {
                     flush_type: FlushType::MemTable,
@@ -629,6 +1352,24 @@ mod tests {
                 format!("{path}/wal/{:020}.sst", mark + 1)
             ]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn new_ms110_format_refuses_an_older_namespace() -> Outcome<()> {
+        use object_store::{ObjectStoreExt, PutPayload, path::Path};
+
+        let store = InMemory::new();
+        store
+            .put(
+                &Path::from("ms110-v2/cleanup/wal/00000000000000000001.sst"),
+                PutPayload::from_static(b"old format"),
+            )
+            .await?;
+        assert!(matches!(
+            inventory(&store, "ms110-v3/cleanup").await,
+            Err(error) if error.to_string() == "wrong store identity"
+        ));
         Ok(())
     }
 }

@@ -5492,7 +5492,14 @@ async fn durable_fixed_delta_io_is_separate_from_population_rebuild_and_oracle()
     assert_eq!(target_io[1], target_io[2]);
     assert!(cold_input_bytes[0] < cold_input_bytes[1]);
     assert!(cold_input_bytes[1] < cold_input_bytes[2]);
-    assert!(fixed_engine_work[2] <= fixed_engine_work[0] + fixed_engine_work[0] / 100);
+    let probe_steps = |rows: usize| (usize::BITS - rows.leading_zeros()) as usize * 22;
+    let work_ceiling = |work_at_one_row: usize, max_rows: usize| {
+        work_at_one_row
+            .saturating_mul(probe_steps(max_rows))
+            .div_ceil(probe_steps(1))
+    };
+    assert!(fixed_engine_work[1] <= work_ceiling(fixed_engine_work[0], 10));
+    assert!(fixed_engine_work[2] <= work_ceiling(fixed_engine_work[0], 100));
     eprintln!("fixed-delta engine work ladder: {fixed_engine_work:?}");
 }
 

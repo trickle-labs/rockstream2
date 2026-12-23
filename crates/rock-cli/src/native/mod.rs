@@ -83,6 +83,15 @@ const LIMITS: Limits = Limits {
     work: 100_000_000,
 };
 
+fn construct_after_seed<T>(
+    counters: &mut counters::Counters,
+    init_work: usize,
+    construct: impl FnOnce() -> Outcome<T>,
+) -> Outcome<T> {
+    counters.seed_work(init_work)?;
+    construct()
+}
+
 #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
 fn hit(site: &str) -> Result<()> {
     if env::var("ROCKSTREAM_NATIVE_FAULT").as_deref() == Ok(site) {
@@ -365,17 +374,27 @@ async fn start(
         LIMITS
     };
     let mut engine = new_engine(limits)?;
-    if replacement.is_some() && overlap == Some(5) {
-        engine.counters.begin_hydration();
-    }
     if drain {
         bounded("drain", db::drain(port, bucket, &mut engine, overlap)).await?;
         writeln!(io::stdout(), "{}", json!({"drained":true}))?;
         return Ok(());
     }
+    let initial_engine_work = if replacement.is_some() {
+        engine.init_work()?
+    } else {
+        0
+    };
     let authority = bounded(
         "Authority::open",
-        Authority::open(port, bucket, fresh, overlap.is_some()),
+        Authority::open(
+            port,
+            bucket,
+            fresh,
+            overlap.is_some(),
+            replacement.is_some(),
+            initial_engine_work,
+            &mut engine.counters,
+        ),
     )
     .await?;
     let (mut state, mut source, seed) = if fresh {
@@ -392,13 +411,39 @@ async fn start(
         (state, Some(source), batch)
     } else {
         let state = if let Some(mode) = overlap {
-            bounded(
-                "State::restore",
-                State::restore_overlap(&authority.db, &mut engine, mode),
-            )
-            .await?
+            if let Some(request) = replacement.as_ref() {
+                bounded(
+                    "State::restore",
+                    State::restore_mode_for_request_precharged(
+                        &authority.db,
+                        &mut engine,
+                        Some(mode),
+                        request,
+                    ),
+                )
+                .await?
+            } else {
+                bounded(
+                    "State::restore",
+                    State::restore_overlap(&authority.db, &mut engine, mode),
+                )
+                .await?
+            }
         } else {
-            bounded("State::restore", State::restore(&authority.db, &mut engine)).await?
+            if let Some(request) = replacement.as_ref() {
+                bounded(
+                    "State::restore",
+                    State::restore_mode_for_request_precharged(
+                        &authority.db,
+                        &mut engine,
+                        None,
+                        request,
+                    ),
+                )
+                .await?
+            } else {
+                bounded("State::restore", State::restore(&authority.db, &mut engine)).await?
+            }
         };
         if authority.ms110() != state.binding_source().is_some() {
             return Err("source format mismatch".into());
@@ -418,7 +463,8 @@ async fn start(
             .validate_request(request, bucket, prior_epoch)
             .map_err(|_| "stale replacement request")?;
     }
-    bounded("authority.commit", authority.commit(seed, true)).await?;
+    let seed_rows = state.batch_rows();
+    bounded("authority.commit", authority.commit(seed, true, seed_rows)).await?;
     bounded("authority.activate", authority.activate()).await?;
     bounded("authority.collect", authority.collect()).await?;
     if let Some(request) = replacement
@@ -429,9 +475,13 @@ async fn start(
         let slot = format!("wfslot_{}", request.operation);
         let (mut fresh, tx, id) =
             Source::replacement_snapshot(&state.source, &slot, snapshot_gate)?;
-        let counters = std::mem::take(&mut engine.counters);
+        let init_work = engine.init_work()?;
+        let mut counters = std::mem::take(&mut engine.counters);
         drop(engine);
-        engine = new_engine(limits)?;
+        engine = construct_after_seed(&mut counters, init_work, || new_engine(limits))?;
+        if engine.take_init_work()? != init_work {
+            return Err("engine initialization work changed".into());
+        }
         engine.counters = counters;
         let (next, batch) = state.replacement(&mut engine, request.clone(), reason, id, &tx)?;
         #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
@@ -446,7 +496,12 @@ async fn start(
         if Instant::now() >= deadline {
             return Err("replacement deadline".into());
         }
-        bounded("selection", authority.commit(batch, false)).await?;
+        let replacement_rows = next.batch_rows();
+        bounded(
+            "selection",
+            authority.commit(batch, false, replacement_rows),
+        )
+        .await?;
         #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
         hit("selected")?;
         state = next;
@@ -565,6 +620,11 @@ async fn serve(
     let mut maintenance = None;
     let mut monitored = Instant::now();
     authority.check()?;
+    if authority.ms110() {
+        // Do not acknowledge a source cut or emit READY unless the next
+        // ordinary WAL batch can retain its full recovery reserve.
+        bounded("initial WAL admission", authority.admit()).await?;
+    }
     source.ack(state.cut, Some(deadline))?;
     #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
     if state.replacement_seed() {
@@ -682,10 +742,20 @@ async fn serve(
                 eprintln!("HIT duplicate {} {}", prior.0, state.sequence.0);
             }
             // No selection or feedback between private evaluation and durable commit.
-            bounded("authority.commit", authority.commit(batch, false)).await?;
+            let batch_rows = state.batch_rows();
+            bounded(
+                "authority.commit",
+                authority.commit(batch, false, batch_rows),
+            )
+            .await?;
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
             hit("after")?;
-            if prior != state.cut && state.sequence.0.is_multiple_of(16) {
+            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+            let hold_checkpoints =
+                env::var("ROCKSTREAM_NATIVE_FAULT").as_deref() == Ok("hold-checkpoints");
+            #[cfg(not(all(debug_assertions, feature = "test-publication-gate")))]
+            let hold_checkpoints = false;
+            if prior != state.cut && state.sequence.0.is_multiple_of(16) && !hold_checkpoints {
                 bounded("authority.flush", authority.flush()).await?;
             }
             reader.expire(
@@ -818,6 +888,34 @@ mod inspection_tests {
             "source":"a:1","cut":1,"sequence":1})
         );
         assert_eq!(counts.json()["read_state_rows"], json!(6));
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_engine_is_constructed_only_after_work_reservation() -> Outcome<()> {
+        let work = 17;
+        let mut exact = counters::Counters::default();
+        exact.begin_work();
+        exact.charge_work(LIMITS.work - work)?;
+        let mut constructed = false;
+        construct_after_seed(&mut exact, work, || {
+            constructed = true;
+            Ok(())
+        })?;
+        assert!(constructed);
+
+        let mut short = counters::Counters::default();
+        short.begin_work();
+        short.charge_work(LIMITS.work - work + 1)?;
+        let mut constructed = false;
+        assert!(
+            construct_after_seed(&mut short, work, || {
+                constructed = true;
+                Ok(())
+            })
+            .is_err()
+        );
+        assert!(!constructed);
         Ok(())
     }
 }

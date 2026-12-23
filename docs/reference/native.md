@@ -134,6 +134,12 @@ PostgreSQL directory remains available for manual removal.
 Use `ROCKSTREAM_NATIVE_MS110=1` only for a new isolated development
 bucket. Never change formats on an existing store. Preserve the same
 result count, exclusive supervisor and private endpoint across launches.
+The current recovery format uses the `ms110-v3` prefix; prior candidate
+formats are not migrated and a bucket containing another MS-110 prefix is
+rejected before SlateDB opens it.
+The selected owner row uses a canonical `:n`, `:h` or `:l` continuation suffix
+for normal, high-tail and low-tail recovery. Unstaged owner rows are rejected;
+the continuation changes in the same durable owner flush as the verified drain.
 [Replacement](../design/consistency-and-storage.md#explicit-source-replacement-ms-110-proposal)
 remains disabled.
 
@@ -145,12 +151,31 @@ writes. Only actual disappearance releases failed-deletion debt.
 Ordinary work stops at 256 objects or 16 MiB and cannot spend the
 recovery allowance. From there the total must stay strictly below
 768 objects and 48 MiB, including reservations.
+During an explicit replacement, the 100-million-unit evaluation ledger
+starts before authority open. It charges bounded recovery-tail object bytes
+and record/head validation before predecessor hydration and candidate work use
+the remaining budget.
 
-| Allowance | Maximum PUT attempts | Maximum PUT bytes |
+| Allowance | Reserved object/PUT grant | Reserved PUT bytes |
 | --- | ---: | ---: |
 | Ordinary work between reconciliations | 120 | 5 MiB |
 | Each of six recovery attempts | 64 | 4 MiB |
 | Each of two offline cleanup passes | 4 | 512 KiB |
+
+The active recovery grant counts as one of the six available attempts. Reopen
+preflight reserves the current grant plus the remaining attempts, and each
+confirmed retry recomputes available credits from retained inventory and
+monotone identifier highwaters.
+
+Within a cleanup grant, dispatch admits at most one manifest rewrite when
+expiry pruning was reserved, plus one write to each 20-byte GC boundary key.
+That is at most three dispatched PUTs; failed or ambiguous attempts still
+consume their grant and identifier.
+
+Manifest objects are capped at 512 KiB minus 40 bytes. This leaves room in
+either cleanup grant for a full manifest rewrite and both fixed GC boundary
+values (at most 20 bytes each). Inventory and the dispatch layer enforce the
+same manifest cap; other objects retain their 2 MiB per-object limit.
 
 A recovery attempt includes the writer, fencing, compaction, owner flush,
 shutdown and separate inventory and collection calls. The writer and
@@ -164,24 +189,176 @@ proves an outstanding PUT failed.
 Ordinary input leaves at most 64 replay files. Writable recovery requires
 [verified continuity](../../crates/rock-cli/src/native/recovery_tail.rs)
 through 66 and can append only one fence and one owner, at most 68 in
-flight. For 67 or 68, run `rockstream native drain PORT BUCKET` under the
-same exclusion and format settings. The [drain](../../crates/rock-cli/src/native/recovery_drain.rs)
-replays without a WAL append, flushes a new owner through SlateDB and
-checks every non-owner record against the selected tables after close.
-It never serves or contacts PostgreSQL. Confirm process exit and drain
-endpoint I/O before the next ordinary invocation.
+flight. An ordinary open also requires the manifest writer epoch to match
+the epoch reconstructed from the verified tail. If an open advanced the
+manifest without leaving its fence or owner in the WAL, stop ordinary
+opens and run `rockstream native drain PORT BUCKET` under the same
+exclusion and format settings. This prevents another stock open from
+making that incomplete epoch indistinguishable from an interrupted drain.
+The [drain](../../crates/rock-cli/src/native/recovery_drain.rs) is allowed
+for that interrupted-open state, for a verified 67–68-file suffix, and
+explicitly at 63–66 files when stock admission does not fit and the drain's
+own reserve does. It replays without a
+WAL append, flushes a new owner through SlateDB and checks every non-owner
+record against the selected tables after close. It never serves or contacts
+PostgreSQL. Confirm process exit and drain endpoint I/O before the next
+ordinary invocation.
 
-Recovery recomputes whole remaining attempts from physical inventory and
-unused identifiers. Normal opens require four attempts, maintenance
-requires three. When space prevents entry, a bounded offline collection
-may run alone and report failure. Resolve the cause and recheck exclusion.
-For the terminal part of an interrupted recovery only, an excluded
-supervisor may set `ROCKSTREAM_NATIVE_TERMINAL=confirmed` when the normal
-minimum no longer fits. This requires one remaining attempt through 64,
-three at 65–66 and two at 67–68. A terminal attempt has no promise of
-another interruption. A further interruption can leave no safe activation.
-It cannot increase any grant or admit ordinary
-work without full replenishment. No unbounded retry guarantee applies.
+For Normal and Low maintenance, each durable manifest epoch gap debits one
+attempt even when it came from a stock open. The generic suffix carries five
+drain attempts and stops before an admission that cannot retain a current and
+successor recovery grant. High continuation and the Low/896 sentinel keep
+their separately funded three-pass sequence. The manifest-only stock-open
+case and two further interrupted drains are included in the recovery runner.
+A Low continuation with one or two manifest-only open gaps is retried only
+after the current physical inventory and unused identifiers fund a new
+complete horizon; the stale owner tail does not grant additional capacity.
+
+Before a fresh writable worker acknowledges the current source cut or emits
+`ready`, it verifies that the current grant plus six future recovery attempts
+fit. Later activations consume one of the current-inclusive grants retained by
+the previous ready writer; they recompute the remaining finite horizon from
+physical inventory and unused identifiers. A storage or successor limit
+discovered at startup refuses the worker before feedback or `ready`.
+
+Recovery recomputes remaining attempts from physical inventory and unused
+identifiers. A fresh writable open reserves its current 64-object/4 MiB
+startup grant plus six future recovery attempts, the 120-object/5 MiB ordinary
+pool and two cleanup passes: 576 objects/34 MiB before startup. After spending
+the current grant, it preserves the six-future-grant reserve and ordinary
+allowance. The complete fresh continuation requires 1,264 unused identifiers.
+At or above the
+256-object/16 MiB pressure trigger, startup still runs bounded collection;
+failed deletions remain charged, and MS-110 admits recovery only when the
+remaining current, ordinary, recovery and cleanup budgets fit under the
+existing physical ceilings. After a 67–68-file High drain, the High-to-Low
+maintenance continuation is three drain passes, so its physical admission
+reserves the current 62-object/3.5 MiB drain, two future 64-object/4 MiB
+grants, and the ordinary and cleanup pools: 318 objects/17.5 MiB. The first
+67–68-file drain reserves its current 62-object grant plus five future
+64-object recovery grants, ordinary work and cleanup: 510 objects/29.5 MiB.
+That covers two interrupted drains and a successful third, then the three-pass
+High-to-Low drain while all six drain grants remain physically retained. At
+the pressure trigger the initial reserve projects to 766 objects/45.5 MiB,
+below both strict ceilings. Prior
+interrupted drains debit those grants before retry. At 441 objects/18.5 MiB,
+the full reserve peaks at 759 objects/36 MiB and remains admissible even if a
+previous deletion failed; the failure earns no credit. After three maximum
+drain grants, later Low stock admission can still require measured collection
+before it fits. Low stock admission reserves its current 64-object/4 MiB grant,
+six future grants, ordinary work and two cleanup passes: 576 objects/34 MiB.
+A nonfresh writable reopen consumes one of the grants retained by the prior
+ready writer and keeps the remaining grants, so
+repeated interruption consumes a finite horizon without charging the same
+current grant twice. A Low owner at the 896-ID pre-cleanup sentinel also
+reserves three passes: 318 objects/17.5 MiB for the current drain, two future
+grants, ordinary and cleanup pools, plus one ID for an expiry prune before the
+drain. After that prune, the three-pass drain suffix is 895 IDs. A normal
+low-suffix maintenance open reserves
+its current 62-object/3.5 MiB drain plus five recovery attempts and those
+ordinary and cleanup pools: 510 objects/29.5 MiB. Every later
+activation rechecks its own current grant and the remaining horizon. When
+space prevents entry, a bounded offline collection may run alone and report
+failure. Resolve the cause and recheck exclusion.
+
+Before any activation can write, admission checks unused headroom in each
+monotone identifier namespace against the complete continuation demand. The
+manifest, compactions revision, writer epoch, compactor epoch, sequence row,
+WAL and sorted-run counters are checked independently; headroom in one cannot
+cover exhaustion in another. Stock activation is capped at 64 PUTs and an
+offline drain at 62. Physical object and byte admission remains a separate
+check:
+
+The physical reserve also includes the next stage. A Normal or Low stock activation
+at 63–64 files reserves two 64-object startup grants and the 510-object
+67–68-file High horizon: 638 objects/37.5 MiB. At 65–66 files it reserves one
+startup grant plus that High horizon: 574 objects/33.5 MiB. If stock admission
+does not fit at 63–66, it refuses before writing; an explicit offline drain is
+available at those suffixes when its own reserve fits. This composes the two
+startup interruptions with the later drain under the existing strict ceilings.
+The scalar values below describe projected operation tails from the staged
+trace. They are not production admission thresholds: production admission
+uses the per-namespace highwater vector and demand for the current verified
+state. A Low owner below the High-to-Low staged tails recomputes its successor
+from actual inventory and per-namespace headroom on every cold open. The owner
+tail does not replenish identifier headroom.
+
+| State before activation | Projected scalar tail marker, not an admission floor |
+| --- | ---: |
+| Fresh store before the first writable open | 1,264 |
+| Carried Normal continuation, 0–62 files before a writable open | 1,080 |
+| 63–64 files before a stock open | 2,006 |
+| 65–66 files before a stock open | 1,822 |
+| 63–66 files with one initial epoch gap, before maintenance and an expiry prune | 958 |
+| 67–68 files before the first High drain and an expiry prune | 1,638 |
+| After one interrupted High drain, with one cleanup ID | 1,576 |
+| After two interrupted High drains, with one cleanup ID | 1,514 |
+| After successful High drain, with a High owner and before the Low/0 drain | 1,451 |
+| High/0 Low-transition drain entry | 1,451 |
+| After one interrupted High/0 Low-transition drain | 1,388 |
+| After two interrupted High/0 Low-transition drains | 1,326 |
+| After successful High/0 Low-transition drain, before writable reopen | 1,264 |
+| After the first Low writable reopen | 1,080 |
+| Low pre-cleanup sentinel after the next Low writable reopen | 896 |
+| After one interrupted Low drain | 834 |
+| After two interrupted Low drains | 772 |
+| After successful Low drain, before writable reopen | 709 |
+
+The earlier scalar model gave an uncarried nonfresh open one cleanup ID above
+its computed admission tail while keeping the persisted owner tail at the
+no-prune marker. For the 63–64 to 65–66 sequence, it projected R=2,006 to
+R=1,822 and owner tail=1,821. Those values explain the historical trace; they
+do not replace the current typed admission check.
+
+The typed demand is checked before SlateDB can append a fence, owner or
+maintenance object. Each interruption consumes its actual PUT identifiers;
+deletion never restores them. The High owner records the projected remaining
+tail. A High continuation
+always goes to the exclusive drain, including after a successful drain at
+67–68 files; it cannot enter a stock open before the Low owner is durable.
+The initial High drain therefore leaves a 1,451-ID High tail. The subsequent
+High/0 drain retains enough room for two further interrupted drain attempts
+and a successful Low owner flush. After that owner is durable, the 1,264-ID
+tail carries the first writable reopen and Low continuation. Two interrupted
+High drains at 67–68 remain recoverable by the next drain. If that recovery
+attempt is interrupted too, another ordinary retry is refused before mutation.
+The Low drain similarly allows two interruptions before refusing another attempt.
+Physical inventory and its reserves are checked separately on every
+admission and refresh. The values in this table are identifier floors, not
+proof of physical enforcement; the physical object and byte checks remain
+separate requirements.
+
+Offline cleanup is a separate invocation. Each pass is bounded to four PUTs
+and 512 KiB and checks that the projected physical inventory stays below both
+ceilings. SlateDB writes fixed GC boundary keys, so these writes consume
+physical capacity but do not consume the monotone identifier headroom in the
+table. This also applies to in-process maintenance overwrites of those keys.
+Checkpoint expiry pruning may append one manifest object. Cleanup waits up to
+the configured two-second checkpoint lifetime for all finite checkpoints to
+expire, then reserves one identifier for the single pruning update. A later
+deletion retry sees the pruned manifest and needs no new identifier. Each pass
+allows at most one manifest PUT and one 20-byte PUT to each fixed GC boundary;
+the dispatch layer enforces these limits before storage. The 67–68 High tail
+includes one expiry-prune identifier before the High/0 Low-transition drain.
+Failed deletions remain charged in the inventory; cleanup can be retried after
+the fault clears, and each new invocation rechecks the continuation floor and
+physical reserve.
+
+For the terminal part of an interrupted recovery only, an excluded supervisor
+may set `ROCKSTREAM_NATIVE_TERMINAL=confirmed` when the normal minimum no
+longer fits. Recovery-only admission is limited to the explicit drain command.
+The grant count includes the current drain: six through 66 files and five for
+the first 67–68 drain. Each interrupted drain consumes a grant; at 67–68 the
+remaining minimum is four after one interruption and three after two. The next
+drain can therefore recover from two interruptions; if it is interrupted, a
+further ordinary retry refuses before mutation. Ordinary opens are
+refused while High is selected, above 66 files, or when the writer epoch has a
+gap. Terminal admission cannot start a writable worker or emit `ready`. After
+a successful High drain, the Low/0 drain is still required; once the Low owner
+is durable, a writable reopen must pass the full ordinary reserve. Each
+ordinary grant rechecks actual inventory and unused identifiers. Failed
+deletions cannot restore consumed identifiers. Repeated interruption is
+bounded by charged attempts; no unbounded retry guarantee applies.
 
 ## Overlapping results
 

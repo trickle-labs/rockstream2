@@ -87,6 +87,7 @@ struct Replacement {
 #[derive(Default)]
 pub(super) struct Counters {
     replacement: Option<Replacement>,
+    replacement_work_remaining: Option<usize>,
     unfiltered: Access,
     filtered: Access,
     source_map_accesses: usize,
@@ -99,8 +100,70 @@ pub(super) struct Counters {
 }
 
 impl Counters {
+    pub fn begin_work(&mut self) {
+        if self.replacement_work_remaining.is_none() {
+            self.replacement_work_remaining = Some(super::LIMITS.work);
+        }
+    }
+
     pub fn begin_hydration(&mut self) {
+        if self.replacement_work_remaining.is_none() {
+            self.begin_work();
+        }
         self.replacement = Some(Replacement::default());
+    }
+
+    pub fn hydration_work(&mut self, work: usize) -> Result<(), &'static str> {
+        if let Some(r) = &mut self.replacement {
+            r.hydration.work = r
+                .hydration
+                .work
+                .checked_add(work)
+                .ok_or("counter overflow")?;
+        }
+        Ok(())
+    }
+
+    pub fn work_limit(&self) -> usize {
+        self.replacement_work_remaining.unwrap_or(usize::MAX)
+    }
+
+    pub fn work_spent(&self) -> usize {
+        self.replacement_work_remaining
+            .map_or(0, |remaining| super::LIMITS.work - remaining)
+    }
+
+    pub fn charge_work(&mut self, work: usize) -> Result<(), &'static str> {
+        if let Some(remaining) = &mut self.replacement_work_remaining {
+            *remaining = remaining
+                .checked_sub(work)
+                .ok_or("replacement work limit")?;
+        }
+        Ok(())
+    }
+
+    pub fn charge_read_work(&mut self, work: usize) -> Result<(), &'static str> {
+        self.charge_work(work)?;
+        if let Some(r) = &mut self.replacement
+            && r.maps.is_none()
+        {
+            r.hydration.work = r
+                .hydration
+                .work
+                .checked_add(work)
+                .ok_or("counter overflow")?;
+        }
+        Ok(())
+    }
+
+    pub fn seed_work(&mut self, work: usize) -> Result<(), &'static str> {
+        self.charge_work(work)?;
+        if let Some(r) = &mut self.replacement
+            && !r.complete
+        {
+            r.seed.work = r.seed.work.checked_add(work).ok_or("counter overflow")?;
+        }
+        Ok(())
     }
 
     pub fn kernel(
@@ -115,13 +178,20 @@ impl Counters {
         }
     }
 
-    pub fn reserve_maps(&mut self, charge: MapCharge) {
+    pub fn reserve_maps(&mut self, charge: MapCharge) -> Result<(), &'static str> {
+        if let Some(remaining) = &mut self.replacement_work_remaining {
+            *remaining = remaining
+                .checked_sub(charge.work)
+                .ok_or("replacement work limit")?;
+        }
         if let Some(r) = &mut self.replacement {
             r.maps = Some(charge);
         }
+        Ok(())
     }
 
     pub fn finish_activation(&mut self) {
+        self.replacement_work_remaining = None;
         if let Some(r) = &mut self.replacement {
             if r.maps.is_some() {
                 r.complete = true;

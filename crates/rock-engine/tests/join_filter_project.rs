@@ -377,7 +377,23 @@ fn count_composed_distinct_work_and_byte_limits_retry() {
             if bytes_limit {
                 bound.bytes = 10_000;
             } else {
-                bound.work = 4_000_000;
+                let mut lo = 0;
+                let mut hi = bound.work;
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let mut probe = bound;
+                    probe.work = mid;
+                    let admitted =
+                        rock_engine::JoinCountEngine::new(&p, probe).is_ok_and(|mut e| {
+                            e.apply(Epoch(0), &vec![(a.clone(), 1)], &vec![]).is_ok()
+                        });
+                    if admitted {
+                        hi = mid;
+                    } else {
+                        lo = mid + 1;
+                    }
+                }
+                bound.work = lo;
             }
             let mut e = rock_engine::JoinCountEngine::new(&p, bound).unwrap();
             let expected = if bytes_limit {

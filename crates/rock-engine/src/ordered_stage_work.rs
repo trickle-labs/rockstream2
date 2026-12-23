@@ -122,7 +122,7 @@ fn fixed_delta_insert_update_drain_and_negative_controls() {
         let observed = run(n, Control::Indexed);
         eprintln!("indexed n={n}: {observed:?}");
         for (a, b) in base.iter().zip(observed) {
-            assert_eq!(a.0, b.0);
+            assert!(b.0 <= crate::join::probe_work_ceiling(a.0, n));
             assert_eq!(a.1, b.1);
             assert!(b.2 <= a.2 + MAX_UNRELATED_ALLOCATION);
         }

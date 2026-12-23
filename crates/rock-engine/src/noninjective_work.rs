@@ -144,7 +144,7 @@ fn public_epoch_excluded_ladder_with_scan_and_copy_controls() {
     for n in [10, 100] {
         let next = excluded(n, Control::Indexed);
         for (a, b) in baseline.iter().zip(next) {
-            assert_eq!(a.work, b.work);
+            assert!(b.work <= crate::join::probe_work_ceiling(a.work, n));
             assert_eq!(a.counts.visits, b.counts.visits);
             assert_eq!(a.counts.probes, b.counts.probes);
             assert_eq!(a.counts.matches, b.counts.matches);

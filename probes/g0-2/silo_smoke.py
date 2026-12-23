@@ -45,10 +45,16 @@ def request(method, path="", value=None, condition=None, base=BASE, expect_drop=
                "--request", method, "--include"]
     if condition:
         command += ["--header", condition]
-    if value is not None:
+    input_body = None
+    if isinstance(value, bytes):
+        command += ["--data-binary", "@-"]
+        input_body = value
+    elif value is not None:
         command += ["--data-binary", value]
     started = time.monotonic()
-    result = subprocess.run(command + [base + path], capture_output=True, env=silo_environment())
+    result = subprocess.run(
+        command + [base + path], capture_output=True, env=silo_environment(), input=input_body
+    )
     if expect_drop:
         if result.returncode == 0 or result.stdout:
             raise AssertionError("faulted request unexpectedly received a response")
