@@ -295,9 +295,10 @@ impl State {
         }
         Ok(())
     }
-    // Replacement preserves the old envelope at its cut. New publications use the selected plan.
-    fn current_plan(&self, target: Target, physical: Generation) -> bool {
-        target != Target::View || self.physical_generation() == Some(physical.0)
+    pub(super) fn delivers_view(&self) -> bool {
+        self.delivery
+            .as_ref()
+            .is_some_and(|d| d.target == Target::View)
     }
 
     pub(in crate::native) fn validate_delivery(
@@ -318,9 +319,8 @@ impl State {
                 h.delivery_sequence.0 == self.sequence.0
                     && (h.cut, h.xid, h.mapping)
                         == (self.cut, self.receipt.1, self.mapping_version())
-                    && (self.current_plan(d.target, h.physical)
-                        || !self.source_is_latest_revision()
-                            && self.physical_generation().is_some_and(|g| g > h.physical.0))
+                    && (d.target != Target::View
+                        || self.publication_generation() == Some(h.physical.0))
             })
         {
             return Err("incomplete delivery head".into());
@@ -436,7 +436,8 @@ impl State {
                 } else {
                     !b.head().is_ok_and(|h| {
                         h.parent == prior.cut
-                            && self.current_plan(b.target, h.physical)
+                            && (b.target != Target::View
+                                || self.physical_generation() == Some(h.physical.0))
                             && a.head().is_ok_and(|old| old.logical == h.logical)
                     })
                 })

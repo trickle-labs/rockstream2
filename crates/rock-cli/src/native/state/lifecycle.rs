@@ -102,6 +102,9 @@ impl Intent {
 pub(super) struct Lifecycle {
     revision: u64,
     source_revision: u64,
+    // A replacement can change the active plan without publishing a new envelope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replaced_plan: Option<Generation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delivery_revision: Option<u64>,
     before: Parent,
@@ -164,6 +167,7 @@ impl Lifecycle {
             .ok_or("native revision exhausted")?;
         if data {
             self.source_revision = self.revision;
+            self.replaced_plan = None;
         }
         Ok(())
     }
@@ -541,10 +545,20 @@ impl State {
         l.active()?;
         l.app.as_ref()
     }
-    pub(super) fn source_is_latest_revision(&self) -> bool {
-        self.lifecycle
-            .as_ref()
-            .is_some_and(|l| l.source_revision == l.revision)
+    pub(super) fn publication_generation(&self) -> Option<u64> {
+        let l = self.lifecycle.as_ref()?;
+        let current = l.active()?.generation;
+        let Some(old) = l.replaced_plan else {
+            return Some(current.0);
+        };
+        let intent = l.last.as_ref()?;
+        let at = match intent.phase {
+            Phase::Active(at) => at,
+            Phase::Pending(_) | Phase::Cancelled(..) => intent.start,
+            Phase::Dropped => return None,
+        };
+        (old.0 < current.0 && at == self.boundary() && l.source_revision < l.revision)
+            .then_some(old.0)
     }
     pub(super) fn physical_generation(&self) -> Option<u64> {
         self.lifecycle.as_ref()?.active().map(|a| a.generation.0)
@@ -765,7 +779,8 @@ impl State {
             end: self.online_seed()?,
             xid: 0,
         };
-        if !l.legal(self.boundary())
+        if l.replaced_plan.is_some() && (!self.delivers_view() || l.active().is_none())
+            || !l.legal(self.boundary())
             || l.delivery_revision
                 != (self
                     .delivering()
@@ -1260,6 +1275,7 @@ impl State {
         if !matches!(self.decide(cmd, epoch), Decision::Start | Decision::Finish) {
             return Err("stale lifecycle control".into());
         }
+        let view_delivery = self.delivers_view();
         let creating = self.target_sealed() && matches!(cmd, Control::Activate(..));
         let at = self.boundary();
         let l = self.lifecycle.as_mut().ok_or("no lifecycle")?;
@@ -1268,6 +1284,7 @@ impl State {
             Control::Build(id, ..) | Control::Drop(id, ..) => {
                 let parent = l.active();
                 let phase = if matches!(cmd, Control::Drop(..)) {
+                    l.replaced_plan = None;
                     l.live = None;
                     l.rows.clear();
                     if let Some(app) = &mut l.app {
@@ -1308,6 +1325,9 @@ impl State {
                 l.rows.clone_from(candidate.counts());
                 l.app.clone_from(&candidate.app);
                 l.live = Some(candidate);
+                if view_delivery && let Some(old) = r.parent {
+                    l.replaced_plan.get_or_insert(old.generation);
+                }
                 r.phase = Phase::Active(at);
             }
             Control::Cancel(_) => l.cancel(at, Reason::Operator)?,

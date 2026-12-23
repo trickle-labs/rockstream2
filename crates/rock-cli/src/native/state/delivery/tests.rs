@@ -432,6 +432,17 @@ fn replacement_changes_physical_identity_on_the_next_publication() -> Outcome<()
     head.physical = old;
     assert!(next.check_selected_parent(&parent, "test", 1).is_err());
     assert!(next.validate_delivery("test", Target::View).is_err());
+    command(&mut s, "grant 0 1 1", subscription::now()?, true)?;
+    let mut controlled = recover(&s)?;
+    controlled
+        .delivery
+        .as_mut()
+        .unwrap()
+        .history
+        .last_mut()
+        .unwrap()
+        .physical = old;
+    assert!(controlled.validate_delivery("test", Target::View).is_err());
     Ok(())
 }
 
