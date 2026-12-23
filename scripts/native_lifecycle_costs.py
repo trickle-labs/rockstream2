@@ -70,13 +70,13 @@ def exercise(run, base, proof):
         return objects
 
     def settle(ask, cycle, previous):
-        prior_wal = {key for key in previous if "/wal/" in key}
+        prior_wal = {key for key,size in previous.items() if "/wal/" in key and size}
         started = time.monotonic_ns()
         first = ask("maintain")  # Explicit flush followed by collection.
         record("lifecycle_maintenance", cycle=cycle, stage="flush-collect",
                cut=first.get("cut"), latency_ns=time.monotonic_ns() - started)
         last = previous
-        # The fixture's oldest-object age is four seconds. Poll only a fixed
+        # Collection requires a one-second minimum age. Poll only a fixed
         # number of times and charge every remote request to its existing budget.
         for attempt in range(9):
             time.sleep(0.5)
@@ -86,7 +86,7 @@ def exercise(run, base, proof):
             record("lifecycle_maintenance", cycle=cycle, stage="age-collect", attempt=attempt,
                    latency_ns=time.monotonic_ns() - collect_start,
                    live_objects=len(last), live_bytes=sum(last.values()),
-                   wal_count=stats.get("wal_count"))
+                   wal_count=stats["wal"])
             if prior_wal - {key for key in last if "/wal/" in key}:
                 break
         reclaimed = sorted(prior_wal - {key for key in last if "/wal/" in key})
@@ -125,12 +125,17 @@ def exercise(run, base, proof):
             built = ask(f"build {generation} {parent} {build_cut}")
             equal(built["status"], "pending")
             progress(ask, generation, "build")
-            # Advance once to exercise real copy progress before commits arrive.
-            step = ask(f"step {generation}")
-            require(step["status"] in ("pending", "verified"), "build step rejected")
-            progress(ask, generation, "initial-step")
+            # Observe automatic backfill without forcing a private turn.
+            for attempt in range(32):
+                if progress(ask, generation, "backfill")["status"]=="verified":
+                    break
+                time.sleep(0.005)
+            else:
+                raise AssertionError("automatic backfill stalled")
+            backfill_ns=time.monotonic_ns()-build_start
 
             transactions = 2 if cycle % 2 == 0 else 1
+            arrivals=time.monotonic_ns()
             for tx in range(transactions):
                 next_region = "South" if cycle % 2 else "North"
                 if tx:
@@ -145,21 +150,23 @@ def exercise(run, base, proof):
                 record("lifecycle_source_change", cycle=cycle, transaction=tx + 1,
                        cut=expected["cut"], sequence=expected["sequence"],
                        mutations=len(keys), elapsed_ns=time.monotonic_ns() - before)
-                progress(ask, generation, f"source-{tx + 1}")
+                run.feedback(expected["cut"])
+                for attempt in range(32):
+                    verified=progress(ask,generation,f"source-{tx+1}")
+                    if verified["status"]=="verified":
+                        break
+                    time.sleep(0.005)
+                else:
+                    raise AssertionError("automatic catch-up stalled")
+                verified_ns=time.monotonic_ns()
+                equal(verified["at"]["end"],expected["cut"])
+                equal((verified["retained"],verified["applied"]),(tx+1,tx+1))
+                record("lifecycle_caught_up", cycle=cycle, tx=tx+1,
+                       elapsed_ns=verified_ns-before, retained=verified["retained"],
+                       applied=verified["applied"], cut=expected["cut"])
                 run.observe(ask, expected)
                 readers(ask, expected, active_generation, active_plan, cycle)
 
-            # A held reader must keep its original generation through the
-            # replacement. Its snapshot is released before current results run.
-            verified = None
-            for attempt in range(5):
-                verified = ask(f"verify {generation}")
-                progress(ask, generation, f"verify-{attempt + 1}")
-                if verified["status"] == "verified":
-                    break
-                require(verified["status"] == "pending", "unexpected verify status")
-            equal(verified["status"], "verified")
-            verified_ns = time.monotonic_ns()
             pin = None
             if cycle == 2:
                 equal(ask("begin"), {"ok": True})
@@ -167,6 +174,7 @@ def exercise(run, base, proof):
                 verify_view(pin, generation=active_generation, plan=active_plan,
                             cut=expected["cut"], sequence=expected["sequence"],
                             counts=snapshot(run.sql)[0])
+            submitted=time.monotonic_ns()
             activate = ask(f"activate {generation} {expected['cut']}")
             equal(activate["status"], "active")
             active_generation, active_plan = generation, plan
@@ -178,12 +186,13 @@ def exercise(run, base, proof):
             first_rows_ns = time.monotonic_ns() - first_rows_start
             run.observe(ask, expected)
             readers(ask, expected, generation, plan, cycle)
-            done = time.monotonic_ns()
             record("lifecycle_cycle", cycle=cycle, generation=generation, parent=parent,
                    plan=plan, start_cut=build_cut, verified_cut=expected["cut"],
                    sequence=expected["sequence"], transactions=transactions,
                    time_to_verified_ns=verified_ns - build_start,
-                   time_to_active_ns=done - build_start,
+                   backfill_ns=backfill_ns, arrivals_to_verified_ns=verified_ns-arrivals,
+                   activation_ns=first_rows_start-submitted,
+                   time_to_active_ns=first_rows_start - build_start,
                    first_new_rows_ns=first_rows_ns,
                    build_status=built["status"], verify_status=verified["status"],
                    activation_status=activate["status"], rows=current_view["rows"],

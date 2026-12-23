@@ -513,6 +513,12 @@ fn charge_record(
                 if let Some(counters) = work.as_deref_mut() {
                     counters.charge_read_work(head_preflight_work(value.len())?)?;
                 }
+                if online_path(path)? {
+                    if let Some(counters) = work.as_deref_mut() {
+                        counters.charge_read_work(head_preflight_work(value.len())?)?;
+                    }
+                    super::state::lifecycle::preflight::preflight(value)?;
+                }
                 let entries = count_head_maps(value)?;
                 check_head_map_count(path, entries)?;
                 if let Some(counters) = work.as_deref_mut() {

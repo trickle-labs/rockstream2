@@ -1,5 +1,6 @@
 //! MS-120. The writer discards scratch on any uncertain outcome.
 use super::*;
+pub(in crate::native) mod preflight;
 use crate::native::view::{Plan, View};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
