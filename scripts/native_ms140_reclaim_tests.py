@@ -71,6 +71,8 @@ class Run(ApplicationRun):
                 rows = [[*row] for row, weight in sorted(sales(self.state()).items()) for _ in range(weight)]
                 self.pin = {'status': 'protected', 'id': 1, 'cut': self.cut, 'rows': rows}
             return self.pin
+        if command == 'protected 1':
+            return self.pin or {'error':'RS_SNAPSHOT_EXPIRED'}
         if command == 'release 1':
             self.pin = None
             return {'status': 'released', 'id': 1}
@@ -99,7 +101,11 @@ class Run(ApplicationRun):
         if self.bucket.armed:
             self.ask('collect')
         else:
-            for key in self.bucket.candidates:
+            keys = self.bucket.candidates
+            self.bucket.mutation_events.append({'method':'MULTI_DELETE', 'keys':keys,
+                    'before':dict.fromkeys(keys, 0), 'after':dict.fromkeys(keys),
+                    'outcome':'response', 'delivery':'delivered', 'status':200})
+            for key in keys:
                 self.bucket.objects.pop(key)
 
     @contextmanager
@@ -265,6 +271,24 @@ class ReclaimTests(unittest.TestCase):
     def test_settlement_byte_limit_is_strict(self):
         with self.assertRaisesRegex(AssertionError, 'settlement exceeded'):
             self.run_case(settlement_limit='bytes')
+
+    def test_disappearance_without_delivered_deletes_is_insufficient(self):
+        reject = Run.reject
+        def omit(run, *args, **kwargs):
+            reject(run, *args, **kwargs)
+            if not run.bucket.armed:
+                run.bucket.mutation_events.pop()
+        with patch.object(Run, 'reject', omit), self.assertRaisesRegex(AssertionError, 'offline cleanup'):
+            self.run_case()
+
+    def test_failed_cleanup_must_not_write_wal(self):
+        reject = Run.reject
+        def publish(run, *args, **kwargs):
+            reject(run, *args, **kwargs)
+            if run.bucket.armed:
+                run.bucket.mutation_events.append({'method':'PUT','keys':['ms140-v2/test/wal/1.sst']})
+        with patch.object(Run, 'reject', publish), self.assertRaisesRegex(AssertionError, 'cleanup wrote WAL'):
+            self.run_case()
 
     def test_unknown_case_fails_before_fixture_use(self):
         with self.assertRaises(ValueError):

@@ -115,7 +115,7 @@ def exercise(run, base, proof, case):
         successor = run.change(current, LIVE_CHANGE, [('O', 102)])
         run.observe(ask, successor)
         _view(run, ask, successor)
-        equal(ask('protect 1'), pin)
+        equal(ask('protected 1'), pin)
         ask('maintain')
         refs = ask('references')
         equal(refs['inventory']['verified_suffix_files'], 0)
@@ -124,9 +124,7 @@ def exercise(run, base, proof, case):
         # The application can read the successor while the old protected cut remains pinned.
         consumer.unit(ask, successor)
         consumer.token = snapshot_token
-        equal(ask('protect 1'), pin)
-
-    run.drain()
+        equal(ask('protected 1'), pin)
 
     inventory, eligible, newer = _stage_delete_sentinels(
         run, proof, cutoff_ms, required, equal, require)
@@ -141,7 +139,8 @@ def exercise(run, base, proof, case):
         run.reject('after offline collection', mode='inspect-stale')
     finally:
         run.bucket.release()
-    run.bucket.drain()
+    run.expected_failed_deletes = run.bucket.stats()['failed_deletes']
+    run.drain()
     failures = run.bucket.stats()['failed_deletes'] - failures_before
     events = run.bucket.mutation_events[event_start:]
     failed_keys = {
@@ -154,8 +153,7 @@ def exercise(run, base, proof, case):
             'real aged Silo deletion fault did not hit an eligible object')
     after_failure = proof.assert_failed_delete_inventory(run, inventory, eligible, newer)
     require(required <= after_failure.keys(), 'failed deletion removed a protected dependency')
-    run.expected_failed_deletes = run.bucket.stats()['failed_deletes']
-    run.drain()
+    require(len(after_failure) >= 192, 'failure released pressure')
     record('ms140_reclaim_delete_failed', attempts=failures, mode='inspect-stale',
            eligible=sorted(eligible), newer=newer, failed_keys=sorted(eligible & failed_keys),
            protected=sorted(required), objects_before=len(inventory),
@@ -164,7 +162,15 @@ def exercise(run, base, proof, case):
     run.reject('after offline collection', mode='inspect-stale')
     run.drain()
     cleaned = run.bucket.inventory()
-    require(eligible.isdisjoint(cleaned) and newer in cleaned,
+    attempts = run.bucket.mutation_events[event_start:]
+    require(not any(e['method'] == 'PUT' and any('/wal/' in k for k in e['keys'])
+                    for e in attempts), 'cleanup wrote WAL')
+    deleted = {k for e in attempts if e['method'] in ('DELETE', 'MULTI_DELETE')
+               and e['status'] in (200, 204) and e['delivery'] == 'delivered'
+               and e['outcome'] == 'response' for k in e['keys']
+               if e['before'][k] is not None and e['after'][k] is None}
+    require(len(cleaned) < 192 and eligible <= deleted
+            and eligible.isdisjoint(cleaned) and newer in cleaned,
             'offline cleanup failed to retire only eligible debt')
     record('ms140_reclaim_cleanup', objects=len(cleaned), removed=len(eligible))
 
@@ -192,7 +198,7 @@ def exercise(run, base, proof, case):
         record('ms140_reclaim_low_reopen', continuation='Low', ready_tail=328)
         run.observe(ask, successor)
         _view(run, ask, successor)
-        equal(ask('protect 1'), pin)
+        equal(ask('protected 1'), pin)
         consumer.token = snapshot_token
         consumer.unit(ask, successor)
         require(consumer.client.bag == sales(successor),
@@ -206,7 +212,7 @@ def exercise(run, base, proof, case):
         require(consumer.client.bag == sales(following),
                 'consumer first update differs from the recovered cut')
         consumer.ack(ask)
-        equal(ask('protect 1'), pin)
+        equal(ask('protected 1'), pin)
         record('ms140_reclaim_first_update', before=boundary(successor), after=boundary(following),
                consumer=boundary(following), protected=boundary(current))
 
