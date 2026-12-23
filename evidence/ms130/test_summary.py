@@ -90,6 +90,14 @@ class SummaryTests(unittest.TestCase):
 
     def summarize(self): return summary.summarize([self.present, self.absent])
 
+    def test_reject_overlong_gzip_line_before_decoding_and_excess_inputs_before_open(self):
+        with gzip.open(self.absent, 'wb') as stream:
+            stream.write(b'x' * (1 << 20) + b'\xff')
+        with self.assertRaisesRegex(summary.EvidenceError, 'log exceeds bound'):
+            summary.load(self.absent)
+        with self.assertRaisesRegex(summary.EvidenceError, 'too many'):
+            summary.summarize([Path(self.temp.name) / 'missing.jsonl'] * 15)
+
     def test_complete_pair_and_gzip(self):
         pair = self.summarize()['pairs'][0]
         self.assertEqual(pair['query'], 1)

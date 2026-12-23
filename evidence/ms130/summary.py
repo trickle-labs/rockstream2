@@ -38,11 +38,12 @@ def load(path):
     require(str(path).endswith(('.jsonl', '.jsonl.gz')), 'input must be .jsonl or .jsonl.gz')
     events, exits, inventories, scenarios = [], [], [], []
     size = 0
-    with (gzip.open(path, 'rt', encoding='utf-8') if str(path).endswith('.gz')
-          else open(path, encoding='utf-8')) as source:
-        for line in source:
-            size += len(line.encode('utf-8'))
-            require(size <= 16 << 20 and len(line) <= 1 << 20, 'log exceeds bound')
+    opener = gzip.open if str(path).endswith('.gz') else open
+    with opener(path, 'rb') as source:
+        while raw := source.readline(min(1 << 20, (16 << 20) - size) + 1):
+            size += len(raw)
+            require(size <= 16 << 20 and len(raw) <= 1 << 20, 'log exceeds bound')
+            line = raw.decode('utf-8')
             require(line.endswith('\n'), 'incomplete line')
             if line.startswith('scenario '):
                 scenarios.append(line.strip().split(' ', 1)[1])
@@ -272,6 +273,7 @@ def reduce_run(path):
 
 
 def summarize(paths):
+    require(len(paths) <= 14, 'too many histories for seven pairs')
     runs = [reduce_run(path) for path in paths]
     groups = defaultdict(dict)
     for run in runs:
