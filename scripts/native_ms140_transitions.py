@@ -7,7 +7,7 @@ from pathlib import Path
 from native_ms140_combined import W1_SQL, ViewSubscription, _view
 from native_ms140_oracle import boundary, sales
 
-CASES = ('replacement-drop', 'cancel-cold')
+CASES = ('replacement-drop', 'cancel-cold', 'auto-progress', 'lag-grace')
 
 
 def _control(ask, command, status, require):
@@ -32,15 +32,18 @@ def _pin(run, ask, state, equal):
     return expected
 
 
-def _subscription(run, ask, proof, state, directory):
-    client_dir = Path(directory) / 'slot-0'
+def _subscription(run, ask, proof, state, directory, *, slot=0,
+                  snapshot=True, acknowledge=True):
+    client_dir = Path(directory) / f'slot-{slot}'
     client_dir.mkdir(mode=0o700)
-    client = ViewSubscription(0, run.ms140_credentials[0], str(client_dir), proof.record)
-    proof.require(ask('grant 0 1 1') == {'status': 'granted', 'revision': 1},
-                  'subscription grant failed')
+    client = ViewSubscription(slot, run.ms140_credentials[slot], str(client_dir), proof.record)
+    proof.require(ask(f'grant {slot} 1 1') == {'status': 'granted', 'revision': 1},
+                  f'subscription slot {slot} grant failed')
     client.register(ask)
-    client.unit(ask, state, sales(state), snapshot=True)
-    client.ack(ask)
+    if snapshot:
+        client.unit(ask, state, sales(state), snapshot=True)
+        if acknowledge:
+            client.ack(ask)
     return client
 
 
@@ -72,14 +75,14 @@ def _prepare(run, ask, equal, require):
     return state
 
 
-def _settle(run, ask, state, equal, require):
+def _settle(run, ask, state, equal, require, live=1):
     ask('maintain')
     time.sleep(2.3)
     ask('collect')
     stats = ask('stats')
     inventory = run.bucket.inventory()
     equal(stats['cut'], state['cut'])
-    equal(stats['delivery_live'], 1)
+    equal(stats['delivery_live'], live)
     equal((stats['objects'], stats['bytes']), (len(inventory), sum(inventory.values())))
     require(len(inventory) < 18 and sum(inventory.values()) < 13 * (1 << 20) // 4
             and stats['wal'] <= 56 and not run.bucket.active(),
@@ -177,6 +180,203 @@ def replacement_drop(run, base, proof):
                 client.close()
 
 
+def _automatic_verified(ask, operation, require):
+    deadline = time.monotonic() + 20
+    polls = 0
+    while time.monotonic() < deadline:
+        status = ask('status')
+        polls += 1
+        require(type(status) is dict and status.get('operation') == operation,
+                f'operation {operation} disappeared during automatic progress: {status!r}')
+        if status.get('status') == 'verified':
+            return status, polls
+        require(status.get('status') == 'pending',
+                f'automatic build entered an unexpected state: {status!r}')
+        time.sleep(0.01)
+    raise AssertionError('automatic backfill/catchup did not verify within 20 seconds')
+
+
+def auto_progress(run, base, proof):
+    equal, require, record = base.equal, proof.require, proof.record
+    run.ms140_target, run.ms140_sql, run.ms140_direct = 'view', W1_SQL, False
+    with tempfile.TemporaryDirectory(prefix='ms140-auto-progress-') as directory:
+        clients = []
+        try:
+            # Fault must stay unset: online::tick suppresses automatic work whenever
+            # ROCKSTREAM_NATIVE_FAULT exists, including the value "auto".
+            with run.process('init') as (ask, _):
+                state = _prepare(run, ask, equal, require)
+                pin = _pin(run, ask, state, equal)
+                clients = [
+                    _subscription(run, ask, proof, state, directory, slot=0),
+                    _subscription(run, ask, proof, state, directory, slot=1),
+                ]
+                _settle(run, ask, state, equal, require, live=2)
+                _control(ask, f"build 2 1 {state['cut']}", 'pending', require)
+                started = ask('status')
+                require(started.get('operation') == 2
+                        and started.get('status') in ('pending', 'verified'),
+                        f'physical replacement attempt disappeared: {started!r}')
+                record('ms140_transition_auto_started', operation=2, parent=1,
+                       boundary=boundary(state), fault_unset=True, pin_id=pin['id'],
+                       active_slots=[c.slot for c in clients], initial_status=started['status'])
+
+                states = []
+                current = state
+                for amount in (21, 22):
+                    next_state = run.change(
+                        current,
+                        f'UPDATE orders SET amount={amount} WHERE order_id=102;', [('O', 102)])
+                    run.observe(ask, next_state)
+                    _check_view(ask, next_state, 1, 'scan', equal)
+                    states.append(next_state)
+                    current = next_state
+                require(ask('status').get('status') in ('pending', 'verified'),
+                        'replacement status disappeared during source writes')
+                auto, polls = _automatic_verified(ask, 2, require)
+                record('ms140_transition_auto_verified', operation=2,
+                       boundary=boundary(current), status=auto['status'],
+                       automatic_polls=polls, manual_progress_commands=0)
+                _control(ask, f"activate 2 {current['cut']}", 'active', require)
+                _check_view(ask, current, 2, 'indexed', equal)
+                equal(ask('protected 1'), pin)
+
+                for next_state in states:
+                    for client in clients:
+                        client.unit(ask, next_state, sales(next_state))
+                        client.ack(ask)
+                # A new complete update after activation must use and verify the
+                # selected indexed generation for both sibling subscribers.
+                later = run.change(
+                    current,
+                    'UPDATE orders SET amount=23 WHERE order_id=102;', [('O', 102)])
+                run.observe(ask, later)
+                _check_view(ask, later, 2, 'indexed', equal)
+                for client in clients:
+                    client.unit(ask, later, sales(later))
+                    client.ack(ask)
+                equal(ask('protected 1'), pin)
+                record('ms140_transition_auto_active', operation=2, generation=2,
+                       boundary=boundary(current), plan='indexed')
+                record('ms140_transition_auto_update', operation=2, generation=2,
+                       boundary=boundary(later), slots=[c.slot for c in clients],
+                       protected_pin=True, indexed_view_verified=True)
+                equal(ask('release 1'), {'status': 'released', 'id': 1})
+                for client in clients:
+                    equal(client.call(ask, 'cancel', mutation=True), {'status': 'cancelled'})
+        finally:
+            for client in clients:
+                client.close()
+
+
+def _slot_status(ask, client):
+    return ask(f'app {client.slot} {client.credential} {client.generation} 0 status')
+
+
+def lag_grace(run, base, proof):
+    equal, require, record = base.equal, proof.require, proof.record
+    run.ms140_target, run.ms140_sql, run.ms140_direct = 'view', W1_SQL, False
+    with tempfile.TemporaryDirectory(prefix='ms140-lag-grace-') as directory:
+        clients = []
+        try:
+            with run.process('init', fault='manual', kill=True) as (ask, _):
+                initial = _prepare(run, ask, equal, require)
+                responsive = _subscription(run, ask, proof, initial, directory,
+                                           slot=0, snapshot=True, acknowledge=False)
+                disconnected = _subscription(run, ask, proof, initial, directory,
+                                             slot=1, snapshot=False)
+                clients = [responsive, disconnected]
+                settled, inventory = _settle(run, ask, initial, equal, require, live=2)
+                effective_objects = len(inventory) + 8
+                require(effective_objects <= 26,
+                        f'ordinary admission exceeds 26 effective objects: {effective_objects}')
+                _control(ask, f"build 2 1 {initial['cut']}", 'pending', require)
+                current = initial
+                states = []
+                for amount in (21, 22, 23):
+                    next_state = run.change(
+                        current,
+                        f'UPDATE orders SET amount={amount} WHERE order_id=102;', [('O', 102)])
+                    run.observe(ask, next_state)
+                    _check_view(ask, next_state, 1, 'scan', equal)
+                    states.append(next_state)
+                    current = next_state
+
+                request_before = responsive.request
+                pending = responsive.call(ask, 'ack', responsive.token, mutation=True)
+                require(pending == {'status': 'pending'},
+                        f'snapshot acknowledgement was not deferred: {pending!r}')
+                require(responsive.request == request_before,
+                        'pending snapshot acknowledgement advanced the client request')
+                pending_status = ask('status')
+                require(pending_status.get('status') == 'pending'
+                        and pending_status.get('operation') == 2,
+                        f'backfill attempt was lost before D: {pending_status!r}')
+                record('ms140_transition_lag_pending', operation=2, boundary=boundary(current),
+                       slot=0, request=request_before + 1, ack_status='pending',
+                       disconnected_slot=1, pending_operation=pending_status['status'])
+
+                response_started = time.monotonic_ns()
+                later = run.change(
+                    current,
+                    'UPDATE orders SET amount=24 WHERE order_id=102;', [('O', 102)])
+                cancelled = None
+                while time.monotonic_ns() - response_started <= 2_000_000_000:
+                    candidate = ask('status')
+                    if candidate.get('status') == 'cancelled':
+                        cancelled = candidate
+                        break
+                    require(candidate.get('status') == 'pending'
+                            and candidate.get('operation') == 2,
+                            f'wrong lifecycle outcome while D waits: {candidate!r}')
+                    time.sleep(0.005)
+                require(cancelled is not None and cancelled.get('operation') == 2,
+                        'queued D did not cancel the pending operation within the response deadline')
+                stats = ask('stats')
+                equal(stats['cut'], current['cut'])
+                equal(cancelled.get('reason'), 'capacity')
+
+                # Retry the deferred snapshot ack, then fetch and acknowledge A
+                # while D remains queued behind the production grace gate.
+                responsive.ack(ask)
+                responsive.unit(ask, states[0], sales(states[0]))
+                responsive.ack(ask)
+                response_ms = (time.monotonic_ns() - response_started) // 1_000_000
+                require(response_ms <= 2000,
+                        f'responsive subscriber exceeded the two-second window: {response_ms} ms')
+                slot0_before_d = _slot_status(ask, responsive)
+                equal(slot0_before_d.get('status'), 'Tail')
+                record('ms140_transition_lag_cancelled', operation=2,
+                       status=cancelled['status'], reason=cancelled['reason'],
+                       head_before_d=boundary(current), d_queued=boundary(later),
+                       source_cut_held=stats['cut'], response_elapsed_ms=response_ms)
+
+                run.observe(ask, later)
+                _check_view(ask, later, 1, 'scan', equal)
+                for next_state in states[1:] + [later]:
+                    responsive.unit(ask, next_state, sales(next_state))
+                    responsive.ack(ask)
+                slot0 = _slot_status(ask, responsive)
+                slot1 = _slot_status(ask, disconnected)
+                equal(slot0.get('status'), 'Tail')
+                require(type(slot1) is dict and slot1.get('error') == 'RS_CURSOR_EXPIRED',
+                        f'disconnected sibling did not expire independently: {slot1!r}')
+                expired = disconnected.pull(ask, disconnected.token)
+                require(type(expired) is dict and expired.get('error') == 'RS_CURSOR_EXPIRED',
+                        f'disconnected slot pull did not report expiry: {expired!r}')
+                record('ms140_transition_lag_result', operation=2,
+                       boundary=boundary(later), slot0_status=slot0['status'],
+                       slot0_boundary=boundary(later), slot1_error=slot1['error'],
+                       slot1_pull_error=expired['error'], response_elapsed_ms=response_ms,
+                       responsive_continued=True, only_disconnected_expired=True,
+                       effective_objects=effective_objects, wal=settled['wal'])
+                equal(responsive.call(ask, 'cancel', mutation=True), {'status': 'cancelled'})
+                equal(ask('stats')['delivery_live'], 0)
+        finally:
+            for client in clients:
+                client.close()
+
+
 def cancel_cold(run, base, proof):
     equal, require, record = base.equal, proof.require, proof.record
     run.ms140_target, run.ms140_sql, run.ms140_direct = 'view', W1_SQL, False
@@ -262,5 +462,9 @@ def exercise(run, base, proof, case):
         raise ValueError('unknown transition case')
     if case == 'replacement-drop':
         replacement_drop(run, base, proof)
-    else:
+    elif case == 'cancel-cold':
         cancel_cold(run, base, proof)
+    elif case == 'auto-progress':
+        auto_progress(run, base, proof)
+    else:
+        lag_grace(run, base, proof)

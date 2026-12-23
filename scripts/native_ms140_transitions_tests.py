@@ -21,6 +21,46 @@ class FakeRun(CombinedRun):
         self.phase = 'absent'
         self.parent = 0
         self.dropped = False
+        self.auto_steps = 0
+        self.transition_commands = []
+        self.deferred_ack = None
+        self.queued_d = None
+        self.cancelled_before_d = False
+        self.cancel_reason = 'capacity'
+
+    def auto_tick(self):
+        automatic = bool(self.processes and self.processes[-1][1] is None)
+        if automatic and self.build is not None and self.phase == 'pending' and self.operation >= 2:
+            self.auto_steps += 1
+            if self.auto_steps >= 2:
+                self.phase = 'verified'
+                self.verified = self.head['cut']
+
+    def slot_lag(self, sub):
+        cursor = sub['acked'] if sub.get('acked') is not None else sub['position']
+        return len(self.deliveries) - 1 - cursor
+
+    def slot_expired(self, sub):
+        return sub.get('active', False) and self.slot_lag(sub) > 3
+
+    def publish(self, state):
+        super().publish(state)
+        if self.queued_d is not None and state['cut'] == self.queued_d['cut']:
+            self.queued_d = None
+        if self.build is not None and self.phase in ('pending', 'verified'):
+            self.phase, self.verified, self.auto_steps = 'pending', None, 0
+
+    def change(self, prior, statement, keys, freeze=False):
+        defer_d = self.phase == 'pending' and self.deferred_ack is not None
+        state = super(CombinedRun, self).change(prior, statement, keys, freeze)
+        if defer_d:
+            self.queued_d = state
+            self.phase, self.build, self.verified = 'cancelled', None, None
+            self.reason = self.cancel_reason
+            self.cancelled_before_d = True
+        else:
+            self.publish(state)
+        return state
 
     def view(self):
         if self.dropped:
@@ -31,14 +71,19 @@ class FakeRun(CombinedRun):
         active = None if self.generation is None else {
             'generation': self.generation, 'plan': self.plan}
         return {'status': self.phase, 'operation': self.operation,
-                'parent': self.parent, 'active': active}
+                'parent': self.parent, 'active': active,
+                'reason': getattr(self, 'reason', None)}
 
     def ask(self, command=None):
+        if command is not None:
+            self.transition_commands.append(command)
+        self.auto_tick()
         if command in ('maintain', 'collect'):
             return {}
         if command == 'stats':
             return dict(objects=len(self.bucket.inventory()), bytes=sum(self.bucket.inventory().values()),
-                        wal=1, delivery_live=sum(int(s['active']) for s in self.subs.values()),
+                        wal=1, delivery_live=sum(int(s['active'] and not self.slot_expired(s))
+                                                 for s in self.subs.values()),
                         cut=self.head['cut'])
         if command == 'status':
             return self.lifecycle()
@@ -53,6 +98,7 @@ class FakeRun(CombinedRun):
             result = super().ask(command)
             if result.get('status') == 'pending':
                 self.operation, self.parent, self.phase = int(generation), int(parent), 'pending'
+                self.reason, self.auto_steps = None, 0
                 self.dropped = False
             return result
         if command and command.startswith('step '):
@@ -86,6 +132,8 @@ class FakeRun(CombinedRun):
             if int(command.split()[1]) != self.operation or self.phase not in ('pending', 'cancelled'):
                 return {'status': 'rejected'}
             self.build, self.verified, self.phase = None, None, 'cancelled'
+            self.reason = 'Operator'
+            self.deferred_ack = None
             return {'status': 'cancelled'}
         if command and command.startswith('app ') and command.split()[5] == 'cancel':
             words = command.split()
@@ -101,9 +149,33 @@ class FakeRun(CombinedRun):
             return {'status': 'cancelled'}
         if command and command.startswith('app '):
             words = command.split()
-            if words[5] == 'ack' and self.phase in ('pending', 'verified'):
+            slot, credential, generation, request = int(words[1]), words[2], int(words[3]), int(words[4])
+            operation = words[5]
+            if operation == 'status':
+                sub = self.subs.get(slot)
+                if (credential != self.ms140_credentials[slot] or self.grants[slot] != 1
+                        or sub is None or not sub['active'] or generation != sub['generation']):
+                    return {'error': 'denied'}
+                if self.slot_expired(sub):
+                    return {'error': 'RS_CURSOR_EXPIRED', 'sqlstate': '55000',
+                            'last': sub['acked'], 'earliest': 1, 'resnapshot': True}
+                return {'status': 'Tail' if sub['acked'] is not None else 'Snapshot',
+                        'generation': sub['generation'], 'request': sub['request'],
+                        'last': sub['acked']}
+            if operation == 'ack' and self.phase in ('pending', 'verified'):
                 self.commands.append(command)
+                self.deferred_ack = (slot, generation, request, words[6])
                 return {'status': 'pending'}
+            if operation == 'pull':
+                sub = self.subs.get(slot)
+                if sub is not None and self.slot_expired(sub):
+                    return {'error': 'RS_CURSOR_EXPIRED', 'sqlstate': '55000',
+                            'last': sub['acked'], 'earliest': 1, 'resnapshot': True}
+            if operation == 'ack' and self.deferred_ack == (slot, generation, request, words[6]):
+                result = super().ask(command)
+                if result.get('status') == 'acked':
+                    self.deferred_ack = None
+                return result
             if words[5] == 'pull' and self.dropped:
                 token = words[6]
                 info = self.tokens.get(token)
@@ -180,6 +252,62 @@ class TransitionTests(unittest.TestCase):
         self.assertTrue(any(name == 'ms140_transition_cold_cancelled'
                             and data['healthy_subscriber_after_cancel'] for name, data in events))
         self.assertIn('cancel 2', run.commands)
+
+    def test_automatic_replacement_progresses_without_manual_step_or_verify(self):
+        run, events = FakeRun(), []
+        transitions.exercise(run, base, self.proof(events), 'auto-progress')
+        self.assertEqual(run.processes, [('init', None, False, False)])
+        self.assertIsNone(run.pin)
+        self.assertFalse(any(sub['active'] for sub in run.subs.values()))
+        self.assertFalse(any(command in ('step 2', 'verify 2')
+                             for command in run.transition_commands))
+        self.assertTrue(any(name == 'ms140_transition_auto_started'
+                            and data['fault_unset'] and data['operation'] == 2
+                            for name, data in events))
+        self.assertTrue(any(name == 'ms140_transition_auto_verified'
+                            and data['manual_progress_commands'] == 0
+                            for name, data in events))
+        self.assertTrue(any(name == 'ms140_transition_auto_update'
+                            and data['indexed_view_verified'] and data['protected_pin']
+                            for name, data in events))
+
+    def test_queued_input_waits_for_responsive_slot_and_expires_only_disconnected_slot(self):
+        run, events = FakeRun(), []
+        transitions.exercise(run, base, self.proof(events), 'lag-grace')
+        self.assertEqual(run.processes, [('init', 'manual', True, False)])
+        self.assertTrue(run.cancelled_before_d)
+        self.assertIsNone(run.queued_d)
+        pending = next(data for name, data in events
+                       if name == 'ms140_transition_lag_pending')
+        cancelled = next(data for name, data in events
+                         if name == 'ms140_transition_lag_cancelled')
+        result = next(data for name, data in events
+                      if name == 'ms140_transition_lag_result')
+        self.assertEqual((pending['operation'], pending['ack_status']), (2, 'pending'))
+        self.assertEqual((cancelled['operation'], cancelled['status'], cancelled['reason']),
+                         (2, 'cancelled', 'capacity'))
+        self.assertLessEqual(cancelled['response_elapsed_ms'], 2000)
+        self.assertEqual((result['slot0_status'], result['slot1_error']),
+                         ('Tail', 'RS_CURSOR_EXPIRED'))
+        self.assertLessEqual(result['effective_objects'], 26)
+        self.assertFalse(any(sub['active'] and not run.slot_expired(sub)
+                             for sub in run.subs.values()))
+        self.assertTrue(result['only_disconnected_expired'])
+        self.assertFalse(any(command == 'step 2' for command in run.transition_commands))
+
+    def test_automatic_stall_is_not_reported_as_verified(self):
+        clock = iter((0.0, 0.0, 21.0))
+        with patch.object(transitions.time, 'monotonic', side_effect=lambda: next(clock)):
+            with self.assertRaisesRegex(AssertionError, 'did not verify within 20 seconds'):
+                transitions._automatic_verified(
+                    lambda command: {'status': 'pending', 'operation': 2},
+                    2, self.proof([]).require)
+
+    def test_wrong_input_cancellation_reason_cannot_pass_lag_schedule(self):
+        run = FakeRun()
+        run.cancel_reason = 'Timeout'
+        with self.assertRaises(AssertionError):
+            transitions.exercise(run, base, self.proof([]), 'lag-grace')
 
     def test_unknown_case_is_rejected_before_open(self):
         run = FakeRun()
