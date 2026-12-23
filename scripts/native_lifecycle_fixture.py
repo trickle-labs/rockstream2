@@ -188,13 +188,16 @@ def cleanup(fixture_id, container_name, network_name):
 
 
 @contextmanager
-def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case):
+def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case, *, predecessor=False):
     if (not re.fullmatch(r"[0-9a-f]{40}", revision or "")
             or not re.fullmatch(r"[0-9a-f]{64}", tree_sha256 or "")
             or not re.fullmatch(r"[0-9a-f]{64}", binary_sha256 or "")
             or type(count) is not int or count not in (0, 5)
             or type(case) is not str or not re.fullmatch(r"[a-z0-9_-]{1,32}", case)):
         raise ValueError("invalid fixture parameters")
+    if predecessor and case != "lifecycle":
+        raise ValueError("invalid predecessor fixture")
+    guarded = predecessor or case == "ms140"
     binary = binary.resolve(strict=True)
     if not binary.is_file() or hashlib.sha256(binary.read_bytes()).hexdigest() != binary_sha256:
         raise ValueError("binary pin mismatch")
@@ -241,7 +244,7 @@ def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case):
                 raise RuntimeError("Silo endpoint is not loopback-only")
             port = int(bindings[0]["HostPort"])
             with replacement.backend(port, cid, fixture_id, require_internal=False,
-                                     preserve_on_failure=case == "ms140") as store:
+                                     preserve_on_failure=guarded) as store:
                 stage = "health"
                 deadline = time.monotonic() + 30
                 for attempt in range(1, 31):
@@ -263,6 +266,7 @@ def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case):
                         run.silo_id = cid
                         run.ms140_origin = (time.time_ns() - time.clock_gettime_ns(time.CLOCK_MONOTONIC)) // 1_000_000
                         replacement.record("ms140_clock", origin_ms=run.ms140_origin, uncertainty_ms=100)
+                    if guarded:
                         run.bucket.trace_mutations = True
                         initial = run.bucket.inventory()
                         replacement.require(not initial, "MS-140 fixture bucket is not empty")
@@ -274,6 +278,10 @@ def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case):
                                                mutations=run.bucket.mutation_events[recorded[0]:],
                                                truncated=run.bucket.mutation_truncated)
                             recorded[0] = len(run.bucket.mutation_events)
+                            if predecessor:
+                                replacement.require(not run.bucket.mutation_truncated
+                                                    and stats["transport_failure_total"] == 0,
+                                                    "incomplete predecessor trace or failed transport")
                         run.bucket.stop_observer = record_close
                     replacement.record_fixture_pin(run, case, revision, tree_sha256, binary_sha256, PG_SETTINGS)
                     if case == "ms140":
@@ -303,11 +311,11 @@ def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case):
                     else:
                         yield run, base, replacement
         except BaseException as error:
-            reconcile = launch_pending or interrupted(error) or case == "ms140"
+            reconcile = launch_pending or interrupted(error) or guarded
             frames = traceback.extract_tb(error.__traceback__, limit=-12)
             replacement.record("failure", kind=type(error).__name__,
                                locations=[(Path(f.filename).name, f.lineno, f.name) for f in frames])
-            if case == "ms140" and run is not None:
+            if guarded and run is not None:
                 replacement.record("ms140_pending_mutations", mutations=run.bucket.mutation_events,
                                    truncated=run.bucket.mutation_truncated)
             if launch_pending or interrupted(error):

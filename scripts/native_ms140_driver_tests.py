@@ -133,6 +133,10 @@ class DriverTests(unittest.TestCase):
 
 class CampaignTests(unittest.TestCase):
     def test_schedule_has_exact_source_cross_product_and_interleaved_repetitions(self):
+        prior = driver.schedule('predecessors')
+        self.assertEqual([(name, args) for name, _, args in prior],
+                         [('w5-0', ()), ('w5-5', ()), ('publication', ('publication',)),
+                          ('cancel-durable', ('cancel-durable', 1))])
         sql = driver.schedule('sql')
         self.assertEqual([args for _, _, args in sql],
                          [(i, direct) for i in range(1, 11) for direct in (False, True)])

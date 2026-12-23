@@ -293,8 +293,17 @@ def rejected_input(run, base, proof, case):
             attempted = base.commit(run.sql, proof.NOTE +
                 "UPDATE orders SET amount=5,note=repeat('n',33) WHERE order_id=102;")
             proof.require(attempted > state['cut'], 'missing oversized transaction')
+    guard = reason or ('source continuity' if case == 'publication' else 'publication coverage')
     if not reason:
-        run.sql(proof.DDL[case])
+        if case == 'publication':
+            query = "SELECT oid FROM pg_publication WHERE pubname='wfpub'"
+            old = run.sql(query)
+            run.sql('DROP PUBLICATION wfpub; CREATE PUBLICATION wfpub FOR TABLE customers,orders;')
+            new = run.sql(query)
+            proof.require(old.isdigit() and new.isdigit() and old != new, 'publication identity unchanged')
+            proof.record('ms140_publication_changed', old=int(old), new=int(new), cut=state['cut'])
+        else:
+            run.sql(proof.DDL[case])
         if case == 'identity':
             # Observe real pgoutput. After U and the relation OID there must be
             # N (new tuple only), so the engine cannot reconstruct a FULL preimage.
@@ -308,22 +317,24 @@ def rejected_input(run, base, proof, case):
             proof.record('ms140_before_image_absent', new_tuple_first=True, attempted=attempted)
         elif case == 'renamed':
             equal(run.sql("SELECT count(*) FROM pg_attribute WHERE attrelid='orders'::regclass AND attname='cost' AND NOT attisdropped"), '1')
-        run.reject('publication coverage')
+        run.reject(guard)
         run.drain()
         # The rejected resume opened the second writer before source checks.
         proof.drain_process(run, expected_files=0, expected_continuation='Low',
                             expected_ready_tail=896, allow_prior_expiring=True)
         time.sleep(1.2)
     equal(run.slot_status()['confirmed'], state['cut'])
+    started = time.monotonic_ns()
     with run.worker('inspect-stale') as child:
         observed = json.loads(base.line(child.stdout))
         equal(child.wait(timeout=20), 0)
         equal(child.stdout.read(1), '')
+    proof.require(time.monotonic_ns() - started <= 20_000_000_000, 'cold inspection deadline')
     run.drain()
     equal(observed.pop('view'), {'error': 'absent'})
     equal(observed.pop('lifecycle')['status'], 'absent')
     proof.verify_inspection(observed, state, run.count)
-    proof.record('ms140_rejection', case=case, cut=state['cut'], guard=reason or 'publication coverage')
+    proof.record('ms140_rejection', case=case, cut=state['cut'], guard=guard)
 
 
 def exercise(run, base, proof, case):

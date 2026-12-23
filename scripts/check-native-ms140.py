@@ -272,6 +272,18 @@ def exercise(run, base, proof):
 
 def schedule(campaign):
     """One reviewed schedule. Fresh installation per point."""
+    if campaign == 'predecessors':
+        import runpy
+        import native_lifecycle_faults as faults
+        import native_ms140_cdc as cdc
+        replay = runpy.run_path(str(Path(__file__).with_name('check-native-lifecycle.py')))['exercise']
+
+        def prior(run, base, proof):
+            replay(run, base, proof, verify_settlement=True)
+
+        return [('w5-0', prior, ()), ('w5-5', prior, ()),
+                ('publication', cdc.rejected_input, ('publication',)),
+                ('cancel-durable', faults.exercise, ('cancel-durable', 1))]
     if campaign == 'application':
         import native_ms140_w19 as group
         import native_ms140_cdc as cdc
@@ -336,7 +348,7 @@ if __name__ == '__main__':
     parser.add_argument('--binary-sha256', required=True)
     parser.add_argument('--source-revision', required=True)
     parser.add_argument('--source-tree-sha256', required=True)
-    parser.add_argument('--campaign', choices=('application', 'limits', 'sql', 'economics', 'combined', 'faults', 'transitions', 'paired', 'direct', 'reclaim', 'lineage'), required=True)
+    parser.add_argument('--campaign', choices=('predecessors', 'application', 'limits', 'sql', 'economics', 'combined', 'faults', 'transitions', 'paired', 'direct', 'reclaim', 'lineage'), required=True)
     args = parser.parse_args()
     campaign_deadline = time.monotonic() + 45 * 60
     if time.monotonic() + 675 >= campaign_deadline:
@@ -349,8 +361,10 @@ if __name__ == '__main__':
     for case, execute, params in schedule(args.campaign):
         if time.monotonic() + 675 >= campaign_deadline:
             raise RuntimeError('campaign admission deadline')
+        predecessor = args.campaign == 'predecessors' and case in ('w5-0', 'w5-5')
         with fixture(args.source_revision, args.source_tree_sha256, args.binary,
-                     args.binary_sha256, 5, 'ms140') as resources:
+                     args.binary_sha256, 0 if predecessor and case == 'w5-0' else 5,
+                     'lifecycle' if predecessor else 'ms140', predecessor=predecessor) as resources:
             run, base, proof = resources
             signal.signal(signal.SIGALRM, base.timeout)
             proof.record('ms140_case', case=case, campaign=args.campaign, deadline=campaign_deadline)
