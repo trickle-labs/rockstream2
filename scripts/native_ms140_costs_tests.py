@@ -12,6 +12,8 @@ class FakeRun(EarlierRun):
     def __init__(self):
         super().__init__()
         self.held = {}
+        self.bucket.name = 'fake'
+        self.samples = 0
         self.bucket.mutation_truncated = False
         self.bucket.mutation_events = []
 
@@ -23,7 +25,12 @@ class FakeRun(EarlierRun):
         pass
 
     def ask(self, command=None):
-        if command == 'references': return {'head': {'l0': [], 'compacted': []}, 'gc': {}}
+        if command == 'references':
+            self.samples += 1
+            return {'head': {'l0': [{'id': 'prior'}] if self.samples == 1 else [],
+                             'compacted': [] if self.samples == 1 else [{'id': 1}],
+                             'replay_after_wal_id': 10}, 'gc': {},
+                    'inventory': {'verified_suffix_files': 0}}
         if command == 'stats': return {key: 0 for key in costs.DELIVERY_STATS}
         if command and command.startswith('protect '):
             number = int(command.split()[1])
@@ -121,7 +128,53 @@ def fake_proof(record, require, **kwargs):
                            ulid_timestamp_ms=lambda key: 0, **kwargs)
 
 
+class MetadataTests(unittest.TestCase):
+    def test_only_exact_floor_suffix_and_current_revision(self):
+        refs = FakeRun().ask('references')
+        refs['highwaters'] = {'compactions_revision': 7}
+        refs['inventory']['verified_suffix_files'] = 1
+        self.assertEqual(costs.active_metadata(FakeRun(), refs),
+                         {'ms140-v2/fake/' + key for key in (
+                             'gc/manifest.boundary', 'gc/compactions.boundary',
+                             'compactions/00000000000000000007.compactions',
+                             'wal/00000000000000000010.sst', 'wal/00000000000000000011.sst')})
+
+
 class CostsTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(costs, 'active_metadata', return_value=set()))
+
+    def test_early_gc_needs_confirmed_window_deletion_and_survivor_loss(self):
+        prior, *keys = [f'p/wal/{i:020}.sst' for i in range(6, 11)]
+        def event(method, keys, size):
+            return dict(method=method, status=200, outcome='response', delivery='delivered',
+                        keys=keys, before=dict.fromkeys(keys, None if size else 77),
+                        after=dict.fromkeys(keys, size), request_bytes=size or 0)
+        puts = [event('PUT', [key], 77) for key in keys]
+        removes = event('MULTI_DELETE', [prior, *keys[:-1]], None)
+        def require(condition, message):
+            if not condition: raise AssertionError(message)
+        proof = fake_proof(record=lambda *args, **kwargs: None, require=require)
+        def check(events, remaining, truncated=False):
+            run = FakeRun()
+            run.bucket.mutation_events = events
+            run.bucket.mutation_truncated = truncated
+            last = dict.fromkeys(remaining, 77)
+            run.bucket.inventory = lambda: last
+            with patch.object(costs.time, 'sleep') as sleep:
+                costs.settle(run, lambda cmd: {'wal': len(last)}, proof, 2, ({prior: 77}, 0))
+                self.assertEqual(sleep.call_count, 9)
+        check(puts + [removes], keys[-1:])
+        for events, remaining, truncated in (
+                (puts + [removes], keys, False),
+                (puts + [removes], [prior, keys[-1]], False),
+                (puts, keys[-1:], False),
+                (puts + [removes], keys[-1:], True),
+                (puts[:-1] + [event('PUT', keys[-1:], 0), removes], [], False),
+                (puts + [dict(removes, delivery='failed')], keys[-1:], False)):
+            with self.assertRaises(AssertionError):
+                check(events, remaining, truncated)
+
     def test_schedule_has_three_interleaved_repetitions(self):
         schedule = costs.schedule()
         self.assertEqual(len(schedule), 24)

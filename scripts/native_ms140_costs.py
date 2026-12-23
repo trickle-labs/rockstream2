@@ -6,7 +6,7 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
-from native_lifecycle_costs import settle
+from native_lifecycle_costs import settle as settle_storage
 from native_ms140_client import Client
 from native_ms140_oracle import sales
 from native_ms130_oracle import snapshot, verify_view
@@ -22,6 +22,51 @@ A = ("UPDATE customers SET region='South' WHERE customer_id=1;"
 KEYS = [('C', 1), ('O', 102), ('O', 104), ('O', 103)]
 DELIVERY_STATS = ('delivery_record_bytes', 'delivery_versions', 'delivery_history_bytes',
                   'delivery_metadata_bytes', 'delivery_live')
+
+
+def confirmed(event):
+    return (event['outcome'] == 'response' and event['delivery'] == 'delivered'
+            and event['status'] in (200, 204))
+
+
+def settle(run, ask, proof, window, baseline):
+    # Automatic GC can finish before the final source observation.
+    initial, offset = baseline
+    bucket = run.bucket
+    previous = {k for k, n in initial.items() if '/wal/' in k and n}
+    written = {}
+    for event in bucket.mutation_events[offset:]:
+        if event['method'] == 'PUT' and confirmed(event):
+            key, = event['keys']
+            size = event['request_bytes']
+            if '/wal/' in key and size:
+                proof.require(key not in initial and key not in written and
+                              event['before'][key] is None and event['after'][key] == size,
+                              'unexpected WAL replacement')
+                written[key] = size
+    proof.require(len(written) >= 4 and not bucket.mutation_truncated, 'missing window WAL writes')
+    last, debt = settle_storage(run, ask, proof, window, written, full_window=True)
+    reclaimed = written.keys() - last.keys()
+    removed = {k for event in bucket.mutation_events[offset:]
+               if event['method'] in ('MULTI_DELETE', 'DELETE') and confirmed(event)
+               for k in event['keys'] if event['before'][k] and event['after'][k] is None}
+    proof.require(not bucket.mutation_truncated and not previous.intersection(last)
+                  and previous | reclaimed <= removed, 'missing physical WAL deletion')
+    proof.record('ms140_economics_reclamation', window=window, inventory_start=initial,
+                 written_wal=sorted(written), previous_wal=sorted(previous),
+                 reclaimed_wal=sorted(reclaimed))
+    return last, debt
+
+
+def active_metadata(run, refs):
+    # SlateDB retains the floor itself as well as the verified replay suffix.
+    prefix = f'ms140-v2/{run.bucket.name}/'
+    floor = refs['head']['replay_after_wal_id']
+    suffix = refs['inventory']['verified_suffix_files']
+    revision = refs['highwaters']['compactions_revision']
+    return {prefix + f'compactions/{revision:020}.compactions',
+            prefix + 'gc/compactions.boundary', prefix + 'gc/manifest.boundary',
+            *(prefix + f'wal/{i:020}.sst' for i in range(max(1, floor), floor + suffix + 1))}
 
 
 def schedule():
@@ -93,6 +138,8 @@ def exercise(run, base, proof, arm):
     previous_unreferenced = None
     previous_eligible = None
     previous_pending = None
+    prior_l0 = set()
+    merged = False
     def sample(ask, phase, window, index=None):
         stats = ask('stats')
         require(all(type(stats.get(key)) is int and stats[key] >= 0 for key in DELIVERY_STATS),
@@ -125,6 +172,7 @@ def exercise(run, base, proof, arm):
         next_offer = time.monotonic_ns()
         record('ms140_economics_warmup', arm=arm, elapsed_ns=next_offer-start, cut=state['cut'])
         for window in range(1, 4):
+            baseline = (run.bucket.inventory(), len(run.bucket.mutation_events))
             measure('window_start', window)
             window_start = time.monotonic_ns()
             held = None
@@ -259,12 +307,13 @@ def exercise(run, base, proof, arm):
                 renewal = time.monotonic_ns()
             measure('drain_start', window)
             before = run.bucket.inventory()
-            after, debt = settle(run, ask, proof, window, before)
+            after, debt = settle(run, ask, proof, window, baseline)
             sample(ask, 'settled', window)
             refs = ask('references')
             highwaters = proof.check_id_highwater_sample(refs)
-            required = proof.reference_keys(run, refs)
+            required = proof.reference_keys(run, refs) | active_metadata(run, refs)
             inventory = run.bucket.inventory()
+            require(inventory == after, 'settled inventory changed during verification')
             require(required <= inventory.keys(), 'protected references missing after settlement')
             require(len(inventory) < 18 and sum(inventory.values()) < 13 * (1 << 20) // 4,
                     'settled inventory ceiling')
@@ -282,6 +331,8 @@ def exercise(run, base, proof, arm):
             eligible_now = None if cutoff is None else (len(eligible), sum(eligible.values()))
             pending_now = (len(pending), sum(inventory[key] for key in pending))
             record('ms140_economics_references', window=window, highwaters=highwaters,
+                   replay_after_wal_id=refs['head']['replay_after_wal_id'],
+                   verified_suffix_files=refs['inventory']['verified_suffix_files'],
                    protected=sorted(required), inventory=inventory, l0=refs['head']['l0'],
                    compacted=refs['head']['compacted'], gc=gc, delete_attempts_still_present=sorted(pending),
                    pending_delete_queue='unavailable', unreferenced=unreferenced, eligible_ssts=eligible if cutoff is not None else None,
@@ -296,6 +347,9 @@ def exercise(run, base, proof, arm):
                     (pending_now[0] <= previous_pending[0] and pending_now[1] <= previous_pending[1]),
                     'pending deletion growth')
             previous_unreferenced, previous_eligible, previous_pending = debt_now, eligible_now, pending_now
+            if refs['head']['compacted'] and prior_l0 - inventory.keys():
+                merged = True
+            prior_l0.update(f"ms140-v2/{run.bucket.name}/compacted/{v['id']}.sst" for v in refs['head']['l0'])
             measure('drain_end', window)
             record('ms140_economics_debt', window=window, objects=len(after), bytes=sum(after.values()),
                    object_delta=None if previous_debt is None else len(after)-previous_debt[0],
@@ -304,6 +358,7 @@ def exercise(run, base, proof, arm):
             record('ms140_economics_window', arm=arm, window=window,
                    elapsed_ns=time.monotonic_ns()-window_start, offered=4, published=4,
                    inventory_before=before, inventory_after=after, settled=debt)
+        require(merged, 'no settled compaction with prior L0 disappearance')
         measure('cancellation_start', 3)
         for client in clients:
             equal(client.mutate(ask, 'cancel'), {'status': 'cancelled'})
