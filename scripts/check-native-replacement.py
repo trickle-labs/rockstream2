@@ -2527,6 +2527,10 @@ def gc_boundary(run, current, ask=None):
             refs = ask("references")
             gc = refs["gc"]
             cutoff_ms = gc_cutoff_ms(gc, int(time.time() * 1000))
+            if run.case == "lifecycle":
+                record("gc_sample", attempt=attempt, cut=current["cut"], gc=gc,
+                       remaining_seconds=deadline-time.monotonic())
+                require(time.monotonic() <= deadline, "late compaction sample")
             if cutoff_ms is not None:
                 record(
                     "gc_cutoff_evidence",
@@ -2537,10 +2541,13 @@ def gc_boundary(run, current, ask=None):
                     reference_scope="cutoff sample only; post-cleanup references are checked separately",
                 )
                 return current, cutoff_ms
-            if attempt in (7, 15, 23):
+            # The online seed and active view already fill two of four
+            # L0 slots. Supply the same two updates before polling the job.
+            schedule = {0: 38, 1: 46} if run.case == "lifecycle" else {7: 38, 15: 46, 23: 54}
+            if attempt in schedule:
                 current = run.change(
                     current,
-                    f"UPDATE orders SET amount={31 + attempt} WHERE order_id=102;",
+                    f"UPDATE orders SET amount={schedule[attempt]} WHERE order_id=102;",
                     [("O", 102)],
                 )
                 run.observe(ask, current)

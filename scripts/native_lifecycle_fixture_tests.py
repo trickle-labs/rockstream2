@@ -74,6 +74,25 @@ class FixtureTests(unittest.TestCase):
                     proof.stop_at_idle(child, bucket)
             self.assertEqual(record.call_count, 1)
 
+    def test_online_cutoff_drives_two_flushes_but_requires_completed_job(self):
+        proof = fixture.replacement
+        run = Mock(case="lifecycle")
+        run.change.side_effect = [{"cut": 2}, {"cut": 3}]
+        gc = dict(compaction_low_watermark_ms=50, newest_l0_ms=100, min_age_ms=1000)
+        samples = [dict(gc=dict(gc, compactions=[dict(status=s)]))
+                   for s in ("Scheduled", "Scheduled", "Running", "Completed")]
+        with (patch.object(proof, "reference_keys", return_value=[]),
+              patch.object(proof, "record") as record, patch.object(proof.time, "sleep")):
+            self.assertEqual(proof.gc_boundary(run, {"cut": 1}, lambda cmd: samples.pop(0)
+                             if cmd == "references" else None), ({"cut": 3}, 50))
+            self.assertFalse(samples)
+            self.assertEqual([c.args[1] for c in run.change.call_args_list],
+                             [f"UPDATE orders SET amount={v} WHERE order_id=102;" for v in (38, 46)])
+            self.assertEqual(record.call_args.args[0], "gc_cutoff_evidence")
+            with patch.object(proof.time, "monotonic", side_effect=[0, 11, 11]):
+                with self.assertRaisesRegex(AssertionError, "late compaction"):
+                    proof.gc_boundary(run, {"cut": 1}, lambda _: dict(gc=dict(gc, compactions=[])))
+
     def test_peer_refused_before_launch(self):
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "binary"
