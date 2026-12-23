@@ -75,6 +75,34 @@ class DurableClientTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             Client(self.directory.name, 'other', ('orders', 'balances'))
 
+    def test_member_order_replay_cursor_and_cut_growth(self):
+        self.client.frame(frame('begin', 0))
+        with self.assertRaises(ValueError):
+            self.client.frame(frame('rows', 1, member='balances', last=True))
+        self.reopen()
+        self.apply(self.unit())
+        replay = self.unit(token='different')
+        with self.assertRaises(ValueError):
+            self.apply(replay)
+        self.reopen()
+        self.assertEqual(self.client.cursor, 'private')
+        with self.assertRaises(ValueError):
+            self.client.frame(frame('begin', 0, snapshot=False, sequence=2, cut=10))
+
+    def test_view_member(self):
+        self.client.close()
+        with tempfile.TemporaryDirectory() as directory:
+            client = Client(directory, 'view-binding', ('view',))
+            try:
+                for value in (frame('begin', 0, binding='view-binding'),
+                              frame('rows', 1, member='view', last=True, binding='view-binding'),
+                              frame('end', 2, binding='view-binding')):
+                    client.frame(value)
+                self.assertEqual(client.cursor, 'private')
+            finally:
+                client.close()
+        self.client = Client(self.directory.name, 'deployment.slot/target', ('orders', 'balances'))
+
     def test_conflicting_replay_and_bounds(self):
         self.apply(self.unit())
         with self.assertRaises(ValueError):

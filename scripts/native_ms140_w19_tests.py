@@ -1,0 +1,137 @@
+"""Offline group fixture and client fault controls."""
+import json
+import unittest
+from types import SimpleNamespace
+
+from native_ms130_driver_tests import FakeRun as PriorRun
+from native_lifecycle_fixture import base
+import native_ms140_w19 as w19
+
+
+class FakeRun(PriorRun):
+    def __init__(self):
+        super().__init__(1)
+        self.ms140_credentials = ['secret0', 'secret1', 'secret2']
+        self.history = [self.state()]
+        self.grants = [0, 0, 0]
+        self.revisions = [0, 0, 0]
+        self.subs = {}
+        self.tokens = {}
+        self.corrupt = None
+
+    def state(self):
+        state = super().state()
+        state['lineage']['receipt'] = [self.cut, 0 if self.sequence == 1 else self.sequence, []]
+        return state
+
+    def sql(self, statement):
+        assert 'sum(amount)' in statement
+        orders = [[key, *value] for key, value in self.orders.items()]
+        totals = {}
+        for _, customer, amount in orders:
+            totals[customer] = totals.get(customer, 0) + amount
+        return json.dumps([orders, [[key, str(value)] for key, value in totals.items()]])
+
+    def change(self, prior, statement, keys, freeze=False):
+        state = super().change(prior, statement, keys, freeze)
+        self.history.append(state)
+        return state
+
+    def issue(self, slot, generation, position, offset, snapshot):
+        token = f't{slot}-{generation}-{position}-{offset}-{int(snapshot)}'
+        self.tokens[token] = (slot, generation, position, offset, snapshot)
+        return token
+
+    def raw(self, state):
+        orders = [r['O'] for r in state['lineage']['images'] if 'O' in r]
+        totals = {}
+        for _, customer, amount in orders:
+            totals[customer] = totals.get(customer, 0) + amount
+        return ({tuple(r): 1 for r in orders}, {(k, str(v)): 1 for k, v in totals.items()})
+
+    def ask(self, command=None):
+        if command is None:
+            return {'ready': self.cut}
+        words = command.split()
+        if words[0] == 'grant':
+            slot, revision, mask = map(int, words[1:])
+            assert revision == self.revisions[slot] + 1
+            self.revisions[slot] = revision
+            self.grants[slot] = mask
+            if slot in self.subs:
+                self.subs[slot]['active'] = False
+            return {'status': 'granted', 'revision': revision}
+        assert words[0] == 'app'
+        slot, credential, generation, request, operation = int(words[1]), words[2], int(words[3]), int(words[4]), words[5]
+        if credential != self.ms140_credentials[slot] or self.grants[slot] != 3:
+            return {'error': 'denied'}
+        sub = self.subs.get(slot, {'generation': 0, 'request': 0, 'active': False})
+        if operation == 'register':
+            assert generation == sub['generation'] and request == sub['request'] + 1
+            generation += 1
+            self.subs[slot] = {'generation': generation, 'request': request, 'active': True}
+            return {'status': 'registered', 'generation': generation,
+                    'token': self.issue(slot, generation, len(self.history)-1, 0, True),
+                    'binding': f'b{slot}-{generation}'}
+        if not sub['active'] or generation != sub['generation']:
+            return {'error': 'denied'}
+        info = self.tokens.get(words[6])
+        if info is None or info[:2] != (slot, generation):
+            return {'error': 'denied'}
+        _, _, position, offset, snapshot = info
+        if operation == 'ack':
+            if offset != 4 or request != sub['request'] + 1:
+                return {'error': 'denied'}
+            sub['request'] = request
+            return {'status': 'acked'}
+        if offset == 4:
+            position += 1
+            offset, snapshot = 0, False
+        current = self.raw(self.history[position])
+        old = ({}, {}) if snapshot else self.raw(self.history[position-1])
+        kind = ('begin', 'rows', 'rows', 'end')[offset]
+        member = (None, 'orders', 'balances', None)[offset]
+        rows = []
+        if member:
+            index = offset-1
+            rows = [list(k) + [current[index].get(k, 0)-old[index].get(k, 0)]
+                    for k in sorted(current[index].keys() | old[index].keys())
+                    if current[index].get(k, 0) != old[index].get(k, 0)]
+        if self.corrupt == 'missing_retraction' and position == 1 and member == 'orders':
+            rows = [row for row in rows if row[-1] > 0]
+        if self.corrupt == 'missing_balance' and position == 1 and member == 'balances':
+            member = 'orders'
+        state = self.history[position]
+        return dict(kind=kind, snapshot=snapshot, sequence=state['sequence'], cut=state['cut'],
+                    xid=state['lineage']['receipt'][1], ordinal=offset, rows=rows,
+                    token=self.issue(slot, generation, position, offset+1, snapshot), member=member,
+                    binding=f'b{slot}-{generation}', last=kind == 'rows')
+
+
+class W19Tests(unittest.TestCase):
+    def test_exercise_and_negative_control(self):
+        records = []
+        proof = SimpleNamespace(record=lambda *a, **kw: records.append((a, kw)))
+        run = FakeRun()
+        w19.exercise(run, base, proof)
+        self.assertEqual(run.ms140_target, 'group')
+        self.assertEqual(len([r for r in records if r[0] == ('ms140_group_applied',)]), 10)
+        self.assertNotIn('secret', repr(records))
+        broken = FakeRun()
+        broken.corrupt = 'missing_balance'
+        with self.assertRaises(ValueError):
+            w19.exercise(broken, base, proof)
+        broken = FakeRun()
+        broken.corrupt = 'missing_retraction'
+        with self.assertRaises(AssertionError):
+            w19.exercise(broken, base, proof)
+
+    def test_oracles_disagree(self):
+        run = FakeRun()
+        run.sql = lambda _: '[[], []]'
+        with self.assertRaises(AssertionError):
+            w19.bags(run, run.state())
+
+
+if __name__ == '__main__':
+    unittest.main()

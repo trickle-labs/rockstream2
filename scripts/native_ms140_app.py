@@ -10,7 +10,7 @@ class Client:
     def __init__(self, directory, binding, members):
         if (type(binding) is not str or not binding or len(binding.encode()) > 1024
                 or type(members) not in (tuple, list)
-                or tuple(members) not in (('sales',), ('orders', 'balances'))):
+                or tuple(members) not in (('sales',), ('view',), ('orders', 'balances'))):
             raise ValueError('invalid registration')
         mode = os.stat(directory).st_mode
         if not stat.S_ISDIR(mode) or stat.S_IMODE(mode) != 0o700:
@@ -67,7 +67,7 @@ class Client:
             if previous[0] is None:
                 if not value['snapshot']:
                     raise ValueError('snapshot required')
-            elif not replay and (value['snapshot'] or identity[0] != previous[0] + 1 or identity[1] < previous[1]):
+            elif not replay and (value['snapshot'] or identity[0] != previous[0] + 1 or identity[1] <= previous[1]):
                 raise ValueError('invalid position')
             self.pending = {'identity': identity, 'ordinal': 1, 'finished': set(), 'edits': [], 'replay': replay}
             return None
@@ -76,7 +76,7 @@ class Client:
             raise ValueError('missing or reordered frame')
         if kind == 'rows':
             member = value['member']
-            if (member not in self.members or member in p['finished'] or p['ordinal'] > 66
+            if (len(p['finished']) >= len(self.members) or member != self.members[len(p['finished'])] or p['ordinal'] > 66
                     or (not value['rows'] and not value['last'])):
                 raise ValueError('invalid member')
             edits = []
@@ -102,7 +102,7 @@ class Client:
         transcript = json.dumps(p['edits'], ensure_ascii=True, separators=(',', ':'))
         with self.db:
             if p['replay']:
-                if self.db.execute('SELECT transcript FROM metadata WHERE id=1').fetchone()[0] != transcript:
+                if self.db.execute('SELECT transcript, cursor FROM metadata WHERE id=1').fetchone() != (transcript, value['token']):
                     raise ValueError('conflicting replay')
             else:
                 for member, cells, change in p['edits']:
