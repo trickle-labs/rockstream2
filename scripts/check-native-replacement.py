@@ -2009,13 +2009,14 @@ def finish_high_continuation(run, current, high_result, refs, pressure_cutoff):
             "Low sentinel refusal mutated storage",
         )
         record("low_sentinel_requires_drain", inventory=refused, requests=delta)
+    low_protected = reference_keys(run, low_refs)
     interrupted = None
     for attempt in range(2):
         interrupted, _ = drain_process(
             run,
             "drain-owner-before-flush",
             0,
-            protected,
+            low_protected,
             expected_continuation="Low",
             expected_replay_after=None,
             expected_refs=low_refs,
@@ -2024,7 +2025,7 @@ def finish_high_continuation(run, current, high_result, refs, pressure_cutoff):
     low_inventory, low_result = drain_process(
         run,
         expected_files=0,
-        protected=protected,
+        protected=low_protected,
         expected_continuation="Low",
         expected_replay_after=None,
         expected_refs=low_refs,
