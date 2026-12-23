@@ -339,6 +339,52 @@ fn small_exhaustive_order_replacements_match_every_fixed_query() -> Outcome<()> 
 }
 
 #[test]
+fn delete_reinsert_and_side_order_preserve_every_complete_cut() -> Outcome<()> {
+    let customer = Row::C(1, "N".into());
+    let replacement = Row::C(1, "S".into());
+    let order = Row::O(10, 1, 100);
+    for key in [0, 1, 2] {
+        for amount in [-100, 0, 100] {
+            for duplicate in [false, true] {
+                let mut seed = vec![
+                    change(None, Some(customer.clone())),
+                    change(None, Some(order.clone())),
+                ];
+                if duplicate {
+                    seed.push(change(None, Some(Row::O(11, 1, 100))));
+                }
+                let moved = Row::O(10, key, amount);
+                let left = change(Some(customer.clone()), Some(replacement.clone()));
+                let right = change(Some(order.clone()), Some(moved.clone()));
+                let alternatives = [
+                    vec![left.clone(), right.clone()],
+                    vec![right, left],
+                    vec![
+                        change(Some(order.clone()), None),
+                        change(Some(customer.clone()), None),
+                        change(None, Some(moved.clone())),
+                        change(None, Some(replacement.clone())),
+                    ],
+                ];
+                for query in queries() {
+                    for changes in &alternatives {
+                        exercise_history(
+                            query,
+                            &[
+                                seed.clone(),
+                                changes.clone(),
+                                vec![change(Some(moved.clone()), None)],
+                            ],
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn edge_limit_skew_and_failed_batches_preserve_each_result() -> Outcome<()> {
     let seed = (1..=16)
         .map(|id| {
