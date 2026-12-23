@@ -133,6 +133,67 @@ refinement. A passing bounded model is not implementation conformance or an
 unbounded proof; actual PostgreSQL/Silo faults and replay against production
 guards remain required by #737.
 
+## MS-140 resumable application proposal
+
+[The bounded delivery model](delivery.qnt) exercises the proposed continuation
+contract in [MS-140](../../docs/planning/ms140.md). It is independent of the
+native commit and lifecycle models above and leaves their root protocol
+unchanged. Its publication action selects both group members together; the
+second member is unchanged but still contributes an empty frame. Delivery
+operations change only slot, cursor, authorization, pin and retention state.
+
+The finite abstraction has one installation, one two-member target, one client
+slot, one independently held read pin and positions 0 through 5. It bounds
+unacknowledged delivery at three positions. The abstract tick models checked
+lease age and expiry at equality. It does not model bytes, SQL, cursor encoding,
+multiple subscribers, physical storage, the production Rust guards, or actual
+crash/provider behavior. Directed witnesses and sampled traces are not
+implementation conformance or an unbounded proof.
+
+| Trace | Schedule and expected observation |
+| --- | --- |
+| `deliveryTest` | Register at S, acknowledge the snapshot, select one complete group version, receive both member frames and the end marker, then acknowledge the envelope. |
+| `responsiveLagTest` | Apply A with its acknowledgement pending; selection of B resolves that acknowledgement first. The client remains protected through three subsequent unacknowledged positions. |
+| `disconnectedExpiryTest` | Leave the slot at S and select four successors; the slot expires in the same selection that exceeds lag three. |
+| `lostReplyReplayTest` | Commit an acknowledgement, lose its reply and retry its exact identity; the cursor advances once. |
+| `restartReplayTest` | Restart after member A was handed off, then replay the same immediate envelope from the last acknowledged boundary. |
+| `expiryRenewalRaceTest` | Renew before expiry, reach the renewed deadline and verify expiry wins at equality; a late renewal cannot revive the slot. |
+| `cancelDuringDeliveryTest` | Cancel after a partial member frame, clear the in-flight unit, then register a new generation. |
+| `generationRestartTest` | Restart the owner, cancel and register again; a request from the prior slot generation is rejected without moving the cursor. |
+| `pinCollectionTest` | Cancel the subscription while an independent read pin remains, then collect only after that pin releases. |
+| `registerAtNonzeroCutTest` | Register from S=3 with no acknowledged cursor yet; protect S until the snapshot acknowledgement. |
+| `appliedAckRestartReplayTest` | Restart after the client applied an envelope but before server acknowledgement; replay from the durable cursor and apply the same identity once. |
+
+The nonzero-cut witness also asserts that the old cursor-only lag predicate is
+false at S=3 while the slot-cut predicate remains safe. The applied-ack restart
+witness fails if restart keeps a volatile ready acknowledgement after clearing
+its frame; it requires replay from the unchanged cursor.
+
+The five deliberately broken guards each have a required counterexample:
+
+| Control | Removed guard |
+| --- | --- |
+| `earlyReleaseTest` | Release slot protection while the slot remains active. |
+| `missingHistoryTest` | Lose a required history position while its slot protection remains live. |
+| `partialGroupAckTest` | Advance the cursor after one member without acknowledging the complete group envelope. |
+| `staleAuthorizationTest` | Release a frame after the bound authorization revision changes. |
+| `prematureVisibilityTest` | Select a result head after only one group member is staged. |
+
+Regenerate named witnesses locally with the pinned Quint package:
+
+```sh
+./models/g2/node_modules/.bin/quint test models/g2/delivery.qnt \
+  --backend typescript --seed 557 --out-itf '/tmp/delivery-{test}.json'
+./models/g2/node_modules/.bin/quint run models/g2/delivery.qnt \
+  --backend typescript --invariant safe --max-samples 1000 --max-steps 20 --seed 557
+```
+
+The check runner also requires all generated witness files and samples 1,000
+histories of at most 20 steps, matching the adjacent lifecycle checks. The
+trace schedules distinguish resumable delivery, expiry, replay and collection
+behavior; they do not establish the missing production implementation or any
+MS-140/G3a qualification.
+
 ## M2 publication
 
 [ADR 0004](../../docs/adr/0004-arrangement-storage.md) selects a durable
