@@ -230,14 +230,27 @@ class Run(base.Run):
                     from native_ms130_oracle import SQL
                     env["ROCKSTREAM_NATIVE_SQL"] = SQL[int(self.case[-1]) - 1]
                 elif self.case == "ms140":
-                    from native_ms130_oracle import SQL
                     info = self.ms140_key.lstat()
                     require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
                             and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600
                             and info.st_size == 32
                             and (info.st_dev, info.st_ino) == self.ms140_key_identity,
                             "MS-140 key custody lost")
-                    env["ROCKSTREAM_NATIVE_SQL"] = SQL[0]
+                    require(type(self.ms140_sql) is str and self.ms140_target in ("sales", "group", "view")
+                            and type(self.ms140_direct) is bool, "invalid MS-140 settings")
+                    require(len(self.ms140_principal_files) == len(self.ms140_principal_identities) == 3,
+                            "MS-140 principal custody lost")
+                    for i, (path, identity) in enumerate(zip(self.ms140_principal_files, self.ms140_principal_identities)):
+                        info = path.lstat()
+                        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                                and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600
+                                and info.st_size == 32 and (info.st_dev, info.st_ino) == identity,
+                                "MS-140 principal custody lost")
+                        env[f"ROCKSTREAM_NATIVE_PRINCIPAL_{i}"] = f"file:{path}"
+                    env["ROCKSTREAM_NATIVE_SQL"] = self.ms140_sql
+                    env["ROCKSTREAM_NATIVE_TARGET"] = self.ms140_target
+                    if self.ms140_direct:
+                        env["ROCKSTREAM_NATIVE_MS140_DIRECT"] = "1"
                     env["ROCKSTREAM_NATIVE_MS140"] = str(self.ms140_key)
                 del env["ROCKSTREAM_NATIVE_MS110"]
             elif self.case in ("ms105-twin0", "ms105-twin1", "ms105-unavailable",
@@ -293,7 +306,7 @@ class Run(base.Run):
                     if child.poll() is None:
                         kill_group()
                     child.wait(timeout=5)
-                    if child.returncode and child.stderr and not child.stderr.closed:
+                    if self.case != "ms140" and child.returncode and child.stderr and not child.stderr.closed:
                         try:
                             text = child.stderr.read(4096)
                             if text:
@@ -2369,7 +2382,7 @@ def low577_recovery(run, source_revision, source_tree_sha256, binary_sha256, pg_
 
 
 def reference_keys(run, refs):
-    namespace = ("ms140-v1" if run.case == "ms140" else "ms130-v1" if run.case.startswith("ms130-")
+    namespace = ("ms140-v2" if run.case == "ms140" else "ms130-v1" if run.case.startswith("ms130-")
                  else "ms120-v1" if run.case == "lifecycle" else "ms110-v3")
     prefix = f"{namespace}/{run.bucket.name}/"
     required = set()

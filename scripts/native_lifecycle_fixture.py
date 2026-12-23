@@ -281,6 +281,21 @@ def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case):
                             key.write(os.urandom(32))
                         info = run.ms140_key.lstat()
                         run.ms140_key_identity = (info.st_dev, info.st_ino)
+                        run.ms140_principal_files = [key_dir / f"principal-{i}" for i in range(3)]
+                        run.ms140_principal_identities = []
+                        run.ms140_credentials = []
+                        for path in run.ms140_principal_files:
+                            credential = os.urandom(16).hex()
+                            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                            with os.fdopen(fd, "w", encoding="ascii") as principal:
+                                principal.write(credential)
+                            info = path.lstat()
+                            run.ms140_principal_identities.append((info.st_dev, info.st_ino))
+                            run.ms140_credentials.append(credential)
+                        from native_ms130_oracle import SQL
+                        run.ms140_sql = SQL[0]
+                        run.ms140_target = "sales"
+                        run.ms140_direct = False
                         yield run, base, replacement
                     else:
                         yield run, base, replacement
@@ -317,4 +332,6 @@ def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case):
                 replacement.record("cleanup_verified", fixture_id=fixture_id)
                 if key_dir is not None:
                     (key_dir / "key").unlink()
+                    for path in run.ms140_principal_files:
+                        path.unlink()
                     key_dir.rmdir()

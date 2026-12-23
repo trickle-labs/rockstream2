@@ -1,14 +1,16 @@
 """Offline custody checks for the isolated MS-140 fixture key."""
 import hashlib
+import time
 import stat
 import tempfile
 import unittest
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import native_lifecycle_fixture as fixture
+from native_ms130_oracle import SQL
 
 
 @contextmanager
@@ -61,6 +63,16 @@ class FixtureTests(unittest.TestCase):
                             info = key.stat()
                             self.assertEqual((stat.S_IMODE(info.st_mode), info.st_size, info.st_nlink), (0o600, 32, 1))
                             self.assertEqual(run.ms140_key_identity, (info.st_dev, info.st_ino))
+                            paths = run.ms140_principal_files
+                            self.assertEqual(len(paths), 3)
+                            self.assertEqual(len(set(run.ms140_credentials)), 3)
+                            for path, identity, credential in zip(paths, run.ms140_principal_identities, run.ms140_credentials):
+                                info = path.stat()
+                                self.assertEqual((stat.S_IMODE(info.st_mode), info.st_size, info.st_nlink), (0o600, 32, 1))
+                                self.assertEqual(identity, (info.st_dev, info.st_ino))
+                                self.assertRegex(credential, r'^[0-9a-f]{32}$')
+                                self.assertEqual(path.read_text(encoding='ascii'), credential)
+                            self.assertEqual((run.ms140_sql, run.ms140_target, run.ms140_direct), (SQL[0], 'sales', False))
                             if fail:
                                 raise fail('synthetic failure')
                     except InterruptedError:
@@ -73,13 +85,64 @@ class FixtureTests(unittest.TestCase):
                         self.assertTrue(key.is_file())
                         cleanup.assert_not_called()
                         docker_run.assert_not_called()
+                        for path in paths:
+                            self.assertTrue(path.is_file())
+                            path.unlink()
                         key.unlink()
                         key.parent.rmdir()
                     else:
                         self.assertFalse(key.exists())
+                        self.assertTrue(all(not path.exists() for path in paths))
                         cleanup.assert_called_once()
                         docker_run.assert_called_once()
                         self.assertEqual(docker_run.call_args.args[0], ['docker', 'stop', '--time=5', 'c' * 64])
+
+
+    def test_worker_environment_and_custody(self):
+        replacement = fixture.replacement
+        with tempfile.TemporaryDirectory() as tmp:
+            run = replacement.Run.__new__(replacement.Run)
+            run.case, run.count, run.root = 'ms140', 5, Path(tmp)
+            run.workers, run.max_workers, run.deadline = 0, 20, time.monotonic() + 60
+            run.binary, run.bucket = 'binary', SimpleNamespace(port=9000, name='bucket')
+            paths = [Path(tmp) / name for name in ('key', 'p0', 'p1', 'p2')]
+            for path in paths:
+                path.write_bytes(b'a' * 32)
+                path.chmod(0o600)
+            run.ms140_key = paths[0]
+            run.ms140_key_identity = (paths[0].stat().st_dev, paths[0].stat().st_ino)
+            run.ms140_principal_files = paths[1:]
+            run.ms140_principal_identities = [(p.stat().st_dev, p.stat().st_ino) for p in paths[1:]]
+            child = MagicMock()
+            child.poll.return_value = 0
+            child.returncode = 0
+            with patch.object(replacement.subprocess, 'Popen') as popen, patch.object(replacement, 'record'), \
+                    patch.object(replacement.resource, 'getrusage', return_value=SimpleNamespace(ru_maxrss=1024, ru_utime=0, ru_stime=0)):
+                popen.return_value.__enter__.return_value = child
+                for sql, target, direct in ((SQL[0], 'sales', False), ('SELECT exact', 'group', True), ('other', 'view', False)):
+                    run.ms140_sql, run.ms140_target, run.ms140_direct = sql, target, direct
+                    with run.worker('inspect'):
+                        pass
+                    env = popen.call_args.kwargs['env']
+                    self.assertEqual(env['ROCKSTREAM_NATIVE_SQL'], sql)
+                    self.assertEqual(env['ROCKSTREAM_NATIVE_TARGET'], target)
+                    self.assertEqual(env.get('ROCKSTREAM_NATIVE_MS140_DIRECT'), '1' if direct else None)
+                    for i, path in enumerate(paths[1:]):
+                        self.assertEqual(env[f'ROCKSTREAM_NATIVE_PRINCIPAL_{i}'], f'file:{path}')
+                paths[1].chmod(0o644)
+                with self.assertRaisesRegex(AssertionError, 'principal custody'):
+                    with run.worker('inspect'):
+                        pass
+                run.case = 'lifecycle'
+                with run.worker('inspect'):
+                    pass
+                env = popen.call_args.kwargs['env']
+                self.assertFalse(any('MS140' in key or 'PRINCIPAL' in key or key == 'ROCKSTREAM_NATIVE_TARGET' for key in env))
+
+    def test_ms140_reference_prefix(self):
+        refs = {'head': {'segments': [], 'external_dbs': [], 'id': 7, 'l0': [], 'compacted': []}, 'protected': []}
+        run = SimpleNamespace(case='ms140', bucket=SimpleNamespace(name='bucket'))
+        self.assertEqual(fixture.replacement.reference_keys(run, refs), {'ms140-v2/bucket/manifest/00000000000000000007.manifest'})
 
 
 if __name__ == '__main__':
