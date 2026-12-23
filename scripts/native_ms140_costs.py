@@ -31,7 +31,7 @@ def confirmed(event):
 
 def settle(run, ask, proof, window, baseline):
     # Automatic GC can finish before the final source observation.
-    initial, offset = baseline
+    initial, offset, pin_id, state = baseline
     bucket = run.bucket
     previous = {k for k, n in initial.items() if '/wal/' in k and n}
     written = {}
@@ -45,17 +45,60 @@ def settle(run, ask, proof, window, baseline):
                               'unexpected WAL replacement')
                 written[key] = size
     proof.require(len(written) >= 4 and not bucket.mutation_truncated, 'missing window WAL writes')
-    last, debt = settle_storage(run, ask, proof, window, written, full_window=True)
+    frontier = set()
+
+    def check_cut(listing):
+        frontier.update(read_at_drain(run, ask, proof, window, listing, pin_id, state))
+
+    last, debt = settle_storage(run, ask, proof, window, written, midpoint=check_cut)
     reclaimed = written.keys() - last.keys()
     removed = {k for event in bucket.mutation_events[offset:]
                if event['method'] in ('MULTI_DELETE', 'DELETE') and confirmed(event)
                for k in event['keys'] if event['before'][k] and event['after'][k] is None}
     proof.require(not bucket.mutation_truncated and not previous.intersection(last)
                   and previous | reclaimed <= removed, 'missing physical WAL deletion')
+    proof.require(frontier <= removed and not frontier.intersection(last),
+                  'compacted L0 remained after checkpoint')
     proof.record('ms140_economics_reclamation', window=window, inventory_start=initial,
+                 retired_frontier=sorted(frontier),
                  written_wal=sorted(written), previous_wal=sorted(previous),
                  reclaimed_wal=sorted(reclaimed))
     return last, debt
+
+
+def read_at_drain(run, ask, proof, window, listing, pin_id, state):
+    """Verify the terminal cut on every arm. A new L0 can retire a prior GC watermark."""
+    started = time.monotonic_ns()
+    refs = ask('references')
+    proof.check_id_highwater_sample(refs)
+    required = proof.reference_keys(run, refs) | active_metadata(run, refs)
+    proof.require(required <= listing.keys(), 'protected reference missing during drain')
+    head, gc = refs['head'], refs['gc']
+    stats = ask('stats')
+    frontier = set()
+    if not head['l0']:
+        marker = stats['last_compacted']
+        cutoff = proof.gc_cutoff_ms(gc, int(time.time() * 1000))
+        key = f'ms140-v2/{run.bucket.name}/compacted/{marker}.sst'
+        proof.require(marker and head['compacted'] and not gc['l0_ids']
+                      and proof.ulid_timestamp_ms(marker) == gc['newest_l0_ms'] == cutoff
+                      and gc['compaction_low_watermark_ms'] > cutoff
+                      and {k for k in listing.keys() - required if '/compacted/' in k} == {key}
+                      and any(m['method'] == 'PUT' and m['keys'] == [key] and confirmed(m)
+                              and m['after'][key] == listing[key] > 0 for m in run.bucket.mutation_events),
+                      'missing or ambiguous compacted L0 watermark')
+        frontier.add(key)
+    expected = {'status': 'protected', 'id': pin_id, 'cut': state['cut'],
+                'rows': [list(row) for row, n in sorted(sales(state).items()) for _ in range(n)]}
+    proof.require(ask(f'protect {pin_id}') == expected and ask(f'protected {pin_id}') == expected
+                  and ask(f'release {pin_id}') == {'status': 'released', 'id': pin_id},
+                  'drain cut or release mismatch')
+    if frontier:
+        ask('maintain')
+    proof.record('ms140_drain_read', window=window, cut=state['cut'], inventory=listing,
+                 last_compacted=stats['last_compacted'], gc=gc, frontier=sorted(frontier),
+                 elapsed_ns=time.monotonic_ns() - started)
+    return frontier
 
 
 def active_metadata(run, refs):
@@ -172,14 +215,16 @@ def exercise(run, base, proof, arm):
         next_offer = time.monotonic_ns()
         record('ms140_economics_warmup', arm=arm, elapsed_ns=next_offer-start, cut=state['cut'])
         for window in range(1, 4):
-            baseline = (run.bucket.inventory(), len(run.bucket.mutation_events))
+            initial_inventory = run.bucket.inventory()
+            offset = len(run.bucket.mutation_events)
             measure('window_start', window)
             window_start = time.monotonic_ns()
             held = None
             if arm == 'pin':
-                held = ask(f'protect {window}')
+                hold_id = 2 * window - 1
+                held = ask(f'protect {hold_id}')
                 expected_rows = [[*row] for row, weight in sorted(sales(state).items()) for _ in range(weight)]
-                equal(held, {'status': 'protected', 'id': window, 'cut': state['cut'], 'rows': expected_rows})
+                equal(held, {'status': 'protected', 'id': hold_id, 'cut': state['cut'], 'rows': expected_rows})
             points = []
             for index, sql in enumerate((A, b, A, b)):
                 now = time.monotonic_ns()
@@ -215,7 +260,7 @@ def exercise(run, base, proof, arm):
                        source_commit_unix_ns=commit_ns, verified_read_unix_ns=read_wall,
                        commit_to_read_ns=None if commit_ns is None else read_wall-commit_ns)
                 if held is not None:
-                    equal(ask(f'protected {window}'), held)
+                    equal(ask(f'protected {hold_id}'), held)
                 if arm == 'recovery' and window == 1 and index == 1:
                     measure('recovery_start', window)
                     stack.close()
@@ -299,7 +344,7 @@ def exercise(run, base, proof, arm):
                     and sales(points[3][0]) == initial and len({p[0]['cut'] for p in points}) == 4,
                     'W5 equal bags or distinct cuts violated')
             if held is not None:
-                equal(ask(f'release {window}'), {'status': 'released', 'id': window})
+                equal(ask(f'release {hold_id}'), {'status': 'released', 'id': hold_id})
             if clients and time.monotonic_ns() - renewal >= 5_000_000_000:
                 require(time.monotonic_ns() - registration < 110_000_000_000, 'subscription hard lifetime margin exceeded')
                 for client in clients:
@@ -307,7 +352,8 @@ def exercise(run, base, proof, arm):
                 renewal = time.monotonic_ns()
             measure('drain_start', window)
             before = run.bucket.inventory()
-            after, debt = settle(run, ask, proof, window, baseline)
+            pin_id = window * 2 if arm == 'pin' else window
+            after, debt = settle(run, ask, proof, window, (initial_inventory, offset, pin_id, state))
             sample(ask, 'settled', window)
             refs = ask('references')
             highwaters = proof.check_id_highwater_sample(refs)
@@ -324,23 +370,25 @@ def exercise(run, base, proof, arm):
             unreferenced = {key: size for key, size in inventory.items() if key not in required}
             gc = refs['gc']
             cutoff = proof.gc_cutoff_ms(gc, int(time.time() * 1000))
+            require(cutoff is not None or not any('/compacted/' in k for k in unreferenced),
+                    'cannot classify unused SSTs before first completed compaction')
             eligible = {key: size for key, size in unreferenced.items()
                         if '/compacted/' in key and cutoff is not None
                         and proof.ulid_timestamp_ms(Path(key).stem) < cutoff}
             debt_now = (len(unreferenced), sum(unreferenced.values()))
-            eligible_now = None if cutoff is None else (len(eligible), sum(eligible.values()))
+            eligible_now = (len(eligible), sum(eligible.values()))
             pending_now = (len(pending), sum(inventory[key] for key in pending))
             record('ms140_economics_references', window=window, highwaters=highwaters,
                    replay_after_wal_id=refs['head']['replay_after_wal_id'],
                    verified_suffix_files=refs['inventory']['verified_suffix_files'],
                    protected=sorted(required), inventory=inventory, l0=refs['head']['l0'],
                    compacted=refs['head']['compacted'], gc=gc, delete_attempts_still_present=sorted(pending),
-                   pending_delete_queue='unavailable', unreferenced=unreferenced, eligible_ssts=eligible if cutoff is not None else None,
+                   pending_delete_queue='unavailable', unreferenced=unreferenced, eligible_ssts=eligible,
                    cutoff_ms=cutoff)
             require(previous_unreferenced is None or
                     (debt_now[0] <= previous_unreferenced[0] and debt_now[1] <= previous_unreferenced[1]),
                     'unexplained settled debt growth')
-            require(previous_eligible is None or eligible_now is None or
+            require(previous_eligible is None or
                     (eligible_now[0] <= previous_eligible[0] and eligible_now[1] <= previous_eligible[1]),
                     'eligible settled debt growth')
             require(previous_pending is None or
@@ -349,7 +397,7 @@ def exercise(run, base, proof, arm):
             previous_unreferenced, previous_eligible, previous_pending = debt_now, eligible_now, pending_now
             if refs['head']['compacted'] and prior_l0 - inventory.keys():
                 merged = True
-            prior_l0.update(f"ms140-v2/{run.bucket.name}/compacted/{v['id']}.sst" for v in refs['head']['l0'])
+            prior_l0.update(f"ms140-v2/{run.bucket.name}/compacted/{v['sst']['id']}.sst" for v in refs['head']['l0'])
             measure('drain_end', window)
             record('ms140_economics_debt', window=window, objects=len(after), bytes=sum(after.values()),
                    object_delta=None if previous_debt is None else len(after)-previous_debt[0],

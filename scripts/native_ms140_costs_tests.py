@@ -27,7 +27,7 @@ class FakeRun(EarlierRun):
     def ask(self, command=None):
         if command == 'references':
             self.samples += 1
-            return {'head': {'l0': [{'id': 'prior'}] if self.samples == 1 else [],
+            return {'head': {'l0': [{'id': 'prior', 'sst': {'id': 'prior'}}] if self.samples == 1 else [],
                              'compacted': [] if self.samples == 1 else [{'id': 1}],
                              'replay_after_wal_id': 10}, 'gc': {},
                     'inventory': {'verified_suffix_files': 0}}
@@ -144,6 +144,35 @@ class CostsTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(costs, 'active_metadata', return_value=set()))
 
+    def test_watermark_requires_one_exact_observed_sst_and_completed_merge(self):
+        def require(ok, message):
+            if not ok: raise AssertionError(message)
+        proof = fake_proof(lambda *args, **kw: None, require)
+        proof.gc_cutoff_ms = lambda gc, now: 7
+        proof.ulid_timestamp_ms = lambda key: 7
+        key = 'ms140-v2/fake/compacted/current.sst'
+        run = FakeRun()
+        run.bucket.mutation_events = [dict(method='PUT', outcome='response', delivery='delivered',
+                                           status=200, keys=[key], after={key: 99})]
+        def read(listing, marker='current', low=8):
+            commands = []
+            def ask(cmd):
+                commands.append(cmd)
+                if cmd == 'references':
+                    return dict(head=dict(l0=[], compacted=[{}]),
+                                gc=dict(newest_l0_ms=7, l0_ids=[], compaction_low_watermark_ms=low))
+                if cmd == 'stats': return dict(last_compacted=marker)
+                if cmd == 'maintain': return {}
+                return run.ask(cmd)
+            result = costs.read_at_drain(run, ask, proof, 3, listing, 1, run.state())
+            self.assertEqual(commands[-4:], ['protect 1', 'protected 1', 'release 1', 'maintain'])
+            return result
+        self.assertEqual(read({key: 99}), {key})
+        for args in (({key: 99}, 'other'), ({key: 99}, None), ({key: 99}, 'current', 7),
+                     ({key: 99, key+'x': 99},), ({key: 100},)):
+            with self.assertRaisesRegex(AssertionError, 'watermark'):
+                read(*args)
+
     def test_early_gc_needs_confirmed_window_deletion_and_survivor_loss(self):
         prior, *keys = [f'p/wal/{i:020}.sst' for i in range(6, 11)]
         def event(method, keys, size):
@@ -161,8 +190,8 @@ class CostsTests(unittest.TestCase):
             run.bucket.mutation_truncated = truncated
             last = dict.fromkeys(remaining, 77)
             run.bucket.inventory = lambda: last
-            with patch.object(costs.time, 'sleep') as sleep:
-                costs.settle(run, lambda cmd: {'wal': len(last)}, proof, 2, ({prior: 77}, 0))
+            with patch.object(costs, 'read_at_drain', return_value=set()), patch.object(costs.time, 'sleep') as sleep:
+                costs.settle(run, lambda cmd: {'wal': len(last)}, proof, 2, ({prior: 77}, 0, 2, None))
                 self.assertEqual(sleep.call_count, 9)
         check(puts + [removes], keys[-1:])
         for events, remaining, truncated in (
