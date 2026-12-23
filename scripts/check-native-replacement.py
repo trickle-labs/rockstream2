@@ -1190,13 +1190,13 @@ def manifest_only_open_gap(run, expected_epoch, protected=()):
     operation_delta = overlap.delta(prior["operations"], current["operations"])
     class_delta = overlap.delta(prior["operations_by_class"], current["operations_by_class"])
     equal(operation_delta["PUT"]["requests"], 2)
-    equal(operation_delta["PUT"]["statuses"], {"200": 1, "503": 1})
+    equal({k: v for k, v in operation_delta["PUT"]["statuses"].items() if v}, {"200": 1, "503": 1})
     require(
         all(operation_delta.get(kind, {}).get("requests", 0) == 0 for kind in ("DELETE", "MULTI_DELETE")),
         "manifest-only interruption attempted deletion",
     )
     equal(class_delta["manifest"]["PUT"]["requests"], 1)
-    equal(class_delta["wal"]["PUT"]["statuses"], {"503": 1})
+    equal({k: v for k, v in class_delta["wal"]["PUT"]["statuses"].items() if v}, {"503": 1})
     require(current["fences_failed"] == prior["fences_failed"] + 1,
             "refused fence PUT was not observed exactly once")
     with run.worker("inspect-stale") as child:
@@ -2613,7 +2613,8 @@ def physical_boundary(run, name, source_revision, source_tree_sha256, binary_sha
     record_fixture_pin(
         run, name, source_revision, source_tree_sha256, binary_sha256, pg_settings_sha256
     )
-    current, cutoff_ms = gc_boundary(run, setup(run, healthy=True))
+    with initialized_process(run, healthy=True) as (initial, ask):
+        current, cutoff_ms = gc_boundary(run, initial, ask)
     baseline = run.bucket.inventory()
     if name in ("objects191_exact", "objects192_exact"):
         target = 191 if name == "objects191_exact" else 192
