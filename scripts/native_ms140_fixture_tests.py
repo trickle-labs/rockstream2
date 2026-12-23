@@ -117,7 +117,10 @@ class FixtureTests(unittest.TestCase):
             child = MagicMock()
             child.poll.return_value = 0
             child.returncode = 0
-            with patch.object(replacement.subprocess, 'Popen') as popen, patch.object(replacement, 'record'), \
+            # Only the live Mac supervisor requires a short /private/tmp worker HOME.
+            scratch = tempfile.TemporaryDirectory
+            with patch.object(replacement.tempfile, 'TemporaryDirectory', lambda **kw: scratch(dir=tmp)), \
+                    patch.object(replacement.subprocess, 'Popen') as popen, patch.object(replacement, 'record'), \
                     patch.object(replacement.resource, 'getrusage', return_value=SimpleNamespace(ru_maxrss=1024, ru_utime=0, ru_stime=0)):
                 popen.return_value.__enter__.return_value = child
                 for sql, target, direct in ((SQL[0], 'sales', False), ('SELECT exact', 'group', True), ('other', 'view', False)):

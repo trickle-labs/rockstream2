@@ -378,7 +378,7 @@ def exercise(run, base, proof, case):
         _require(proof, run.deadline - time.monotonic() > needed,
                  'fixture deadline lacks expiry and recovery margin')
 
-    with tempfile.TemporaryDirectory(dir='/private/tmp', prefix='ms140-fault-app-') as root:
+    with tempfile.TemporaryDirectory(prefix='ms140-fault-app-') as root:
         sub = _new_subscription(run, proof, root)
         healthy = _new_subscription(run, proof, root, 1) if case == 'cancel-live-lost' else None
         try:
