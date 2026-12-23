@@ -113,6 +113,7 @@ def exercise(run, base, proof):
     run.ms140_target = 'group'
     record = proof.record
     revisions = [0, 0, 0]
+    started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix='ms140-app-') as directory:
         clients = [Subscription(i, run.ms140_credentials[i], str(Path(directory) / str(i)), record)
                    for i in range(3)]
@@ -192,6 +193,18 @@ def exercise(run, base, proof):
                 for client in clients:
                     client.unit(ask, second, second_bags)
                     client.ack(ask)
+                last = second
+                for amount in (12, 13, 14, 15):
+                    last, expected = change(ask, last,
+                        f'UPDATE orders SET amount={amount} WHERE order_id=111;', [('O', 111)])
+                    for client in clients[1:]:
+                        client.unit(ask, last, expected)
+                        client.ack(ask)
+                if time.monotonic() - started >= 60:
+                    raise AssertionError('age expiry could mask lag refusal')
+                expired = clients[0].pull(ask, clients[0].token)
+                if expired != {'error': 'RS_CURSOR_EXPIRED'}:
+                    raise AssertionError('lagging group cursor did not expire')
         finally:
             for client in clients:
                 client.close()

@@ -83,7 +83,10 @@ class FakeRun(PriorRun):
             if offset != 4 or request != sub['request'] + 1:
                 return {'error': 'denied'}
             sub['request'] = request
+            sub['acked'] = position
             return {'status': 'acked'}
+        if sub.get('acked') is not None and len(self.history)-1-sub['acked'] > 3:
+            return {'error': 'RS_CURSOR_EXPIRED'}
         if offset == 4:
             position += 1
             offset, snapshot = 0, False
@@ -105,7 +108,8 @@ class FakeRun(PriorRun):
         return dict(kind=kind, snapshot=snapshot, sequence=state['sequence'], cut=state['cut'],
                     xid=state['lineage']['receipt'][1], ordinal=offset, rows=rows,
                     token=self.issue(slot, generation, position, offset+1, snapshot), member=member,
-                    binding=f'b{slot}-{generation}', last=kind == 'rows')
+                    binding='wrong' if self.corrupt == 'wrong_binding' else f'b{slot}-{generation}',
+                    last=kind == 'rows')
 
 
 class W19Tests(unittest.TestCase):
@@ -115,10 +119,14 @@ class W19Tests(unittest.TestCase):
         run = FakeRun()
         w19.exercise(run, base, proof)
         self.assertEqual(run.ms140_target, 'group')
-        self.assertEqual(len([r for r in records if r[0] == ('ms140_group_applied',)]), 10)
+        self.assertEqual(len([r for r in records if r[0] == ('ms140_group_applied',)]), 18)
         self.assertNotIn('secret', repr(records))
         broken = FakeRun()
         broken.corrupt = 'missing_balance'
+        with self.assertRaises(ValueError):
+            w19.exercise(broken, base, proof)
+        broken = FakeRun()
+        broken.corrupt = 'wrong_binding'
         with self.assertRaises(ValueError):
             w19.exercise(broken, base, proof)
         broken = FakeRun()
