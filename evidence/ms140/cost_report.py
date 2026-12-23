@@ -4,6 +4,7 @@ from collections import Counter
 import importlib.util
 import json
 import math
+import re
 from pathlib import Path
 import sys
 
@@ -30,6 +31,138 @@ def distribution(items):
         return None
     return {'count': len(items), 'min': min(items, default=None),
             'max': max(items, default=None), 'values': items}
+
+
+def nonnegative_int(value):
+    return type(value) is int and value >= 0
+
+
+def inventory(value):
+    return (type(value) is dict and all(type(k) is str and k and nonnegative_int(v) for k, v in value.items()))
+
+
+def wal_key(key):
+    match = re.search(r'/wal/([0-9]+)\.sst$', key) if type(key) is str else None
+    return int(match.group(1)) if match else None
+
+
+def views(value):
+    if type(value) is not list:
+        return None
+    result = []
+    for view in value:
+        sst = view.get('sst') if type(view) is dict else None
+        key = sst.get('id') if type(sst) is dict else None
+        if type(key) is not str or not key or '/' in key:
+            return None
+        result.append(key)
+    return result if len(set(result)) == len(result) else None
+
+
+def reclamation_evidence(rows, mutations, need):
+    refs = [r for r in rows if r['event'] == 'ms140_economics_references']
+    claims = [r for r in rows if r['event'] == 'ms140_economics_reclamation']
+    windows = [r for r in rows if r['event'] == 'ms140_economics_window']
+    need([r.get('window') for r in refs] == [1, 2, 3]
+         and [r.get('window') for r in claims] == [1, 2, 3], 'reclamation references missing or reordered')
+    result, previous_debts, compactions = [], None, []
+    writes = {key for m in mutations if type(m) is dict and m.get('method') == 'PUT'
+              and m.get('outcome') == 'response' and type(m.get('status')) is int and 200 <= m['status'] < 300
+              for key in m.get('keys', []) if type(key) is str}
+    for index, (claim, ref, window) in enumerate(zip(claims, refs, windows), 1):
+        lists = [claim.get(k) for k in ('written_wal', 'reclaimed_wal', 'previous_wal')]
+        valid_lists = all(type(v) is list and all(type(k) is str and wal_key(k) is not None for k in v)
+                          and len(v) == len(set(v)) for v in lists)
+        start, end = claim.get('inventory_start'), ref.get('inventory')
+        valid = valid_lists and inventory(start) and inventory(end)
+        need(valid and claim.get('window') == ref.get('window') == window.get('window') == index,
+             'invalid reclamation inventory or keys')
+        if not valid:
+            continue
+        written, reclaimed, prior = map(set, lists)
+        starts = [r.get('monotonic_ns') for r in rows if r['event'] == 'ms140_economics_measure'
+                  and r.get('window') == index and r.get('phase') == 'window_start']
+        end_ns = claim.get('ns')
+        window_writes = {key for m in mutations if type(m) is dict and m.get('method') == 'PUT'
+                         and m.get('outcome') == 'response' and type(m.get('status')) is int and 200 <= m['status'] < 300
+                         and len(starts) == 1 and nonnegative_int(starts[0]) and nonnegative_int(end_ns)
+                         and nonnegative_int(m.get('started_ns')) and starts[0] <= m['started_ns'] <= end_ns
+                         for key in m.get('keys', []) if type(key) is str}
+        need(len(starts) == 1 and nonnegative_int(starts[0]) and nonnegative_int(end_ns)
+             and starts[0] <= end_ns and written <= window_writes, 'window WAL writes not established')
+        actual_prior = {k for k in start if wal_key(k) not in (None, 0)}
+        need(len(written) >= 4 and bool(reclaimed) and reclaimed <= written and written <= writes
+             and prior == actual_prior and not ((reclaimed | prior) & end.keys()),
+             'WAL write or physical disappearance not established')
+        replay, suffix = ref.get('replay_after_wal_id'), ref.get('verified_suffix_files')
+        high = ref.get('highwaters')
+        need(nonnegative_int(replay) and nonnegative_int(suffix) and suffix <= 64
+             and type(high) is dict and nonnegative_int(high.get('wal_id'))
+             and high['wal_id'] >= replay + suffix
+             and all(wal_key(k) <= replay for k in reclaimed | prior), 'WAL replay boundary invalid')
+        need(window.get('inventory_after') == end, 'settlement and reference inventories differ')
+        debts = [r for r in rows if r['event'] == 'ms140_economics_debt' and r.get('window') == index]
+        need(len(debts) == 1 and debts[0].get('objects') == len(end) and debts[0].get('bytes') == sum(end.values()),
+             'settled object debt does not match inventory')
+        need(rows.index(claim) < rows.index(ref) < rows.index(window), 'reclamation record ordering invalid')
+        protected, unref, eligible, pending = (ref.get(k) for k in ('protected', 'unreferenced', 'eligible_ssts', 'delete_attempts_still_present'))
+        valid_refs = (type(protected) is list and all(type(k) is str for k in protected)
+                      and set(protected) <= end.keys() and inventory(unref)
+                      and set(unref) == end.keys() - set(protected) and all(end[k] == v for k, v in unref.items())
+                      and (eligible is None or inventory(eligible) and all(k in unref and unref[k] == v for k, v in eligible.items()))
+                      and type(pending) is list and all(type(k) is str and k in end for k in pending))
+        need(valid_refs, 'invalid protection or deletion debt evidence')
+        need(eligible is not None, 'eligible deletion debt unavailable')
+        if valid_refs:
+            debt = ((len(unref), sum(unref.values())),
+                    None if eligible is None else (len(eligible), sum(eligible.values())),
+                    (len(set(pending)), sum(end[k] for k in set(pending))))
+            if previous_debts is not None:
+                need(all(a is None or b is None or (b[0] <= a[0] and b[1] <= a[1])
+                         for a, b in zip(previous_debts, debt)), 'settled deletion debt grew')
+            previous_debts = debt
+        l0 = views(ref.get('l0'))
+        runs = ref.get('compacted')
+        compacted = []
+        if type(runs) is list:
+            for run in runs:
+                v = views(run.get('sst_views')) if type(run) is dict else None
+                if v is None or not nonnegative_int(run.get('id')):
+                    compacted = None; break
+                compacted.extend(v)
+        else:
+            compacted = None
+        need(l0 is not None and compacted is not None, 'invalid L0 or compacted references')
+        if l0 is not None and compacted is not None:
+            need(all(any(k.endswith('/compacted/' + v + '.sst') for k in end) for v in l0 + compacted),
+                 'referenced SST missing from inventory')
+            compactions.append((l0, compacted, end))
+        result.append({'window': index, 'written_wal': len(written), 'reclaimed_wal': len(reclaimed),
+                       'prior_wal': len(prior), 'remaining_objects': len(end), 'remaining_bytes': sum(end.values()),
+                       'unreferenced_objects': len(unref) if valid_refs else None,
+                       'unreferenced_bytes': sum(unref.values()) if valid_refs else None,
+                       'eligible_objects': len(eligible) if valid_refs and eligible is not None else None,
+                       'delete_attempts_still_present': len(set(pending)) if valid_refs else None,
+                       'l0_files': len(l0) if l0 is not None else None,
+                       'compacted_files': len(compacted) if compacted is not None else None,
+                       'replay_after_wal_id': replay if nonnegative_int(replay) else None,
+                       'verified_suffix_files': suffix if nonnegative_int(suffix) else None})
+    merged = any(len(old_l0) >= 2 and new_compacted and set(new_compacted) - set(old_compacted)
+                 and all(not any(k.endswith('/compacted/' + v + '.sst') for k in new_inventory) for v in old_l0)
+                 for i, (old_l0, old_compacted, _) in enumerate(compactions)
+                 for _, new_compacted, new_inventory in compactions[i+1:])
+    need(merged, 'compaction and physical prior L0 removal not established')
+    return result, merged
+
+
+def process_cpu(value):
+    if type(value) is not str:
+        return None
+    match = re.fullmatch(r'(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+(?:\.\d+)?)', value)
+    if not match:
+        return None
+    days, hours, minutes, seconds = match.groups()
+    return int(days or 0) * 86400 + int(hours or 0) * 3600 + int(minutes) * 60 + float(seconds)
 
 
 def reduce_case(rows, expected):
@@ -63,6 +196,39 @@ def reduce_case(rows, expected):
          and events['silo_stop'] == 1 and one('silo_stop').get('returncode') == 0, 'teardown incomplete')
     closes = [r for r in rows if r['event'] == 'ms140_store_close']
     need(bool(closes) and all(r.get('truncated') is False for r in closes), 'object mutation trace missing or truncated')
+    mutations = []
+    for close in closes:
+        part = close.get('mutations')
+        if type(part) is not list:
+            need(False, 'mutation records missing')
+        else:
+            mutations.extend(part)
+    pending_rows = [r for r in rows if r['event'] == 'ms140_pending_mutations']
+    if pending_rows:
+        pending = pending_rows[0].get('mutations')
+        need(len(pending_rows) == 1 and pending_rows[0].get('truncated') is False
+             and type(pending) is list and pending[:len(mutations)] == mutations, 'pending mutation trace invalid')
+        if type(pending) is list:
+            mutations = pending
+        need(False, 'pending mutation trace has no final inventory')
+    reclamation, compaction_observed = reclamation_evidence(rows, mutations, need)
+    mutation_counts = Counter()
+    mutation_bytes = Counter()
+    for mutation in mutations:
+        if type(mutation) is not dict or mutation.get('method') not in ('PUT', 'DELETE', 'MULTI_DELETE'):
+            need(False, 'invalid object mutation record'); continue
+        method, status, outcome = mutation['method'], mutation.get('status'), mutation.get('outcome')
+        category = ('success' if outcome == 'response' and type(status) is int and 200 <= status < 300 else
+                    'conditional_412' if outcome == 'response' and status == 412 and method == 'PUT' else
+                    'ambiguous' if outcome == 'ambiguous' else 'not_sent' if outcome == 'not_sent' else 'other')
+        mutation_counts[(method, category)] += 1
+        size = mutation.get('request_bytes')
+        if nonnegative_int(size):
+            mutation_bytes[method] += size
+        else:
+            need(False, 'mutation request byte count missing')
+        if category == 'other':
+            need(False, 'unresolved mutation outcome')
     arm = expected.rsplit('-', 1)[0]
     summary = one('ms140_economics_complete')
     need(summary.get('arm') == arm and summary.get('transactions') == 12 and summary.get('logical_mutations') == 48, 'completion counts missing or mismatched')
@@ -82,7 +248,7 @@ def reduce_case(rows, expected):
     need(events['ms140_economics_recovery'] == (1 if arm == 'recovery' else 0)
          and events['ms140_economics_resnapshot'] == (3 if arm == 'expiry' else 0), 'arm-specific evidence missing')
     timings = {}
-    for event, field in [('ms140_economics_transaction', 'schedule_miss_ns'), ('ms140_economics_transaction', 'offer_to_verified_read_ns'), ('ms140_economics_transaction', 'commit_to_read_ns'), ('ms140_economics_delivery', 'commit_to_client_ns'), ('ms140_economics_replay', 'commit_to_client_ns'), ('ms140_economics_recovery', 'elapsed_ns'), ('ms140_economics_resnapshot', 'elapsed_ns'), ('ms140_control', 'latency_ns'), ('ms140_pull', 'latency_ns')]:
+    for event, field in [('ms140_economics_transaction', 'source_capture_ns'), ('ms140_economics_warmup', 'elapsed_ns'), ('ms140_economics_delivery', 'offer_to_client_ns'), ('ms140_economics_replay', 'offer_to_client_ns'), ('ms140_economics_replay', 'elapsed_ns'), ('ms140_economics_transaction', 'schedule_miss_ns'), ('ms140_economics_transaction', 'offer_to_verified_read_ns'), ('ms140_economics_transaction', 'commit_to_read_ns'), ('ms140_economics_delivery', 'commit_to_client_ns'), ('ms140_economics_replay', 'commit_to_client_ns'), ('ms140_economics_recovery', 'elapsed_ns'), ('ms140_economics_resnapshot', 'elapsed_ns'), ('ms140_control', 'latency_ns'), ('ms140_pull', 'latency_ns')]:
         timings[event + '.' + field] = distribution(values(rows, event, field))
     for operation in ('register', 'ack', 'renew', 'cancel'):
         samples = [r.get('latency_ns') for r in rows if r['event'] == 'ms140_control' and r.get('operation') == operation]
@@ -103,11 +269,28 @@ def reduce_case(rows, expected):
     results = Counter((r['operation'], 'success' if r['success'] else 'failure') for r in controls) if valid_controls else {}
     measures = [r for r in rows if r['event'] == 'ms140_economics_measure']
     worker_rss = []
+    sampled_cpu = {'worker': {}, 'postgres_postmaster': {}}
+    silo_cpu, silo_rss = [], []
     for row in measures:
         roles = row.get('process_roles')
         worker = roles.get('worker') if type(roles) is dict else None
         if type(worker) is dict and number(worker.get('rss_kib')):
             worker_rss.append(worker['rss_kib'])
+        if type(roles) is dict:
+            for role in sampled_cpu:
+                sample = roles.get(role)
+                if type(sample) is dict and nonnegative_int(sample.get('pid')):
+                    cpu = process_cpu(sample.get('cpu_time'))
+                    if cpu is not None:
+                        sampled_cpu[role][sample['pid']] = max(cpu, sampled_cpu[role].get(sample['pid'], 0))
+            silo = roles.get('silo_cgroup')
+            if type(silo) is str:
+                match = re.search(r'(?m)^usage_usec ([0-9]+)$', silo)
+                peak = re.search(r'(?m)^([0-9]+)$', silo)
+                if match:
+                    silo_cpu.append(int(match.group(1)) / 1_000_000)
+                if peak:
+                    silo_rss.append(int(peak.group(1)))
     object_operations = None
     if measures:
         counters = measures[-1].get('object_counters')
@@ -129,12 +312,30 @@ def reduce_case(rows, expected):
                        and (r.get('index') is None or type(r.get('index')) is int)
                        and all(type(r.get(k)) is int and r[k] >= 0 for k in delivery_fields)]
     need(len(delivery_states) == 16, 'delivery state accounting missing')
+    drain_times = []
+    for window in range(1, 4):
+        start_sample = [r.get('monotonic_ns') for r in measures if r.get('phase') == 'drain_start' and r.get('window') == window]
+        end_sample = [r.get('monotonic_ns') for r in measures if r.get('phase') == 'drain_end' and r.get('window') == window]
+        drain_times.append(end_sample[0] - start_sample[0] if len(start_sample) == len(end_sample) == 1
+                           and nonnegative_int(start_sample[0]) and nonnegative_int(end_sample[0])
+                           and end_sample[0] >= start_sample[0] else None)
+    observed_mutations = [r.get('mutations') for r in transactions]
+    misses = values(rows, 'ms140_economics_transaction', 'schedule_miss_ns')
     return {'point': expected, 'status': 'incomplete' if issues else 'observed', 'issues': issues,
             'transactions_observed': len(transactions), 'delivered_units_observed': events['ms140_economics_delivery'] + events['ms140_economics_replay'], 'logical_mutations_reported': summary.get('logical_mutations') if number(summary.get('logical_mutations')) else None,
+            'logical_mutations_in_observed_transactions': sum(observed_mutations) if all(nonnegative_int(n) for n in observed_mutations) else None,
+            'schedule_miss_count': sum(n > 0 for n in misses) if misses is not None else None,
+            'drain_elapsed_ns': drain_times,
             'duration_ns': summary.get('elapsed_ns') if number(summary.get('elapsed_ns')) else None,
             'window_elapsed_ns': [r.get('elapsed_ns') if number(r.get('elapsed_ns')) else None for r in windows],
             'settlement': [{'window': r.get('window'), 'objects': r.get('objects'), 'bytes': r.get('bytes')} for r in debts if type(r.get('window')) is int and number(r.get('objects')) and number(r.get('bytes'))],
             'timings_ns': timings, 'delivery_state_samples': delivery_states,
+            'reclamation_windows': reclamation, 'compaction_and_l0_removal_observed': compaction_observed,
+            'object_mutation_attempts': {method: {status: mutation_counts[(method, status)] for status in ('success', 'conditional_412', 'ambiguous', 'not_sent', 'other')} for method in ('PUT', 'DELETE', 'MULTI_DELETE')},
+            'object_mutation_attempted_bytes': {method: mutation_bytes[method] for method in ('PUT', 'DELETE', 'MULTI_DELETE')},
+            'sampled_process_cpu_seconds': {role: sum(samples.values()) if samples else None for role, samples in sampled_cpu.items()},
+            'silo_sampled_cgroup_cpu_seconds': max(silo_cpu, default=None), 'silo_cgroup_peak_memory_bytes': max(silo_rss, default=None),
+            'cumulative_child_cpu_seconds': max(values(rows, 'child_high_water', 'cumulative_child_cpu_seconds') or [], default=None),
             'object_operations_cumulative_through_worker_close': object_operations, 'pull_encoded_json_bytes': sum(pulls) if pulls is not None else None,
             'unit_encoded_json_bytes': sum(r['encoded_json_bytes'] for r in units) if valid_units else None,
             'duplicate_unit_bytes': sum(r['encoded_json_bytes'] for r in units if r['duplicate']) if valid_units else None,
@@ -143,7 +344,7 @@ def reduce_case(rows, expected):
             'supervisor_cpu_seconds': summary.get('supervisor_cpu_seconds') if number(summary.get('supervisor_cpu_seconds')) else None,
             'supervisor_process_peak_rss_native_units': summary.get('supervisor_peak_rss') if number(summary.get('supervisor_peak_rss')) else None,
             'worker_sampled_peak_rss_kib': max(worker_rss, default=None),
-            'missing_measurements': ['worker CPU and true peak RSS', 'PostgreSQL process tree CPU and peak RSS', 'Silo CPU and peak RSS', 'storage byte-time', 'per-role object operation and byte attribution', 'terminal obligation matching', 'queue and history high-water', 'admitted and drained rates', 'total lifecycle cost']}
+            'missing_measurements': ['worker and PostgreSQL complete process-tree CPU and true peak RSS', 'Silo full-lifecycle CPU and peak RSS', 'storage byte-time', 'per-role object operation and byte attribution', 'terminal obligation matching', 'actual pending-delete queue', 'queue and history high-water', 'admitted and drained rates', 'total lifecycle cost']}
 
 
 def reduce_campaign(rows):

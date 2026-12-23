@@ -21,12 +21,30 @@ def fixture(point, identity):
                     postgresql_settings_sha256='settings', silo_image='image'),
               event('ms140_case', case=point, campaign='economics'),
               event('ms140_economics_start', arm=arm)]
+    mutations = []
     for window in range(1, 4):
         for i in range(4):
             result.append(event('ms140_economics_transaction', arm=arm, window=window, index=i, mutations=4,
                                 schedule_miss_ns=0, offer_to_verified_read_ns=1, commit_to_read_ns=1))
-        result += [event('ms140_economics_window', arm=arm, window=window, offered=4, published=4, elapsed_ns=1),
-                   event('ms140_economics_debt', window=window, objects=15, bytes=100)]
+        written = [f'ns/wal/{window * 10 + i:020}.sst' for i in range(4)]
+        previous = [f'ns/wal/{window:020}.sst']
+        start_inventory = {previous[0]: 1}
+        sst = 'old' if window == 1 else 'merged'
+        settled = {f'ns/compacted/{sst}.sst': 10}
+        if window == 1:
+            settled['ns/compacted/old2.sst'] = 10
+        mutations.extend({'method': 'PUT', 'keys': [key], 'outcome': 'response',
+                          'status': 200, 'request_bytes': 1, 'started_ns': window * 100 + i} for i, key in enumerate(written))
+        result += [event('ms140_economics_measure', window=window, phase='window_start', monotonic_ns=window * 100 - 1, process_roles={}),
+                   event('ms140_economics_reclamation', window=window, ns=window * 100 + 90, written_wal=written,
+                         reclaimed_wal=written[:2], previous_wal=previous, inventory_start=start_inventory),
+                   event('ms140_economics_references', window=window, inventory=settled,
+                         protected=list(settled), unreferenced={}, eligible_ssts={}, delete_attempts_still_present=[],
+                         l0=[{'sst': {'id': 'old'}}, {'sst': {'id': 'old2'}}] if window == 1 else [],
+                         compacted=[] if window == 1 else [{'id': 1, 'sst_views': [{'sst': {'id': 'merged'}}]}],
+                         replay_after_wal_id=99, verified_suffix_files=0, highwaters={'wal_id': 100}),
+                   event('ms140_economics_window', arm=arm, window=window, offered=4, published=4, elapsed_ns=1, inventory_after=settled),
+                   event('ms140_economics_debt', window=window, objects=len(settled), bytes=sum(settled.values()))]
     result += [event('ms140_economics_delivery_state', window=0, index=None,
                      **{k: 0 for k in report.costs.DELIVERY_STATS}) for _ in range(16)]
     result += [event('ms140_economics_measure', process_roles={}) for _ in range(15)]
@@ -39,7 +57,7 @@ def fixture(point, identity):
     result += [event('ms140_control', operation='ack', success=True, latency_ns=1) for _ in range(units)]
     result += [event('ms140_economics_recovery', elapsed_ns=1)] if arm == 'recovery' else []
     result += [event('ms140_economics_resnapshot', elapsed_ns=1) for _ in range(3)] if arm == 'expiry' else []
-    result += [event('ms140_store_close', truncated=False),
+    result += [event('ms140_store_close', truncated=False, mutations=mutations),
                event('ms140_economics_complete', arm=arm, transactions=12, logical_mutations=48, elapsed_ns=1),
                event('silo_teardown', removed=True), event('silo_stop', returncode=0),
                event('silo_network_teardown', removed=True), event('cleanup_verified', fixture_id=identity),
@@ -76,6 +94,65 @@ class Tests(unittest.TestCase):
         rows = copy.deepcopy(self.rows)
         rows.insert(3, {'event': 'failure', 'message': 'private'})
         self.assertFalse(report.reduce_campaign(rows)['campaign_complete'])
+
+    def test_reclamation_negative_controls(self):
+        def first(rows, name):
+            return next(r for r in rows if r['event'] == name)
+        changes = [
+            lambda rows: first(rows, 'ms140_economics_reclamation').update(written_wal=[]),
+            lambda rows: first(rows, 'ms140_economics_reclamation').update(reclaimed_wal=[]),
+            lambda rows: first(rows, 'ms140_economics_reclamation').update(previous_wal=[]),
+            lambda rows: first(rows, 'ms140_economics_references').update(replay_after_wal_id=0),
+            lambda rows: first(rows, 'ms140_economics_references').update(verified_suffix_files=65),
+            lambda rows: first(rows, 'ms140_economics_references').update(eligible_ssts=None),
+            lambda rows: first(rows, 'ms140_economics_references').update(protected=[]),
+            lambda rows: first(rows, 'ms140_economics_debt').update(bytes=11),
+            lambda rows: first(rows, 'ms140_store_close').update(mutations=[]),
+        ]
+        for change in changes:
+            rows = copy.deepcopy(self.rows)
+            change(rows)
+            self.assertFalse(report.reduce_campaign(rows)['campaign_complete'])
+
+    def test_physical_disappearance_and_compaction(self):
+        rows = fixture('absent-0', 'one')
+        refs = [r for r in rows if r['event'] == 'ms140_economics_references']
+        windows = [r for r in rows if r['event'] == 'ms140_economics_window']
+        debts = [r for r in rows if r['event'] == 'ms140_economics_debt']
+        reclaimed = next(r for r in rows if r['event'] == 'ms140_economics_reclamation')['reclaimed_wal'][0]
+        refs[0]['inventory'][reclaimed] = 1
+        refs[0]['protected'].append(reclaimed)
+        windows[0]['inventory_after'] = dict(refs[0]['inventory'])
+        debts[0].update(objects=3, bytes=21)
+        result = report.reduce_case(rows, 'absent-0')
+        self.assertIn('WAL write or physical disappearance not established', result['issues'])
+        rows = fixture('absent-0', 'one')
+        prior = next(r for r in rows if r['event'] == 'ms140_economics_reclamation')['previous_wal'][0]
+        ref = next(r for r in rows if r['event'] == 'ms140_economics_references')
+        ref['inventory'][prior] = 1
+        ref['protected'].append(prior)
+        next(r for r in rows if r['event'] == 'ms140_economics_window')['inventory_after'] = dict(ref['inventory'])
+        next(r for r in rows if r['event'] == 'ms140_economics_debt').update(objects=3, bytes=21)
+        self.assertIn('WAL write or physical disappearance not established', report.reduce_case(rows, 'absent-0')['issues'])
+        rows = fixture('absent-0', 'one')
+        for ref in [r for r in rows if r['event'] == 'ms140_economics_references']:
+            ref['compacted'] = []
+        self.assertIn('compaction and physical prior L0 removal not established', report.reduce_case(rows, 'absent-0')['issues'])
+
+    def test_cpu_and_mutations(self):
+        rows = fixture('absent-0', 'one')
+        sample = next(r for r in rows if r['event'] == 'ms140_economics_measure')
+        sample['process_roles'] = {'worker': {'pid': 11, 'cpu_time': '01:02.50', 'rss_kib': 8},
+                                   'postgres_postmaster': {'pid': 12, 'cpu_time': '00:01.00'},
+                                   'silo_cgroup': 'usage_usec 2500000\n12345\n'}
+        result = report.reduce_case(rows, 'absent-0')
+        self.assertEqual(result['sampled_process_cpu_seconds']['worker'], 62.5)
+        self.assertEqual(result['silo_sampled_cgroup_cpu_seconds'], 2.5)
+        self.assertEqual(result['silo_cgroup_peak_memory_bytes'], 12345)
+        self.assertEqual(result['object_mutation_attempts']['PUT']['success'], 12)
+        self.assertEqual(result['object_mutation_attempted_bytes']['PUT'], 12)
+        self.assertTrue(result['compaction_and_l0_removal_observed'])
+        self.assertNotIn('ns/wal/', json.dumps(result))
 
     def test_fixture_reuse_and_pin_change(self):
         rows = copy.deepcopy(self.rows)
