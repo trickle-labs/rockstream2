@@ -347,6 +347,26 @@ def reduce_case(rows, expected):
         drain_times.append(end_sample[0] - start_sample[0] if len(start_sample) == len(end_sample) == 1
                            and nonnegative_int(start_sample[0]) and nonnegative_int(end_sample[0])
                            and end_sample[0] >= start_sample[0] else None)
+    inventories = [r.get(k) for r in rows for k in ('inventory', 'inventory_start', 'inventory_after', 'inventory_before')
+                   if inventory(r.get(k))]
+    exits = [r for r in rows if r['event'] == 'worker_exit_sample']
+    snapshot_times = []
+    for i, row in enumerate(rows):
+        if row['event'] == 'ms140_unit_bytes' and row.get('snapshot') is True:
+            pulls_before = [p for p in rows[:i] if p['event'] == 'ms140_pull' and p.get('slot') == row.get('slot')]
+            previous = [p for p in rows[:i] if p['event'] == 'ms140_unit_bytes' and p.get('slot') == row.get('slot')]
+            boundary = rows.index(previous[-1]) if previous else -1
+            pulls_before = [p for p in pulls_before if rows.index(p) > boundary]
+            if pulls_before and nonnegative_int(row.get('ns')) and nonnegative_int(pulls_before[0].get('ns')):
+                snapshot_times.append(row['ns'] - pulls_before[0]['ns'])
+    start_measure = [r.get('monotonic_ns') for r in measures if r.get('phase') == 'window_start' and r.get('window') == 1]
+    end_measure = [r.get('monotonic_ns') for r in measures if r.get('phase') == 'drain_end' and r.get('window') == 3]
+    span = end_measure[0] - start_measure[0] if len(start_measure) == len(end_measure) == 1 and nonnegative_int(start_measure[0]) and nonnegative_int(end_measure[0]) and end_measure[0] > start_measure[0] else None
+    recovery = one('ms140_economics_recovery')
+    following = [r for r in transactions if r.get('window') == 3 and r.get('index') == 2]
+    first_update = (following[0]['ns'] - recovery['ns'] if len(following) == 1
+                    and nonnegative_int(following[0].get('ns')) and nonnegative_int(recovery.get('ns'))
+                    and following[0]['ns'] >= recovery['ns'] else None)
     observed_mutations = [r.get('mutations') for r in transactions]
     misses = values(rows, 'ms140_economics_transaction', 'schedule_miss_ns')
     return {'point': expected, 'status': 'incomplete' if issues else 'observed', 'issues': issues,
@@ -354,6 +374,16 @@ def reduce_case(rows, expected):
             'logical_mutations_in_observed_transactions': sum(observed_mutations) if all(nonnegative_int(n) for n in observed_mutations) else None,
             'schedule_miss_count': sum(n > 0 for n in misses) if misses is not None else None,
             'drain_elapsed_ns': drain_times,
+            'measurement_through_final_drain_ns': span,
+            'published_transactions_per_second_through_drain': len(transactions) * 1e9 / span if span else None,
+            'observed_inventory_peak_objects': max((len(v) for v in inventories), default=None),
+            'observed_inventory_peak_bytes': max((sum(v.values()) for v in inventories), default=None),
+            'terminal_inventory_objects': len(closes[-1]['inventory']) if closes and inventory(closes[-1].get('inventory')) else None,
+            'terminal_inventory_bytes': sum(closes[-1]['inventory'].values()) if closes and inventory(closes[-1].get('inventory')) else None,
+            'worker_exit_peak_rss_bytes': max((r['peak_rss_bytes'] for r in exits), default=None),
+            'worker_exit_cpu_seconds': sum(r['cpu_seconds'] for r in exits) if exits else None,
+            'snapshot_first_pull_to_unit_ns': distribution(snapshot_times),
+            'recovery_record_to_first_verified_update_ns': first_update,
             'duration_ns': summary.get('elapsed_ns') if number(summary.get('elapsed_ns')) else None,
             'window_elapsed_ns': [r.get('elapsed_ns') if number(r.get('elapsed_ns')) else None for r in windows],
             'settlement': [{'window': r.get('window'), 'objects': r.get('objects'), 'bytes': r.get('bytes')} for r in debts if type(r.get('window')) is int and number(r.get('objects')) and number(r.get('bytes'))],
@@ -366,13 +396,14 @@ def reduce_case(rows, expected):
             'cumulative_child_cpu_seconds': max(values(rows, 'child_high_water', 'cumulative_child_cpu_seconds') or [], default=None),
             'object_operations_cumulative_through_worker_close': object_operations, 'pull_encoded_json_bytes': sum(pulls) if pulls is not None else None,
             'unit_encoded_json_bytes': sum(r['encoded_json_bytes'] for r in units) if valid_units else None,
+            'delivery_and_replay_unit_bytes': sum(r['encoded_json_bytes'] for r in units if not r['snapshot']) if valid_units else None,
             'duplicate_unit_bytes': sum(r['encoded_json_bytes'] for r in units if r['duplicate']) if valid_units else None,
             'snapshot_unit_bytes': sum(r['encoded_json_bytes'] for r in units if r['snapshot']) if valid_units else None,
             'control_counts': {op: {status: results.get((op, status), 0) for status in ('success', 'failure')} for op in ('register', 'ack', 'renew', 'cancel')} if valid_controls else None,
             'supervisor_cpu_seconds': summary.get('supervisor_cpu_seconds') if number(summary.get('supervisor_cpu_seconds')) else None,
             'supervisor_process_peak_rss_native_units': summary.get('supervisor_peak_rss') if number(summary.get('supervisor_peak_rss')) else None,
             'worker_sampled_peak_rss_kib': max(worker_rss, default=None),
-            'missing_measurements': ['worker and PostgreSQL complete process-tree CPU and true peak RSS', 'Silo full-lifecycle CPU and peak RSS', 'storage byte-time', 'per-role object operation and byte attribution', 'terminal obligation matching', 'actual pending-delete queue', 'queue and history high-water', 'admitted and drained rates', 'total lifecycle cost']}
+            'missing_measurements': ['worker and PostgreSQL complete process-tree CPU and true peak RSS', 'Silo full-lifecycle CPU and peak RSS', 'storage byte-time', 'wire transfer bytes', 'per-role object operation and byte attribution', 'terminal obligation matching', 'actual pending-delete queue', 'queue and history high-water', 'admitted and drained rates', 'total lifecycle cost']}
 
 
 def reduce_campaign(rows):
@@ -422,7 +453,14 @@ def load(path):
         raise ValueError('input exceeds size limit')
     rows = []
     for line in data.decode('utf-8').splitlines():
-        if line.startswith(('scenario ', 'inventory ', 'exit ')):
+        if line.startswith('exit '):
+            match = re.fullmatch(r'exit (?:init|resume) manual peak_rss_bytes ([0-9]+) cpu_s ([0-9.]+) elapsed_s ([0-9.]+)', line)
+            if not match:
+                raise ValueError('invalid worker exit')
+            rows.append({'event': 'worker_exit_sample', 'peak_rss_bytes': int(match[1]),
+                         'cpu_seconds': float(match[2]), 'elapsed_seconds': float(match[3])})
+            continue
+        if line.startswith(('scenario ', 'inventory ')):
             continue
         row = json.loads(line)
         if type(row) is not dict or type(row.get('event')) is not str:

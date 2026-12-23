@@ -172,6 +172,18 @@ class Tests(unittest.TestCase):
         rows.insert(3, recovery)
         self.assertIn('recovery window or WAL reservation invalid', report.reduce_case(rows, 'recovery-0')['issues'])
 
+    def test_observed_cost_fields(self):
+        rows = fixture('absent-0', 'one')
+        rows.insert(4, {'event': 'worker_exit_sample', 'peak_rss_bytes': 100, 'cpu_seconds': 2.5})
+        rows.insert(5, {'event': 'ms140_pull', 'slot': 9, 'ns': 100, 'encoded_json_bytes': 12})
+        rows.insert(6, {'event': 'ms140_unit_bytes', 'slot': 9, 'ns': 150, 'snapshot': True, 'duplicate': False, 'encoded_json_bytes': 10})
+        result = report.reduce_case(rows, 'absent-0')
+        self.assertEqual(result['worker_exit_peak_rss_bytes'], 100)
+        self.assertEqual(result['worker_exit_cpu_seconds'], 2.5)
+        self.assertEqual(result['snapshot_first_pull_to_unit_ns']['values'], [50])
+        self.assertEqual(result['observed_inventory_peak_objects'], 2)
+        self.assertNotIn('ns/compacted/', json.dumps(result))
+
     def test_cpu_and_mutations(self):
         rows = fixture('absent-0', 'one')
         sample = next(r for r in rows if r['event'] == 'ms140_economics_measure')
