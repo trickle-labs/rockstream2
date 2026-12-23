@@ -2676,6 +2676,29 @@ def assert_writable_checkpoints(expected_refs, references):
             )
 
 
+def wait_for_recovery_idle(bucket):
+    # Allow one compactor poll after the observed update before normal quit.
+    # The independent post-exit drain still rejects every incomplete response.
+    deadline = time.monotonic() + 1
+    time.sleep(0.25)
+    prior = None
+    stable = 0
+    while time.monotonic() < deadline:
+        stats = bucket.stats()
+        require(not stats["transport_failure_total"], "transport failure before recovery quit")
+        if stats["operations_inflight"] or stats["wire_handler_iterations"]:
+            prior = None
+        else:
+            requests = stats["requests"]
+            stable = stable + 1 if requests == prior else 1
+            if stable == 3:
+                record("recovery_idle", requests=requests)
+                return
+            prior = requests
+        time.sleep(0.02)
+    raise AssertionError("recovery quit did not reach idle proxy")
+
+
 def continue_after_physical_boundary(
     run,
     current,
@@ -2729,6 +2752,8 @@ def continue_after_physical_boundary(
             )
             if expected_refs is not None:
                 assert_writable_checkpoints(expected_refs, updated_references)
+        if run.case in RECOVERY:
+            wait_for_recovery_idle(run.bucket)
     stats = run.bucket.stats()
     record(
         "continuation_update_storage",

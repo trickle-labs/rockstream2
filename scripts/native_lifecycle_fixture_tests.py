@@ -77,6 +77,34 @@ class FixtureTests(unittest.TestCase):
             self.assertEqual(order, ["observed", "idle", "kill", "inspect"])
             idle.assert_called_once_with(child, run.bucket)
 
+    def test_recovery_quit_waits_for_stable_idle_after_update(self):
+        proof = fixture.replacement
+        run = Mock(case="tail67fence-two")
+        run.change.return_value = {"cut": 11}
+        order = []
+        @contextmanager
+        def process(mode):
+            yield Mock(side_effect=[{"ready": 10}, {}]), Mock()
+            order.append("quit")
+        run.process = process
+        run.observe.side_effect = lambda *_: order.append("observed")
+        idle = dict(wire_handler_iterations=0, operations_inflight=0, transport_failure_total=0, requests=5)
+        idle.update(operations={}, peak_count=0, peak_bytes=0, live_count=0, live_bytes=0, failed_deletes=0)
+        samples = iter([dict(idle, operations_inflight=1), idle, dict(idle, requests=6),
+                        dict(idle, requests=6), dict(idle, requests=6)])
+        run.bucket.stats.side_effect = lambda: next(samples, idle)
+        with (patch.object(proof, "assert_protected_references"), patch.object(proof.time, "sleep"),
+              patch.object(proof, "record", side_effect=lambda event, **_: order.append(event))):
+            proof.continue_after_physical_boundary(run, {"cut": 10}, inspect_after=False)
+            self.assertEqual(order, ["observed", "observed", "recovery_idle", "quit", "continuation_update_storage"])
+            run.bucket.stats.side_effect = [dict(idle, transport_failure_total=1)]
+            with self.assertRaisesRegex(AssertionError, "transport failure"):
+                proof.wait_for_recovery_idle(run.bucket)
+            with patch.object(proof.time, "monotonic", side_effect=[0, 0.5, 1.1]):
+                run.bucket.stats.side_effect = [dict(idle, wire_handler_iterations=1)]
+                with self.assertRaisesRegex(AssertionError, "idle proxy"):
+                    proof.wait_for_recovery_idle(run.bucket)
+
     def test_manual_stop_waits_for_worker_and_proxy(self):
         proof = fixture.replacement
         child, bucket = Mock(pid=42), Mock()
