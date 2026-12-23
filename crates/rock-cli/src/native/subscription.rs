@@ -252,8 +252,9 @@ impl Turns {
         for (index, held) in self.ready.iter_mut().enumerate() {
             if let Some(ack) = held.take() {
                 let result = request(a, s, &ack).await?;
-                acknowledged[index] = result["status"] == "acked";
-                if !acknowledged[index] && result["error"].is_null() {
+                if result["status"] == "acked" {
+                    acknowledged[index] = s.lag_three(index, now()?)?;
+                } else if result["error"].is_null() {
                     return Err("unresolved delivery control".into());
                 }
             }
@@ -274,6 +275,10 @@ impl Turns {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn responding(&self, at: Instant) -> bool {
+        self.grace.iter().flatten().any(|until| at < *until)
     }
 
     pub(super) async fn before_input(&mut self, a: &Authority, s: &mut State) -> Outcome<bool> {
@@ -307,5 +312,8 @@ fn later_commit_does_not_consume_first_subscribers_response_window() -> Outcome<
     turns.start_grace([true, true, false], last)?;
     let until = last.checked_add(Duration::from_secs(2));
     assert_eq!(turns.grace, [until, until, None]);
+    assert!(turns.responding(last));
+    assert!(turns.responding(last + Duration::from_millis(1999)));
+    assert!(!turns.responding(last + Duration::from_secs(2)));
     Ok(())
 }

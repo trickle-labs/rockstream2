@@ -168,6 +168,9 @@ def exercise(run, base, proof, history, committed):
                    boundary=boundary(recovered), prepublication_invisible=recovered == common,
                    complete_child_selected=recovered == moved)
             run.drain()
+            proof.drain_process(run, expected_files=0, expected_continuation='Low',
+                                expected_ready_tail=896, allow_prior_expiring=True)
+            time.sleep(1.2)
 
             require(time.monotonic_ns() - registered_ns < 55_000_000_000,
                     'subscription lease could expire before resumed delivery')

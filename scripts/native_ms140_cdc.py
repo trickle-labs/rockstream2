@@ -1,6 +1,7 @@
 """Bounded MS-140 CDC exercises on the supervised fixture."""
 import importlib.util
 import json
+import time
 from pathlib import Path
 from native_ms130_oracle import SQL, snapshot, verify_view
 from native_ms140_oracle import sales
@@ -47,6 +48,10 @@ def rejected_input(run, base, proof, case):
             equal(run.sql("SELECT count(*) FROM pg_attribute WHERE attrelid='orders'::regclass AND attname='cost' AND NOT attisdropped"), '1')
         run.reject('publication coverage')
         run.drain()
+        # The rejected resume opened the second writer before source checks.
+        proof.drain_process(run, expected_files=0, expected_continuation='Low',
+                            expected_ready_tail=896, allow_prior_expiring=True)
+        time.sleep(1.2)
     equal(run.slot_status()['confirmed'], state['cut'])
     with run.worker('inspect-stale') as child:
         observed = json.loads(base.line(child.stdout))

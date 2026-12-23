@@ -244,8 +244,13 @@ fn head_recovery_work(bytes: usize, entries: usize) -> Outcome<usize> {
         .ok_or_else(|| "head work overflow".into())
 }
 
-fn selected_head_recovery_work(path: &str, bytes: usize, entries: usize) -> Outcome<usize> {
-    let work = head_recovery_work(bytes, entries)?;
+// Per position: <=120 moves of 32 bytes, 32 searches of <=5 i64
+// comparisons, 32 checked sums and <=16 conversions to canonical cents.
+// Fund all five copies before preflight, typed decode and verification.
+const GROUP_WORK: usize = 3 * 5 * 8192;
+
+fn delivery_recovery_work(path: &str, bytes: usize) -> Outcome<usize> {
+    let work = GROUP_WORK;
     if installation_suffix(path, "ms140-v2/") {
         work.checked_add(
             bytes
@@ -255,7 +260,7 @@ fn selected_head_recovery_work(path: &str, bytes: usize, entries: usize) -> Outc
         )
         .ok_or_else(|| "head work overflow".into())
     } else {
-        Ok(work)
+        Ok(0)
     }
 }
 
@@ -531,6 +536,7 @@ fn charge_record(
                 if online_path(path)? {
                     if let Some(counters) = work.as_deref_mut() {
                         counters.charge_read_work(head_preflight_work(value.len())?)?;
+                        counters.charge_read_work(delivery_recovery_work(path, value.len())?)?;
                     }
                     super::state::lifecycle::preflight::preflight(value)?;
                     if let Some(counters) = work.as_deref_mut() {
@@ -545,11 +551,7 @@ fn charge_record(
                 let entries = count_head_maps(value)?;
                 check_head_map_count(path, entries)?;
                 if let Some(counters) = work.as_deref_mut() {
-                    counters.charge_read_work(selected_head_recovery_work(
-                        path,
-                        value.len(),
-                        entries,
-                    )?)?;
+                    counters.charge_read_work(head_recovery_work(value.len(), entries)?)?;
                     counters.charge_read_work(version_entry_work(row.key.len(), versions_seen)?)?;
                 }
             }
@@ -1645,15 +1647,12 @@ pub(super) mod tests {
     #[test]
     fn ms140_head_recovery_charges_each_actual_head_for_seal_and_history() -> Outcome<()> {
         let bytes = 20_000;
-        let base = head_recovery_work(bytes, 0)?;
+
         assert_eq!(
-            selected_head_recovery_work("ms140-v2/test", bytes, 0)?,
-            base + bytes * 5 + 16_384
+            delivery_recovery_work("ms140-v2/test", bytes)?,
+            GROUP_WORK + bytes * 5 + 16_384
         );
-        assert_eq!(
-            selected_head_recovery_work("ms130-v1/test", bytes, 0)?,
-            base
-        );
+        assert_eq!(delivery_recovery_work("ms130-v1/test", bytes)?, 0);
         assert!(online_path("ms140-v2/test")?);
         assert_eq!(installation("ms140-v2/test")?, "test");
         assert!(online_path("ms140-v2/direct-test")?);

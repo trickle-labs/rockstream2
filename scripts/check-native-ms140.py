@@ -282,6 +282,12 @@ def schedule(campaign):
         import native_ms140_sql as matrix
         return [(f'{"direct" if direct else "cdc"}-{q}', matrix.exercise, (q, direct))
                 for q in range(1, 11) for direct in (False, True)]
+    if campaign == 'faults':
+        import native_ms140_faults as faults
+        return [(case, faults.exercise, (case,)) for case in faults.CASES]
+    if campaign == 'transitions':
+        import native_ms140_transitions as transitions
+        return [(case, transitions.exercise, (case,)) for case in transitions.CASES]
     if campaign == 'economics':
         import native_ms140_costs as costs
         return [(f'{arm}-{rep}', costs.exercise, (arm,)) for arm, rep in costs.schedule()]
@@ -304,7 +310,7 @@ if __name__ == '__main__':
     parser.add_argument('--binary-sha256', required=True)
     parser.add_argument('--source-revision', required=True)
     parser.add_argument('--source-tree-sha256', required=True)
-    parser.add_argument('--campaign', choices=('application', 'sql', 'economics', 'combined'), required=True)
+    parser.add_argument('--campaign', choices=('application', 'sql', 'economics', 'combined', 'faults', 'transitions'), required=True)
     args = parser.parse_args()
     campaign_deadline = time.monotonic() + 45 * 60
     if time.monotonic() + 675 >= campaign_deadline:

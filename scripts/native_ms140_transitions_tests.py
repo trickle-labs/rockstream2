@@ -123,7 +123,8 @@ class TransitionTests(unittest.TestCase):
                 raise AssertionError(message)
 
         return SimpleNamespace(record=lambda event, **values: events.append((event, values)),
-                               require=require, verify_inspection=verify_inspection)
+                               require=require, verify_inspection=verify_inspection,
+                               drain_process=lambda run, **kw: events.append(("offline-drain",kw)))
 
     def test_replacement_drop_end_and_recreate(self):
         run, events = FakeRun(), []

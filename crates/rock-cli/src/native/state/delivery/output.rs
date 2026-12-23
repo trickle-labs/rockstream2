@@ -2,7 +2,6 @@ use super::super::{Outcome, Row, State};
 use crate::native::view::Application;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
 
 const MAX_POSITION_ROWS: usize = 32;
 const MAX_DELTA_ROWS: usize = 64;
@@ -276,15 +275,22 @@ fn balances(orders: &[OrderRow]) -> Outcome<Vec<BalanceRow>> {
     let remaining = MAX_POSITION_ROWS
         .checked_sub(orders.len())
         .ok_or("group row capacity")?;
-    let mut totals = BTreeMap::<i64, i128>::new();
+    // At most 16 distinct balances can fit alongside their orders.
+    let mut totals = Vec::<(i64, i128)>::new();
+    totals
+        .try_reserve_exact(remaining.min(orders.len()))
+        .map_err(|_| "group allocation")?;
     for (_, customer, cents) in orders {
-        if totals.len() == remaining && !totals.contains_key(customer) {
-            return Err("group row capacity".into());
+        match totals.binary_search_by_key(customer, |entry| entry.0) {
+            Ok(i) => {
+                totals[i].1 = totals[i]
+                    .1
+                    .checked_add(i128::from(*cents))
+                    .ok_or("balance sum overflow")?
+            }
+            Err(i) if totals.len() < remaining => totals.insert(i, (*customer, i128::from(*cents))),
+            Err(_) => return Err("group row capacity".into()),
         }
-        let total = totals.entry(*customer).or_default();
-        *total = total
-            .checked_add(i128::from(*cents))
-            .ok_or("balance sum overflow")?;
     }
     Ok(totals
         .into_iter()

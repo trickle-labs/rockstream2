@@ -3,6 +3,7 @@ import importlib.util
 import io
 import json
 import unittest
+import unittest.mock
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -261,6 +262,11 @@ class FakeRun(PriorRun):
 
 
 class CombinedTests(unittest.TestCase):
+    def setUp(self):
+        pause = unittest.mock.patch.object(driver.time, 'sleep')
+        pause.start()
+        self.addCleanup(pause.stop)
+
     def proof(self, records):
         def verify_inspection(actual, expected, count):
             self.assertEqual(count, 5)
@@ -272,7 +278,8 @@ class CombinedTests(unittest.TestCase):
                 raise AssertionError(message)
 
         return SimpleNamespace(record=lambda event, **values: records.append((event, values)),
-                               require=require, verify_inspection=verify_inspection)
+                               require=require, verify_inspection=verify_inspection,
+                               drain_process=lambda run, **kw: records.append(('offline-drain',kw)))
 
     def test_both_histories_and_remote_commit_outcomes(self):
         for history in ('A', 'B'):
@@ -282,6 +289,9 @@ class CombinedTests(unittest.TestCase):
                     run = FakeRun()
                     driver.exercise(run, base, self.proof(records), history, committed)
                     self.assertEqual(run.bucket.actions, ['lose' if committed else 'drop'])
+                    self.assertEqual([v for k,v in records if k == 'offline-drain'],
+                                     [dict(expected_files=0, expected_continuation='Low',
+                                           expected_ready_tail=896, allow_prior_expiring=True)])
                     recovered = [values for event, values in records
                                  if event == 'ms140_combined_recovered']
                     self.assertEqual(len(recovered), 1)

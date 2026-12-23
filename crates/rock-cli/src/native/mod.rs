@@ -890,7 +890,8 @@ async fn serve(
 
     loop {
         authority.check()?;
-        if monitored.elapsed() >= Duration::from_secs(1) {
+        // Do not spend a lag-three subscriber's response window in maintenance.
+        if monitored.elapsed() >= Duration::from_secs(1) && !turns.responding(Instant::now()) {
             if let Some(source) = &mut source {
                 lag = source.retention()?;
             }
@@ -926,6 +927,13 @@ async fn serve(
             }
             Ok(cmd) if cmd.len() >= 64 => {
                 outbox.try_send(json!({"error":"command too long"}))?;
+            }
+            Ok(ref cmd)
+                if turns.responding(Instant::now())
+                    && (cmd.starts_with("build ")
+                        || matches!(cmd.as_str(), "collect" | "maintain" | "references")) =>
+            {
+                outbox.try_send(json!({"error":"acknowledgement grace"}))?;
             }
             Ok(ref cmd)
                 if state.online()

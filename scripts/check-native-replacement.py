@@ -314,6 +314,16 @@ class Run(base.Run):
                     if child.poll() is None:
                         kill_group()
                     child.wait(timeout=5)
+                    if self.case == "ms140" and child.returncode and child.stderr and not child.stderr.closed:
+                        diagnostic = child.stderr.read(4096)
+                        guard = next((name for name in (
+                            "verified WAL or writer epoch requires exclusive native drain",
+                            "invalid online compaction", "invalid online binding",
+                            "delivery clock uncertain", "publication coverage",
+                            "activation deadline", "delivery image capacity",
+                            "wrong store identity", "discontinuous selected head",
+                        ) if name in diagnostic), None)
+                        record("ms140_exit", mode=mode, worker=self.workers, code=child.returncode, guard=guard)
                     if self.case != "ms140" and child.returncode and child.stderr and not child.stderr.closed:
                         try:
                             text = child.stderr.read(4096)

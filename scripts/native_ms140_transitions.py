@@ -49,6 +49,8 @@ def _inspect(run, base, proof, state):
     run.drain()
     view, lifecycle = observed.pop('view'), observed.pop('lifecycle')
     proof.verify_inspection(observed, state, run.count)
+    proof.drain_process(run, expected_files=0, expected_continuation='Low',
+                        expected_ready_tail=896, allow_prior_expiring=True)
     return view, lifecycle
 
 
