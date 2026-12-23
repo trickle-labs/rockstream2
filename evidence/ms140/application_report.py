@@ -13,6 +13,7 @@ from native_ms130_compare import compare
 LIMIT = 256 << 20
 IMAGE = 'pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329'
 SCHEDULES = {
+    'predecessors': ['w5-0', 'w5-5', 'publication', 'cancel-durable'],
     'limits': ['handoff', 'accepted-32', 'mutations', 'bytes', 'socket-auth'],
     'paired': [f'{i}-{h}' for i in range(1, 8) for h in ('present', 'absent')],
     'application': ['sales', 'w19', 'additive', 'frozen', 'renamed', 'identity', 'generated', 'note-over'],
@@ -24,7 +25,8 @@ SCHEDULES = {
     'direct': ['direct-pin-cold'],
     'reclaim': ['failed-aged-delete-recovery'],
 }
-OBSERVATIONS = ('ms140_limits_handoff', 'ms140_limits_accepted', 'ms140_limits_rejected',
+OBSERVATIONS = ('advanced', 'cold_next', 'fault_hit', 'fault_inspection', 'fault_continuation',
+    'ms140_publication_changed', 'ms140_limits_handoff', 'ms140_limits_accepted', 'ms140_limits_rejected',
     'ms140_local_socket_auth', 'ms140_limits_inspection', 'oracle', 'observed', 'feedback', 'ms140_applied', 'ms140_group_applied',
     'ms140_client_frame', 'ms140_client_bags', 'ms140_group_replay_denied', 'ms140_group_additive',
     'ms140_group_expiry', 'ms140_signed_page', 'ms140_protected', 'ms140_expired', 'ms140_snapshot_restarts',
@@ -72,7 +74,9 @@ def reduce_case(rows, campaign, expected, pins):
     start, pin, case, complete, cleanup = (one(e) for e in ('fixture_start', 'fixture_pin', 'ms140_case', 'ms140_case_complete', 'cleanup_verified'))
     need(case.get('case') == expected and case.get('campaign') == campaign, 'case identity missing or mismatched')
     need(complete.get('case') == expected and complete.get('campaign') == campaign, 'case completion missing or mismatched')
-    need(bool(start) and start.get('case') == 'ms140' and start.get('count') == 5
+    is_w5 = campaign == 'predecessors' and expected in ('w5-0', 'w5-5')
+    need(bool(start) and start.get('case') == ('lifecycle' if is_w5 else 'ms140')
+         and start.get('count') == (0 if is_w5 and expected == 'w5-0' else 5)
          and start.get('revision') == pins[0] and start.get('binary_sha256') == pins[2] and start.get('image') == IMAGE, 'fixture start mismatch')
     need(tuple(pin.get(k) for k in ('source_revision', 'source_tree_sha256', 'binary_sha256', 'postgresql_settings_sha256')) == pins
          and pin.get('postgresql_version') == '180007' and pin.get('silo_image') == IMAGE
@@ -200,6 +204,38 @@ def reduce_case(rows, campaign, expected, pins):
                     'additive': ('ms140_applied', 'drain_result'), 'frozen': ('ms140_applied', 'drain_result'),
                     'renamed': ('ms140_rejection',), 'identity': ('ms140_rejection', 'ms140_before_image_absent'),
                     'generated': ('ms140_rejection',), 'note-over': ('ms140_rejection',)}.get(expected, ())
+    elif campaign == 'predecessors':
+        if is_w5:
+            required = ('inspection', 'cold', 'cold_next', 'drain_result', 'manual_stop')
+            advances = all_of('advanced')
+            cuts = [r.get('cut') for r in advances]
+            need([r.get('mutations') for r in advances] == [4, 4, 4, 1, 1, 1]
+                 and all(type(c) is int for c in cuts) and cuts == sorted(set(cuts))
+                 and one('cold').get('status') == 'active', 'W5 history mismatch')
+            debt = all_of('lifecycle_settled_debt')
+            need([r.get('cycle') for r in debt] == [1, 2]
+                 and all(type(r.get('objects')) is int and 0 < r['objects'] < 18
+                         and type(r.get('bytes')) is int and 0 < r['bytes'] < 13 * (1 << 18)
+                         and r.get('reclaimed_previous_wal') for r in debt), 'W5 settlement missing')
+            rejected = [r.get('command', '').split()[:2] for r in all_of('control') if r.get('status') == 'rejected']
+            need(rejected == [['activate', '2'], ['activate', '2'], ['activate', '3']], 'W5 stale activation')
+        elif expected == 'publication':
+            required = ('ms140_publication_changed', 'ms140_rejection', 'rejected', 'drain_result')
+            change, denied = map(one, required[:2])
+            need(all(type(change.get(k)) is int and change[k] > 0 for k in ('old', 'new', 'cut'))
+                 and change['old'] != change['new'] and denied.get('cut') == change['cut']
+                 and denied.get('guard') == one('rejected').get('reason') == 'source continuity',
+                 'source identity control missing')
+        else:
+            required = ('fault_hit', 'fault_inspection', 'fault_continuation', 'drain_result')
+            hit, cold, after = map(one, required[:3])
+            need(all(r.get('site') == 'cancel-durable' for r in (hit, cold, after))
+                 and hit.get('command') == 'cancel' and cold.get('phase') == 'cancelled'
+                 and type(hit.get('cut')) is int and type(after.get('cut')) is int
+                 and hit['cut'] == cold.get('cut') < after['cut'] and after.get('generation') == 2
+                 and any(r.get('command') == 'activate' and r.get('status') == 'rejected' for r in all_of('fault_control'))
+                 and next((r.get('code') for r in all_of('ms140_exit')), None) == -9,
+                 'durable cancellation control missing')
     elif campaign == 'limits':
         required = ('ms140_limits_inspection', 'ms140_applied', 'ms140_signed_page')
         if expected == 'socket-auth':

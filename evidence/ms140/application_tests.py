@@ -102,6 +102,27 @@ class Controls(unittest.TestCase):
             self.assertEqual(self.check_case(rows)['status'], 'incomplete')
 
 
+    def test_predecessor_identity_and_settlement(self):
+        rows = fixture()
+        rows[0].update(case='lifecycle', count=0)
+        for r in rows:
+            if r['event'] in ('ms140_case', 'ms140_case_complete'):
+                r.update(campaign='predecessors', case='w5-0')
+        events = [dict(event=e, status='active') for e in ('inspection', 'cold', 'cold_next', 'manual_stop', 'drain_result')]
+        events += [dict(event='advanced', mutations=size, cut=i+1)
+                   for i, size in enumerate([4, 4, 4, 1, 1, 1])]
+        events += [dict(event='control', command=f'activate {op} 1', status='rejected') for op in (2, 2, 3)]
+        events += [dict(event='lifecycle_settled_debt', cycle=i, objects=17, bytes=100,
+                        reclaimed_previous_wal=['old']) for i in (1, 2)]
+        rows[-1:-1] = events
+        check = lambda: report.reduce_case(rows, 'predecessors', 'w5-0', PINS)['status']
+        self.assertEqual(check(), 'observed')
+        rows[0]['count'] = 5
+        self.assertEqual(check(), 'incomplete')
+        rows[0]['count'] = 0
+        events[-1]['objects'] = 18
+        self.assertEqual(check(), 'incomplete')
+
     def test_fault_recovery_requires_ordered_evidence(self):
         rows = fixture()
         for r in rows:
