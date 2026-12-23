@@ -24,7 +24,14 @@ class FixtureTests(unittest.TestCase):
             endpoint.touch()
             original = {"PATH": "/usr/bin:/bin", "HOME": str(home), "HTTP_PROXY": "http://proxy.invalid",
                         "DOCKER_HOST": "tcp://remote.invalid"}
-            with (patch.dict(os.environ, original, clear=True), patch.object(Path, "home", return_value=home),
+            temporary_directory = tempfile.TemporaryDirectory
+
+            def local_home(*, dir):
+                self.assertEqual(dir, "/private/tmp")
+                return temporary_directory(dir=tmp)
+
+            with (patch.object(fixture.tempfile, "TemporaryDirectory", local_home),
+                  patch.dict(os.environ, original, clear=True), patch.object(Path, "home", return_value=home),
                   patch.object(Path, "is_socket", return_value=True), patch.object(fixture, "check_daemon") as check,
                   patch.object(fixture.replacement, "silo_attestation") as attest,
                   patch.object(fixture.replacement, "inspect_fixture_container", return_value=None) as inspect,
