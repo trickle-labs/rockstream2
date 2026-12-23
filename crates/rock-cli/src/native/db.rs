@@ -1004,6 +1004,20 @@ impl Authority {
 
     #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
     pub async fn references(&self) -> Outcome<Value> {
+        for attempt in 0..8u8 {
+            match self.references_once().await {
+                Ok(value) => return Ok(value),
+                Err(err) if err.to_string() == "changing reference sample" && attempt < 7 => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err("changing reference sample".into())
+    }
+
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    async fn references_once(&self) -> Outcome<Value> {
         self.check()?;
         let admin = Admin::builder(self.path.clone(), self.store.clone()).build();
         let head = admin.read_manifest(None).await?.ok_or("missing manifest")?;
