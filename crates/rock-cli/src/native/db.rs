@@ -224,6 +224,7 @@ async fn prepare(
     let mut maintenance_retry = false;
     let mut drain_failures = 0;
     let mut epoch_gap = 0;
+    let mut ownerless_fences = 0;
     let mut low_manifest_retry = false;
     let mut checkpoint_prune_id_needed = false;
     let remaining = u64::MAX;
@@ -259,19 +260,33 @@ async fn prepare(
             };
             files = verified.files;
             continuation = verified.continuation;
-            prior_tail = verified.ready_tail;
-            id_stage_tail = verified.ready_tail;
+            let normalized_tail =
+                Budget::normalize_normal_tail(continuation, verified.files, verified.ready_tail);
+            prior_tail = normalized_tail;
+            id_stage_tail = normalized_tail;
             activation_continuation =
                 Budget::transition_continuation(continuation, drain, verified.files);
             epoch_gap = writer_epoch_gap(manifest.writer_epoch(), verified.epoch)?;
+            ownerless_fences = verified.ownerless_fences;
             checkpoint_prune_id_needed = has_pending_checkpoint_prune(&manifest);
             low_manifest_retry = !drain
                 && Budget::low_manifest_retry(
                     verified.files,
+                    ownerless_fences,
                     epoch_gap,
                     continuation,
                     verified.ready_tail,
                 );
+            if !drain
+                && continuation == recovery_tail::Continuation::Low
+                && verified.files <= 2
+                && (1..=super::recovery_budget::LOW_READY_TAIL).contains(&verified.ready_tail)
+                && ownerless_fences
+                    .checked_add(epoch_gap)
+                    .is_none_or(|total| total > 2)
+            {
+                return Err("Low retry exhausted".into());
+            }
             let low_recompute =
                 !drain && Budget::low_recomputes_tail(continuation, verified.ready_tail);
             let normal_recompute = !drain
@@ -389,9 +404,10 @@ async fn prepare(
         let demand = if terminal {
             IdDemand::terminal_drain().with_cleanup_manifest(checkpoint_prune_id_needed)?
         } else if low_manifest_retry {
-            IdDemand::low_for_tail_after_manifest_gaps_and_cleanup(
+            IdDemand::low_for_tail_after_failures_and_cleanup(
                 recovery_tail::MAX_BATCH_ROWS,
                 id_stage_tail,
+                ownerless_fences,
                 epoch_gap,
                 checkpoint_prune_id_needed,
             )?
@@ -1273,14 +1289,23 @@ mod tests {
         assert!(drain_retry(0, 1, Low, LOW_DRAIN_TAIL));
         assert_eq!(drain_failure_count(0, 2, Low, LOW_DRAIN_TAIL), 2);
         for files in 0..=2 {
-            assert!(Budget::low_manifest_retry(files, 2, Low, 393));
+            assert!(Budget::low_manifest_retry(files, 0, 2, Low, 393));
+            assert!(Budget::low_manifest_retry(files, 1, 1, Low, 393));
+            assert!(Budget::low_manifest_retry(files, 2, 0, Low, 393));
+            assert!(!Budget::low_manifest_retry(files, 2, 1, Low, 393));
             assert!(requires_drain(files, 2, Low, 393));
         }
         for files in [0, 2] {
-            assert!(!Budget::low_manifest_retry(files, 2, Low, LOW_DRAIN_TAIL));
+            assert!(!Budget::low_manifest_retry(
+                files,
+                0,
+                2,
+                Low,
+                LOW_DRAIN_TAIL
+            ));
             assert!(requires_drain(files, 2, Low, LOW_DRAIN_TAIL));
         }
-        assert!(!Budget::low_manifest_retry(68, 2, Low, 393));
+        assert!(!Budget::low_manifest_retry(68, 0, 2, Low, 393));
         assert!(requires_drain(68, 2, Low, 393));
         assert!(requires_drain(0, 1, Low, 950));
         assert!(drain_retry(0, 1, Low, 950));

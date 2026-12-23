@@ -130,6 +130,13 @@ impl HttpService for Dispatch {
     async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
         let put = self.classify(&request)?;
         if !self.charge.charge(put) {
+            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+            eprintln!(
+                "BUDGET_DENIED method={} bytes={} class={}",
+                request.method(),
+                put.map_or(0, |(_, n)| n),
+                put.map_or("non-put", |(k, _)| k.split('/').nth(2).unwrap_or("other")),
+            );
             return Err(denied(self.charge.as_ref()));
         }
         let put_bytes = put.map(|(_, n)| n);

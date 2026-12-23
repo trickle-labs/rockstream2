@@ -533,6 +533,7 @@ mod tests {
 
         assert!(super::super::recovery_budget::Budget::low_manifest_retry(
             verified.files,
+            0,
             2,
             verified.continuation,
             verified.ready_tail,
@@ -696,7 +697,13 @@ mod tests {
             assert_eq!(manifest.writer_epoch() - verified.epoch, gap);
         }
 
-        assert!(Budget::low_manifest_retry(2, 2, Low, original.ready_tail));
+        assert!(Budget::low_manifest_retry(
+            2,
+            0,
+            2,
+            Low,
+            original.ready_tail
+        ));
         let budget = Budget::new(PATH)
             .activate_transition(
                 inventory(store.as_ref()).await?,
@@ -917,6 +924,7 @@ mod tests {
                     files: n,
                     seq: verified.seq,
                     epoch: verified.epoch,
+                    ownerless_fences: verified.ownerless_fences,
                     continuation: verified.continuation,
                     ready_tail: verified.ready_tail,
                 };
@@ -927,6 +935,7 @@ mod tests {
                 files: if count == 67 { 68 } else { 67 },
                 seq: verified.seq,
                 epoch: verified.epoch,
+                ownerless_fences: verified.ownerless_fences,
                 continuation: verified.continuation,
                 ready_tail: verified.ready_tail,
             };
@@ -973,6 +982,136 @@ mod tests {
             );
             assert_eq!(wal(store.as_ref()).await?.len(), files.len() + 1);
             db.close().await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn flushed_normal_1821_and_1637_normalize_to_1080_after_durable_restart() -> Outcome<()> {
+        use super::super::recovery_budget::{
+            Budget, HIGH_DRAIN_ENTRY_TAIL, LOW_DRAIN_TAIL, NORMAL_64_READY_TAIL,
+            NORMAL_FRESH_READY_TAIL,
+        };
+        use super::super::recovery_tail::Continuation::Normal;
+
+        for tail in [NORMAL_64_READY_TAIL, HIGH_DRAIN_ENTRY_TAIL] {
+            let store = Arc::new(InMemory::new());
+            let db = open(store.clone()).await?;
+            let mut batch = recovery_tail::tests::batches(2, "S")?.remove(0);
+            batch.put(b"owner", recovery_tail::owner_value(PATH, 1, Normal, tail));
+            let handle = db.write(batch).await?;
+            db.flush().await?;
+            handle.await_durable().await?;
+            db.flush_with_options(FlushOptions {
+                flush_type: FlushType::MemTable,
+            })
+            .await?;
+            db.close_with_options(CloseOptions { flush_type: None })
+                .await?;
+            let manifest = Admin::builder(PATH, store.clone())
+                .build()
+                .read_manifest(None)
+                .await?
+                .unwrap();
+            let verified = recovery_tail::verify(store.clone(), PATH, &manifest).await?;
+            assert_eq!(verified.files, 0);
+            assert_eq!(verified.continuation, Normal);
+            assert_eq!(verified.ready_tail, tail);
+            assert_eq!(verified.ownerless_fences, 0);
+            let normalized = Budget::normalize_normal_tail(
+                verified.continuation,
+                verified.files,
+                verified.ready_tail,
+            );
+            assert_eq!(normalized, NORMAL_FRESH_READY_TAIL);
+            let writer = Budget::new(PATH).activate_transition_with_cleanup(
+                inventory(store.as_ref()).await?,
+                manifest.replay_after_wal_id(),
+                false,
+                u64::MAX,
+                verified.files,
+                false,
+                verified.continuation,
+                Normal,
+                normalized,
+                false,
+            )?;
+            assert_eq!(writer.ready_tail()?, LOW_DRAIN_TAIL);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn low_136_durable_restart_distinguishes_ownerless_fences_and_manifest_gaps()
+    -> Outcome<()> {
+        use super::super::recovery_budget::Budget;
+        use super::super::recovery_tail::Continuation::Low;
+
+        // Seed durable Low/136 owner, then exercise (k=1, g=0), (k=2, g=0), (k=1, g=1), (k=0, g=2).
+        for (fences, gaps) in [(1usize, 0u64), (2, 0), (1, 1), (0, 2)] {
+            let store = Arc::new(InMemory::new());
+            let db = open(store.clone()).await?;
+            let mut batch = recovery_tail::tests::batches(2, "S")?.remove(0);
+            batch.put(b"owner", recovery_tail::owner_value(PATH, 1, Low, 136));
+            let handle = db.write(batch).await?;
+            db.flush().await?;
+            handle.await_durable().await?;
+            db.flush_with_options(FlushOptions {
+                flush_type: FlushType::MemTable,
+            })
+            .await?;
+            db.close_with_options(CloseOptions { flush_type: None })
+                .await?;
+            let base = Admin::builder(PATH, store.clone())
+                .build()
+                .read_manifest(None)
+                .await?
+                .unwrap();
+            let mut expected_epoch = base.writer_epoch();
+            for _ in 0..fences {
+                let fenced = Db::builder(PATH, store.clone())
+                    .with_settings(settings())
+                    .with_expected_epoch(expected_epoch)
+                    .build()
+                    .await?;
+                expected_epoch = fenced.manifest().writer_epoch();
+                fenced
+                    .close_with_options(CloseOptions { flush_type: None })
+                    .await?;
+            }
+            for _ in 0..gaps {
+                let interrupted = Db::builder(PATH, store.clone())
+                    .with_settings(settings())
+                    .with_expected_epoch(expected_epoch)
+                    .with_wal_writer(Box::new(InterruptedAfterManifest))
+                    .build()
+                    .await;
+                assert!(interrupted.is_err());
+                let cur = Admin::builder(PATH, store.clone())
+                    .build()
+                    .read_manifest(None)
+                    .await?
+                    .unwrap();
+                expected_epoch = cur.writer_epoch();
+            }
+            let manifest = Admin::builder(PATH, store.clone())
+                .build()
+                .read_manifest(None)
+                .await?
+                .unwrap();
+            let verified = recovery_tail::verify(store.clone(), PATH, &manifest).await?;
+            let g = manifest.writer_epoch() - verified.epoch;
+            assert_eq!(verified.continuation, Low);
+            assert_eq!(verified.ready_tail, 136);
+            assert_eq!(verified.ownerless_fences, fences as u64);
+            assert_eq!(g, gaps);
+            assert!(Budget::low_manifest_retry(
+                verified.files,
+                verified.ownerless_fences,
+                g,
+                verified.continuation,
+                verified.ready_tail,
+            ));
         }
         Ok(())
     }

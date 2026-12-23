@@ -212,6 +212,112 @@ impl IdDemand {
         })
     }
 
+    fn max(self, other: Self) -> Self {
+        Self {
+            manifest_revisions: self.manifest_revisions.max(other.manifest_revisions),
+            compactions_revisions: self.compactions_revisions.max(other.compactions_revisions),
+            writer_epochs: self.writer_epochs.max(other.writer_epochs),
+            compactor_epochs: self.compactor_epochs.max(other.compactor_epochs),
+            sequence_rows: self.sequence_rows.max(other.sequence_rows),
+            wal_ids: self.wal_ids.max(other.wal_ids),
+            wal_lookup_guard: self.wal_lookup_guard.max(other.wal_lookup_guard),
+            sorted_run_ids: self.sorted_run_ids.max(other.sorted_run_ids),
+        }
+    }
+
+    fn mul(self, factor: u64) -> Outcome<Self> {
+        Ok(Self {
+            manifest_revisions: self
+                .manifest_revisions
+                .checked_mul(factor)
+                .ok_or("manifest reserve")?,
+            compactions_revisions: self
+                .compactions_revisions
+                .checked_mul(factor)
+                .ok_or("compactions reserve")?,
+            writer_epochs: self
+                .writer_epochs
+                .checked_mul(factor)
+                .ok_or("writer epoch reserve")?,
+            compactor_epochs: self
+                .compactor_epochs
+                .checked_mul(factor)
+                .ok_or("compactor epoch reserve")?,
+            sequence_rows: self
+                .sequence_rows
+                .checked_mul(factor)
+                .ok_or("sequence reserve")?,
+            wal_ids: self.wal_ids.checked_mul(factor).ok_or("WAL reserve")?,
+            wal_lookup_guard: self.wal_lookup_guard,
+            sorted_run_ids: self
+                .sorted_run_ids
+                .checked_mul(factor)
+                .ok_or("run reserve")?,
+        })
+    }
+
+    fn checked_sub_cost(self, other: Self) -> Outcome<Self> {
+        Ok(Self {
+            manifest_revisions: self
+                .manifest_revisions
+                .checked_sub(other.manifest_revisions)
+                .ok_or("manifest reserve")?,
+            compactions_revisions: self
+                .compactions_revisions
+                .checked_sub(other.compactions_revisions)
+                .ok_or("compactions reserve")?,
+            writer_epochs: self
+                .writer_epochs
+                .checked_sub(other.writer_epochs)
+                .ok_or("writer epoch reserve")?,
+            compactor_epochs: self
+                .compactor_epochs
+                .checked_sub(other.compactor_epochs)
+                .ok_or("compactor epoch reserve")?,
+            sequence_rows: self
+                .sequence_rows
+                .checked_sub(other.sequence_rows)
+                .ok_or("sequence reserve")?,
+            wal_ids: self
+                .wal_ids
+                .checked_sub(other.wal_ids)
+                .ok_or("WAL reserve")?,
+            wal_lookup_guard: self.wal_lookup_guard,
+            sorted_run_ids: self
+                .sorted_run_ids
+                .checked_sub(other.sorted_run_ids)
+                .ok_or("run reserve")?,
+        })
+    }
+
+    /// D = (62, 54, 1, 1, 1, 1, 56) per drain attempt, with 128-ID WAL guard.
+    fn drain_step() -> Self {
+        Self::terminal_drain()
+    }
+
+    /// F = (62, 54, 1, 1, 0, 1, 56) per ownerless durable WAL fence.
+    fn ownerless_fence() -> Self {
+        Self {
+            manifest_revisions: 62,
+            compactions_revisions: 54,
+            writer_epochs: 1,
+            compactor_epochs: 1,
+            sequence_rows: 0,
+            wal_ids: 1,
+            wal_lookup_guard: 0,
+            sorted_run_ids: 56,
+        }
+    }
+
+    /// M = (1, 0, 1, 0, 0, 0, 0) per manifest-only writer epoch gap.
+    fn manifest_gap() -> Self {
+        Self {
+            manifest_revisions: 1,
+            writer_epochs: 1,
+            ..Self::default()
+        }
+    }
+
     fn low_stage(max_batch_rows: usize, rounds: u64, gaps: u64) -> Outcome<Self> {
         let missed = rounds
             .checked_mul(2)
@@ -240,7 +346,33 @@ impl IdDemand {
     }
 
     /// Derive the Low identifier suffix from the verified owner tail.
+    ///
+    /// Propagates the reachable cold-recovery obligation Low/896 -> Low/709 -> Low/392:
+    /// - Low/709 successor = 7L + 27L = 34L
+    /// - Low/896 = 34L + 3D (+ cleanup manifest ID when present)
+    /// - Low/1080 = 35L + 3D (+ cleanup manifest ID when present)
+    /// - Low/1264 = 36L + 3D (+ cleanup manifest ID when present)
     pub(super) fn low_for_tail(max_batch_rows: usize, tail: u64) -> Outcome<Self> {
+        if let Some(demand) = match tail {
+            LOW_DRAIN_TAIL => Some(
+                Self::low_stage(max_batch_rows, 34, 0)?
+                    .plus(Self::drain_step().mul(CONTINUATION_DRAINS)?)?
+                    .with_cleanup_manifest(true)?,
+            ),
+            LOW_REOPEN_TAIL => Some(
+                Self::low_stage(max_batch_rows, 35, 0)?
+                    .plus(Self::drain_step().mul(CONTINUATION_DRAINS)?)?
+                    .with_cleanup_manifest(true)?,
+            ),
+            LOW_AFTER_DRAIN_TAIL => Some(
+                Self::low_stage(max_batch_rows, 36, 0)?
+                    .plus(Self::drain_step().mul(CONTINUATION_DRAINS)?)?
+                    .with_cleanup_manifest(true)?,
+            ),
+            _ => None,
+        } {
+            return Ok(demand);
+        }
         let rounds = match tail {
             0 | LOW_STOCK_ADMISSION_TAIL | LOW_READY_TAIL => 7,
             1..=576 => {
@@ -252,53 +384,60 @@ impl IdDemand {
                 }
             }
             578..=LOW_READY_TAIL => 7,
-            LOW_DRAIN_TAIL => 12,
-            LOW_REOPEN_TAIL => 13,
-            LOW_AFTER_DRAIN_TAIL => 14,
             _ => return Err("invalid Low identifier stage".into()),
         };
-        let mut demand = Self::low_stage(max_batch_rows, rounds, 0)?;
-        if tail >= LOW_DRAIN_TAIL {
-            demand.manifest_revisions = demand
-                .manifest_revisions
-                .checked_add(CLEANUP_MANIFEST_IDS)
-                .ok_or("manifest reserve")?;
-        }
-        Ok(demand)
+        Self::low_stage(max_batch_rows, rounds, 0)
     }
 
+    #[cfg(test)]
     pub(super) fn low_for_tail_after_manifest_gaps(
         max_batch_rows: usize,
         tail: u64,
         gaps: u64,
     ) -> Outcome<Self> {
-        Self::low_for_tail_after_manifest_gaps_and_cleanup(
+        Self::low_for_tail_after_failures_and_cleanup(
             max_batch_rows,
             tail,
+            0,
             gaps,
             tail >= LOW_DRAIN_TAIL,
         )
     }
 
+    #[cfg(test)]
     pub(super) fn low_for_tail_after_manifest_gaps_and_cleanup(
         max_batch_rows: usize,
         tail: u64,
         gaps: u64,
         cleanup_manifest: bool,
     ) -> Outcome<Self> {
-        if gaps > 2 {
+        Self::low_for_tail_after_failures_and_cleanup(
+            max_batch_rows,
+            tail,
+            0,
+            gaps,
+            cleanup_manifest,
+        )
+    }
+
+    /// Account separately for prior ownerless durable WAL fences (k) and
+    /// manifest-only writer-epoch gaps (g) under the finite bound k + g <= 2.
+    pub(super) fn low_for_tail_after_failures_and_cleanup(
+        max_batch_rows: usize,
+        tail: u64,
+        ownerless_fences: u64,
+        manifest_gaps: u64,
+        cleanup_manifest: bool,
+    ) -> Outcome<Self> {
+        let total = ownerless_fences
+            .checked_add(manifest_gaps)
+            .ok_or("Low retry counter overflow")?;
+        if total > LOW_MANIFEST_ONLY_GAPS {
             return Err("manifest-only retry exhausted".into());
         }
-        let mut demand = Self::low_for_tail_with_cleanup(max_batch_rows, tail, cleanup_manifest)?;
-        demand.manifest_revisions = demand
-            .manifest_revisions
-            .checked_sub(gaps)
-            .ok_or("manifest reserve")?;
-        demand.writer_epochs = demand
-            .writer_epochs
-            .checked_sub(gaps)
-            .ok_or("writer epoch reserve")?;
-        Ok(demand)
+        Self::low_for_tail_with_cleanup(max_batch_rows, tail, cleanup_manifest)?
+            .checked_sub_cost(Self::ownerless_fence().mul(ownerless_fences)?)?
+            .checked_sub_cost(Self::manifest_gap().mul(manifest_gaps)?)
     }
 
     pub(super) fn low_for_tail_with_cleanup(
@@ -327,8 +466,10 @@ impl IdDemand {
         cleanup_manifest: bool,
     ) -> Outcome<Self> {
         let mut demand = Self::low_for_tail_with_cleanup(max_batch_rows, tail, cleanup_manifest)?;
-        if tail == 72 {
-            // Fund one cold rebase to 392, then stop at 136 to avoid a cyclic reserve.
+        if tail == 72 || tail == LOW_READY_TAIL || tail == LOW_STOCK_ADMISSION_TAIL {
+            // Low/72 funds one cold rebase to 392 and stops at 136 to avoid a cyclic reserve.
+            // Low/709 (and Low/577) recompute to post_owner_tail = 392, so their successor
+            // floor includes Low/392's 27L (total 7L + 27L = 34L).
             return demand.plus(Self::low_successor_for_tail(max_batch_rows, 392, false)?);
         }
         let mut cursor = tail;
@@ -343,20 +484,35 @@ impl IdDemand {
 
     /// The Normal 63/64-file owner carries two stock opens into the High drain.
     /// Each later stock owner leaves one fewer ordinary stage before High/1637.
+    /// Flushed Normal/1821 and Normal/1637 (<= 62 files) normalize to Normal/1080
+    /// and fund the Low/1080 -> Low/896 transition.
     pub(super) fn normal_for_tail_with_cleanup(
         max_batch_rows: usize,
         tail: u64,
         files: usize,
         cleanup_manifest: bool,
     ) -> Outcome<Self> {
-        let rounds = match (tail, files) {
+        let normalized =
+            Budget::normalize_normal_tail(super::recovery_tail::Continuation::Normal, files, tail);
+        let rounds = match (normalized, files) {
             (0, 63..=64) => 2,
             (0, 65..=66) | (NORMAL_64_READY_TAIL, 63..=66) => 1,
             (HIGH_DRAIN_ENTRY_TAIL, 63..=66) => 0,
             (NORMAL_FRESH_READY_TAIL, 63..=64) => 2,
             (NORMAL_FRESH_READY_TAIL, 65..=66) => 1,
+            (NORMAL_FRESH_READY_TAIL, 0..=62) => {
+                return Self::low_for_tail_with_cleanup(
+                    max_batch_rows,
+                    LOW_REOPEN_TAIL,
+                    cleanup_manifest,
+                );
+            }
             _ => {
-                return Self::low_for_tail_with_cleanup(max_batch_rows, tail, cleanup_manifest);
+                return Self::low_for_tail_with_cleanup(
+                    max_batch_rows,
+                    normalized,
+                    cleanup_manifest,
+                );
             }
         };
         let mut demand = Self::high(max_batch_rows, HIGH_DRAIN_ENTRY_TAIL, 0)?;
@@ -373,13 +529,15 @@ impl IdDemand {
         attempts: u64,
         cleanup_manifest: bool,
     ) -> Outcome<Self> {
+        let normalized = match tail {
+            NORMAL_64_READY_TAIL | HIGH_DRAIN_ENTRY_TAIL | NORMAL_FRESH_READY_TAIL => {
+                LOW_READY_TAIL
+            }
+            _ => tail,
+        };
         Self::low_for_tail_with_drains_and_cleanup(
             max_batch_rows,
-            if tail == NORMAL_64_READY_TAIL {
-                LOW_READY_TAIL
-            } else {
-                tail
-            },
+            normalized,
             attempts,
             cleanup_manifest,
         )
@@ -423,6 +581,7 @@ impl IdDemand {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn low_for_tail_with_drains(
         max_batch_rows: usize,
         tail: u64,
@@ -446,42 +605,17 @@ impl IdDemand {
             if !(1..=CONTINUATION_DRAINS).contains(&attempts) {
                 return Err("invalid Low drain suffix".into());
             }
-            let mut demand = Self::low_stage(max_batch_rows, 9 + attempts, 0)?;
-            if cleanup_manifest {
-                demand.manifest_revisions = demand
-                    .manifest_revisions
-                    .checked_add(CLEANUP_MANIFEST_IDS)
-                    .ok_or("manifest reserve")?;
-            }
-            return Ok(demand);
+            return Self::low_successor_for_tail(max_batch_rows, LOW_READY_TAIL, false)?
+                .plus(Self::drain_step().mul(attempts)?)?
+                .with_cleanup_manifest(cleanup_manifest);
         }
-        let mut demand = Self::low_for_tail_with_cleanup(max_batch_rows, tail, cleanup_manifest)?;
-        demand.manifest_revisions = demand
-            .manifest_revisions
-            .checked_add(attempts.checked_mul(62).ok_or("manifest reserve")?)
-            .ok_or("manifest reserve")?;
-        demand.compactions_revisions = demand
-            .compactions_revisions
-            .checked_add(attempts.checked_mul(54).ok_or("compactions reserve")?)
-            .ok_or("compactions reserve")?;
-        demand.sorted_run_ids = demand
-            .sorted_run_ids
-            .checked_add(attempts.checked_mul(56).ok_or("run reserve")?)
-            .ok_or("run reserve")?;
-        demand.writer_epochs = demand
-            .writer_epochs
-            .checked_add(attempts)
-            .ok_or("writer epoch reserve")?;
-        demand.compactor_epochs = demand
-            .compactor_epochs
-            .checked_add(attempts)
-            .ok_or("compactor epoch reserve")?;
-        demand.sequence_rows = demand
-            .sequence_rows
-            .checked_add(attempts)
-            .ok_or("sequence reserve")?;
-        demand.wal_ids = demand.wal_ids.checked_add(attempts).ok_or("WAL reserve")?;
-        Ok(demand)
+        if tail == LOW_READY_TAIL {
+            return Self::low_successor_for_tail(max_batch_rows, LOW_READY_TAIL, false)?
+                .plus(Self::drain_step().mul(attempts)?)?
+                .with_cleanup_manifest(cleanup_manifest);
+        }
+        Self::low_for_tail_with_cleanup(max_batch_rows, tail, cleanup_manifest)?
+            .plus(Self::drain_step().mul(attempts)?)
     }
 
     pub(super) fn low_drain_attempts(
@@ -590,7 +724,11 @@ impl IdDemand {
             .and_then(|n| n.checked_add(2 * HIGH_STOCK_ROUNDS))
             .and_then(|n| n.checked_add(HIGH_ORDINARY_GRANTS * 120))
             .ok_or("WAL reserve")?;
-        Ok(demand)
+        // Propagate the Low/1264 successor floor (36L + 3D) through High/1451 (36L + 6D)
+        // and High/1637 (36L + 9D). This strictly dominates 14L + (d - 3)D in every component.
+        let floor = Self::low_for_tail_with_cleanup(max_batch_rows, LOW_AFTER_DRAIN_TAIL, false)?
+            .plus(Self::drain_step().mul(high_drains)?)?;
+        Ok(demand.max(floor))
     }
 
     fn fits(self, headroom: IdHeadroom) -> bool {
@@ -1020,14 +1158,33 @@ impl Budget {
         continuation == super::recovery_tail::Continuation::High || ready_tail == LOW_DRAIN_TAIL
     }
 
+    pub fn normalize_normal_tail(
+        continuation: super::recovery_tail::Continuation,
+        files: usize,
+        ready_tail: u64,
+    ) -> u64 {
+        if continuation == super::recovery_tail::Continuation::Normal
+            && files <= 62
+            && matches!(ready_tail, NORMAL_64_READY_TAIL | HIGH_DRAIN_ENTRY_TAIL)
+        {
+            NORMAL_FRESH_READY_TAIL
+        } else {
+            ready_tail
+        }
+    }
+
     pub fn low_manifest_retry(
         files: usize,
-        epoch_gap: u64,
+        ownerless_fences: u64,
+        manifest_gaps: u64,
         continuation: super::recovery_tail::Continuation,
         ready_tail: u64,
     ) -> bool {
+        let Some(total) = ownerless_fences.checked_add(manifest_gaps) else {
+            return false;
+        };
         files <= 2
-            && (1..=2).contains(&epoch_gap)
+            && (1..=LOW_MANIFEST_ONLY_GAPS).contains(&total)
             && continuation == super::recovery_tail::Continuation::Low
             && (1..=LOW_READY_TAIL).contains(&ready_tail)
     }
@@ -1458,6 +1615,7 @@ impl Budget {
         })
     }
 
+    #[cfg(test)]
     pub fn activate_stage(
         self,
         inventory: Cost,
@@ -1484,6 +1642,7 @@ impl Budget {
         })
     }
 
+    #[cfg(test)]
     pub fn activate_transition(
         self,
         inventory: Cost,
@@ -1529,7 +1688,7 @@ impl Budget {
             return Err("invalid recovery continuation".into());
         }
         let successor_floor = if !terminal && prior_tail > 0 {
-            Some(prior_tail)
+            Some(Self::normalize_normal_tail(continuation, files, prior_tail))
         } else {
             None
         };
@@ -1572,6 +1731,7 @@ impl Budget {
         })
     }
 
+    #[cfg(test)]
     pub fn activate_drain_retry(
         self,
         inventory: Cost,
@@ -1594,6 +1754,7 @@ impl Budget {
         )
     }
 
+    #[cfg(test)]
     pub fn activate_drain_retry_stage(
         self,
         inventory: Cost,
@@ -1806,12 +1967,34 @@ impl Budget {
         } else {
             post_owner_tail.saturating_sub(u64::try_from(current.objects)?)
         };
-        let successor_ids = if low {
+        let successor_ids = if terminal {
+            None
+        } else if low_stock {
             Some(IdDemand::low_successor_for_tail(
                 super::recovery_tail::MAX_BATCH_ROWS,
                 post_owner_tail,
                 cleanup_manifest,
             )?)
+        } else if maintenance {
+            if files > 66 {
+                Some(IdDemand::high(
+                    super::recovery_tail::MAX_BATCH_ROWS,
+                    post_owner_tail,
+                    0,
+                )?)
+            } else if prior_continuation == super::recovery_tail::Continuation::High {
+                Some(IdDemand::low_for_tail_with_cleanup(
+                    super::recovery_tail::MAX_BATCH_ROWS,
+                    post_owner_tail,
+                    false,
+                )?)
+            } else {
+                Some(IdDemand::low_successor_for_tail(
+                    super::recovery_tail::MAX_BATCH_ROWS,
+                    post_owner_tail,
+                    false,
+                )?)
+            }
         } else if fresh {
             Some(IdDemand::normal_for_tail_with_cleanup(
                 super::recovery_tail::MAX_BATCH_ROWS,
@@ -1819,12 +2002,21 @@ impl Budget {
                 64,
                 cleanup_manifest,
             )?)
-        } else if !maintenance && !terminal && !fresh && (63..=66).contains(&files) {
+        } else if (63..=66).contains(&files) {
             Some(IdDemand::normal_for_tail_with_cleanup(
                 super::recovery_tail::MAX_BATCH_ROWS,
                 ready_tail,
                 files,
                 cleanup_manifest,
+            )?)
+        } else if matches!(
+            ready_tail,
+            LOW_DRAIN_TAIL | LOW_REOPEN_TAIL | LOW_AFTER_DRAIN_TAIL
+        ) {
+            Some(IdDemand::low_for_tail_with_cleanup(
+                super::recovery_tail::MAX_BATCH_ROWS,
+                ready_tail,
+                false,
             )?)
         } else {
             None
@@ -2124,6 +2316,7 @@ mod tests {
     fn high_suffix_demands_track_each_reviewed_drain_boundary() -> Outcome<()> {
         let rows = super::super::recovery_tail::MAX_BATCH_ROWS;
         let low = IdDemand::low(rows)?;
+        let low_1264 = IdDemand::low_for_tail_with_cleanup(rows, LOW_AFTER_DRAIN_TAIL, false)?;
         for (tail, drains, metadata) in [
             (1_637, 9, 6),
             (1_575, 8, 6),
@@ -2134,43 +2327,59 @@ mod tests {
             (1_264, 3, 5),
         ] {
             let demand = IdDemand::high(rows, tail, 0)?;
-            assert_eq!(
-                demand.manifest_revisions,
-                low.manifest_revisions + drains * 62 + 4 * 62 + 2 * 120 + metadata
-            );
-            assert_eq!(
-                demand.compactions_revisions,
-                low.compactions_revisions + drains * 54 + 4 * 54 + 2 * 111
-            );
-            assert_eq!(
-                demand.sorted_run_ids,
-                low.sorted_run_ids + drains * 56 + 4 * 56 + 2 * 111
-            );
-            assert_eq!(demand.writer_epochs, low.writer_epochs + drains + 4);
-            assert_eq!(demand.compactor_epochs, low.compactor_epochs + drains + 4);
-            assert_eq!(
-                demand.sequence_rows,
-                low.sequence_rows + drains + 4 + 2 * 120 * rows as u64
-            );
-            assert_eq!(demand.wal_ids, low.wal_ids + drains + 8 + 240);
-            assert_eq!(demand.wal_lookup_guard, 128);
+            let raw = IdDemand {
+                manifest_revisions: low.manifest_revisions
+                    + drains * 62
+                    + 4 * 62
+                    + 2 * 120
+                    + metadata,
+                compactions_revisions: low.compactions_revisions + drains * 54 + 4 * 54 + 2 * 111,
+                writer_epochs: low.writer_epochs + drains + 4,
+                compactor_epochs: low.compactor_epochs + drains + 4,
+                sequence_rows: low.sequence_rows + drains + 4 + 2 * 120 * rows as u64,
+                wal_ids: low.wal_ids + drains + 8 + 240,
+                wal_lookup_guard: 128,
+                sorted_run_ids: low.sorted_run_ids + drains * 56 + 4 * 56 + 2 * 111,
+            };
+            let propagated_floor = low_1264.plus(IdDemand::drain_step().mul(drains - 3)?)?;
+            let reviewed_floor =
+                IdDemand::low_stage(rows, 14, 0)?.plus(IdDemand::drain_step().mul(drains - 3)?)?;
+            let expected = raw.max(propagated_floor);
+            assert_eq!(demand, expected);
+            assert_eq!(demand, demand.max(raw.max(reviewed_floor)));
         }
         let at_1637 = IdDemand::high(rows, 1_637, 0)?;
+        assert_eq!(at_1637.manifest_revisions, 7_182);
+        assert_eq!(at_1637.compactions_revisions, 6_426);
+        assert_eq!(at_1637.writer_epochs, 117);
+        assert_eq!(at_1637.compactor_epochs, 45);
+        assert_eq!(at_1637.sequence_rows, 190_457);
+        assert_eq!(at_1637.wal_ids, 278);
         assert_eq!(at_1637.wal_ids + at_1637.wal_lookup_guard, 406);
-        assert_eq!(
-            at_1637.compactions_revisions - low.compactions_revisions,
-            9 * 54 + 4 * 54 + 2 * 111
-        );
-        assert_eq!(
-            at_1637.sequence_rows - low.sequence_rows,
-            9 + 4 + 2 * 120 * rows as u64
-        );
+        assert_eq!(at_1637.sorted_run_ids, 6_516);
+        let at_1451 = IdDemand::high(rows, 1_451, 0)?;
+        assert_eq!(at_1451.manifest_revisions, 6_996);
+        assert_eq!(at_1451.compactions_revisions, 6_264);
+        assert_eq!(at_1451.writer_epochs, 114);
+        assert_eq!(at_1451.compactor_epochs, 42);
+        assert_eq!(at_1451.sequence_rows, 190_454);
+        assert_eq!(at_1451.wal_ids, 275);
+        assert_eq!(at_1451.sorted_run_ids, 6_348);
         let at_1264 = IdDemand::high(rows, 1_264, 0)?;
+        assert_eq!(at_1264.manifest_revisions, 6_810);
         assert_eq!(at_1264.wal_ids + at_1264.wal_lookup_guard, 400);
         assert!(IdDemand::high(rows, 1_265, 0).is_err());
         assert_eq!(
-            IdDemand::high(rows, 1_637, 1)?.manifest_revisions,
-            IdDemand::high(rows, 1_575, 0)?.manifest_revisions
+            IdDemand::high(rows, 1_637, 1)?,
+            IdDemand::high(rows, 1_575, 0)?
+        );
+        assert_eq!(
+            IdDemand::high(rows, 1_637, 2)?,
+            IdDemand::high(rows, 1_513, 0)?
+        );
+        assert_eq!(
+            IdDemand::high(rows, 1_637, 3)?,
+            IdDemand::high(rows, 1_451, 0)?
         );
         Ok(())
     }
@@ -2205,7 +2414,7 @@ mod tests {
         assert_eq!(tail_with_drain.wal_ids, tail.wal_ids + 1);
         let sentinel =
             IdDemand::low_for_tail(super::super::recovery_tail::MAX_BATCH_ROWS, LOW_DRAIN_TAIL)?;
-        assert_eq!(sentinel.wal_ids, 36);
+        assert_eq!(sentinel.wal_ids, 105);
         for (prior, remaining) in [(0, 3), (1, 2), (2, 1)] {
             assert_eq!(
                 IdDemand::low_drain_attempts(LOW_DRAIN_TAIL, 6, prior)?,
@@ -2214,19 +2423,22 @@ mod tests {
         }
         assert!(IdDemand::low_drain_attempts(LOW_DRAIN_TAIL, 6, 3).is_err());
         assert_eq!(IdDemand::low_drain_attempts(392, 6, 2)?, 4);
-        for (attempts, rounds) in [(1, 10), (2, 11), (3, 12)] {
-            let stage =
-                IdDemand::low_stage(super::super::recovery_tail::MAX_BATCH_ROWS, rounds, 0)?;
+        let low_709 = IdDemand::low_successor_for_tail(
+            super::super::recovery_tail::MAX_BATCH_ROWS,
+            LOW_READY_TAIL,
+            false,
+        )?;
+        for attempts in [1, 2, 3] {
+            let expected = low_709
+                .plus(IdDemand::drain_step().mul(attempts)?)?
+                .with_cleanup_manifest(true)?;
             assert_eq!(
                 IdDemand::low_for_tail_with_drains(
                     super::super::recovery_tail::MAX_BATCH_ROWS,
                     LOW_DRAIN_TAIL,
                     attempts,
                 )?,
-                IdDemand {
-                    manifest_revisions: stage.manifest_revisions + CLEANUP_MANIFEST_IDS,
-                    ..stage
-                }
+                expected
             );
         }
         assert!(
@@ -2586,7 +2798,7 @@ mod tests {
         // This is the actual High -> Low owner handoff. The physical planner
         // resets its tail, but ID admission must still use verified 1264.
         let from_high = IdDemand::low_for_tail(rows, LOW_AFTER_DRAIN_TAIL)?;
-        assert_eq!(from_high.manifest_revisions, 2_577);
+        assert_eq!(from_high.manifest_revisions, 6_811);
         assert!(!Budget::low_recomputes_tail(Low, LOW_AFTER_DRAIN_TAIL));
         assert_eq!(
             IdDemand::low_for_tail(rows, LOW_AFTER_DRAIN_TAIL)?,
@@ -2868,31 +3080,31 @@ mod tests {
         assert_eq!(at_709, low);
 
         let at_896 = IdDemand::low_for_tail(rows, LOW_DRAIN_TAIL)?;
-        assert_eq!(at_896.manifest_revisions, 2_209);
-        assert_eq!(at_896.compactions_revisions, 1_980);
-        assert_eq!(at_896.sorted_run_ids, 2_004);
-        assert_eq!(at_896.writer_epochs, 36);
-        assert_eq!(at_896.compactor_epochs, 12);
-        assert_eq!(at_896.sequence_rows, 12 * (rows as u64 + 1));
-        assert_eq!(at_896.wal_ids, 36);
+        assert_eq!(at_896.manifest_revisions, 6_443);
+        assert_eq!(at_896.compactions_revisions, 5_772);
+        assert_eq!(at_896.sorted_run_ids, 5_846);
+        assert_eq!(at_896.writer_epochs, 105);
+        assert_eq!(at_896.compactor_epochs, 37);
+        assert_eq!(at_896.sequence_rows, 34 * (rows as u64 + 1) + 3);
+        assert_eq!(at_896.wal_ids, 105);
 
         let at_1080 = IdDemand::low_for_tail(rows, LOW_REOPEN_TAIL)?;
-        assert_eq!(at_1080.manifest_revisions, 2_393);
-        assert_eq!(at_1080.compactions_revisions, 2_145);
-        assert_eq!(at_1080.sorted_run_ids, 2_171);
-        assert_eq!(at_1080.writer_epochs, 39);
-        assert_eq!(at_1080.compactor_epochs, 13);
-        assert_eq!(at_1080.sequence_rows, 13 * (rows as u64 + 1));
-        assert_eq!(at_1080.wal_ids, 39);
+        assert_eq!(at_1080.manifest_revisions, 6_627);
+        assert_eq!(at_1080.compactions_revisions, 5_937);
+        assert_eq!(at_1080.sorted_run_ids, 6_013);
+        assert_eq!(at_1080.writer_epochs, 108);
+        assert_eq!(at_1080.compactor_epochs, 38);
+        assert_eq!(at_1080.sequence_rows, 35 * (rows as u64 + 1) + 3);
+        assert_eq!(at_1080.wal_ids, 108);
 
         let at_1264 = IdDemand::low_for_tail(rows, LOW_AFTER_DRAIN_TAIL)?;
-        assert_eq!(at_1264.manifest_revisions, 2_577);
-        assert_eq!(at_1264.compactions_revisions, 2_310);
-        assert_eq!(at_1264.sorted_run_ids, 2_338);
-        assert_eq!(at_1264.writer_epochs, 42);
-        assert_eq!(at_1264.compactor_epochs, 14);
-        assert_eq!(at_1264.sequence_rows, 14 * (rows as u64 + 1));
-        assert_eq!(at_1264.wal_ids + at_1264.wal_lookup_guard, 170);
+        assert_eq!(at_1264.manifest_revisions, 6_811);
+        assert_eq!(at_1264.compactions_revisions, 6_102);
+        assert_eq!(at_1264.sorted_run_ids, 6_180);
+        assert_eq!(at_1264.writer_epochs, 111);
+        assert_eq!(at_1264.compactor_epochs, 39);
+        assert_eq!(at_1264.sequence_rows, 36 * (rows as u64 + 1) + 3);
+        assert_eq!(at_1264.wal_ids + at_1264.wal_lookup_guard, 239);
         assert!(IdDemand::low_for_tail(rows, 1_265).is_err());
         let exact = id_highwater_with_headroom(at_1264);
         assert!(IdLedger::admitted(exact, at_1264).is_ok());
@@ -4410,15 +4622,19 @@ mod tests {
 
         for files in 0..=2 {
             for gap in 1..=2 {
-                assert!(Budget::low_manifest_retry(files, gap, Low, 393));
+                assert!(Budget::low_manifest_retry(files, 0, gap, Low, 393));
+                assert!(Budget::low_manifest_retry(files, gap, 0, Low, 393));
             }
+            assert!(Budget::low_manifest_retry(files, 1, 1, Low, 393));
+            assert!(!Budget::low_manifest_retry(files, 1, 2, Low, 393));
+            assert!(!Budget::low_manifest_retry(files, 2, 1, Low, 393));
         }
-        assert!(!Budget::low_manifest_retry(0, 3, Low, LOW_READY_TAIL));
-        assert!(!Budget::low_manifest_retry(0, 1, Normal, LOW_READY_TAIL));
-        assert!(!Budget::low_manifest_retry(0, 1, Low, 0));
-        assert!(!Budget::low_manifest_retry(0, 1, Low, LOW_DRAIN_TAIL));
-        assert!(!Budget::low_manifest_retry(66, 1, Low, LOW_READY_TAIL));
-        assert!(!Budget::low_manifest_retry(68, 2, Low, LOW_READY_TAIL));
+        assert!(!Budget::low_manifest_retry(0, 0, 3, Low, LOW_READY_TAIL));
+        assert!(!Budget::low_manifest_retry(0, 0, 1, Normal, LOW_READY_TAIL));
+        assert!(!Budget::low_manifest_retry(0, 0, 1, Low, 0));
+        assert!(!Budget::low_manifest_retry(0, 0, 1, Low, LOW_DRAIN_TAIL));
+        assert!(!Budget::low_manifest_retry(66, 0, 1, Low, LOW_READY_TAIL));
+        assert!(!Budget::low_manifest_retry(68, 0, 2, Low, LOW_READY_TAIL));
         assert!(Budget::low_recomputes_tail(Low, LOW_READY_TAIL));
         assert!(!Budget::low_recomputes_tail(Low, 392));
         assert!(Budget::low_recomputes_tail(Low, 72));
@@ -6318,5 +6534,374 @@ mod tests {
             );
         });
         assert!(writer.check().is_err());
+    }
+
+    fn check_exact_and_one_short(demand: IdDemand) -> Outcome<()> {
+        let exact = id_highwater_with_headroom(demand);
+        assert!(IdLedger::admitted(exact, demand).is_ok());
+        for counter in [
+            IdCounter::ManifestRevision,
+            IdCounter::CompactionsRevision,
+            IdCounter::WriterEpoch,
+            IdCounter::CompactorEpoch,
+            IdCounter::SequenceRows,
+            IdCounter::WalId,
+            IdCounter::SortedRunId,
+        ] {
+            let mut short = exact;
+            match counter {
+                IdCounter::ManifestRevision => short.manifest.0 += 1,
+                IdCounter::CompactionsRevision => short.compactions.0 += 1,
+                IdCounter::WriterEpoch => short.writer_epoch.0 += 1,
+                IdCounter::CompactorEpoch => short.compactor_epoch.0 += 1,
+                IdCounter::SequenceRows => short.sequence.0 += 1,
+                IdCounter::WalId => short.wal.0 += 1,
+                IdCounter::SortedRunId => short.sorted_run.0 += 1,
+            }
+            assert!(IdLedger::admitted(short, demand).is_err(), "{counter:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn composed_normal_flushed_and_unflushed_classification_and_floors() -> Outcome<()> {
+        use super::super::recovery_tail::Continuation::Normal;
+
+        let rows = super::super::recovery_tail::MAX_BATCH_ROWS;
+        let low_896 = IdDemand::low_for_tail_with_cleanup(rows, LOW_DRAIN_TAIL, false)?;
+        let low_1080 = IdDemand::low_for_tail_with_cleanup(rows, LOW_REOPEN_TAIL, false)?;
+        let low_709 = IdDemand::low_successor_for_tail(rows, LOW_READY_TAIL, false)?;
+        let high_1637 = IdDemand::high(rows, HIGH_DRAIN_ENTRY_TAIL, 0)?;
+        let round = IdDemand::low_stage(rows, 1, 0)?;
+
+        // Flushed Normal/1821 and Normal/1637 with 0 or 1 files normalize to Normal/1080 -> Low/896.
+        for tail in [
+            NORMAL_FRESH_READY_TAIL,
+            NORMAL_64_READY_TAIL,
+            HIGH_DRAIN_ENTRY_TAIL,
+        ] {
+            for files in [0, 1, 62] {
+                assert_eq!(
+                    Budget::normalize_normal_tail(Normal, files, tail),
+                    NORMAL_FRESH_READY_TAIL
+                );
+                let demand = IdDemand::normal_for_tail_with_cleanup(rows, tail, files, false)?;
+                assert_eq!(demand, low_1080);
+                check_exact_and_one_short(demand)?;
+
+                let control = Budget::new(PATH);
+                control.attach_ids(id_highwater_with_headroom(demand), demand)?;
+                let writer = control.clone().activate_transition_with_cleanup(
+                    Cost::default(),
+                    64,
+                    false,
+                    u64::MAX,
+                    files,
+                    false,
+                    Normal,
+                    Normal,
+                    tail,
+                    false,
+                )?;
+                assert_eq!(writer.ready_tail()?, LOW_DRAIN_TAIL);
+                let floor = control
+                    .ledger
+                    .lock()
+                    .map_err(|_| "storage accounting")?
+                    .ids
+                    .ok_or("missing IDs")?
+                    .successor
+                    .ok_or("missing successor floor")?;
+                assert_eq!(floor.manifest, low_896.manifest_revisions);
+                assert_eq!(floor.compactions, low_896.compactions_revisions);
+                assert_eq!(floor.writer_epoch, low_896.writer_epochs);
+                assert_eq!(floor.compactor_epoch, low_896.compactor_epochs);
+                assert_eq!(floor.sequence, low_896.sequence_rows);
+                assert_eq!(floor.wal, low_896.wal_ids);
+                assert_eq!(floor.sorted_run, low_896.sorted_run_ids);
+            }
+            // Interrupted drain normalization for both 1821 and 1637 (and 1080).
+            for attempts in 1..=3 {
+                let drain = IdDemand::normal_drain_with_cleanup(rows, tail, attempts, false)?;
+                let expected = low_709.plus(IdDemand::drain_step().mul(attempts)?)?;
+                assert_eq!(drain, expected);
+                check_exact_and_one_short(drain)?;
+            }
+        }
+
+        // Unflushed Normal 63..=64 -> High(9) + 2L (floor High(9) + L), 65..=66 -> High(9) + L (floor High(9)).
+        for files in 63..=64 {
+            let demand = IdDemand::normal_for_tail_with_cleanup(rows, 0, files, false)?;
+            assert_eq!(demand, high_1637.plus(round.mul(2)?)?);
+            check_exact_and_one_short(demand)?;
+        }
+        for files in 65..=66 {
+            let demand = IdDemand::normal_for_tail_with_cleanup(rows, 0, files, false)?;
+            assert_eq!(demand, high_1637.plus(round)?);
+            check_exact_and_one_short(demand)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn low_136_tracks_ownerless_fences_and_manifest_gaps_separately() -> Outcome<()> {
+        use super::super::recovery_tail::Continuation::Low;
+
+        let rows = super::super::recovery_tail::MAX_BATCH_ROWS;
+        let base = IdDemand::low_for_tail_with_cleanup(rows, 136, false)?;
+        let successor = IdDemand::low_successor_for_tail(rows, 72, false)?;
+        let fence = IdDemand::ownerless_fence();
+        let gap = IdDemand::manifest_gap();
+        // Combined current + successor WAL headroom before failures = 27 + 105 = 132 (plus 128 guard).
+        assert_eq!(base.wal_ids + successor.wal_ids, 132);
+        assert_eq!(base.wal_lookup_guard, 128);
+
+        for (k, g) in [(0, 0), (1, 0), (2, 0), (0, 1), (1, 1), (0, 2)] {
+            let expected = base
+                .checked_sub_cost(fence.mul(k)?)?
+                .checked_sub_cost(gap.mul(g)?)?;
+            let actual = IdDemand::low_for_tail_after_failures_and_cleanup(rows, 136, k, g, false)?;
+            assert_eq!(actual, expected, "k={k} g={g}");
+            check_exact_and_one_short(actual)?;
+
+            // Combined demand with protected 35L successor.
+            let full = actual.plus(successor)?;
+            check_exact_and_one_short(full)?;
+
+            // Verify cleanup manifest ID is accounted separately (+1 manifest only).
+            let with_prune =
+                IdDemand::low_for_tail_after_failures_and_cleanup(rows, 136, k, g, true)?;
+            assert_eq!(with_prune.manifest_revisions, actual.manifest_revisions + 1);
+            assert_eq!(with_prune.writer_epochs, actual.writer_epochs);
+            assert_eq!(with_prune.wal_ids, actual.wal_ids);
+
+            // Attach and activate with exact (current + 35L) headroom, verifying floor is 35L.
+            let control = Budget::new(PATH);
+            control.attach_ids(id_highwater_with_headroom(full), actual)?;
+            let writer = control.clone().activate_transition_with_cleanup(
+                Cost::default(),
+                64,
+                false,
+                10_000,
+                usize::try_from(k)?,
+                false,
+                Low,
+                Low,
+                136,
+                false,
+            )?;
+            assert_eq!(writer.ready_tail()?, 72);
+            let floor = control
+                .ledger
+                .lock()
+                .map_err(|_| "storage accounting")?
+                .ids
+                .ok_or("missing IDs")?
+                .successor
+                .ok_or("missing 35L successor floor")?;
+            assert_eq!(floor.manifest, successor.manifest_revisions);
+            assert_eq!(floor.wal, successor.wal_ids);
+            assert_eq!(floor.sorted_run, successor.sorted_run_ids);
+
+            // Spending 1 ID from actual leaves 35L intact; consuming below 35L is refused.
+            if k + g > 0 {
+                assert!(Budget::low_manifest_retry(
+                    usize::try_from(k)?,
+                    k,
+                    g,
+                    Low,
+                    136
+                ));
+            }
+        }
+        for (k, g) in [(3, 0), (2, 1), (1, 2), (0, 3)] {
+            assert!(
+                IdDemand::low_for_tail_after_failures_and_cleanup(rows, 136, k, g, false).is_err()
+            );
+            assert!(!Budget::low_manifest_retry(0, k, g, Low, 136));
+        }
+        // Manifest gaps must not be used as a proxy for ownerless WAL fences.
+        let one_fence = IdDemand::low_for_tail_after_failures_and_cleanup(rows, 136, 1, 0, false)?;
+        let one_gap = IdDemand::low_for_tail_after_failures_and_cleanup(rows, 136, 0, 1, false)?;
+        assert_ne!(one_fence, one_gap);
+        assert_eq!(one_gap.wal_ids - one_fence.wal_ids, 1);
+        assert_eq!(
+            one_gap.manifest_revisions - one_fence.manifest_revisions,
+            61
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn high_to_low_to_cold_recovery_chain_preserves_every_successor_floor() -> Outcome<()> {
+        use super::super::recovery_tail::Continuation::{High, Low};
+
+        let rows = super::super::recovery_tail::MAX_BATCH_ROWS;
+        let low_392 = IdDemand::low_successor_for_tail(rows, 392, false)?;
+        let low_709 = IdDemand::low_successor_for_tail(rows, LOW_READY_TAIL, false)?;
+        let low_896 = IdDemand::low_for_tail_with_cleanup(rows, LOW_DRAIN_TAIL, false)?;
+        let low_1080 = IdDemand::low_for_tail_with_cleanup(rows, LOW_REOPEN_TAIL, false)?;
+        let low_1264 = IdDemand::low_for_tail_with_cleanup(rows, LOW_AFTER_DRAIN_TAIL, false)?;
+        let high_1451 = IdDemand::high(rows, HIGH_AFTER_DRAIN_TAIL, 0)?;
+        let high_1637 = IdDemand::high(rows, HIGH_DRAIN_ENTRY_TAIL, 0)?;
+        let drain_step = IdDemand::drain_step();
+
+        // Check every stage with exact and one-short headroom across all 7 counters.
+        for d in [
+            low_392, low_709, low_896, low_1080, low_1264, high_1451, high_1637,
+        ] {
+            check_exact_and_one_short(d)?;
+        }
+
+        // High/1637 (0..=2 prior drains) preserves High/1451 successor floor.
+        for prior_drains in 0..=2 {
+            let demand = IdDemand::high(rows, HIGH_DRAIN_ENTRY_TAIL, prior_drains)?;
+            let tail = HIGH_DRAIN_ENTRY_TAIL - prior_drains * DRAIN_PUTS;
+            let control = Budget::new(PATH);
+            control.attach_ids(id_highwater_with_headroom(demand), demand)?;
+            let drain = if prior_drains == 0 {
+                control.clone().activate_transition_with_cleanup(
+                    Cost::default(),
+                    64,
+                    true,
+                    tail,
+                    68,
+                    false,
+                    High,
+                    High,
+                    tail,
+                    false,
+                )?
+            } else {
+                control.clone().activate_drain_retry_stage_with_cleanup(
+                    Cost::default(),
+                    64,
+                    tail,
+                    68,
+                    prior_drains,
+                    false,
+                    High,
+                    High,
+                    tail,
+                    false,
+                )?
+            };
+            assert_eq!(drain.ready_tail()?, HIGH_AFTER_DRAIN_TAIL);
+            let floor = control
+                .ledger
+                .lock()
+                .map_err(|_| "storage accounting")?
+                .ids
+                .ok_or("missing IDs")?
+                .successor
+                .ok_or("missing High/1451 successor floor")?;
+            assert_eq!(floor.manifest, high_1451.manifest_revisions);
+            assert_eq!(floor.compactions, high_1451.compactions_revisions);
+            assert_eq!(floor.writer_epoch, high_1451.writer_epochs);
+            assert_eq!(floor.sorted_run, high_1451.sorted_run_ids);
+        }
+
+        // High/1451 (0..=2 prior drains) preserves Low/1264 successor floor (36L + 3D).
+        for prior_drains in 0..=2 {
+            let demand = IdDemand::high(rows, HIGH_AFTER_DRAIN_TAIL, prior_drains)?;
+            let tail = HIGH_AFTER_DRAIN_TAIL - prior_drains * DRAIN_PUTS;
+            let control = Budget::new(PATH);
+            control.attach_ids(id_highwater_with_headroom(demand), demand)?;
+            let drain = if prior_drains == 0 {
+                control.clone().activate_transition_with_cleanup(
+                    Cost::default(),
+                    64,
+                    true,
+                    tail,
+                    0,
+                    false,
+                    High,
+                    Low,
+                    tail,
+                    false,
+                )?
+            } else {
+                control.clone().activate_drain_retry_stage_with_cleanup(
+                    Cost::default(),
+                    64,
+                    tail,
+                    0,
+                    prior_drains,
+                    false,
+                    High,
+                    Low,
+                    tail,
+                    false,
+                )?
+            };
+            assert_eq!(drain.ready_tail()?, LOW_AFTER_DRAIN_TAIL);
+            let floor = control
+                .ledger
+                .lock()
+                .map_err(|_| "storage accounting")?
+                .ids
+                .ok_or("missing IDs")?
+                .successor
+                .ok_or("missing Low/1264 successor floor")?;
+            assert_eq!(floor.manifest, low_1264.manifest_revisions);
+            assert_eq!(floor.sorted_run, low_1264.sorted_run_ids);
+        }
+
+        // Low/896 (0..=2 prior drains) preserves Low/709 successor floor (34L).
+        for prior_drains in 0..=2 {
+            let attempts = 3 - prior_drains;
+            let demand = IdDemand::low_for_tail_with_drains_and_cleanup(
+                rows,
+                LOW_DRAIN_TAIL,
+                attempts,
+                false,
+            )?;
+            assert_eq!(demand, low_709.plus(drain_step.mul(attempts)?)?);
+            let control = Budget::new(PATH);
+            control.attach_ids(id_highwater_with_headroom(demand), demand)?;
+            let drain = if prior_drains == 0 {
+                control.clone().activate_transition_with_cleanup(
+                    Cost::default(),
+                    64,
+                    true,
+                    LOW_DRAIN_TAIL,
+                    0,
+                    false,
+                    Low,
+                    Low,
+                    LOW_DRAIN_TAIL,
+                    false,
+                )?
+            } else {
+                control.clone().activate_drain_retry_stage_with_cleanup(
+                    Cost::default(),
+                    64,
+                    LOW_DRAIN_TAIL,
+                    0,
+                    prior_drains,
+                    false,
+                    Low,
+                    Low,
+                    LOW_DRAIN_TAIL,
+                    false,
+                )?
+            };
+            assert_eq!(drain.ready_tail()?, LOW_READY_TAIL);
+            let floor = control
+                .ledger
+                .lock()
+                .map_err(|_| "storage accounting")?
+                .ids
+                .ok_or("missing IDs")?
+                .successor
+                .ok_or("missing Low/709 successor floor")?;
+            assert_eq!(floor.manifest, low_709.manifest_revisions);
+            assert_eq!(floor.compactions, low_709.compactions_revisions);
+            assert_eq!(floor.writer_epoch, low_709.writer_epochs);
+            assert_eq!(floor.sorted_run, low_709.sorted_run_ids);
+            assert_eq!(low_709.manifest_revisions, 34 * 184);
+            assert_eq!(low_392.manifest_revisions, 27 * 184);
+        }
+        Ok(())
     }
 }

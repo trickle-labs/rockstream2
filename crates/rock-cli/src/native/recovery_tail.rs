@@ -824,6 +824,7 @@ pub(super) struct Verified {
     pub files: usize,
     pub seq: u64,
     pub epoch: u64,
+    pub ownerless_fences: u64,
     pub continuation: Continuation,
     pub ready_tail: u64,
 }
@@ -916,6 +917,7 @@ async fn verify_inner(
     let mut seq = manifest.last_l0_seq();
     let mut fence = false;
     let mut recovering = false;
+    let mut ownerless_fences = 0u64;
     for (index, &(id, size)) in files.iter().enumerate() {
         let key = prefix.clone().join(format!("{id:020}.sst"));
         let buffer = fetch(store.as_ref(), &key, Some(size), &mut remaining, &mut work).await?;
@@ -955,11 +957,15 @@ async fn verify_inner(
             Body::Fence if index <= MAX_IN_FLIGHT - 2 => {
                 recovering = true;
                 epoch = Epoch(epoch.0.checked_add(1).ok_or("fence epoch exhausted")?);
+                ownerless_fences = ownerless_fences
+                    .checked_add(1)
+                    .ok_or("fence count exhausted")?;
             }
             Body::Seed(head, head_bytes) if index == 1 && fence && epoch == Epoch(1) => {
                 previous = Some(head);
                 previous_bytes = head_bytes;
                 recovering = false;
+                ownerless_fences = 0;
             }
             // A size-triggered freeze may place the preceding fence exactly
             // at the replay watermark. Require its canonical object and EOF.
@@ -971,6 +977,7 @@ async fn verify_inner(
                 continuation = next;
                 ready_tail = tail;
                 recovering = true;
+                ownerless_fences = 0;
             }
             // Under exclusive custody a manifest-only interruption advances
             // writer_epoch with no WAL. Every actual fence consumes an epoch.
@@ -978,9 +985,11 @@ async fn verify_inner(
                 epoch = e;
                 continuation = next;
                 ready_tail = tail;
+                ownerless_fences = 0;
             }
             // A recovered owner flushes before any new ordinary work.
             Body::Data(head, head_bytes) if index < ORDINARY && !recovering => {
+                ownerless_fences = 0;
                 let prior = previous.as_ref().ok_or("missing selected head")?;
                 if let Some(counters) = work.as_deref_mut() {
                     counters.charge_read_work(head_match_work(
@@ -1027,6 +1036,7 @@ async fn verify_inner(
         files: files.len(),
         seq,
         epoch: epoch.0,
+        ownerless_fences,
         continuation,
         ready_tail,
     })
@@ -1794,6 +1804,7 @@ pub(super) mod tests {
                             files: 1,
                             seq: physical,
                             epoch: if owner { 2 } else { 1 },
+                            ownerless_fences: 0,
                             continuation: Continuation::Normal,
                             ready_tail: 0,
                         }
@@ -1934,6 +1945,7 @@ pub(super) mod tests {
                     files: n + 3,
                     seq: ordinary + 2,
                     epoch: bumped.writer_epoch(),
+                    ownerless_fences: 1,
                     continuation: Continuation::Normal,
                     ready_tail: 0,
                 }
@@ -1950,6 +1962,7 @@ pub(super) mod tests {
                     files: n + 4,
                     seq: ordinary + 3,
                     epoch: bumped.writer_epoch(),
+                    ownerless_fences: 0,
                     continuation: Continuation::Normal,
                     ready_tail: 0,
                 }
@@ -2016,6 +2029,7 @@ pub(super) mod tests {
                 files: 1,
                 seq: 3,
                 epoch: manifest.writer_epoch(),
+                ownerless_fences: 0,
                 continuation: Continuation::Low,
                 ready_tail: 0,
             }
