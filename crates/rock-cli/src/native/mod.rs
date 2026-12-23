@@ -520,7 +520,7 @@ async fn start(
     }
     // Replay and activation are complete. Only an actual post-GC LIST
     // can release old debt before renewing the pending reservation.
-    bounded("authority.collect", authority.collect()).await?;
+    bounded("startup collection", authority.startup_collect()).await?;
     online::recover(&authority, &mut state).await?;
     if let Some(request) = replacement
         && !state.selected(&request)?

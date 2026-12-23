@@ -34,6 +34,7 @@ pub(super) enum BatchKind {
     Drop,
 }
 
+const ONLINE_L0: usize = 4;
 const CHECKPOINT_LIFETIME: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
@@ -156,8 +157,8 @@ pub(super) fn writer_settings(ms110: bool, path: &str) -> Settings {
     if path.starts_with("ms120-v1/") {
         // Only stock writers can compact. Keep the other four L0 slots
         // available for recovery even when an activation is interrupted.
-        writer.l0_max_ssts = 4;
-        writer.l0_max_ssts_per_key = 4;
+        writer.l0_max_ssts = ONLINE_L0;
+        writer.l0_max_ssts_per_key = ONLINE_L0;
         // Budget the heartbeat writes of a slow inherited merge. Reclaim
         // a lost worker early enough to finish within the 12s flush limit.
         if let Some(c) = &mut writer.compactor_options {
@@ -200,14 +201,14 @@ fn online_job(spec: &CompactionSpec) -> bool {
     spec.segment().is_empty()
         && spec.destination() == Some(0)
         && sources.len() <= 8
-        && l0 >= 4
+        && l0 >= ONLINE_L0
         && matches!(&sources[l0..], [] | [SourceId::SortedRun(0)])
 }
 
 impl CompactionScheduler for OnlineScheduler {
     fn propose(&self, state: &CompactorStateView) -> Vec<CompactionSpec> {
         let head = state.manifest();
-        if head.l0().len() < 4
+        if head.l0().len() < ONLINE_L0
             || state
                 .compactions()
                 .is_some_and(|jobs| jobs.recent_compactions().any(|job| job.active()))
@@ -896,6 +897,37 @@ async fn wait_for_expiring_checkpoints(path: &str, store: Arc<dyn ObjectStore>) 
     Ok(true)
 }
 
+// INV-07/09. The owner has flushed and no application writes can start.
+// A checkpoint and its merge can each beat a GC prune. Wait for the
+// compactor to finish and remove its ability to propose another job.
+async fn wait_for_online_gc(path: &str, store: Arc<dyn ObjectStore>) -> Outcome<()> {
+    let admin = Admin::builder(path, store.clone()).build();
+    for _ in 0..48 {
+        let head = admin
+            .read_manifest(None)
+            .await?
+            .ok_or("missing GC manifest")?;
+        if head.l0().len() < ONLINE_L0
+            && !admin
+                .read_compactions(None)
+                .await?
+                .ok_or("missing GC jobs")?
+                .recent_compactions()
+                .any(|job| job.active())
+        {
+            // Five GC tasks each check expiry. Leave at most two prune
+            // writes alongside the two fixed boundary writes.
+            if head.checkpoints().len() > 2 {
+                wait_for_expiring_checkpoints(path, store).await?;
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    Err("startup GC deadline".into())
+}
+
 fn has_pending_checkpoint_prune(manifest: &slatedb::VersionedManifest) -> bool {
     manifest
         .checkpoints()
@@ -1102,6 +1134,13 @@ impl Authority {
         Ok(())
     }
 
+    pub async fn startup_collect(&self) -> Outcome<()> {
+        if self.path.starts_with("ms120-v1/") {
+            wait_for_online_gc(&self.path, self.store.clone()).await?;
+        }
+        self.collect().await
+    }
+
     pub async fn collect(&self) -> Outcome<()> {
         self.check()?;
         collect_once(&self.path, self.store.clone()).await;
@@ -1166,7 +1205,9 @@ impl Authority {
         // can release the charge for failed or still in-flight deletions.
         let mut before = self.budget.as_ref().map(Budget::before_list).transpose()?;
         let mut total = inventory(self.store.as_ref(), &self.path).await?;
-        if total.cost.pressure() {
+        // Online startup has already collected. Do not spend a second
+        // control grant before the pending intent has been resolved.
+        if total.cost.pressure() && !self.path.starts_with("ms120-v1/") {
             self.collect().await?;
             before = self.budget.as_ref().map(Budget::before_list).transpose()?;
             total = inventory(self.store.as_ref(), &self.path).await?;

@@ -181,7 +181,15 @@ space for mandatory offline flushes. One job merges the oldest L0 inputs
 with the sole existing sorted run (at most eight sources). Rewriting
 that run avoids a separate competing job. Stock startup allows 25 work
 PUTs and the pending grant allows 21. Both retain four GC PUTs and
-two WAL slots. Recovery can finish a scheduled merge and clear a full L0. An older experimental store already at eight L0 tables
+two WAL slots. Recovery can finish a scheduled merge and clear a full L0.
+After flushing the owner, startup waits for fewer than four L0 tables
+and no active merge before collection. No new data can enter during this
+wait. If more than two checkpoints remain, let their finite lifetimes
+expire together before pruning. This keeps two writes available for
+the GC boundaries. The wait shares the 12-second collection timeout and
+20-second activation deadline. A failed collection earns no deletion
+credit. Online admission uses the resulting inventory without another
+GC pass. An older experimental store already at eight L0 tables
 can stall in a mandatory offline drain with compaction disabled. Stop at
 the deadline and preserve the store for investigation. Do not loop
 restarts, delete live objects or change formats to recover it.

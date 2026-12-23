@@ -164,12 +164,37 @@ async fn inherited_mixed_job_releases_l0_and_keeps_latest_deletion() -> Outcome<
     let head = admin.read_manifest(None).await?.unwrap();
     assert_eq!((head.l0().len(), head.compacted().len()), (4, 1));
 
+    // A scheduled merge can still win both manifest updates against GC.
+    // A full L0 is not eligible even before the worker claims the job.
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            wait_for_online_gc(PATH, store.clone())
+        )
+        .await
+        .is_err()
+    );
     store.non_wal_puts.store(0, Ordering::SeqCst);
     store.delay.store(true, Ordering::SeqCst);
     let db = build()?.build().await?;
     db.put(b"owner", b"cold").await?;
     tokio::time::timeout(Duration::from_secs(12), flush(&db)).await??;
     assert!(!store.delay.load(Ordering::SeqCst));
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        wait_for_online_gc(PATH, store.clone()),
+    )
+    .await??;
+    let stable = admin.read_manifest(None).await?.unwrap();
+    assert!(stable.l0().len() < ONLINE_L0);
+    assert!(
+        !admin
+            .read_compactions(None)
+            .await?
+            .unwrap()
+            .recent_compactions()
+            .any(|job| job.active())
+    );
     assert_eq!(db.get(b"deleted").await?, None);
     db.close().await?;
     let puts = store.non_wal_puts.load(Ordering::SeqCst);
