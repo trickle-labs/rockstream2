@@ -7368,6 +7368,80 @@ mod online_tests {
         Ok(())
     }
 
+    #[test]
+    fn startup_collection_and_terminal_wal_share_one_grant() -> Outcome<()> {
+        use super::super::recovery_tail::{Continuation::Normal, MAX_BATCH_ROWS};
+        for race in [true, false] {
+            let control = Budget::new(PATH);
+            control.attach_ids(
+                IdHighwater::new(0, 0, 1, 1, 4, 3, 0),
+                IdDemand::normal_for_tail_with_cleanup(MAX_BATCH_ROWS, 1080, 1, true)?,
+            )?;
+            let prior = Cost {
+                objects: 12,
+                bytes: MIB,
+            };
+            let writer = control.clone().activate_transition_with_cleanup(
+                prior,
+                3,
+                false,
+                u64::MAX,
+                1,
+                false,
+                Normal,
+                Normal,
+                1080,
+                true,
+            )?;
+            writer.reserve_builder()?;
+            writer.reserve_sequence_rows(1)?;
+            for (id, bytes) in [(4, 0), (5, MIB / 2)] {
+                let key = format!("{PATH}/wal/{id:020}.sst");
+                assert!(writer.charge(Some((&key, bytes))));
+                writer.confirmed(bytes);
+            }
+            // The checkpoint and merge can each defeat a simultaneous
+            // expiry prune. Both lost attempts stay charged.
+            for rev in 1..=2 {
+                let key = format!("{PATH}/manifest/{rev:020}.manifest");
+                assert!(writer.charge(Some((&key, 1024))));
+                writer.confirmed(1024);
+                if race {
+                    assert!(control.charge(Some((&key, 1024))));
+                }
+            }
+            for _ in 2..OPEN_WORK.objects {
+                assert!(writer.charge(Some(("ms120-v1/online/compacted/run.sst", 1))));
+                writer.confirmed(1);
+            }
+            for rev in 3..=if race { 3 } else { 4 } {
+                let key = format!("{PATH}/manifest/{rev:020}.manifest");
+                assert!(control.charge(Some((&key, 1024))));
+                control.confirmed(1024);
+            }
+            assert!(control.charge(Some(("ms120-v1/online/gc/manifest.boundary", 20))));
+            control.confirmed(20);
+            assert_eq!(
+                control.charge(Some(("ms120-v1/online/gc/compactions.boundary", 20))),
+                !race
+            );
+            if race {
+                assert!(writer.check().is_err());
+                continue;
+            }
+            control.confirmed(20);
+            let (total, _) = carry(&writer, prior)?;
+            assert!(!writer.refresh_pending(writer.before_list()?, total, 6, 0)?);
+            writer.reserve_sequence_rows(1)?;
+            assert!(writer.charge(Some((
+                "ms120-v1/online/wal/00000000000000000006.sst",
+                MIB / 2
+            ))));
+            writer.check()?;
+        }
+        Ok(())
+    }
+
     fn carry(writer: &Budget, inventory: Cost) -> Outcome<(Cost, IdHighwater)> {
         let ledger = writer.ledger.lock().map_err(|_| "storage accounting")?;
         let ids = ledger.ids.ok_or("missing identifiers")?.remaining;
