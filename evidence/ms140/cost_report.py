@@ -478,6 +478,28 @@ def reduce_case(rows, expected):
     need(bool(proxy_stats) and all(nonnegative_int(v.get('peak_count')) and v['peak_count'] < 768
              and nonnegative_int(v.get('peak_bytes')) and v['peak_bytes'] < 48 << 20 for v in proxy_stats),
          'proxy physical peak missing or out of bounds')
+    mutation_total = 0
+    for close in closes:
+        part = close.get('mutations')
+        if type(part) is list:
+            mutation_total += len(part)
+        inv, stats = close.get('inventory'), close.get('stats')
+        budget = stats.get('request_budget') if type(stats) is dict else None
+        need(type(budget) is dict and nonnegative_int(budget.get('total')) and budget['total'] >= mutation_total,
+             'request budget below mutation attempts')
+        valid = inventory(inv) and type(stats) is dict
+        need(valid and nonnegative_int(stats.get('peak_count')) and len(inv) <= stats['peak_count'] < 768
+             and nonnegative_int(stats.get('peak_bytes')) and sum(inv.values()) <= stats['peak_bytes'] < 48 << 20,
+             'close inventory exceeds proxy peak')
+    for stats in proxy_stats:
+        budget = stats.get('request_budget')
+        valid = type(budget) is dict and all(nonnegative_int(budget.get(k)) and budget[k] <= limit
+                    for k, limit in (('total', 8192), ('product', 8072), ('control', 120), ('cleanup', 32), ('refused', 0)))
+        need(valid and budget['total'] == budget['product'] + budget['control']
+             and 0 <= budget['control'] - budget['cleanup'] <= 88, 'request budget mismatch')
+        need(all(nonnegative_int(stats.get(k)) for k in ('live_count', 'live_bytes'))
+             and stats['live_count'] <= stats['peak_count'] and stats['live_bytes'] <= stats['peak_bytes'],
+             'proxy live inventory exceeds peak')
     snapshot_times = []
     for i, row in enumerate(rows):
         if row['event'] == 'ms140_unit_bytes' and row.get('snapshot') is True:

@@ -157,8 +157,8 @@ def reduce_case(rows, campaign, expected, pins):
         need(type(actual) is dict and inv == actual, 'close inventory mismatch')
         if type(actual) is dict and type(stats) is dict and all(type(v) is int and v >= 0 for v in actual.values()):
             need(stats.get('live_count') == len(actual) and stats.get('live_bytes') == sum(actual.values())
-                 and type(stats.get('peak_count')) is int and stats['peak_count'] < 768
-                 and type(stats.get('peak_bytes')) is int and stats['peak_bytes'] < 48 << 20
+                 and type(stats.get('peak_count')) is int and len(actual) <= stats['peak_count'] < 768
+                 and type(stats.get('peak_bytes')) is int and sum(actual.values()) <= stats['peak_bytes'] < 48 << 20
                  and stats.get('operations_inflight') == stats.get('wire_handler_iterations') == 0
                  and stats.get('failed_deletes') == denied_count
                  and stats.get('containment_stops') == stats.get('transport_failure_total') == 0, 'close accounting mismatch')
@@ -176,7 +176,9 @@ def reduce_case(rows, campaign, expected, pins):
                 need(budget['total'] >= peaks['requests'], 'request ledger regressed')
                 peaks['requests'] = max(peaks['requests'], budget['total'])
             need(type(budget) is dict and all(type(budget.get(k)) is int and 0 <= budget[k] <= bound
-                 for k, bound in (('total', 8192), ('product', 8072), ('control', 120), ('cleanup', 32), ('refused', 0))), 'request budget mismatch')
+                 for k, bound in (('total', 8192), ('product', 8072), ('control', 120), ('cleanup', 32), ('refused', 0)))
+                 and budget['total'] >= len(mutations) and budget['total'] == budget['product'] + budget['control']
+                 and 0 <= budget['control'] - budget['cleanup'] <= 88, 'request budget mismatch')
         else:
             need(False, 'invalid close inventory')
     if switched:
@@ -623,7 +625,7 @@ def reduce_case(rows, campaign, expected, pins):
                    'stale_cursor_rejected', 'healthy_subscriber_after_cancel', 'pin_released',
                    'volatile_verification_invalidated', 'elapsed_ms', 'verify_elapsed_ms', 'manual_progress_commands', 'automatic_polls', 'active_slots', 'fault_unset',
                    'source_cut_held', 'response_elapsed_ms', 'responsive_continued', 'only_disconnected_expired',
-                   'handlers', 'operations', 'requests', 'upstream', 'same_postgres_system', 'old_cursor_refused', 'old_key_survived', 'gap_commit_in_seed',
+                   'handlers', 'operations', 'requests', 'upstream', 'same_images', 'same_postgres_system', 'old_cursor_refused', 'old_key_survived', 'gap_commit_in_seed',
                    'pre_loss_acknowledged_boundary', 'unacknowledged_boundary', 'gap_commit', 'initial', 'following',
                    'changes', 'bytes', 'max_frame_bytes', 'confirmed', 'attempted', 'parent', 'seed', 'a', 'b',
                    'pinned', 'lag', 'duplicate', 'slot', 'frames_before_revocation', 'last', 'earliest', 'mapping')
@@ -633,6 +635,8 @@ def reduce_case(rows, campaign, expected, pins):
     for row in rows:
         if row['event'] in OBSERVATIONS and row['event'] != 'ms140_client_bags':
             selected = {k: row[k] for k in safe_fields if k in row and safe(row[k])}
+            if row['event'] == 'ms140_lineage_rebootstrap' and row.get('mode') == 'foreign-postgres':
+                selected.pop('gap_commit_in_seed', None)
             # Only synthetic values cross the trace boundary. Omit bindings and tokens.
             if row['event'] in ('ms140_client_frame', 'ms140_signed_page', 'ms140_applied') and 'rows' in row:
                 data = row['rows']

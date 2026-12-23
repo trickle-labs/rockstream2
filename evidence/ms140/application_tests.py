@@ -274,6 +274,21 @@ class Controls(unittest.TestCase):
         close['inventory'] = {}
         self.assertIn('close inventory mismatch', self.check_case(rows)['issues'])
 
+    def test_peak_and_budget_reconciliation(self):
+        rows = fixture()
+        close = next(r for r in rows if r['event'] == 'ms140_store_close')
+        close['mutations'][0]['after']['private'] = 48 << 20
+        close['inventory']['private'] = 48 << 20
+        close['stats']['live_bytes'] = 48 << 20
+        self.assertIn('close accounting mismatch', self.check_case(rows)['issues'])
+        for budget in (dict(total=0, product=0, control=0, cleanup=0, refused=0),
+                       dict(total=0, product=1, control=0, cleanup=0, refused=0),
+                       dict(total=1, product=0, control=1, cleanup=2, refused=0),
+                       dict(total=89, product=0, control=89, cleanup=0, refused=0)):
+            rows = fixture()
+            next(r for r in rows if r['event'] == 'ms140_store_close')['stats']['request_budget'] = budget
+            self.assertIn('request budget mismatch', self.check_case(rows)['issues'])
+
     def test_pending_prefix_is_not_double_counted(self):
         rows = fixture()
         mutation = copy.deepcopy(next(r for r in rows if r['event'] == 'ms140_store_close')['mutations'][0])
@@ -344,6 +359,10 @@ class Controls(unittest.TestCase):
                 row['case'] = 'idle_timeout-new-source'
         foreign_check = lambda: report.reduce_case(foreign, 'lineage', 'idle_timeout-new-source', PINS)
         self.assertNotIn('successor protection or continuation mismatch', foreign_check()['issues'])
+        foreign_boot['gap_commit_in_seed'] = True
+        projection = next(r for r in foreign_check()['observations'] if r['event'] == 'ms140_lineage_rebootstrap')
+        self.assertNotIn('gap_commit_in_seed', projection)
+        self.assertTrue(projection['same_images'])
         foreign_boot['inspect_elapsed_ns'] = -1
         self.assertIn('successor protection or continuation mismatch', foreign_check()['issues'])
         for key, value in [('peak_count', 767), ('peak_bytes', (48 << 20) - 3),
@@ -397,6 +416,7 @@ class Controls(unittest.TestCase):
         initial_close['inventory'] = {'private': 3}
         initial_close['stats'].update(live_count=1, live_bytes=3, failed_deletes=0)
         close['mutations'] = close['mutations'][1:]
+        close['stats']['request_budget'].update(total=4, product=4)
         reclaim.insert(reclaim.index(close), initial_close)
         for campaign, case, rows, required in [
             ('lineage', 'idle_timeout', lineage, 'ms140_lineage_fault_hit'),

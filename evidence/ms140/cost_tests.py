@@ -25,6 +25,8 @@ def fixture(point, identity):
     result += [event('ms140_wire', sent=1, received=1), event('worker_exit_sample', peak_rss_bytes=1, cpu_seconds=1)]
     result += [event('manual_stop'), event('drain_result'), event('worker_exit_sample', peak_rss_bytes=1, cpu_seconds=1)] if arm == 'recovery' else []
     result += [event('ms140_economics_expiry') for _ in range(3)] if arm == 'expiry' else []
+    stats = {'peak_count': 2, 'peak_bytes': 20, 'live_count': 1, 'live_bytes': 10,
+             'request_budget': {'total': 20, 'product': 20, 'control': 0, 'cleanup': 0, 'refused': 0}}
     mutations = []
     for window in range(1, 4):
         for i in range(4):
@@ -59,7 +61,7 @@ def fixture(point, identity):
                    event('ms140_economics_debt', window=window, objects=len(settled), bytes=sum(settled.values()))]
     result += [event('ms140_economics_delivery_state', window=0, index=None,
                      **{k: 0 for k in report.costs.DELIVERY_STATS}) for _ in range(16)]
-    result += [event('ms140_economics_measure', process_roles={}, object_counters={'peak_count': 1, 'peak_bytes': 1}) for _ in range(15)]
+    result += [event('ms140_economics_measure', process_roles={}, object_counters=copy.deepcopy(stats)) for _ in range(15)]
     count = {'one': 1, 'three': 3, 'slow': 1, 'recovery': 1, 'expiry': 1}.get(arm, 0)
     delivery, replay = {'slow': (3, 9), 'expiry': (0, 0)}.get(arm, (12 * count, 0))
     result += [event('ms140_economics_delivery', commit_to_client_ns=1) for _ in range(delivery)]
@@ -71,7 +73,7 @@ def fixture(point, identity):
     result += [event('ms140_control', operation='ack', success=True, latency_ns=1) for _ in range(units)]
     result += [event('ms140_economics_reservation', window=3, wal_ids=11, available=21)] if arm == 'recovery' else []
     result += [event('ms140_economics_resnapshot', elapsed_ns=1) for _ in range(3)] if arm == 'expiry' else []
-    result += [event('ms140_store_close', truncated=False, mutations=mutations),
+    result += [event('ms140_store_close', truncated=False, mutations=mutations, inventory={'ns/compacted/merged.sst': 10}, stats=copy.deepcopy(stats)),
                event('ms140_economics_complete', arm=arm, transactions=12, logical_mutations=48, elapsed_ns=1),
                event('silo_teardown', removed=True), event('silo_stop', returncode=0),
                event('silo_network_teardown', removed=True), event('cleanup_verified', fixture_id=identity),
@@ -223,7 +225,7 @@ class Tests(unittest.TestCase):
         rows.insert(4, {'event': 'worker_exit_sample', 'peak_rss_bytes': 100, 'cpu_seconds': 2.5})
         rows.insert(5, {'event': 'ms140_pull', 'slot': 9, 'ns': 100, 'latency_ns': 20, 'encoded_json_bytes': 12})
         rows.insert(6, {'event': 'ms140_unit_bytes', 'slot': 9, 'ns': 150, 'snapshot': True, 'duplicate': False, 'encoded_json_bytes': 10})
-        next(r for r in rows if r['event'] == 'ms140_economics_measure')['object_counters'] = {'peak_count': 46, 'peak_bytes': 400}
+        next(r for r in rows if r['event'] == 'ms140_economics_measure' and 'object_counters' in r)['object_counters'].update(peak_count=46, peak_bytes=400)
         result = report.reduce_case(rows, 'absent-0')
         self.assertEqual(result['proxy_peak_objects'], 46)
         self.assertEqual(result['proxy_peak_bytes'], 400)
@@ -301,6 +303,22 @@ class Tests(unittest.TestCase):
         self.assertIsNone(report.phase_evidence(rows, mutations)[0]['sampled_process_cpu_seconds']['worker'])
         rows[-1]['monotonic_ns'] = rows[0]['monotonic_ns']
         self.assertEqual(report.phase_evidence(rows, mutations), [])
+
+    def test_proxy_peaks_and_budget_reconcile(self):
+        for field, value in [('peak_count', 0), ('peak_bytes', 1)]:
+            rows = fixture('one-0', 'one-0')
+            next(r for r in rows if r['event'] == 'ms140_store_close')['stats'][field] = value
+            self.assertNotEqual(report.reduce_case(rows, 'one-0')['status'], 'observed')
+        for budget in (dict(total=0, product=1, control=0, cleanup=0, refused=0),
+                       dict(total=1, product=0, control=1, cleanup=2, refused=0),
+                       dict(total=89, product=0, control=89, cleanup=0, refused=0)):
+            rows = fixture('one-0', 'one-0')
+            next(r for r in rows if r['event'] == 'ms140_store_close')['stats']['request_budget'] = budget
+            self.assertIn('request budget mismatch', report.reduce_case(rows, 'one-0')['issues'])
+
+        rows = fixture('one-0', 'one-0')
+        next(r for r in rows if r['event'] == 'ms140_store_close')['stats']['request_budget'].update(total=0, product=0)
+        self.assertIn('request budget below mutation attempts', report.reduce_case(rows, 'one-0')['issues'])
 
     def test_cpu_and_mutations(self):
         rows = fixture('absent-0', 'one')
