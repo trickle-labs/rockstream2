@@ -109,6 +109,7 @@ class Controls(unittest.TestCase):
             if r['event'] in ('ms140_case', 'ms140_case_complete'):
                 r.update(campaign='predecessors', case='w5-0')
         events = [dict(event=e, status='active') for e in ('inspection', 'cold', 'cold_next', 'manual_stop', 'drain_result')]
+        events[-1].update(files=0, continuation='Low', ready_tail=709)
         events += [dict(event='advanced', mutations=size, cut=i+1)
                    for i, size in enumerate([4, 4, 4, 1, 1, 1])]
         events += [dict(event='control', command=f'activate {op} 1', status='rejected') for op in (2, 2, 3)]
@@ -204,15 +205,19 @@ class Controls(unittest.TestCase):
                dict(event='ms140_transition_lag_result', slot0_status='Tail', slot0_boundary=cuts[4],
                     slot1_error='RS_CURSOR_EXPIRED', slot1_pull_error='RS_CURSOR_EXPIRED',
                     only_disconnected_expired=True, response_elapsed_ms=2000)]
+        lag[0].update(grace_ack_status='pending', grace_ack_boundary=cuts[1], snapshot_request=2, grace_request=3)
+        lag[1].update(acknowledged_boundary=cuts[1], snapshot_request_before_retry=2, grace_request_before_retry=3,
+                      snapshot_last_before_retry=1, grace_last_before_retry=2, snapshot_last_after_a=2, grace_last_after_a=2)
+        lag[2].update(slot2_status='Tail', slot2_boundary=cuts[4], slot0_request=6, slot2_request=6, slot0_last=5, slot2_last=5)
         def verified_marker(suffix, index=1, **fields):
             return dict(event='ms140_transition_verified_' + suffix, operation=2,
                         pin_boundary=cuts[0], boundary=cuts[index], active_generation=1, **fields)
         cold = [verified_marker('before_crash', ack_status='pending'),
-                verified_marker('cold', status='pending', volatile_verification_invalidated=True),
+                verified_marker('cold', status='pending', protection=dict(pin_cut=100, cuts=[100, 200], acknowledged=[100, None, None]), volatile_verification_invalidated=True),
                 verified_marker('reject_unverified', status='rejected'),
                 verified_marker('catchup', 2, mapping=2, distinct_from_a=True),
                 verified_marker('active', 2, plan='indexed', generation=2, protected_pin=True, elapsed_ms=20000)]
-        for case, markers, slots, length in [('auto-progress', auto, (0, 1), 4), ('lag-grace', lag, (0,), 5),
+        for case, markers, slots, length in [('auto-progress', auto, (0, 1), 4), ('lag-grace', lag, (0, 2), 5),
                                              ('verified-cold', cold, (0,), 3)]:
             rows = fixture()
             for row in rows:

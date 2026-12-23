@@ -205,6 +205,9 @@ def reduce_case(rows, campaign, expected, pins):
                     'renamed': ('ms140_rejection',), 'identity': ('ms140_rejection', 'ms140_before_image_absent'),
                     'generated': ('ms140_rejection',), 'note-over': ('ms140_rejection',)}.get(expected, ())
     elif campaign == 'predecessors':
+        drained = one('drain_result')
+        need((drained.get('files'), drained.get('continuation'), drained.get('ready_tail')) == (0, 'Low', 709),
+             'predecessor drain mismatch')
         if is_w5:
             required = ('inspection', 'cold', 'cold_next', 'drain_result', 'manual_stop')
             advances = all_of('advanced')
@@ -499,6 +502,8 @@ def reduce_case(rows, campaign, expected, pins):
         need(len(cuts) == 3 and all(type(c) is list and len(c) == 3 and c[0] == i for i, c in enumerate(cuts, 1))
              and all(r.get('operation') == 2 and r.get('pin_boundary') == cuts[0] for r in records)
              and all(r.get('boundary') == cuts[1] and r.get('active_generation') == 1 for r in records[:3])
+             and cold.get('protection') == dict(pin_cut=cuts[0][1], cuts=[cuts[0][1], cuts[1][1]],
+                                                 acknowledged=[cuts[0][1], None, None])
              and verified.get('ack_status') == 'pending' and cold.get('status') == 'pending'
              and cold.get('volatile_verification_invalidated') is True and rejected.get('status') == 'rejected'
              and caught.get('boundary') == active.get('boundary') == cuts[2]
@@ -527,6 +532,16 @@ def reduce_case(rows, campaign, expected, pins):
         queued, cancelled, outcome = (one(e) for e in required)
         cuts = [r.get('boundary') for r in all_of('ms140_combined_applied') if r.get('slot') == 0]
         need(len(cuts) == 5 and all(type(c) is list and len(c) == 3 and c[0] == i for i, c in enumerate(cuts, 1))
+             and cuts == [r.get('boundary') for r in all_of('ms140_combined_applied') if r.get('slot') == 2]
+             and queued.get('grace_ack_status') == 'pending'
+             and queued.get('grace_ack_boundary') == cancelled.get('acknowledged_boundary') == cuts[1]
+             and queued.get('snapshot_request') == cancelled.get('snapshot_request_before_retry') == 2
+             and queued.get('grace_request') == cancelled.get('grace_request_before_retry') == 3
+             and cancelled.get('snapshot_last_before_retry') == 1 and cancelled.get('grace_last_before_retry') == 2
+             and cancelled.get('snapshot_last_after_a') == cancelled.get('grace_last_after_a') == 2
+             and outcome.get('slot2_status') == 'Tail' and outcome.get('slot2_boundary') == cuts[4]
+             and outcome.get('slot0_request') == outcome.get('slot2_request') == 6
+             and outcome.get('slot0_last') == outcome.get('slot2_last') == 5
              and queued.get('boundary') == cancelled.get('head_before_d') == cuts[3]
              and queued.get('ack_status') == 'pending' and cancelled.get('source_cut_held') == cuts[3][1]
              and cancelled.get('reason') == 'capacity' and cancelled.get('status') == 'cancelled'
