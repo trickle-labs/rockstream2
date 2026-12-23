@@ -235,6 +235,13 @@ class Run(base.Run):
                     if child.poll() is None:
                         kill_group()
                     child.wait(timeout=5)
+                    if child.returncode and child.stderr and not child.stderr.closed:
+                        try:
+                            text = child.stderr.read(4096)
+                            if text:
+                                record("worker_stderr", returncode=child.returncode, stderr=text)
+                        except Exception:
+                            pass
                     # Darwin reports bytes; Linux reports KiB. This cumulative maximum
                     # conservatively includes workers that exited before this context.
                     peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
