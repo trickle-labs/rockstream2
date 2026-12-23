@@ -39,7 +39,8 @@ class FixtureTests(unittest.TestCase):
                   patch.object(fixture, "local_endpoint", unlocked),
                   patch.object(fixture.replacement, "source_pin", return_value=("a" * 40, "b" * 64)),
                   patch.object(fixture, "ids", return_value=[]),
-                  patch.object(fixture, "docker", side_effect=["image", RuntimeError("failed")]),
+                  patch.object(fixture, "docker", side_effect=RuntimeError("failed")),
+                  patch.object(fixture, "check_daemon"),
                   patch.object(fixture, "cleanup") as cleanup):
                 with self.assertRaisesRegex(RuntimeError, "raw diagnostics suppressed"):
                     with fixture.fixture("a" * 40, "b" * 64, binary, digest, 0, "case"):
@@ -57,19 +58,6 @@ class FixtureTests(unittest.TestCase):
             self.assertEqual((store, case, bounded), ("store", "case", True))
             yield "raw", None
 
-        class Connection:
-            def __init__(self, *args, **kwargs):
-                pass
-
-            def request(self, *args):
-                pass
-
-            def getresponse(self):
-                return type("Response", (), {"status": 200})()
-
-            def close(self):
-                pass
-
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "binary"
             binary.write_bytes(b"fixture")
@@ -82,15 +70,90 @@ class FixtureTests(unittest.TestCase):
                   patch.object(fixture, "docker", side_effect=["image", "network", "c" * 64]),
                   patch.object(fixture.replacement, "inspect_fixture_container", return_value=container),
                   patch.object(fixture.replacement, "backend", backend),
-                  patch.object(fixture, "HTTPConnection", Connection),
+                  patch.object(fixture, "healthy", return_value=True),
                   patch.object(fixture.base, "scenario", scenario),
                   patch.object(fixture.replacement, "Run", return_value="run"),
                   patch.object(fixture.replacement, "record_fixture_pin") as pin,
+                  patch.object(fixture, "check_daemon"),
                   patch.object(fixture, "cleanup") as cleanup):
                 with fixture.fixture("a" * 40, "b" * 64, binary, digest, 5, "case") as (run, _, _):
                     self.assertEqual(run, "run")
                     pin.assert_called_once_with("run", "case", "a" * 40, "b" * 64, digest, fixture.PG_SETTINGS)
                 cleanup.assert_called_once()
+
+    def test_ambiguous_launch_requires_external_reconciliation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "binary"
+            binary.write_bytes(b"fixture")
+            digest = hashlib.sha256(b"fixture").hexdigest()
+            with (patch.object(fixture, "lock_fixture", unlocked),
+                  patch.object(fixture, "local_endpoint", unlocked),
+                  patch.object(fixture.replacement, "source_pin", return_value=("a" * 40, "b" * 64)),
+                  patch.object(fixture, "ids", return_value=[]),
+                  patch.object(fixture, "docker", side_effect=["image", RuntimeError("timeout")]),
+                  patch.object(fixture, "cleanup") as cleanup,
+                  patch.object(fixture.replacement, "record") as record):
+                with self.assertRaisesRegex(RuntimeError, "timeout"):
+                    with fixture.fixture("a" * 40, "b" * 64, binary, digest, 0, "case"):
+                        self.fail("ambiguous launch should fail")
+                cleanup.assert_not_called()
+                events = [(call.args[0], call.kwargs) for call in record.call_args_list]
+                start = next(fields for event, fields in events if event == "fixture_start")
+                pending = next(fields for event, fields in events if event == "reconciliation_required")
+                self.assertEqual(pending["stage"], "network-create")
+                self.assertEqual(start["network_name"], pending["network_name"])
+                self.assertEqual(start["container_name"], pending["container_name"])
+                self.assertNotIn("cleanup_verified", [event for event, _ in events])
+
+    def test_health_is_bounded_and_sanitized(self):
+        with patch.object(fixture.subprocess, "run", return_value=type("R", (), {"returncode": 0, "stdout": "200"})()) as run:
+            self.assertTrue(fixture.healthy(1234))
+            args, kwargs = run.call_args
+            self.assertEqual(kwargs["timeout"], 2)
+            self.assertIn("--max-time", args[0])
+            self.assertEqual(kwargs["stderr"], fixture.subprocess.DEVNULL)
+
+    def test_daemon_identity_is_required(self):
+        with patch.object(fixture, "docker", return_value="wrong Docker Desktop 29.10.1"):
+            with self.assertRaisesRegex(RuntimeError, "unexpected Docker daemon"):
+                fixture.check_daemon()
+
+    def test_subprocess_interruption_propagates(self):
+        with patch.object(fixture.subprocess, "run", side_effect=InterruptedError("signal")):
+            with self.assertRaises(InterruptedError):
+                fixture.healthy(1234)
+            with self.assertRaises(InterruptedError):
+                fixture.docker("info")
+
+    def test_nested_interruption_is_not_lost(self):
+        try:
+            try:
+                raise InterruptedError("signal")
+            except InterruptedError:
+                raise RuntimeError("teardown failed")
+        except RuntimeError as error:
+            self.assertTrue(fixture.interrupted(error))
+
+    def test_cleanup_failure_never_claims_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "binary"
+            binary.write_bytes(b"fixture")
+            digest = hashlib.sha256(b"fixture").hexdigest()
+            with (patch.object(fixture, "lock_fixture", unlocked),
+                  patch.object(fixture, "local_endpoint", unlocked),
+                  patch.object(fixture.replacement, "source_pin", return_value=("a" * 40, "b" * 64)),
+                  patch.object(fixture, "ids", return_value=[]),
+                  patch.object(fixture, "docker", side_effect=RuntimeError("image failure")),
+                  patch.object(fixture, "check_daemon"),
+                  patch.object(fixture, "cleanup", side_effect=RuntimeError("cleanup failure")),
+                  patch.object(fixture.replacement, "record") as record):
+                with self.assertRaisesRegex(RuntimeError, "cleanup failure"):
+                    with fixture.fixture("a" * 40, "b" * 64, binary, digest, 0, "case"):
+                        self.fail("setup should fail")
+                events = [(call.args[0], call.kwargs) for call in record.call_args_list]
+                self.assertNotIn("cleanup_verified", [event for event, _ in events])
+                self.assertEqual(next(fields["stage"] for event, fields in events
+                                      if event == "reconciliation_required"), "cleanup")
 
     def test_cleanup_removes_only_owned_partial_network(self):
         nid = "a" * 64

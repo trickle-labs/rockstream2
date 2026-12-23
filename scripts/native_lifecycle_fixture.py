@@ -10,14 +10,14 @@ import tempfile
 import subprocess
 import time
 import traceback
-from contextlib import closing, contextmanager
-from http.client import HTTPConnection
+from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
 PG_SETTINGS = "5c07ee5cf774cbd4a27ee152c00d361ae10d163b9804ddbdc5671640b7178086"
 LOCK = Path("/private/tmp/ms110-single-runner.lock")
 LABEL = "rockstream.ms110.fixture"
+DAEMON_ID = "5cfbcc23-d323-498f-a0bd-d841b48ff27a"
 
 spec = importlib.util.spec_from_file_location("native_replacement", Path(__file__).with_name("check-native-replacement.py"))
 replacement = importlib.util.module_from_spec(spec)
@@ -29,11 +29,18 @@ def docker(*args):
     try:
         result = subprocess.run(["docker", *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 text=True, timeout=10, check=False)
+    except InterruptedError:
+        raise
     except (OSError, subprocess.TimeoutExpired):
         raise RuntimeError("Docker command unavailable or timed out") from None
     if result.returncode:
         raise RuntimeError("Docker command failed")
     return result.stdout.strip()
+
+
+def check_daemon():
+    if docker("info", "--format", "{{.ID}} {{.OperatingSystem}} {{.ServerVersion}}") != f"{DAEMON_ID} Docker Desktop 29.10.1":
+        raise RuntimeError("unexpected Docker daemon")
 
 
 @contextmanager
@@ -48,8 +55,7 @@ def local_endpoint():
             os.environ.clear()
             os.environ.update(PATH=original["PATH"], HOME=home, CURL_HOME=home,
                               NO_PROXY="*", DOCKER_HOST=endpoint.as_uri(), LC_ALL="C", TZ="UTC")
-            if docker("info", "--format", "{{.OperatingSystem}} {{.ServerVersion}}") != "Docker Desktop 29.10.1":
-                raise RuntimeError("unexpected Docker daemon")
+            check_daemon()
             yield
         finally:
             os.environ.clear()
@@ -106,6 +112,28 @@ def ids(kind, fixture_id=None):
     label = LABEL if fixture_id is None else f"{LABEL}={fixture_id}"
     args = ("ps", "-aq", "--no-trunc") if kind == "container" else ("network", "ls", "-q", "--no-trunc")
     return docker(*args, "--filter", f"label={label}").splitlines()
+
+
+def healthy(port):
+    try:
+        result = subprocess.run(
+            ["curl", "-q", "--silent", "--output", os.devnull, "--write-out", "%{http_code}",
+             "--connect-timeout", "1", "--max-time", "1", f"http://127.0.0.1:{port}/minio/health/cluster"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=2, check=False,
+        )
+    except InterruptedError:
+        raise
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0 and result.stdout == "200"
+
+
+def interrupted(error):
+    while error is not None:
+        if isinstance(error, (InterruptedError, KeyboardInterrupt, SystemExit)):
+            return True
+        error = error.__context__
+    return False
 
 
 def cleanup(fixture_id, container_name, network_name):
@@ -173,48 +201,79 @@ def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case):
         fixture_id = uuid4().hex
         network_name, container_name = f"ms120-fixture-{fixture_id}", f"ms120-silo-{fixture_id}"
         replacement.record("fixture_start", fixture_id=fixture_id, case=case, count=count,
-                           revision=revision, binary_sha256=binary_sha256)
+                           network_name=network_name, container_name=container_name,
+                           daemon_id=DAEMON_ID, image=replacement.SILO_IMAGE,
+                           revision=revision, binary_sha256=binary_sha256,
+                           docker_timeout_seconds=10, health_attempts=30, health_seconds=30,
+                           cleanup_max_commands=16)
+        launch_pending = False
+        reconcile = False
+        stage = "image"
         try:
             docker("image", "inspect", "--format", "{{.Id}}", replacement.SILO_IMAGE)
+            stage = "network-create"
+            launch_pending = True
             docker("network", "create", "--driver", "bridge", "--label", f"{LABEL}={fixture_id}", network_name)
+            launch_pending = False
+            stage = "container-create"
+            launch_pending = True
             cid = docker("run", "-d", "--rm", "--pull=never", "--name", container_name,
                          "--label", f"{LABEL}={fixture_id}", "--network", network_name,
                          "--publish", "127.0.0.1::9000", "--memory=1g", "--memory-swap=1g",
                          "--cpus=2", "--pids-limit=128", "--tmpfs", f"/data:{replacement.SILO_DATA_TMPFS}",
                          "-e", "MINIO_ROOT_USER=rockstream-local", "-e", "MINIO_ROOT_PASSWORD=rockstream-local-test-only",
                          replacement.SILO_IMAGE, "server", "/data")
+            launch_pending = False
+            stage = "attestation"
             if not re.fullmatch(r"[0-9a-f]{64}", cid):
                 raise RuntimeError("invalid Silo container ID")
+            check_daemon()
             container = replacement.inspect_fixture_container(cid)
             bindings = container["NetworkSettings"]["Ports"]["9000/tcp"]
             if len(bindings) != 1 or bindings[0]["HostIp"] != "127.0.0.1":
                 raise RuntimeError("Silo endpoint is not loopback-only")
             port = int(bindings[0]["HostPort"])
             with replacement.backend(port, cid, fixture_id, require_internal=False) as store:
+                stage = "health"
                 deadline = time.monotonic() + 30
                 for attempt in range(1, 31):
-                    try:
-                        with closing(HTTPConnection("127.0.0.1", port, timeout=1)) as conn:
-                            conn.request("GET", "/minio/health/cluster")
-                            if conn.getresponse().status == 200:
-                                break
-                    except OSError:
-                        pass
                     if time.monotonic() >= deadline:
                         raise RuntimeError("Silo readiness deadline")
+                    ready = healthy(port)
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("Silo readiness deadline")
+                    if ready:
+                        break
                     time.sleep(0.25)
                 else:
                     raise RuntimeError("Silo health request cap")
                 replacement.record("health", setup_requests=attempt)
+                stage = "scenario"
                 with base.scenario(binary, store, case, bounded=True) as (raw, _):
                     run = replacement.Run(raw, count, case)
                     replacement.record_fixture_pin(run, case, revision, tree_sha256, binary_sha256, PG_SETTINGS)
                     yield run, base, replacement
-        except Exception as error:
+        except BaseException as error:
+            reconcile = launch_pending or interrupted(error)
             frames = traceback.extract_tb(error.__traceback__, limit=-12)
             replacement.record("failure", kind=type(error).__name__,
                                locations=[(Path(f.filename).name, f.lineno, f.name) for f in frames])
+            if reconcile:
+                raise
             raise RuntimeError("fixture or case failed; raw diagnostics suppressed") from None
         finally:
-            cleanup(fixture_id, container_name, network_name)
-            replacement.record("cleanup_verified", fixture_id=fixture_id)
+            if reconcile:
+                replacement.record("reconciliation_required", fixture_id=fixture_id, stage=stage,
+                                   network_name=network_name, container_name=container_name,
+                                   daemon_id=DAEMON_ID)
+            else:
+                try:
+                    check_daemon()
+                    cleanup(fixture_id, container_name, network_name)
+                    check_daemon()
+                except BaseException:
+                    replacement.record("reconciliation_required", fixture_id=fixture_id, stage="cleanup",
+                                       network_name=network_name, container_name=container_name,
+                                       daemon_id=DAEMON_ID)
+                    raise
+                replacement.record("cleanup_verified", fixture_id=fixture_id)
