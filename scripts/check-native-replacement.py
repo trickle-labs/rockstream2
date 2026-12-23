@@ -2471,6 +2471,23 @@ def seed_inventory(run, objects, byte_count, cutoff_ms, eligible_objects=None, e
     return eligible, newer
 
 
+def assert_writable_checkpoints(expected_refs, references):
+    prior = expected_checkpoint_state(expected_refs)
+    actual = expected_checkpoint_state(references)
+    now_ms = int(time.time() * 1000)
+    for identity, expiry in prior.items():
+        if expiry is None or expiry > now_ms:
+            require(identity in actual, "still-live checkpoint reference was removed")
+            equal(actual[identity], expiry)
+    for identity, expiry in actual.items():
+        if identity not in prior:
+            # A writable owner's compactor may create a short-lived expiring checkpoint.
+            require(
+                expiry is not None,
+                "unexpected non-expiring checkpoint reference appeared during writable reopen",
+            )
+
+
 def continue_after_physical_boundary(
     run,
     current,
@@ -2491,8 +2508,6 @@ def continue_after_physical_boundary(
                 references["recovery"],
                 {"continuation": "Low", "ready_tail": expected_ready_tail_after},
             )
-        if expected_refs is not None:
-            assert_checkpoint_state(expected_refs, expected_checkpoint_state(references))
         if stage is not None:
             record(
                 "reopen_ready_observation",
@@ -2501,6 +2516,8 @@ def continue_after_physical_boundary(
                 references=references,
                 inventory=run.bucket.inventory(),
             )
+        if expected_refs is not None:
+            assert_writable_checkpoints(expected_refs, references)
         run.observe(ask, current)
         next_state = run.change(current, dml, keys or [("O", 102)])
         run.observe(ask, next_state)
@@ -2520,20 +2537,7 @@ def continue_after_physical_boundary(
                 inventory=run.bucket.inventory(),
             )
             if expected_refs is not None:
-                prior = expected_checkpoint_state(expected_refs)
-                actual = expected_checkpoint_state(updated_references)
-                now_ms = int(time.time() * 1000)
-                for identity, expiry in prior.items():
-                    if expiry is None or expiry > now_ms:
-                        require(identity in actual, "still-live checkpoint reference was removed")
-                        equal(actual[identity], expiry)
-                for identity, expiry in actual.items():
-                    if identity not in prior:
-                        # A writable owner's compactor may create a short-lived expiring checkpoint.
-                        require(
-                            expiry is not None,
-                            "unexpected non-expiring checkpoint reference appeared during update",
-                        )
+                assert_writable_checkpoints(expected_refs, updated_references)
     stats = run.bucket.stats()
     record(
         "continuation_update_storage",
