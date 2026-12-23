@@ -15,12 +15,21 @@ RUST = [
     'cargo test -p rock-runtime --locked p25_ -- --test-threads=1 --show-output',
 ]
 FETCH = 'cargo fetch --locked'
+NATIVE_REPLACEMENT_PYTHON = 'python3 -B scripts/native_replacement_tests.py'
 WORKSPACE_PYTHON = 'python3 -B -m unittest discover -s tests -p test_*.py'
 PROBE_PYTHON = 'python3 -B -m unittest discover -s probes/g0-2 -p test_*.py'
 DEPENDENCIES = 'python3 scripts/check-dependencies.py'
 CROSS_TERM = 'python3 scripts/check-cross-term.py'
 POSTGRES = 'python3 scripts/check-postgres.py'
-FULL = RUST + [FETCH, WORKSPACE_PYTHON, PROBE_PYTHON, DEPENDENCIES, CROSS_TERM, POSTGRES]
+FULL = RUST + [
+    FETCH,
+    NATIVE_REPLACEMENT_PYTHON,
+    WORKSPACE_PYTHON,
+    PROBE_PYTHON,
+    DEPENDENCIES,
+    CROSS_TERM,
+    POSTGRES,
+]
 
 
 class FastCommands(unittest.TestCase):
@@ -61,7 +70,7 @@ if [ "$command" = "$FAIL_COMMAND" ]; then exit 23; fi
     def test_focused_commands(self):
         for mode, expected in (
             ('semantic', ['cargo test --workspace --locked --offline -- --skip p25_', CROSS_TERM]),
-            ('workspace', RUST + [FETCH, WORKSPACE_PYTHON, DEPENDENCIES, CROSS_TERM]),
+            ('workspace', RUST + [FETCH, NATIVE_REPLACEMENT_PYTHON, WORKSPACE_PYTHON, DEPENDENCIES, CROSS_TERM]),
             ('probe-python', [PROBE_PYTHON]),
             ('postgres', [POSTGRES]),
         ):
