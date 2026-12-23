@@ -25,6 +25,8 @@ def _check_view(ask, state, generation, plan, equal):
 
 def _pin(run, ask, state, equal):
     expected = {'status': 'protected', 'id': 1, 'cut': state['cut'],
+                'logical': 1, 'physical': 1, 'sequence': state['sequence'],
+                'xid': state['lineage']['receipt'][1], 'mapping': 1,
                 'rows': [[*row, weight] for row, weight in sorted(sales(state).items())]}
     equal(ask('protect 1'), expected)
     return expected
@@ -169,7 +171,7 @@ def replacement_drop(run, base, proof):
                        stale_cursor_rejected=True, pin_released=True)
                 record('ms140_transition_pin_observation', pin_id=pin['id'],
                        cut=pin['cut'], response_fields=sorted(pin),
-                       generation_and_lineage_returned=False)
+                       generation_and_lineage_returned=True)
         finally:
             if client is not None:
                 client.close()
@@ -199,8 +201,9 @@ def cancel_cold(run, base, proof):
                 pending_ack = client.call(ask, 'ack', client.token, mutation=True)
                 require(type(pending_ack) is dict and pending_ack.get('status') == 'pending',
                         f'acknowledgement was not deferred during backfill: {pending_ack!r}')
-                # Pending has no durable request outcome; retry the same request after cancel.
-                client.request = ack_request
+                # Pending has no durable request outcome; the shared client must preserve it.
+                require(client.request == ack_request,
+                        'pending acknowledgement advanced the client request')
                 pending_status = ask('status')
                 require(pending_status.get('status') == 'pending'
                         and pending_status.get('operation') == 2,

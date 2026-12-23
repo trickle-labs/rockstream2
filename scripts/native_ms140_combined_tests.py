@@ -123,8 +123,9 @@ class FakeRun(PriorRun):
                 'sequence': self.head['sequence'], 'query': 8,
                 'types': ['text', 'bigint', 'numeric'], 'scale': 2, 'rows': rows}
 
-    def issue(self, slot, generation, position, offset, snapshot):
-        token = f't{slot}:{generation}:{position}:{offset}:{int(snapshot)}'
+    def issue(self, slot, generation, position, offset, snapshot, stage='h'):
+        payload = f'{slot:02x}{generation:016x}{position:016x}{offset:02x}{int(snapshot):02x}'
+        token = stage + payload.rjust(64, '0')
         self.tokens[token] = (slot, generation, position, offset, snapshot)
         return token
 
@@ -164,7 +165,9 @@ class FakeRun(PriorRun):
         if command.startswith('protect '):
             number = int(command.split()[1])
             rows = [[*row, weight] for row, weight in sorted(sales(self.head).items())]
-            self.pin = {'status': 'protected', 'id': number, 'cut': self.head['cut'], 'rows': rows}
+            self.pin = {'status': 'protected', 'id': number, 'cut': self.head['cut'],
+                        'logical': 1, 'physical': 1, 'sequence': self.head['sequence'],
+                        'xid': self.head['lineage']['receipt'][1], 'mapping': 1, 'rows': rows}
             return self.pin
         if command.startswith('protected '):
             number = int(command.split()[1])
@@ -203,7 +206,7 @@ class FakeRun(PriorRun):
             self.subs[slot] = sub
             position = sub['position']
             return {'status': 'registered', 'generation': generation,
-                    'token': self.issue(slot, generation, position, 0, True),
+                    'token': self.issue(slot, generation, position, 0, True, 'h'),
                     'binding': f'b{slot}-{generation}'}
         if not sub['active'] or generation != sub['generation']:
             return {'error': 'denied'}
@@ -239,7 +242,9 @@ class FakeRun(PriorRun):
         value = {'kind': kind, 'snapshot': snapshot, 'sequence': current['sequence'],
                  'cut': current['cut'], 'xid': current['lineage']['receipt'][1],
                  'ordinal': offset, 'rows': rows,
-                 'token': self.issue(slot, generation, position, offset + 1, snapshot),
+                 'token': self.issue(slot, generation, position, offset + 1, snapshot,
+                                     'A' if kind == 'begin' else 'e' if kind == 'end'
+                                     else chr(ord('A') + offset)),
                  'member': 'view' if kind == 'rows' else None, 'last': kind == 'rows',
                  'binding': f'b{slot}-{generation}'}
         return value

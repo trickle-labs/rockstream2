@@ -5,6 +5,8 @@ import os
 import sqlite3
 import stat
 
+MAX_ROW_ORDINAL = 9
+
 
 class Client:
     def __init__(self, directory, binding, members):
@@ -55,9 +57,21 @@ class Client:
                        for k in ('sequence', 'cut', 'xid', 'ordinal'))
                 or type(value['rows']) is not list or len(value['rows']) > 8
                 or type(value['token']) is not str or not value['token']
-                or len(value['token'].encode()) > 1024 or value['binding'] != self.binding):
+                or len(value['token']) > 1024 or value['binding'] != self.binding):
             raise ValueError('invalid frame')
         kind = value['kind']
+        if kind == 'begin':
+            stage = 'A'
+        elif kind == 'end':
+            stage = 'e'
+        elif 1 <= value['ordinal'] <= MAX_ROW_ORDINAL:
+            stage = chr(ord('A') + value['ordinal'])
+        else:
+            raise ValueError('invalid frame ordinal')
+        token = value['token']
+        if (len(token) != 65 or not token.isascii() or token[0] != stage
+                or any(c not in '0123456789abcdef' for c in token[1:])):
+            raise ValueError('invalid frame token')
         identity = (value['sequence'], value['cut'], value['xid'], value['snapshot'])
         if kind == 'begin':
             if self.pending is not None or value['ordinal'] != 0 or value['rows'] or value['member'] is not None or value['last']:
@@ -76,7 +90,7 @@ class Client:
             raise ValueError('missing or reordered frame')
         if kind == 'rows':
             member = value['member']
-            if (len(p['finished']) >= len(self.members) or member != self.members[len(p['finished'])] or p['ordinal'] > 66
+            if (len(p['finished']) >= len(self.members) or member != self.members[len(p['finished'])]
                     or (not value['rows'] and not value['last'])):
                 raise ValueError('invalid member')
             edits = []

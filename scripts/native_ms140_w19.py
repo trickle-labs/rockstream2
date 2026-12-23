@@ -50,7 +50,8 @@ class Subscription:
         value = ask(command + (f' {token}' if token is not None else ''))
         self.record('ms140_app_control', slot=self.slot, operation=operation,
                     latency_ns=time.monotonic_ns() - start, success='error' not in value)
-        if mutation and 'error' not in value:
+        if mutation and type(value) is dict and value.get('status') in (
+                'registered', 'acked', 'renewed', 'cancelled'):
             self.request = request
         return value
 

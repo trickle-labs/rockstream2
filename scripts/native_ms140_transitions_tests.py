@@ -123,7 +123,9 @@ class FakeRun(CombinedRun):
 
 class TransitionTests(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch.object(transitions.time, 'sleep'))
+        pause = patch.object(transitions.time, 'sleep')
+        pause.start()
+        self.addCleanup(pause.stop)
 
     def proof(self, events):
         def verify_inspection(actual, expected, count):
@@ -160,6 +162,11 @@ class TransitionTests(unittest.TestCase):
                             for name, data in events))
         self.assertTrue(any(name == 'ms140_transition_recreated'
                             and data['stale_cursor_rejected'] for name, data in events))
+        pin_event = next(data for name, data in events
+                         if name == 'ms140_transition_pin_observation')
+        self.assertTrue(pin_event['generation_and_lineage_returned'])
+        self.assertTrue({'logical', 'physical', 'sequence', 'xid', 'mapping'}
+                        <= set(pin_event['response_fields']))
         self.assertEqual(sum(command.startswith('build 4 0 ') for command in run.commands), 1)
 
     def test_pending_backfill_survives_cold_cancel_and_sibling_delivery(self):

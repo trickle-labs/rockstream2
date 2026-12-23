@@ -149,7 +149,9 @@ class MetadataTests(unittest.TestCase):
 
 class CostsTests(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch.object(costs, 'active_metadata', return_value=set()))
+        active = patch.object(costs, 'active_metadata', return_value=set())
+        active.start()
+        self.addCleanup(active.stop)
 
     def test_watermark_requires_one_exact_observed_sst_and_completed_merge(self):
         def require(ok, message):

@@ -172,7 +172,11 @@ class FakeRun(SourceRun):
                 'rows': [[list(row), weight] for row, weight in sorted(self.bag().items())]}
 
     def token(self, slot, sequence, snapshot, offset):
-        value = f't{slot}-{self.slots[slot]["generation"]}-{sequence}-{int(snapshot)}-{offset}'
+        stage = {0: 'h', 1: 'A', 2: 'B', 3: 'e'}.get(offset)
+        if stage is None:
+            raise AssertionError('fake cursor exceeded the protocol stages')
+        payload = f'{slot:02x}{self.slots[slot]["generation"]:016x}{sequence:016x}{int(snapshot):02x}{offset:02x}'
+        value = stage + payload.rjust(64, '0')
         self.tokens[value] = (slot, sequence, snapshot, offset)
         return value
 

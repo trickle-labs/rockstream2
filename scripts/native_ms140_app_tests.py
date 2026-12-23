@@ -6,7 +6,9 @@ from native_ms140_app import Client
 
 
 def frame(kind, ordinal, *, member=None, rows=None, last=False, snapshot=True,
-          sequence=1, cut=10, xid=0, binding='deployment.slot/target', token='private'):
+          sequence=1, cut=10, xid=0, binding='deployment.slot/target', token=None):
+    stage = 'A' if kind == 'begin' else 'e' if kind == 'end' else chr(ord('A') + ordinal)
+    token = token if token is not None else stage + '0' * 64
     return dict(kind=kind, ordinal=ordinal, member=member, rows=rows or [], last=last,
                 snapshot=snapshot, sequence=sequence, cut=cut, xid=xid, binding=binding, token=token)
 
@@ -24,40 +26,67 @@ class DurableClientTests(unittest.TestCase):
         self.client.close()
         self.client = Client(self.directory.name, 'deployment.slot/target', ('orders', 'balances'))
 
-    def unit(self, rows=None, **identity):
+    def unit(self, rows=None, *, end_token=None, **identity):
         return [frame('begin', 0, **identity),
                 frame('rows', 1, member='orders', rows=rows or [[1, 7, '100', 1]], last=True, **identity),
                 frame('rows', 2, member='balances', last=True, **identity),
-                frame('end', 3, **identity)]
+                frame('end', 3, token=end_token, **identity)]
 
     def apply(self, frames):
         for item in frames:
             result = self.client.frame(item)
         return result
 
+    def test_token_is_exact_lowercase_hex_and_matches_frame_stage(self):
+        invalid = (
+            frame('begin', 0, token='B' + '0' * 64),
+            frame('begin', 0, token='A' + '0' * 63),
+            frame('begin', 0, token='A' + '0' * 63 + 'G'),
+            frame('begin', 0, token='A' + '0' * 63 + 'A'),
+        )
+        for value in invalid:
+            with self.subTest(token=value['token']):
+                self.client.pending = None
+                with self.assertRaises(ValueError):
+                    self.client.frame(value)
+
+        self.client.pending = None
+        self.client.frame(frame('begin', 0))
+        with self.assertRaises(ValueError):
+            self.client.frame(frame('rows', 1, member='orders', last=True, token='A' + '0' * 64))
+        with self.assertRaises(ValueError):
+            self.client.frame(frame('rows', 10, member='orders', last=True))
+
+        self.reopen()
+        self.client.frame(frame('begin', 0))
+        self.client.frame(frame('rows', 1, member='orders', last=True))
+        self.client.frame(frame('rows', 2, member='balances', last=True))
+        with self.assertRaises(ValueError):
+            self.client.frame(frame('end', 3, token='J' + '0' * 64))
+
     def test_atomic_reopen_and_duplicate_before_ack(self):
         unit = self.unit()
-        self.assertEqual(self.apply(unit), 'private')
+        self.assertEqual(self.apply(unit), frame('end', 3)['token'])
         self.reopen()
         self.assertEqual(self.client.bag('orders'), {(1, 7, '100'): 1})
         self.assertEqual(self.client.bag('balances'), {})
-        self.assertEqual(self.client.cursor, 'private')
-        self.assertEqual(self.apply(unit), 'private')
+        self.assertEqual(self.client.cursor, frame('end', 3)['token'])
+        self.assertEqual(self.apply(unit), frame('end', 3)['token'])
         self.reopen()
         self.assertEqual(self.client.bag('orders'), {(1, 7, '100'): 1})
         delta = self.unit(rows=[[1, 7, '100', -1], [2, 7, '100', 1]],
-                          snapshot=False, sequence=2, cut=11, xid=9, token='next')
-        self.assertEqual(self.apply(delta), 'next')
+                          snapshot=False, sequence=2, cut=11, xid=9)
+        self.assertEqual(self.apply(delta), frame('end', 3, snapshot=False, sequence=2, cut=11, xid=9)['token'])
         self.assertEqual(self.client.bag('orders'), {(2, 7, '100'): 1})
 
     def test_failure_during_apply_rolls_back_after_reopen(self):
         self.apply(self.unit())
         delta = self.unit(rows=[[1, 7, '100', -1], [2, 7, '100', -1]],
-                          snapshot=False, sequence=2, cut=11, xid=9, token='next')
+                          snapshot=False, sequence=2, cut=11, xid=9)
         with self.assertRaises(ValueError):
             self.apply(delta)
         self.reopen()
-        self.assertEqual(self.client.cursor, 'private')
+        self.assertEqual(self.client.cursor, frame('end', 3)['token'])
         self.assertEqual(self.client.bag('orders'), {(1, 7, '100'): 1})
 
     def test_incomplete_wrong_binding_and_missing_frames(self):
@@ -81,11 +110,11 @@ class DurableClientTests(unittest.TestCase):
             self.client.frame(frame('rows', 1, member='balances', last=True))
         self.reopen()
         self.apply(self.unit())
-        replay = self.unit(token='different')
+        replay = self.unit(end_token='e' + '1' * 64)
         with self.assertRaises(ValueError):
             self.apply(replay)
         self.reopen()
-        self.assertEqual(self.client.cursor, 'private')
+        self.assertEqual(self.client.cursor, frame('end', 3)['token'])
         with self.assertRaises(ValueError):
             self.client.frame(frame('begin', 0, snapshot=False, sequence=2, cut=10))
 
@@ -98,7 +127,7 @@ class DurableClientTests(unittest.TestCase):
                               frame('rows', 1, member='view', last=True, binding='view-binding'),
                               frame('end', 2, binding='view-binding')):
                     client.frame(value)
-                self.assertEqual(client.cursor, 'private')
+                self.assertEqual(client.cursor, frame('end', 2)['token'])
             finally:
                 client.close()
         self.client = Client(self.directory.name, 'deployment.slot/target', ('orders', 'balances'))

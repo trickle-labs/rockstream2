@@ -43,8 +43,9 @@ class FakeRun(PriorRun):
         self.history.append(state)
         return state
 
-    def issue(self, slot, generation, position, offset, snapshot):
-        token = f't{slot}g{generation}p{position}o{offset}s{int(snapshot)}'
+    def issue(self, slot, generation, position, offset, snapshot, stage='h'):
+        payload = f'{slot:02x}{generation:016x}{position:016x}{offset:02x}{int(snapshot):02x}'
+        token = stage + payload.rjust(64, '0')
         self.tokens[token] = (slot, generation, position, offset, snapshot)
         return token
 
@@ -77,7 +78,7 @@ class FakeRun(PriorRun):
             generation += 1
             self.subs[slot] = {'generation': generation, 'request': request, 'active': True}
             return {'status': 'registered', 'generation': generation,
-                    'token': self.issue(slot, generation, len(self.history)-1, 0, True),
+                    'token': self.issue(slot, generation, len(self.history)-1, 0, True, 'h'),
                     'binding': f'b{slot}-{generation}'}
         if not sub['active'] or generation != sub['generation']:
             return {'error': 'denied'}
@@ -114,7 +115,9 @@ class FakeRun(PriorRun):
         state = self.history[position]
         return dict(kind=kind, snapshot=snapshot, sequence=state['sequence'], cut=state['cut'],
                     xid=state['lineage']['receipt'][1], ordinal=offset, rows=rows,
-                    token=self.issue(slot, generation, position, offset+1, snapshot), member=member,
+                    token=self.issue(slot, generation, position, offset+1, snapshot,
+                                     'A' if kind == 'begin' else 'e' if kind == 'end'
+                                     else chr(ord('A') + offset)), member=member,
                     binding='wrong' if self.corrupt == 'wrong_binding' else f'b{slot}-{generation}',
                     last=kind == 'rows')
 
@@ -145,6 +148,17 @@ class W19Tests(unittest.TestCase):
         broken.corrupt = 'missing_retraction'
         with self.assertRaises(AssertionError):
             w19.exercise(broken, base, proof)
+
+
+    def test_pending_mutation_does_not_advance_shared_request(self):
+        sub = w19.Subscription(0, 'credential', 'directory', lambda *args, **kwargs: None)
+        sub.generation, sub.request = 3, 7
+        self.assertEqual(sub.call(lambda command: {'status': 'pending'}, 'ack', 'cursor', mutation=True),
+                         {'status': 'pending'})
+        self.assertEqual(sub.request, 7)
+        self.assertEqual(sub.call(lambda command: {'status': 'acked'}, 'ack', 'cursor', mutation=True),
+                         {'status': 'acked'})
+        self.assertEqual(sub.request, 8)
 
     def test_oracles_disagree(self):
         run = FakeRun()

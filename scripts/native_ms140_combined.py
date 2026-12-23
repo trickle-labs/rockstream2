@@ -55,9 +55,9 @@ class ViewSubscription(GroupSubscription):
             token = value['token']
             if end is not None:
                 if self.client.bag('view') != expected:
-                    raise AssertionError('client view differs from independent W1-G bags')
+                    raise AssertionError('client view differs from independent query bags')
                 self.record('ms140_client_bags', slot=self.slot, boundary=boundary(state),
-                            bags={m: [[*row, n] for row, n in sorted(self.client.bag(m).items())]
+                            bags={m: [[*row, n] for row, n in sorted(self.client.bag(m).items(), key=repr)]
                                   for m in MEMBERS})
                 self.token = end
                 self.record('ms140_combined_applied', slot=self.slot,
@@ -117,6 +117,8 @@ def exercise(run, base, proof, history, committed):
                 _view(ask, common, common_bag, 1, 'scan')
 
                 pin = {'status': 'protected', 'id': 1, 'cut': common['cut'],
+                       'logical': 1, 'physical': 1, 'sequence': common['sequence'],
+                       'xid': common['lineage']['receipt'][1], 'mapping': 1,
                        'rows': [[*row, weight] for row, weight in sorted(common_bag.items())]}
                 equal(ask('protect 1'), pin)
                 equal(ask(f"build 2 1 {common['cut']}")['status'], 'pending')
