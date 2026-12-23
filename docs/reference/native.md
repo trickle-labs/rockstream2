@@ -129,6 +129,61 @@ PostgreSQL directory remains available for manual removal.
   the latest prefix are required. A silently removed terminal WAL object
   could resemble an older valid database.
 
+## Experimental MS-120 online view
+
+Use `ROCKSTREAM_NATIVE_MS120=1` in a fresh, exclusively supervised
+`ms120-v1` installation. Leave `ROCKSTREAM_NATIVE_MS110` and
+`ROCKSTREAM_NATIVE_TERMINAL` unset. Keep `ROCKSTREAM_NATIVE_RESULTS`
+unset for two groups or set it to `5` on every launch. The same exclusion,
+drained endpoint, inspected owner, PostgreSQL continuity and
+[recovery procedure](#experimental-ms-110-recovery) apply. A writable
+inspection also changes the owner and may require an offline drain.
+Resnapshot, cross-format migration and logical query replacement are disabled.
+
+The extra `view` is the [regional COUNT](../design/native-overlap.md#workload).
+It starts absent. Its first physical plan scans orders for a customer
+change. Each replacement alternates between that plan and a customer
+index. Reading `view` inside `begin` and `end` uses a copied result
+(including absence), generation and cut. Existing session expiry applies.
+`status` always describes the writer's latest operation.
+
+| Line command | Effect |
+| --- | --- |
+| `build ID PARENT CUT` | Start from the current complete source cut. Use 0 for an absent parent, otherwise the active generation. |
+| `status` | Check the operation, original and current boundaries, active identity, pending offsets or terminal outcome. |
+| `step ID` | Request one private turn. Backfill copies at most four rows per turn. Replay applies one whole transaction per turn. |
+| `verify ID` | Finish bounded work and verify at the current cut. Normal builds also advance automatically. |
+| `activate ID CUT` | Select the verified generation. If the source advances, verify again at its new cut. |
+| `cancel ID` | End the pending operation and retain the old binding. |
+| `drop ID PARENT CUT` | Remove the active binding at the current cut while no build is pending. |
+
+Use the decimal end position reported by the writer as `CUT`. Start with
+operation 1 and increment once per admitted build or drop. The build ID
+becomes the generation. Only the latest operation is retryable. After an
+uncertain reply, exclude and drain the old writer, reopen and check
+`status`. Retry the original command only with its original arguments.
+A pending operation retains its snapshot and full suffix in the database.
+Private offsets and verification restart from zero. The original 20-second
+deadline continues under the supervised clock. Expiry or capacity
+cancellation requires a new operation to build again.
+
+The [reservation](../design/consistency-and-storage.md#online-view-lifecycle-ms-120)
+covers 32 current rows, four retained transactions and 32 retained changes
+in total. The head is capped at 96 KiB. The [ledger](../../crates/rock-cli/src/native/recovery_budget.rs)
+admits a pending append through 56 replay files, 26 effective objects
+and strictly below 3.25 MiB, subject also to all identifier and successor
+checks. Temporary growth during compaction or outstanding deletes can
+prevent renewal. Let maintenance reclaim space before starting a new
+operation. Budgeting takes no advance credit for deletion.
+
+Only this fresh profile limits stock writers to four L0 tables to reserve
+space for mandatory offline flushes. New sorted-run consolidation waits
+for ordinary capacity. Recovery can still complete an inherited job and
+clear a full L0. An older experimental store already at eight L0 tables
+can stall in a mandatory offline drain with compaction disabled. Stop at
+the deadline and preserve the store for investigation. Do not loop
+restarts, delete live objects or change formats to recover it.
+
 ## Experimental MS-110 recovery
 
 Use `ROCKSTREAM_NATIVE_MS110=1` only for a new isolated development
