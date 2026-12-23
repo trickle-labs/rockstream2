@@ -1,6 +1,7 @@
 """Bounded matched MS-140 W5 economics fixture (campaign wrapper owns isolation)."""
 import importlib.util
 import resource
+import subprocess
 import time
 from contextlib import ExitStack
 from pathlib import Path
@@ -33,6 +34,36 @@ class Subscription(_driver.Subscription):
     pass
 
 
+def process_sample(run):
+    """Sample only named fixture processes; missing samples remain explicit."""
+    result = {'worker': None, 'postgres_postmaster': None, 'silo_cgroup': None}
+    try:
+        pg_pid = int((run.root / 'pg' / 'postmaster.pid').read_text().splitlines()[0])
+    except (AttributeError, OSError, ValueError, IndexError):
+        pg_pid = None
+    for role, pid in (('worker', getattr(run, 'worker_pid', None)), ('postgres_postmaster', pg_pid)):
+        if type(pid) is not int or pid <= 0:
+            continue
+        try:
+            sample = subprocess.run(['ps', '-o', 'pid=,ppid=,time=,rss=', '-p', str(pid)],
+                                    capture_output=True, text=True, timeout=2, check=True).stdout.split()
+            if len(sample) == 4 and int(sample[0]) == pid:
+                result[role] = {'pid': pid, 'ppid': int(sample[1]), 'cpu_time': sample[2],
+                                'rss_kib': int(sample[3])}
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+    silo = getattr(run, 'silo_id', None)
+    if isinstance(silo, str) and len(silo) == 64 and all(c in '0123456789abcdef' for c in silo):
+        try:
+            value = subprocess.run(['docker', 'exec', silo, 'cat', '/sys/fs/cgroup/cpu.stat',
+                                    '/sys/fs/cgroup/memory.peak'], capture_output=True, text=True,
+                                   timeout=3, check=True).stdout
+            result['silo_cgroup'] = value[:4096]
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return result
+
+
 def exercise(run, base, proof, arm):
     """Run one fresh fixture; the caller interleaves arms and owns campaign bounds."""
     if arm not in ARMS:
@@ -47,6 +78,18 @@ def exercise(run, base, proof, arm):
     record('ms140_commit_clock', available=commit_timestamps, clock='PostgreSQL wall clock')
     record('ms140_economics_start', arm=arm, subscribers=count, warmup_start_ns=start)
     run.check_budget(20)
+    def measure(phase, window):
+        current = resource.getrusage(resource.RUSAGE_SELF)
+        bucket_stats = getattr(run.bucket, 'stats', None)
+        record('ms140_economics_measure', arm=arm, phase=phase, window=window,
+               monotonic_ns=time.monotonic_ns(),
+               supervisor_cpu_seconds=current.ru_utime + current.ru_stime,
+               supervisor_process_peak_rss=current.ru_maxrss,
+               object_counters=bucket_stats() if bucket_stats else None,
+               process_roles=process_sample(run))
+
+    measure('start', 0)
+    previous_debt = None
     def sample(ask, phase, window, index=None):
         stats = ask('stats')
         require(all(type(stats.get(key)) is int and stats[key] >= 0 for key in DELIVERY_STATS),
@@ -75,9 +118,11 @@ def exercise(run, base, proof, arm):
             client.unit(ask, state, snapshot=True)
             client.ack(ask)
         sample(ask, 'warmup', 0)
+        measure('warmup_end', 0)
         next_offer = time.monotonic_ns()
         record('ms140_economics_warmup', arm=arm, elapsed_ns=next_offer-start, cut=state['cut'])
         for window in range(1, 4):
+            measure('window_start', window)
             window_start = time.monotonic_ns()
             held = None
             if arm == 'pin':
@@ -121,6 +166,7 @@ def exercise(run, base, proof, arm):
                 if held is not None:
                     equal(ask(f'protected {window}'), held)
                 if arm == 'recovery' and window == 1 and index == 1:
+                    measure('recovery_start', window)
                     stack.close()
                     cold = time.monotonic_ns()
                     with run.worker('inspect-stale') as child:
@@ -142,6 +188,7 @@ def exercise(run, base, proof, arm):
                     ask, _ = stack.enter_context(run.process(fault='manual'))
                     equal(ask(), {'ready': state['cut']})
                     run.observe(ask, state)
+                    measure('recovery_end', window)
                     record('ms140_economics_recovery', elapsed_ns=time.monotonic_ns()-cold,
                            cut=state['cut'])
                 if arm not in ('slow', 'expiry'):
@@ -176,7 +223,12 @@ def exercise(run, base, proof, arm):
                 elif arm == 'expiry' and index == 3:
                     client = clients[0]
                     expiry_start = time.monotonic_ns()
-                    _driver.error(client.pull(ask, client.token), 'RS_CURSOR_EXPIRED')
+                    expired = client.pull(ask, client.token)
+                    _driver.error(expired, 'RS_CURSOR_EXPIRED')
+                    require(expired.get('sqlstate') == '55000' and expired.get('resnapshot') is True,
+                            'expiry did not require resnapshot')
+                    record('ms140_economics_expiry', window=window,
+                           sqlstate=expired.get('sqlstate'), resnapshot=expired.get('resnapshot'))
                     # The fourth one-second offer occurs at least three seconds after registration;
                     # wait until the persisted five-second registration throttle has elapsed.
                     wait_until = registration + 5_000_000_000
@@ -202,14 +254,22 @@ def exercise(run, base, proof, arm):
                 for client in clients:
                     equal(client.mutate(ask, 'renew'), {'status': 'renewed'})
                 renewal = time.monotonic_ns()
+            measure('drain_start', window)
             before = run.bucket.inventory()
             after, debt = settle(run, ask, proof, window, before)
             sample(ask, 'settled', window)
+            measure('drain_end', window)
+            record('ms140_economics_debt', window=window, objects=len(after), bytes=sum(after.values()),
+                   object_delta=None if previous_debt is None else len(after)-previous_debt[0],
+                   byte_delta=None if previous_debt is None else sum(after.values())-previous_debt[1])
+            previous_debt = (len(after), sum(after.values()))
             record('ms140_economics_window', arm=arm, window=window,
                    elapsed_ns=time.monotonic_ns()-window_start, offered=4, published=4,
                    inventory_before=before, inventory_after=after, settled=debt)
+        measure('cancellation_start', 3)
         for client in clients:
             equal(client.mutate(ask, 'cancel'), {'status': 'cancelled'})
+    measure('worker_closed', 3)
     end_usage = resource.getrusage(resource.RUSAGE_SELF)
     record('ms140_economics_complete', arm=arm, elapsed_ns=time.monotonic_ns()-start,
            supervisor_cpu_seconds=(end_usage.ru_utime+end_usage.ru_stime-usage.ru_utime-usage.ru_stime),

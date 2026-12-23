@@ -66,7 +66,8 @@ class ReuseRun(FakeRun):
             sub['acked'], sub['request'] = position, request
             return {'status': 'acked'}
         if sub['acked'] is not None and len(self.history) - 1 - sub['acked'] > 3:
-            return {'error': 'RS_CURSOR_EXPIRED'}
+            return {'error': 'RS_CURSOR_EXPIRED', 'sqlstate': '55000', 'last': 1,
+                    'earliest': 2, 'resnapshot': True}
         if offset == 3:
             position, offset, snapshot = position + 1, 0, False
         state = self.history[position]
@@ -104,7 +105,8 @@ class FakeSubscription:
         self.request += 1
 
     def pull(self, ask, token):
-        return {'error': 'RS_CURSOR_EXPIRED'}
+        return {'error': 'RS_CURSOR_EXPIRED', 'sqlstate': '55000', 'last': 1,
+                    'earliest': 2, 'resnapshot': True}
 
     def mutate(self, ask, operation):
         return {'status': 'renewed' if operation == 'renew' else 'cancelled'}
@@ -153,6 +155,10 @@ class CostsTests(unittest.TestCase):
                 self.assertTrue(all(b['offered_ns'] - a['offered_ns'] >= 1_000_000_000
                                     for a, b in zip(transactions, transactions[1:])))
                 self.assertEqual(len([1 for name, _ in events if name == 'ms140_economics_window']), 3)
+                debts = [v for name, v in events if name == 'ms140_economics_debt']
+                self.assertEqual([d['object_delta'] for d in debts], [None, 0, 0])
+                measures = [v for name, v in events if name == 'ms140_economics_measure']
+                self.assertTrue(all('monotonic_ns' in v and 'process_roles' in v for v in measures))
                 self.assertEqual(len([1 for name, _ in events if name == 'ms140_economics_delivery_state']), 16)
                 self.assertEqual(len([1 for name, _ in events if name == 'ms140_economics_resnapshot']),
                                  3 if arm == 'expiry' else 0)
@@ -196,6 +202,16 @@ class CostsTests(unittest.TestCase):
         transactions = [v for name, v in events if name == 'ms140_economics_transaction']
         self.assertEqual(len(transactions), 12)
         self.assertTrue(all(v['commit_to_read_ns'] == 1_000_000_000 for v in transactions))
+
+    def test_process_sample_scopes_pid_and_marks_missing(self):
+        run = SimpleNamespace(worker_pid=123, silo_id='invalid')
+        with patch.object(costs.subprocess, 'run', return_value=SimpleNamespace(stdout='123 1 00:01.00 42')) as ps:
+            result = costs.process_sample(run)
+        self.assertEqual(result['worker']['rss_kib'], 42)
+        self.assertIsNone(result['postgres_postmaster'])
+        self.assertIsNone(result['silo_cgroup'])
+        self.assertEqual(ps.call_count, 1)
+        self.assertEqual(ps.call_args.args[0][-1], '123')
 
     def test_unknown_arm_refused(self):
         with self.assertRaises(ValueError):
