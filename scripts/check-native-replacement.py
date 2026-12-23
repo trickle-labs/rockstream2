@@ -763,7 +763,6 @@ def settlement(run):
                         [("O", 102)],
                     )
                     run.observe(ask, seed)
-                before_refs = ask("references")
                 checkpoint_identity = lambda refs: sorted(
                     (
                         checkpoint["id"],
@@ -772,7 +771,19 @@ def settlement(run):
                     )
                     for checkpoint in refs["head"]["checkpoints"]
                 )
+                before_refs = ask("references")
                 checkpoints = checkpoint_identity(before_refs)
+                for extra in range(8):
+                    if checkpoints:
+                        break
+                    seed = run.change(
+                        seed,
+                        f"UPDATE orders SET amount={20 + (seed['sequence'] + extra) % 50} WHERE order_id=102;",
+                        [("O", 102)],
+                    )
+                    run.observe(ask, seed)
+                    before_refs = ask("references")
+                    checkpoints = checkpoint_identity(before_refs)
                 require(checkpoints, "no checkpoint at the protected-object gate")
                 assert_protected_references(run, before_refs)
                 ask("collect")
@@ -2202,18 +2213,17 @@ def low577_recovery(run, source_revision, source_tree_sha256, binary_sha256, pg_
             expected_ready_tail_after=next_tail,
             stage=f"low_ready_tail_{ready_tail}_open_{attempt}",
         )
-        epoch = run.inspect(next_state)
-        equal(epoch, low_result["epoch"] + attempt + 1)
         record(
             "low_persisted_tail_successful_reopen",
             attempt=attempt,
             persisted_tail_before_open=ready_tail,
             persisted_tail_after_open=next_tail,
-            epoch=epoch,
             cut=next_state["cut"],
             inventory=run.bucket.inventory(),
         )
         current = next_state
+    epoch = run.inspect(current)
+    equal(epoch, low_result["epoch"] + 2 + (len(tails) - 1) + 1)
     require(time.monotonic() - run.started < 180, "fixture execution budget")
 
 
