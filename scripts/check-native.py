@@ -55,7 +55,7 @@ def equal(actual, expected):
 
 
 @contextmanager
-def postgres(root, separate_admin=False, bounded=False):
+def postgres(root, separate_admin=False, bounded=False, *, timestamps=False):
     data = root / "pg"
     env = {"PATH": os.environ["PATH"], "LC_ALL": "C", "TZ": "UTC"}
     ctl = ["pg_ctl", "-D", data, "-w", "-t", "20", "-s"]
@@ -73,6 +73,8 @@ max_slot_wal_keep_size = '64MB'
 wal_sender_timeout = '4s'
 autovacuum = off
 """)
+        if timestamps:
+            config.write("track_commit_timestamp = on\n")
         if bounded:
             config.write("""
 max_connections = 16
@@ -283,7 +285,10 @@ class Run:
             def ask(command=None):
                 if command:
                     print(command, file=child.stdin, flush=True)
-                return json.loads(line(child.stdout))
+                body=line(child.stdout)
+                if getattr(self,"case",None)=="ms140":
+                    self.wire_bytes=(len(command.encode())+1 if command else 0,len(body.encode())+1)
+                return json.loads(body)
 
             yield ask, child
             if kill:
@@ -1000,7 +1005,7 @@ def scenario(binary, store, label, separate_admin=False, bounded=False):
         else store.bucket()
     )
     with (bucket_ctx as bucket, tempfile.TemporaryDirectory(dir="/private/tmp") as name,
-          postgres(Path(name), separate_admin, bounded) as (sql, restart)):
+          postgres(Path(name), separate_admin, bounded, timestamps=label=="ms140") as (sql, restart)):
         yield Run(binary, Path(name), sql, bucket), restart
         peak = bucket.stats()
         print("inventory", label, peak)

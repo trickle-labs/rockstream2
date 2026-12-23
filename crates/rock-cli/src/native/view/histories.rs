@@ -690,11 +690,45 @@ fn ms140_regional_aggregates_match_exact_sales_and_numeric_average() -> Outcome<
     ];
     for plan in [Plan::Scan, Plan::Indexed] {
         let mut view = View::application(plan, avg);
+        let mut images = BTreeMap::new();
         view.apply(&tie)?;
+        apply_raw(&mut images, &tie);
+        check_cut(&view, avg, &images)?;
         assert_eq!(
             view.application_rows(),
             vec![(vec![json!("N"), json!("1.00500000000000000000")], 1)]
         );
+    }
+
+    // At this magnitude PostgreSQL selects scale four. Eight rows leave an
+    // exact half at the fifth fractional digit, which rounds away from zero.
+    let maximum_cents = 999_999_999_999_999_999i64;
+    for sign in [1, -1] {
+        let mut rounding = vec![change(None, Some(Row::C(1, "N".into())))];
+        rounding.extend((0..8).map(|id| {
+            let cents = if id == 0 {
+                maximum_cents - 7
+            } else {
+                maximum_cents
+            };
+            change(None, Some(Row::O(100 + id, 1, cents * sign)))
+        }));
+        for plan in [Plan::Scan, Plan::Indexed] {
+            let mut view = View::application(plan, avg);
+            let mut images = BTreeMap::new();
+            view.apply(&rounding)?;
+            apply_raw(&mut images, &rounding);
+            check_cut(&view, avg, &images)?;
+            let expected = if sign > 0 {
+                "9999999999999999.9813"
+            } else {
+                "-9999999999999999.9813"
+            };
+            assert_eq!(
+                view.application_rows(),
+                vec![(vec![json!("N"), json!(expected)], 1)]
+            );
+        }
     }
     Ok(())
 }
@@ -759,6 +793,23 @@ fn ms140_not_in_observes_empty_input_matches_and_null_witnesses() -> Outcome<()>
         ])
     );
     Ok(())
+}
+
+#[test]
+fn restored_regional_totals_reject_oversized_maps_and_keys() {
+    let totals = (0..=MAX_CURRENT_ROWS)
+        .map(|id| (format!("R{id}"), json!([i128::try_from(id).unwrap(), 1])))
+        .collect::<serde_json::Map<_, _>>();
+    let oversized = json!({"query": 8, "rows": [], "totals": totals});
+    assert!(serde_json::from_value::<Application>(oversized).is_err());
+
+    let long_key = "R".repeat(33);
+    let oversized_key = json!({
+        "query": 8,
+        "rows": [],
+        "totals": {long_key: [100, 1]}
+    });
+    assert!(serde_json::from_value::<Application>(oversized_key).is_err());
 }
 
 #[test]

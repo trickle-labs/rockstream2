@@ -319,7 +319,7 @@ async fn prepare(
 ) -> Outcome<Prepared> {
     let online = super::online_profile()?;
     let version = if super::subscription::enabled() {
-        "ms140-v1"
+        "ms140-v2"
     } else if online {
         if query.is_some() {
             "ms130-v1"

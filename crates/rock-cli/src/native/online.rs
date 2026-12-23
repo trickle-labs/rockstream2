@@ -90,6 +90,9 @@ pub(super) async fn command(a: &Authority, s: &mut State, c: Control) -> Outcome
         Decision::Report => {}
         Decision::Progress(drain) => step(a, s, drain).await?,
         Decision::Start => {
+            if s.delivering() && s.awaiting_retirement(super::subscription::now()?) {
+                return Ok(refused);
+            }
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
             super::hit("before-build")?;
             if s.delivering() {

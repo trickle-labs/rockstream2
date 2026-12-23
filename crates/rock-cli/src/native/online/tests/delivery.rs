@@ -7,7 +7,7 @@ use crate::native::{
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-const DELIVERY_PATH: &str = "ms140-v1/test";
+const DELIVERY_PATH: &str = "ms140-v2/test";
 
 fn update(old: Row, new: Row) -> Change {
     Change {
@@ -233,6 +233,13 @@ async fn delivery_bounds_survive_controls_versions_expiry_and_cold_hydration() -
     assert_eq!(state.sequence.0, 4);
     assert_eq!(state.read("sales")["rows"], baseline);
 
+    for i in 0..3 {
+        assert!(
+            delivery_control(&db, &mut state, &format!("grant {i} 1 1"))
+                .await?
+                .1
+        );
+    }
     // Pending lifecycle work rejects subscription controls without consuming
     // the request number. The same request succeeds once the build is done.
     lifecycle_control(&db, &mut state, Control::Build(1, 0, SourceEnd(4))).await?;

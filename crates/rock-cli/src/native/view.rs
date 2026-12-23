@@ -1,4 +1,4 @@
-//! Bounded physical state for the online regional count and MS-130 application SQL.
+//! Bounded physical state for the online regional count and fixed application SQL.
 //!
 //! MS-130 uses the same image staging and one sorted result vector in place
 //! of the count map. See the compound reservation in state/lifecycle.rs.
@@ -23,7 +23,8 @@
 //! - apply keeps at most 32 old plus 64 candidate image entries, 32 old plus
 //!   64 candidate order-index entries, 32 changed customer IDs and 64 affected
 //!   order IDs. The candidate count map can transiently hold 64 entries while
-//!   the old map holds 32; regional deltas hold at most 64 entries;
+//!   the old map holds 32; regional deltas hold at most 64 entries, and
+//!   regional aggregate totals hold at most 32 entries per application state;
 //! - Key-local `Scan` visits at most 2 × 64 × 32 image entries; `Indexed`
 //!   visits at most 64 matching order IDs and performs at most 256 customer
 //!   and index lookups. NOT IN scans at most 256 image entries in the scan
@@ -40,8 +41,10 @@
 //! 1,280 + 64×40 = 3,840 payload bytes. Candidate index IDs are bounded by 64
 //! pairs (1,024 bytes), affected-ID sets by 96 IDs (768 bytes), and 64
 //! regional delta keys by 64×32 = 2,048 string bytes plus 512 bytes of i64
-//! values. Old and candidate count maps together hold at most 96 keys (3,072
-//! string bytes) and 768 bytes of i64 values. The input note payload is
+//! values. Old and candidate regional total maps hold at most 64 region keys
+//! (2,048 string bytes) and 1,536 bytes of i128/i64 values. Old and candidate
+//! count maps together hold at most 96 keys (3,072 string bytes) and 768 bytes
+//! of i64 values. The input note payload is
 //! borrowed and capped at 16 KiB; the input changes also carry at most 64 row
 //! images (2,560 payload bytes). Verification borrows at most 32 source rows
 //! and reconstructs at most 32 index entries, 32 customer refs, 32 order refs

@@ -12,6 +12,7 @@ use slatedb::{Db, WriteBatch};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod delivery;
+pub(super) use delivery::Target;
 pub(super) mod lifecycle;
 mod replacement;
 mod seal;
@@ -180,8 +181,18 @@ where
     D: serde::Deserializer<'de>,
     V: serde::Deserialize<'de>,
 {
-    struct Visitor<V>(std::marker::PhantomData<V>);
-    impl<'de, V: serde::Deserialize<'de>> serde::de::Visitor<'de> for Visitor<V> {
+    bounded_region_map::<D, V, MAX_ROWS>(deserializer)
+}
+
+pub(super) fn bounded_region_map<'de, D, V, const N: usize>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, V>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    V: serde::Deserialize<'de>,
+{
+    struct Visitor<V, const N: usize>(std::marker::PhantomData<V>);
+    impl<'de, V: serde::Deserialize<'de>, const N: usize> serde::de::Visitor<'de> for Visitor<V, N> {
         type Value = BTreeMap<String, V>;
 
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -193,7 +204,7 @@ where
             mut map: A,
         ) -> std::result::Result<Self::Value, A::Error> {
             let mut result = BTreeMap::new();
-            while result.len() < MAX_ROWS {
+            while result.len() < N {
                 let Some(key) = map.next_key::<String>()? else {
                     return Ok(result);
                 };
@@ -213,7 +224,7 @@ where
             Ok(result)
         }
     }
-    deserializer.deserialize_map(Visitor(std::marker::PhantomData))
+    deserializer.deserialize_map(Visitor::<V, N>(std::marker::PhantomData))
 }
 
 pub(super) struct Engine<'a> {
@@ -429,7 +440,11 @@ impl Row {
 impl State {
     fn catalog_name(&self, name: &str) -> String {
         if self.delivering() {
-            format!("{name}/ms140-v1/left/sales")
+            format!(
+                "{name}/ms140-v2/{}/{:?}",
+                self.application_query().map_or(0, |q| q.id()),
+                crate::native::subscription::target()
+            )
         } else if let Some(q) = self.application_query() {
             format!("{name}/application-v1/{}", q.id())
         } else if self.online() {

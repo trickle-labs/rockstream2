@@ -1,10 +1,10 @@
 //! MS-140 application authentication for the three fixed local principals.
 use super::Outcome;
-use ring::constant_time::verify_slices_are_equal;
 use rock_meta::{
     CatalogGrant, CatalogPrincipal, CatalogPrivilege, SchemaId, SecretReference, ViewId,
 };
 use std::fmt;
+use subtle::ConstantTimeEq;
 
 const PRINCIPAL_NAMES: [&str; 3] = ["ms140_app_0", "ms140_app_1", "ms140_app_2"];
 const REFERENCE_VARIABLES: [&str; 3] = [
@@ -112,9 +112,7 @@ impl ApplicationIdentity {
     ) -> Option<AuthenticatedPrincipal> {
         let id = PrincipalId::try_from(untrusted_slot).ok()?;
         let expected = &self.entries[id.index()].credential;
-        if !(12..=1024).contains(&credential.len())
-            || verify_slices_are_equal(expected, credential).is_err()
-        {
+        if !(12..=1024).contains(&credential.len()) || !bool::from(expected.ct_eq(credential)) {
             return None;
         }
         Some(AuthenticatedPrincipal(id))
@@ -154,7 +152,7 @@ impl ApplicationIdentity {
                 .map_err(|_| "invalid application identity configuration")?;
             if entries.iter().any(|entry: &Entry| {
                 entry.principal.secret_reference == principal.secret_reference
-                    || verify_slices_are_equal(&entry.credential, &credential).is_ok()
+                    || bool::from(entry.credential.ct_eq(&credential))
             }) {
                 return Err("invalid application identity configuration".into());
             }

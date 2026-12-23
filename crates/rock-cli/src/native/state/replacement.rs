@@ -545,7 +545,7 @@ impl State {
             super::super::recovery_tail::decode_owner(owner.ok_or("missing owner")?)?;
         let bucket = installation
             .strip_prefix(if self.delivering() {
-                "ms140-v1/"
+                "ms140-v2/"
             } else if self.application_query().is_some() {
                 "ms130-v1/"
             } else if self.online() {

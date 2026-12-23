@@ -9,10 +9,15 @@ fn seed() -> Outcome<State> {
 }
 
 fn start(plan: &crate::Plan) -> Outcome<(State, Engine<'_>)> {
+    start_target(plan, Target::Sales)
+}
+
+fn start_target(plan: &crate::Plan, target: Target) -> Outcome<(State, Engine<'_>)> {
     subscription::test_key();
     let mut s = State::new_overlap(SOURCE.into(), 5);
     s.init_application(rock_sql::ApplicationQuery::Left);
     s.init_delivery("test")?;
+    s.delivery.as_mut().unwrap().target = target;
     let (_, schemas) = crate::w1g_profile()?;
     let mut engine = Engine {
         sales: JoinCountEngine::new(plan, DELIVERY_LIMITS).unwrap(),
@@ -36,6 +41,17 @@ fn start(plan: &crate::Plan) -> Outcome<(State, Engine<'_>)> {
                 .collect(),
         },
     )?;
+    if target != Target::Sales {
+        return Ok((s, engine));
+    }
+    for slot in 0..3 {
+        command(
+            &mut s,
+            &format!("grant {slot} 1 1"),
+            subscription::now()?,
+            true,
+        )?;
+    }
     Ok((s, engine))
 }
 
@@ -53,7 +69,7 @@ fn recover(s: &State) -> Outcome<State> {
     let (mut cold, sizes): (State, [usize; 3]) = serde_json::from_slice(&s.encode_head()?)?;
     cold.verify_seal(sizes)?;
     cold.remember_sizes(sizes);
-    cold.validate_delivery("test")?;
+    cold.validate_delivery("test", s.delivery.as_ref().unwrap().target)?;
     cold.validate_lifecycle(sizes)?;
     Ok(cold)
 }
@@ -75,7 +91,7 @@ fn registration_before_first_build_survives_idle_control_gap_and_expiry() -> Out
     }
     let child = recover(&s)?;
     child.check_selected_parent(&previous, "test", 1)?;
-    assert!(child.validate_delivery("another").is_err());
+    assert!(child.validate_delivery("another", Target::Sales).is_err());
     for cmd in ["sub 0 1 2 renew", "sub 0 1 0 pull fake"] {
         assert_eq!(
             command(&mut s, cmd, now + 60_000, false)?["error"],
@@ -197,5 +213,118 @@ fn pin_survives_suffix_collection_then_releases_or_expires() -> Outcome<()> {
     );
     command(&mut s, "protect 3", now + 120_000, true)?;
     recover(&s)?.check_selected_parent(&cold, "test", 1)?;
+    Ok(())
+}
+
+#[test]
+fn revoking_one_member_between_frames_revokes_only_that_group_cursor() -> Outcome<()> {
+    let (plan, _) = crate::w1g_profile()?;
+    let (mut state, _) = start_target(&plan, Target::Group)?;
+    let ms = subscription::now()?;
+    assert!(state.validate_delivery("test", Target::View).is_err());
+    for (revision, rights) in [(1, 1), (2, 2)] {
+        command(
+            &mut state,
+            &format!("grant 0 {revision} {rights}"),
+            ms,
+            true,
+        )?;
+        assert_eq!(
+            command(&mut state, "sub 0 0 1 register", ms, false)?["error"],
+            "denied"
+        );
+    }
+    command(&mut state, "grant 0 3 3", ms, true)?;
+    command(&mut state, "grant 1 1 3", ms, true)?;
+    let reg = command(&mut state, "sub 0 0 1 register", ms, true)?;
+    let healthy = command(&mut state, "sub 1 0 1 register", ms, true)?;
+    let pull = |s: &mut State, slot: u8, token: &Value| {
+        command(
+            s,
+            &format!("sub {slot} 1 0 pull {}", token.as_str().unwrap()),
+            ms,
+            false,
+        )
+    };
+    let begin = pull(&mut state, 0, &reg["token"])?;
+    let page = pull(&mut state, 0, &begin["token"])?;
+    assert_eq!(page["member"], "orders");
+    assert_eq!(page["rows"], json!([[1, 1, 42, 1]]));
+    let balances = pull(&mut state, 0, &page["token"])?;
+    assert_eq!(balances["member"], "balances");
+    assert_eq!(balances["rows"], json!([[1, "42", 1]]));
+    let before = recover(&state)?;
+    command(&mut state, "grant 0 4 1", ms, true)?;
+    let mut cold = recover(&state)?;
+    cold.check_selected_parent(&before, "test", 1)?;
+    assert_eq!(pull(&mut cold, 0, &page["token"])?["error"], "denied");
+    assert_eq!(pull(&mut cold, 1, &healthy["token"])?["kind"], "begin");
+    command(&mut state, "grant 0 5 3", ms, true)?;
+    assert!(pull(&mut state, 0, &page["token"])?.get("error").is_some());
+    assert_eq!(
+        command(&mut state, "sub 0 1 2 register", ms + 5000, true)?["generation"],
+        2
+    );
+    recover(&state)?.check_selected_parent(&before, "test", 1)?;
+    Ok(())
+}
+
+#[test]
+fn view_replacement_keeps_old_frames_and_drop_seals_only_the_old_generation() -> Outcome<()> {
+    use crate::native::state::lifecycle::Control::*;
+    let (plan, _) = crate::w1g_profile()?;
+    let (mut s, _) = start_target(&plan, Target::View)?;
+    let select = |s: &mut State, op| -> Outcome<()> {
+        let parent = recover(s)?;
+        s.select(op, 1)?;
+        s.control_batch()?;
+        recover(s)?.check_selected_parent(&parent, "test", 1)
+    };
+    let ask =
+        |s: &mut State, cmd: &str, write| command(s, cmd, subscription::now().unwrap(), write);
+    ask(&mut s, "grant 0 1 1", true)?;
+    assert_eq!(
+        ask(&mut s, "sub 0 0 1 register", false)?["error"],
+        "inactive"
+    );
+    select(&mut s, Build(1, 0, SourceEnd(1)))?;
+    assert!(s.run_step(1, true)?);
+    select(&mut s, Activate(1, SourceEnd(1)))?;
+    let pin = ask(&mut s, "protect 1", true)?;
+    let reg = ask(&mut s, "sub 0 0 1 register", true)?;
+    let start = format!("sub 0 1 0 pull {}", reg["token"].as_str().unwrap());
+    let first = ask(&mut s, &start, false)?;
+    assert_eq!(first["kind"], "begin");
+    select(&mut s, Build(2, 1, SourceEnd(1)))?;
+    assert_eq!(ask(&mut s, &start, false)?, first);
+    let page = ask(
+        &mut s,
+        &format!("sub 0 1 0 pull {}", first["token"].as_str().unwrap()),
+        false,
+    )?;
+    let end = ask(
+        &mut s,
+        &format!("sub 0 1 0 pull {}", page["token"].as_str().unwrap()),
+        false,
+    )?;
+    assert_eq!(end["kind"], "end");
+    let cursor = end["token"].as_str().unwrap();
+    let ack = format!("sub 0 1 2 ack {cursor}");
+    assert_eq!(ask(&mut s, &ack, false)?["status"], "pending");
+    assert!(s.run_step(1, true)?);
+    select(&mut s, Activate(2, SourceEnd(1)))?;
+    assert_eq!(ask(&mut s, &start, false)?, first);
+    select(&mut s, Drop(3, 2, SourceEnd(1)))?;
+    assert!(s.awaiting_retirement(subscription::now()?));
+    assert_eq!(ask(&mut s, &ack, true)?["status"], "acked");
+    assert_eq!(
+        ask(&mut s, &format!("sub 0 1 0 pull {cursor}"), false)?["status"],
+        "end"
+    );
+    ask(&mut s, "sub 0 1 3 cancel", true)?;
+    select(&mut s, Build(4, 0, SourceEnd(1)))?;
+    assert!(s.run_step(1, true)?);
+    select(&mut s, Activate(4, SourceEnd(1)))?;
+    assert_eq!(ask(&mut recover(&s)?, "protected 1", false)?, pin);
     Ok(())
 }

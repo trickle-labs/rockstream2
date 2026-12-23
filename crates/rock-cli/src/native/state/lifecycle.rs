@@ -527,6 +527,14 @@ impl State {
             ..Default::default()
         });
     }
+    pub(super) fn active_application(&self) -> Option<&Application> {
+        let l = self.lifecycle.as_ref()?;
+        l.active()?;
+        l.app.as_ref()
+    }
+    pub(super) fn physical_generation(&self) -> Option<u64> {
+        self.lifecycle.as_ref()?.active().map(|a| a.generation.0)
+    }
     pub(in crate::native) fn application_query(&self) -> Option<ApplicationQuery> {
         self.lifecycle.as_ref().and_then(Lifecycle::query)
     }
@@ -728,6 +736,13 @@ impl State {
     }
 
     pub(in crate::native) fn validate_lifecycle(&self, sizes: [usize; 3]) -> Outcome<()> {
+        if !self.delivering()
+            && self
+                .application_query()
+                .is_some_and(|q| ApplicationQuery::from_id(q.id()).is_none())
+        {
+            return Err("query requires MS-140 delivery profile".into());
+        }
         let Some(l) = &self.lifecycle else {
             return Ok(());
         };
@@ -1226,6 +1241,7 @@ impl State {
         if !matches!(self.decide(cmd, epoch), Decision::Start | Decision::Finish) {
             return Err("stale lifecycle control".into());
         }
+        let creating = self.target_sealed() && matches!(cmd, Control::Activate(..));
         let at = self.boundary();
         let l = self.lifecycle.as_mut().ok_or("no lifecycle")?;
         l.begin(false)?;
@@ -1277,6 +1293,9 @@ impl State {
             }
             Control::Cancel(_) => l.cancel(at, Reason::Operator)?,
             _ => return Err("not a selection".into()),
+        }
+        if creating {
+            self.activate_delivery(crate::native::subscription::now()?)?;
         }
         Ok(())
     }

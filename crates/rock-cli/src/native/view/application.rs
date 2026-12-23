@@ -45,20 +45,31 @@ pub(in crate::native) struct Application {
     pub(in crate::native) query: ApplicationQuery,
     #[serde(deserialize_with = "crate::native::state::bounded_sequence::<_, _, MAX_CURRENT_ROWS>")]
     rows: Vec<(Output, i64)>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "crate::native::state::bounded_region_map::<_, _, MAX_CURRENT_ROWS>",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
     totals: BTreeMap<String, (i128, i64)>,
 }
 
 mod identity {
     use super::*;
     pub fn serialize<S: serde::Serializer>(q: &ApplicationQuery, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_u8(q.id())
+        // The original ID space remains closed, even inside legacy heads.
+        s.serialize_u8(match q.id() {
+            n @ 8..=10 => n | 0x80,
+            n => n,
+        })
     }
     pub fn deserialize<'de, D: serde::Deserializer<'de>>(
         d: D,
     ) -> Result<ApplicationQuery, D::Error> {
-        ApplicationQuery::from_ms140_id(u8::deserialize(d)?)
-            .ok_or_else(|| serde::de::Error::custom("unknown application definition"))
+        match u8::deserialize(d)? {
+            n @ 136..=138 => ApplicationQuery::from_ms140_id(n & 0x7f),
+            n => ApplicationQuery::from_id(n),
+        }
+        .ok_or_else(|| serde::de::Error::custom("unknown application definition"))
     }
 }
 
@@ -71,13 +82,24 @@ impl Application {
         }
     }
 
+    pub(in crate::native) fn output_copy(&self) -> Self {
+        Self {
+            query: self.query,
+            rows: self.rows.clone(),
+            totals: BTreeMap::new(),
+        }
+    }
+    pub(in crate::native) fn output_only(&self) -> bool {
+        self.totals.is_empty()
+    }
+
     pub(in crate::native) fn clear(&mut self) {
         self.rows.clear();
         self.totals.clear();
     }
 
     pub(in crate::native) fn is_empty(&self) -> bool {
-        self.rows.is_empty()
+        self.rows.is_empty() && self.totals.is_empty()
     }
 
     pub(in crate::native) fn cells(&self) -> Vec<(Vec<Value>, i64)> {

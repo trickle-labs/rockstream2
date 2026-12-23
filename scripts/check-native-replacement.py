@@ -334,6 +334,9 @@ class Run(base.Run):
             def bounded_ask(command=None):
                 self.check_budget(20)
                 result = ask(command)
+                if self.case=="ms140":
+                    sent, received=self.wire_bytes
+                    record("ms140_wire",sent=sent,received=received,worker=self.workers)
                 self.check_budget()
                 return result
 
@@ -1769,6 +1772,9 @@ def record_fixture_pin(run, case, source_revision, source_tree_sha256, binary_sh
     ).hexdigest()
     require(binary_hash == binary_sha256, "binary hash mismatch")
     require(settings_hash == pg_settings_sha256, "PostgreSQL settings hash mismatch")
+    if case=="ms140":
+        equal(run.sql("SHOW track_commit_timestamp"),"on")
+        record("ms140_commit_clock",enabled=True)
     require(source_revision == source, "source revision mismatch")
     require(source_tree_sha256 == tree, "source tree hash mismatch")
     starting_inventory = run.bucket.inventory()

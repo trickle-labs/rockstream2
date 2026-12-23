@@ -3,6 +3,7 @@
 mod cdc;
 mod counters;
 mod db;
+mod identity;
 mod online;
 #[cfg(test)]
 mod overlap_tests;
@@ -268,7 +269,7 @@ fn inspection_result(
 }
 
 fn online_prefix(path: &str) -> bool {
-    path.starts_with("ms120-v1/") || path.starts_with("ms130-v1/") || path.starts_with("ms140-v1/")
+    path.starts_with("ms120-v1/") || path.starts_with("ms130-v1/") || path.starts_with("ms140-v2/")
 }
 
 fn application_query(
@@ -295,10 +296,13 @@ fn application_query(
             schema: &schemas[1].image,
         },
     ];
-    Ok(Some(
-        rock_sql::bind_application(sql.to_str().ok_or("invalid application SQL")?, &relations)
-            .map_err(|_| "unsupported application SQL")?,
-    ))
+    let sql = sql.to_str().ok_or("invalid application SQL")?;
+    let query = if env::var_os("ROCKSTREAM_NATIVE_MS140").is_some() {
+        rock_sql::bind_ms140_application(sql, &relations)
+    } else {
+        rock_sql::bind_application(sql, &relations)
+    };
+    Ok(Some(query.map_err(|_| "unsupported application SQL")?))
 }
 
 fn online_profile() -> Outcome<bool> {
@@ -856,7 +860,7 @@ async fn serve(
                 if state.delivering()
                     && matches!(
                         cmd.split_once(' '),
-                        Some(("sub" | "protect" | "protected" | "release", _))
+                        Some(("app" | "grant" | "protect" | "protected" | "release", _))
                     ) =>
             {
                 outbox.try_send(turns.handle(authority, state, &cmd).await?)?;
@@ -897,6 +901,9 @@ async fn serve(
                     }
                 }
                 let mut reply = bounded("authority.stats", authority.stats(state)).await?;
+                if state.delivering() {
+                    state.delivery_stats(&mut reply, subscription::now()?)?;
+                }
                 reply["queued"] = json!(source.queued());
                 reply["peak_queued"] = json!(source.peak_queued);
                 reply["source_restart_lag"] = json!(lag);

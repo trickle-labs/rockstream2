@@ -1,5 +1,12 @@
-//! MS-140 sales retention experiment. The private supervisor owns both
-//! ends of this test channel. There is no public authentication surface.
+//! MS-140. Only the trusted supervisor owns stdin. Each forwarded application
+//! request authenticates separately and cannot select the administrative parser.
+use super::identity::ApplicationIdentity;
+use super::state::Target;
+static PRINCIPALS: OnceLock<ApplicationIdentity> = OnceLock::new();
+static TARGET: OnceLock<Target> = OnceLock::new();
+pub(super) fn target() -> Target {
+    TARGET.get().copied().unwrap_or(Target::Sales)
+}
 use super::{Authority, BatchKind, Outcome, State, bounded, online};
 use ring::hmac;
 use serde_json::{Value, json};
@@ -35,11 +42,21 @@ pub(super) fn configure(query: Option<rock_sql::ApplicationQuery>) -> Outcome<()
     let Some(path) = std::env::var_os("ROCKSTREAM_NATIVE_MS140") else {
         return Ok(());
     };
-    if !cfg!(all(debug_assertions, feature = "test-publication-gate"))
-        || query != Some(rock_sql::ApplicationQuery::Left)
-    {
+    if !cfg!(all(debug_assertions, feature = "test-publication-gate")) || query.is_none() {
         return Err("invalid subscription profile".into());
     }
+    let target = match std::env::var("ROCKSTREAM_NATIVE_TARGET").as_deref() {
+        Ok("sales") => Target::Sales,
+        Ok("group") => Target::Group,
+        Ok("view") => Target::View,
+        _ => return Err("missing delivery target".into()),
+    };
+    TARGET
+        .set(target)
+        .map_err(|_| "duplicate subscription initialization")?;
+    PRINCIPALS
+        .set(ApplicationIdentity::load()?)
+        .map_err(|_| "duplicate identity configuration")?;
     use rustix::fs::{Mode, OFlags, open};
     let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
     let mut file = std::fs::File::from(open(path, flags, Mode::empty())?);
@@ -129,6 +146,28 @@ impl Turns {
         s: &mut State,
         cmd: &str,
     ) -> Outcome<Value> {
+        let normalized;
+        let cmd = if let Some(application) = cmd.strip_prefix("app ") {
+            let mut fields = application.splitn(3, ' ');
+            let denied = || Ok(json!({"error":"denied"}));
+            let Some(i) = fields.next().and_then(|x| x.parse::<u8>().ok()) else {
+                return denied();
+            };
+            let (Some(password), Some(body)) = (fields.next(), fields.next()) else {
+                return denied();
+            };
+            let identities = PRINCIPALS.get().ok_or("missing application identity")?;
+            let Some(actor) = identities.authenticate(i, password.as_bytes()) else {
+                return denied();
+            };
+            if !s.authorized(identities, &actor) {
+                return denied();
+            }
+            normalized = format!("sub {} {body}", actor.id().slot());
+            &normalized
+        } else {
+            cmd
+        };
         let result = request(a, s, cmd).await?;
         if result["status"] != "pending" {
             return Ok(result);

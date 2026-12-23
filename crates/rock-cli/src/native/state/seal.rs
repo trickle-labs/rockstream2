@@ -42,7 +42,7 @@ fn bounded_json(value: &impl Serialize, capacity: usize, prefix: &[u8]) -> Outco
     Ok(dest.bytes)
 }
 
-const DOMAIN: &[u8] = b"rockstream/ms140/head/v1\0";
+const DOMAIN: &[u8] = b"rockstream/ms140/head/v2\0";
 const DATA: usize = 52 << 10;
 pub(super) const DELIVERY: usize = 5 * 8192 + 4096 - 160;
 

@@ -246,7 +246,7 @@ fn head_recovery_work(bytes: usize, entries: usize) -> Outcome<usize> {
 
 fn selected_head_recovery_work(path: &str, bytes: usize, entries: usize) -> Outcome<usize> {
     let work = head_recovery_work(bytes, entries)?;
-    if installation_suffix(path, "ms140-v1/") {
+    if installation_suffix(path, "ms140-v2/") {
         work.checked_add(
             bytes
                 .checked_mul(5)
@@ -536,7 +536,7 @@ fn charge_record(
                     if let Some(counters) = work.as_deref_mut() {
                         // Reverse up to 32 changes on 32 images and reconstruct up to 32 counts.
                         counters.charge_read_work(128 * MAX_HEAD_ENTRY_WORK + 32 * 32 * 32)?;
-                        if path.starts_with("ms130-v1/") || path.starts_with("ms140-v1/") {
+                        if path.starts_with("ms130-v1/") || path.starts_with("ms140-v2/") {
                             // Verification also deduplicates up to 32 projected keys.
                             counters.charge_read_work(32 * MAX_HEAD_ENTRY_WORK)?;
                         }
@@ -769,7 +769,7 @@ fn installation(path: &str) -> Outcome<&str> {
     path.strip_prefix("ms110-v3/")
         .or_else(|| path.strip_prefix("ms120-v1/"))
         .or_else(|| path.strip_prefix("ms130-v1/"))
-        .or_else(|| path.strip_prefix("ms140-v1/"))
+        .or_else(|| path.strip_prefix("ms140-v2/"))
         .filter(|installation| !installation.is_empty() && !installation.contains('/'))
         .ok_or_else(|| "wrong store identity".into())
 }
@@ -779,7 +779,7 @@ fn online_path(path: &str) -> Outcome<bool> {
         Ok(false)
     } else if installation_suffix(path, "ms120-v1/")
         || installation_suffix(path, "ms130-v1/")
-        || installation_suffix(path, "ms140-v1/")
+        || installation_suffix(path, "ms140-v2/")
     {
         Ok(true)
     } else {
@@ -812,12 +812,14 @@ fn decode_head(path: &str, row: &RowEntry) -> Outcome<([usize; 3], Box<State>)> 
     let (mut state, sizes): (State, [usize; 3]) = canonical(value)?;
     state.verify_seal(sizes)?;
     let online_path = online_path(path)?;
-    let application_path = path.starts_with("ms130-v1/") || path.starts_with("ms140-v1/");
+    let application_path = path.starts_with("ms130-v1/") || path.starts_with("ms140-v2/");
     if state.online() != online_path
         || state.application_query().is_some() != application_path
-        || state.delivering() != path.starts_with("ms140-v1/")
-        || path.starts_with("ms140-v1/")
-            && state.application_query() != Some(rock_sql::ApplicationQuery::Left)
+        || state.delivering() != path.starts_with("ms140-v2/")
+        || path.starts_with("ms130-v1/")
+            && state
+                .application_query()
+                .is_some_and(|q| rock_sql::ApplicationQuery::from_id(q.id()).is_none())
     {
         return Err("store/head format mismatch".into());
     }
@@ -830,7 +832,7 @@ fn decode_head(path: &str, row: &RowEntry) -> Outcome<([usize; 3], Box<State>)> 
     state.check_revision(row.seq)?;
     state.validate_recovered_head(sizes)?;
     if state.delivering() {
-        state.validate_delivery(installation(path)?)?;
+        state.validate_delivery(installation(path)?, super::subscription::target())?;
     }
     if state.sequence.0 == 1 && state.receipt_changes().len() != sizes[0] {
         return Err("WAL snapshot count".into());
@@ -1631,15 +1633,15 @@ pub(super) mod tests {
         let bytes = 20_000;
         let base = head_recovery_work(bytes, 0)?;
         assert_eq!(
-            selected_head_recovery_work("ms140-v1/test", bytes, 0)?,
+            selected_head_recovery_work("ms140-v2/test", bytes, 0)?,
             base + bytes * 5 + 16_384
         );
         assert_eq!(
             selected_head_recovery_work("ms130-v1/test", bytes, 0)?,
             base
         );
-        assert!(online_path("ms140-v1/test")?);
-        assert_eq!(installation("ms140-v1/test")?, "test");
+        assert!(online_path("ms140-v2/test")?);
+        assert_eq!(installation("ms140-v2/test")?, "test");
         Ok(())
     }
 

@@ -45,10 +45,11 @@ impl Pin {
         }
         if let Some(v) = &self.copy {
             let head = d.head()?;
-            v.validate()?;
+            v.validate(d.target)?;
             if v.delivery_sequence > head.delivery_sequence
                 || (v.delivery_sequence < head.delivery_sequence && v.cut >= head.cut)
-                || d.find(v.delivery_sequence).is_ok_and(|w| v != w)
+                || d.find(v.delivery_sequence)
+                    .is_ok_and(|w| v.logical == w.logical && v != w)
             {
                 return Err("inconsistent read pin".into());
             }
@@ -106,16 +107,23 @@ impl State {
         let Ok(n) = arg.parse::<u64>() else {
             return refuse("invalid pin");
         };
+        let sealed = self.target_sealed();
         let d = self.delivery.as_mut().ok_or("missing delivery")?;
         if ms < d.ms {
             return Err("delivery clock regression".into());
         }
         let mut changed = false;
-        let upper = d.head()?.delivery_sequence;
+        let upper = d
+            .history
+            .last()
+            .map_or(Position(0), |v| v.delivery_sequence);
         if n == 0 {
             return refuse("invalid pin");
         }
         if op == "protect" && d.pin.id.0.checked_add(1) == Some(n) {
+            if sealed {
+                return refuse("inactive");
+            }
             if d.pin.copy.is_some() && !d.pin.expired(ms) {
                 return refuse("pin capacity");
             }
@@ -150,7 +158,7 @@ impl State {
         }
         let v = d.pin.copy.as_ref().ok_or("missing protected result")?;
         Ok((
-            json!({"status":"protected","id":n,"cut":v.cut,"rows":v.rows}),
+            json!({"status":"protected","id":n,"cut":v.cut,"rows":v.rows.read()?}),
             changed,
         ))
     }

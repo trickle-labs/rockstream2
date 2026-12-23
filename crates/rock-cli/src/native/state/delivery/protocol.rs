@@ -3,14 +3,13 @@ use crate::native::delivery_key;
 use ring::hmac;
 use std::fmt::Write;
 
-// The owner provides the principal index on this private fixture channel.
-// Installation, fixed sales schema/plan/grant, source, slot generation and
-// boundary are implicit in the MAC. No token can locate or select a cut.
+// The owner has already authenticated this slot. Recheck grants and identity at selection.
 struct Session<'a> {
     delivery: &'a Delivery,
     source: &'a str,
     index: usize,
     slot: Slot,
+    sealed: bool,
 }
 
 fn error(message: &str) -> Value {
@@ -18,15 +17,35 @@ fn error(message: &str) -> Value {
 }
 
 impl Session<'_> {
-    fn message(&self, v: &Version, stage: u8) -> Outcome<Vec<u8>> {
-        Ok(to_vec(&(
-            "ms140-v1/left/sales/v1",
-            &self.delivery.installation,
+    fn binding(&self) -> Outcome<String> {
+        let d = self.delivery;
+        let bytes = to_vec(&(
+            "ms140-v2/application/v1",
+            &d.installation,
             self.source,
+            d.target,
+            d.query,
             self.index,
+            d.grants[self.index].revision,
             self.slot.generation,
             self.slot.selected,
+            d.head()?.logical,
+        ))?;
+        let tag = hmac::sign(delivery_key()?, &bytes);
+        let mut binding = String::with_capacity(64);
+        for b in tag.as_ref() {
+            write!(binding, "{b:02x}")?;
+        }
+        Ok(binding)
+    }
+    fn message(&self, v: &Version, stage: u8) -> Outcome<Vec<u8>> {
+        Ok(to_vec(&(
+            "ms140-v2/cursor/v1",
+            self.binding()?,
+            v.physical,
+            v.mapping,
             v.delivery_sequence,
+            v.parent,
             v.cut,
             v.xid,
             stage,
@@ -66,7 +85,7 @@ impl Session<'_> {
         let start = self.matches(token, previous, if snapshot { b'h' } else { b'e' })?;
         if !snapshot && self.delivery.head()?.delivery_sequence == s.cursor {
             return Ok(if start {
-                json!({"status":"current"})
+                json!({"status":if self.sealed{"end"}else{"current"}})
             } else {
                 error("invalid cursor")
             });
@@ -78,54 +97,37 @@ impl Session<'_> {
                 s.cursor.0.checked_add(1).ok_or("cursor overflow")?,
             ))?
         };
-        let mut rows = Vec::with_capacity(32);
-        if !snapshot {
-            for r in &previous.rows {
-                if v.rows.binary_search(r).is_err() {
-                    rows.push((&r.0, r.1, &r.2, -1))
-                }
-            }
-        }
-        for r in &v.rows {
-            if snapshot || previous.rows.binary_search(r).is_err() {
-                rows.push((&r.0, r.1, &r.2, 1))
-            }
-        }
-        rows.sort_unstable();
-        let end = 1 + rows.len().div_ceil(8).max(1);
-        let ordinal = if start {
-            0
+        let (kind, ordinal, member, page, last, next) = if start {
+            ("begin", 0, None, json!([]), false, b'A')
         } else {
-            let Some(&stage @ b'1'..=b'5') = token.as_bytes().first() else {
+            let Some(&stage @ b'A'..=b'J') = token.as_bytes().first() else {
                 return Ok(error("invalid frame"));
             };
-            let index = usize::from(stage - b'0');
-            if index > end || !self.matches(token, v, stage)? {
+            if !self.matches(token, v, stage)? {
                 return Ok(error("invalid frame"));
             }
-            index
-        };
-        let (kind, page, next) = if ordinal == end {
-            ("end", &rows[..0], b'e')
-        } else if ordinal == 0 {
-            ("begin", &rows[..0], b'1')
-        } else {
-            (
-                "rows",
-                &rows[(ordinal - 1) * 8..(ordinal * 8).min(rows.len())],
-                b'1' + u8::try_from(ordinal)?,
-            )
+            let ordinal = 1 + usize::from(stage - b'A');
+            match v
+                .rows
+                .page((!snapshot).then_some(&previous.rows), ordinal)?
+            {
+                Some((member, rows, last)) => {
+                    ("rows", ordinal, Some(member), rows, last, stage + 1)
+                }
+                None => ("end", ordinal, None, json!([]), false, b'e'),
+            }
         };
         Ok(
             json!({"kind":kind,"snapshot":snapshot,"sequence":v.delivery_sequence,"cut":v.cut,
-            "xid":v.xid,"ordinal":ordinal,"rows":page,"token":self.token(v,next)?}),
+            "xid":v.xid,"ordinal":ordinal,"rows":page,"token":self.token(v,next)?,
+            "binding":self.binding()?,"member":member,"last":last}),
         )
     }
 
     fn outcome(&self, action: Action, token: Option<&str>) -> Outcome<Value> {
         match action {
             Action::Register => Ok(
-                json!({"status":"registered","generation":self.slot.generation,
+                json!({"status":"registered","generation":self.slot.generation,"binding":self.binding()?,
                 "token":self.token(self.delivery.find(self.slot.selected)?,b'h')?}),
             ),
             Action::Ack
@@ -138,7 +140,6 @@ impl Session<'_> {
                 Ok(json!({"status":"acked"}))
             }
             Action::Cancel => Ok(json!({"status":"cancelled"})),
-            Action::Revoke => Ok(json!({"status":"revoked"})),
             Action::Renew => Ok(json!({"status":"renewed"})),
             _ => Ok(error("invalid acknowledgement")),
         }
@@ -152,6 +153,9 @@ impl State {
         ms: u64,
     ) -> Outcome<(Value, bool)> {
         let reject = |message: &str| Ok((error(message), false));
+        if cmd.starts_with("grant ") {
+            return self.grant_request(cmd, ms);
+        }
         if cmd.len() > 2048 {
             return reject("delivery unavailable");
         }
@@ -192,13 +196,15 @@ impl State {
         let Some(&old) = d.slots.get(index) else {
             return reject("invalid identity");
         };
+        if !d.grants[index].validate(d.target, true) {
+            return reject("denied");
+        }
         let action = match operation {
             "register" => Action::Register,
             "ack" => Action::Ack,
             "renew" => Action::Renew,
             "cancel" => Action::Cancel,
-            "revoke" => Action::Revoke,
-            "pull" if request == 0 => Action::None,
+            "pull" | "status" if request == 0 => Action::None,
             _ => return reject("invalid operation"),
         };
         let retry = request != 0 && old.request.0 == request && old.action == action;
@@ -207,19 +213,30 @@ impl State {
         } else {
             Some(generation)
         }) != Some(old.generation.0)
-            || old.status == Status::Revoked && !retry
+            || old.status == Status::Revoked && (action != Action::Register || retry)
         {
             return reject("invalid identity");
         }
         let expired = old.status == Status::Expired || old.live() && old.expired(ms);
         if expired && (action != Action::Register || retry) {
-            return reject("RS_CURSOR_EXPIRED");
+            return Ok((
+                json!({"error":"RS_CURSOR_EXPIRED","sqlstate":"55000","last":old.acknowledged.then_some(old.cursor),"earliest":d.history.first().map(|v|v.delivery_sequence),"resnapshot":true}),
+                false,
+            ));
+        }
+        if operation == "status" {
+            return Ok((
+                json!({"status":old.status,"generation":old.generation,"request":old.request,
+            "last":old.acknowledged.then_some(old.cursor)}),
+                false,
+            ));
         }
         let session = Session {
             delivery: d,
             source: self.binding_source().ok_or("missing source")?,
             index,
             slot: old,
+            sealed: self.target_sealed(),
         };
         if action == Action::None {
             if !old.live() {
@@ -235,6 +252,9 @@ impl State {
         }
         if self.pending() && matches!(action, Action::Register | Action::Renew) {
             return reject("build pending");
+        }
+        if self.target_sealed() && action == Action::Register {
+            return reject("inactive");
         }
         let upper = d.head()?.delivery_sequence;
         let Some(next) = old.transition(action, upper, ms) else {
