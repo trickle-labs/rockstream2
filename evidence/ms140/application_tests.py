@@ -178,6 +178,13 @@ class Controls(unittest.TestCase):
                                        started_ns=5, ended_ns=6, outcome='response', delivery='delivered', status=204))
         close['inventory'] = {}
         close['stats'].update(live_count=0, live_bytes=0)
+        # The first normal drain precedes the injected failure; closes are incremental.
+        initial_close = copy.deepcopy(close)
+        initial_close['mutations'] = initial_close['mutations'][:1]
+        initial_close['inventory'] = {'private': 3}
+        initial_close['stats'].update(live_count=1, live_bytes=3, failed_deletes=0)
+        close['mutations'] = close['mutations'][1:]
+        reclaim.insert(reclaim.index(close), initial_close)
         for campaign, case, rows, required in [
             ('lineage', 'idle_timeout', lineage, 'ms140_lineage_fault_hit'),
             ('direct', 'direct-pin-cold', direct, 'ms140_direct_missing_required_object'),
@@ -188,7 +195,10 @@ class Controls(unittest.TestCase):
                 self.assertNotIn('private', str(result))
                 self.assertEqual(report.reduce_case([r for r in rows if r['event'] != required], campaign, case, PINS)['status'], 'incomplete')
         broken = copy.deepcopy(reclaim)
-        next(r for r in broken if r['event'] == 'ms140_store_close')['mutations'][-2]['status'] = 200
+        [r for r in broken if r['event'] == 'ms140_store_close'][0]['stats']['failed_deletes'] = 1
+        self.assertEqual(report.reduce_case(broken, 'reclaim', 'failed-aged-delete-recovery', PINS)['status'], 'incomplete')
+        broken = copy.deepcopy(reclaim)
+        [r for r in broken if r['event'] == 'ms140_store_close'][-1]['mutations'][0]['status'] = 200
         self.assertEqual(report.reduce_case(broken, 'reclaim', 'failed-aged-delete-recovery', PINS)['status'], 'incomplete')
 
     def test_duplicate_case_and_wrong_order(self):

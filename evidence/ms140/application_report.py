@@ -85,6 +85,7 @@ def reduce_case(rows, campaign, expected, pins):
     closes = all_of('ms140_store_close')
     need(bool(closes), 'store close missing')
     mutations = []
+    denied_count = 0
     for close in closes:
         need(close.get('truncated') is False and type(close.get('mutations')) is list, 'mutation trace missing or truncated')
         for m in close.get('mutations', []):
@@ -107,6 +108,7 @@ def reduce_case(rows, campaign, expected, pins):
             dropped = outcome == ('not_sent', 'unobserved', None)
             denied_delete = (campaign == 'reclaim' and m['method'] in ('DELETE', 'MULTI_DELETE')
                              and outcome == ('response', 'delivered', 403))
+            denied_count += int(denied_delete)
             need(success or conflict or lost or dropped or denied_delete, 'unexpected mutation outcome')
             need(not (conflict or dropped or denied_delete) or before == after, 'failed mutation changed inventory')
             if success or lost:
@@ -125,7 +127,7 @@ def reduce_case(rows, campaign, expected, pins):
                  and type(stats.get('peak_count')) is int and stats['peak_count'] < 768
                  and type(stats.get('peak_bytes')) is int and stats['peak_bytes'] < 48 << 20
                  and stats.get('operations_inflight') == stats.get('wire_handler_iterations') == 0
-                 and stats.get('failed_deletes') == (one('ms140_reclaim_delete_failed').get('attempts') if campaign == 'reclaim' else 0)
+                 and stats.get('failed_deletes') == denied_count
                  and stats.get('containment_stops') == stats.get('transport_failure_total') == 0, 'close accounting mismatch')
             budget = stats.get('request_budget', {})
             need(type(budget) is dict and all(type(budget.get(k)) is int and 0 <= budget[k] <= bound
@@ -207,6 +209,7 @@ def reduce_case(rows, campaign, expected, pins):
         valid_failed = type(failed_keys) is list and bool(failed_keys) and all(type(k) is str for k in failed_keys)
         denied = [m for m in mutations if type(m) is dict and m.get('method') in ('DELETE', 'MULTI_DELETE')
                   and (m.get('outcome'), m.get('delivery'), m.get('status')) == ('response', 'delivered', 403)]
+        need(failed.get('attempts') == denied_count, 'reclamation failure count mismatch')
         need(valid_keys and valid_failed and set(failed_keys) <= set(eligible) and failed.get('eligible') == eligible
              and type(failed.get('attempts')) is int and failed['attempts'] > 0 and bool(denied)
              and set(failed_keys) <= {k for m in denied for k in m.get('keys', [])}, 'reclamation fault mismatch')
