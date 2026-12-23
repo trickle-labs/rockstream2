@@ -141,6 +141,56 @@ class Controls(unittest.TestCase):
         rows[-2]['mutations'] = []
         self.assertIn('pending mutation trace mismatch', self.check_case(rows)['issues'])
 
+    def test_new_campaign_evidence_and_negative_controls(self):
+        def check(campaign, case, extra):
+            rows = fixture()
+            for row in rows:
+                if row['event'] in ('ms140_case', 'ms140_case_complete'):
+                    row.update(campaign=campaign, case=case)
+            rows[-1:-1] = extra
+            return rows
+        lineage = check('lineage', 'idle_timeout', [
+            dict(event='ms140_lineage_before_loss', boundary=[1], gap_commit=2),
+            dict(event='ms140_lineage_fault_hit', reason='idle_timeout', inactive=True, boundary=[1], gap_commit=2, confirmed=1),
+            dict(event='ms140_lineage_old_head', owner_excluded=True, elapsed_ns=1, boundary=[1], gap_commit=2, confirmed=1, pre_loss_acknowledged_boundary=[1])])
+        direct = check('direct', 'direct-pin-cold', [
+            *[r for i in range(1, 5) for r in (
+                dict(event='ms140_direct_receipt', sequence=i, parent=i, cut=i+1, xid=1, replayable=True),
+                dict(event='ms140_direct_results', cut=i+1))],
+            dict(event='ms140_direct_protection'),
+            dict(event='ms140_direct_missing_required_object', status=403, writes_during_failure=0, deletes_during_failure=0),
+            dict(event='ms140_direct_recovered', boundaries=[3, 4, 5], final_token_present=True, pin_released=True)])
+        reclaim = check('reclaim', 'failed-aged-delete-recovery', [
+            dict(event='ms140_reclaim_sentinels_staged', eligible=['private'], newer='other', objects=256),
+            dict(event='ms140_reclaim_delete_failed', eligible=['private'], failed_keys=['private'], attempts=1, objects_before=256, objects_after_failure=256),
+            dict(event='ms140_reclaim_cleanup', objects=1, removed=1),
+            dict(event='ms140_reclaim_recovery_interrupted', site='owner-durable', mode='inspect-stale'),
+            dict(event='ms140_reclaim_low_drain', continuation='Low', ready_tail_before=896, ready_tail_after=709),
+            dict(event='ms140_reclaim_cold', source_disabled=True, predecessor_excluded=True, elapsed_ns=1),
+            dict(event='ms140_reclaim_low_reopen', continuation='Low', ready_tail=328),
+            dict(event='ms140_reclaim_first_update', before=[1], after=[2], consumer=[2], protected=[1]),
+            dict(event='ms140_reclaim_settled', objects=1, bytes=3, reclaimed=['private'], retained_newer='other')])
+        close = next(r for r in reclaim if r['event'] == 'ms140_store_close')
+        close['stats']['failed_deletes'] = 1
+        close['mutations'].append(dict(method='DELETE', keys=['private'], before={'private': 3}, after={'private': 3},
+                                       started_ns=3, ended_ns=4, outcome='response', delivery='delivered', status=403))
+        close['mutations'].append(dict(method='DELETE', keys=['private'], before={'private': 3}, after={'private': None},
+                                       started_ns=5, ended_ns=6, outcome='response', delivery='delivered', status=204))
+        close['inventory'] = {}
+        close['stats'].update(live_count=0, live_bytes=0)
+        for campaign, case, rows, required in [
+            ('lineage', 'idle_timeout', lineage, 'ms140_lineage_fault_hit'),
+            ('direct', 'direct-pin-cold', direct, 'ms140_direct_missing_required_object'),
+            ('reclaim', 'failed-aged-delete-recovery', reclaim, 'ms140_reclaim_delete_failed')]:
+            with self.subTest(campaign=campaign):
+                result = report.reduce_case(rows, campaign, case, PINS)
+                self.assertEqual(result['status'], 'observed', result['issues'])
+                self.assertNotIn('private', str(result))
+                self.assertEqual(report.reduce_case([r for r in rows if r['event'] != required], campaign, case, PINS)['status'], 'incomplete')
+        broken = copy.deepcopy(reclaim)
+        next(r for r in broken if r['event'] == 'ms140_store_close')['mutations'][-2]['status'] = 200
+        self.assertEqual(report.reduce_case(broken, 'reclaim', 'failed-aged-delete-recovery', PINS)['status'], 'incomplete')
+
     def test_duplicate_case_and_wrong_order(self):
         rows = fixture()
         result = report.reduce_campaign(rows + copy.deepcopy(rows), 'application', PINS)

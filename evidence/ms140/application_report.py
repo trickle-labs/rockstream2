@@ -18,13 +18,19 @@ SCHEDULES = {
     'sql': [f'{mode}-{q}' for q in range(1, 11) for mode in ('cdc', 'direct')],
     'faults': ['register-lost', 'register-dropped', 'ack-snapshot-lost', 'ack-live-lost', 'expiry-renew-replay', 'cancel-live-lost'],
     'transitions': ['replacement-drop', 'cancel-cold'],
+    'lineage': [case for reason in ('idle_timeout', 'wal_removed') for case in (reason, reason + '-new-source')],
+    'direct': ['direct-pin-cold'],
+    'reclaim': ['failed-aged-delete-recovery'],
 }
 OBSERVATIONS = ('oracle', 'observed', 'feedback', 'ms140_applied', 'ms140_group_applied',
     'ms140_sql_view', 'ms140_direct_replay', 'ms140_combined_applied', 'ms140_combined_fault_hit',
     'ms140_combined_recovered', 'ms140_combined_complete', 'ms140_fault_hit', 'ms140_fault_resolved',
     'ms140_fault_cold_worker', 'ms140_fault_retry', 'ms140_expiry_renewal_won', 'ms140_expiry_renewal_lost',
     'ms140_transition_drop', 'ms140_transition_recreated', 'ms140_transition_backfill_interrupted',
-    'ms140_transition_cold_cancelled', 'ms140_rejection', 'ms140_before_image_absent', 'ms140_cold')
+    'ms140_transition_cold_cancelled', 'ms140_lineage_fault_hit', 'ms140_lineage_old_head',
+    'ms140_lineage_rebootstrap', 'ms140_direct_receipt', 'ms140_direct_results',
+    'ms140_direct_missing_required_object', 'ms140_direct_recovered', 'ms140_reclaim_delete_failed',
+    'ms140_reclaim_cleanup', 'ms140_reclaim_cold', 'ms140_reclaim_first_update', 'ms140_reclaim_settled', 'ms140_rejection', 'ms140_before_image_absent', 'ms140_cold')
 
 
 def load(path):
@@ -99,8 +105,10 @@ def reduce_case(rows, campaign, expected, pins):
             conflict = outcome == ('response', 'delivered', 412) and m['method'] == 'PUT'
             lost = outcome[0] == 'ambiguous' and outcome[1] in ('failed', 'unobserved') and type(status) is int and 200 <= status < 300
             dropped = outcome == ('not_sent', 'unobserved', None)
-            need(success or conflict or lost or dropped, 'unexpected mutation outcome')
-            need(not (conflict or dropped) or before == after, 'failed mutation changed inventory')
+            denied_delete = (campaign == 'reclaim' and m['method'] in ('DELETE', 'MULTI_DELETE')
+                             and outcome == ('response', 'delivered', 403))
+            need(success or conflict or lost or dropped or denied_delete, 'unexpected mutation outcome')
+            need(not (conflict or dropped or denied_delete) or before == after, 'failed mutation changed inventory')
             if success or lost:
                 need(all(after[k] is not None for k in keys) if m['method'] == 'PUT'
                      else all(after[k] is None for k in keys), 'mutation result inconsistent with method')
@@ -117,14 +125,16 @@ def reduce_case(rows, campaign, expected, pins):
                  and type(stats.get('peak_count')) is int and stats['peak_count'] < 768
                  and type(stats.get('peak_bytes')) is int and stats['peak_bytes'] < 48 << 20
                  and stats.get('operations_inflight') == stats.get('wire_handler_iterations') == 0
-                 and stats.get('failed_deletes') == stats.get('containment_stops') == stats.get('transport_failure_total') == 0, 'close accounting mismatch')
+                 and stats.get('failed_deletes') == (one('ms140_reclaim_delete_failed').get('attempts') if campaign == 'reclaim' else 0)
+                 and stats.get('containment_stops') == stats.get('transport_failure_total') == 0, 'close accounting mismatch')
             budget = stats.get('request_budget', {})
             need(type(budget) is dict and all(type(budget.get(k)) is int and 0 <= budget[k] <= bound
                  for k, bound in (('total', 8192), ('product', 8072), ('control', 120), ('cleanup', 32), ('refused', 0))), 'request budget mismatch')
         else:
             need(False, 'invalid close inventory')
     need(all(r.get('failures') == {} and r.get('transport_failure_events') == []
-             and r.get('failed_deletes') == 0 for r in all_of('drain')), 'drain failure or missing accounting')
+             and (r.get('failed_deletes') in (0, one('ms140_reclaim_delete_failed').get('attempts')) if campaign == 'reclaim'
+                  else r.get('failed_deletes') == 0) for r in all_of('drain')), 'drain failure or missing accounting')
     need(len(all_of('ms140_pending_mutations')) <= 1, 'repeated pending mutation trace')
     pending = one('ms140_pending_mutations')
     if pending:
@@ -154,6 +164,77 @@ def reduce_case(rows, campaign, expected, pins):
              and hit.get('expected_resolution') == resolution and recovered.get('complete_child_selected') is committed
              and recovered.get('prepublication_invisible') is (not committed) and done.get('old_pin_released') is True,
              'combined fault or recovery mismatch')
+    elif campaign == 'lineage':
+        if expected.endswith('-new-source'):
+            required = ('ms140_lineage_rebootstrap',)
+            boot = one(required[0])
+            need(boot.get('reason') == expected.removesuffix('-new-source')
+                 and boot.get('old_cursor_refused') is True and boot.get('same_images') is True
+                 and boot.get('initial') != boot.get('following') and bool(boot.get('initial'))
+                 and bool(boot.get('following')), 'lineage rebootstrap mismatch')
+        else:
+            required = ('ms140_lineage_before_loss', 'ms140_lineage_fault_hit', 'ms140_lineage_old_head')
+            before, hit, head = (one(e) for e in required)
+            need(hit.get('reason') == expected and hit.get('inactive') is True
+                 and head.get('owner_excluded') is True and type(head.get('elapsed_ns')) is int
+                 and 0 <= head['elapsed_ns'] <= 20_000_000_000
+                 and before.get('boundary') == hit.get('boundary') == head.get('boundary')
+                 and bool(head.get('boundary')) and before.get('gap_commit') == hit.get('gap_commit') == head.get('gap_commit')
+                 and type(hit.get('gap_commit')) is int and hit['gap_commit'] > 0
+                 and head.get('confirmed') == hit.get('confirmed')
+                 and head.get('pre_loss_acknowledged_boundary') == head.get('boundary'), 'lineage fault or old head mismatch')
+    elif campaign == 'direct':
+        required = ('ms140_direct_receipt', 'ms140_direct_results', 'ms140_direct_protection',
+                    'ms140_direct_missing_required_object', 'ms140_direct_recovered')
+        receipts, results = all_of('ms140_direct_receipt'), all_of('ms140_direct_results')
+        missing, recovered = one('ms140_direct_missing_required_object'), one('ms140_direct_recovered')
+        need(len(receipts) == len(results) == 4 and [r.get('sequence') for r in receipts] == [1, 2, 3, 4]
+             and all(r.get('replayable') is True and r.get('xid') == 1
+                     and type(r.get('parent')) is int and r.get('cut') == r['parent'] + 1
+                     and r.get('cut') == result.get('cut') for r, result in zip(receipts, results))
+             and all(receipts[i]['cut'] == receipts[i + 1]['parent'] for i in range(3)), 'direct receipts mismatch')
+        need((missing.get('status'), missing.get('writes_during_failure'), missing.get('deletes_during_failure')) == (403, 0, 0)
+             and recovered.get('boundaries') == [r.get('cut') for r in receipts[1:]]
+             and recovered.get('final_token_present') is True and recovered.get('pin_released') is True,
+             'direct recovery mismatch')
+    elif campaign == 'reclaim':
+        required = ('ms140_reclaim_sentinels_staged', 'ms140_reclaim_delete_failed', 'ms140_reclaim_cleanup',
+                    'ms140_reclaim_recovery_interrupted', 'ms140_reclaim_low_drain', 'ms140_reclaim_cold',
+                    'ms140_reclaim_low_reopen', 'ms140_reclaim_first_update', 'ms140_reclaim_settled')
+        staged, failed, cleaned, interrupted, drained, cold, reopened, update, settled = (one(e) for e in required)
+        eligible, failed_keys = staged.get('eligible'), failed.get('failed_keys')
+        valid_keys = type(eligible) is list and bool(eligible) and all(type(k) is str for k in eligible)
+        valid_failed = type(failed_keys) is list and bool(failed_keys) and all(type(k) is str for k in failed_keys)
+        denied = [m for m in mutations if type(m) is dict and m.get('method') in ('DELETE', 'MULTI_DELETE')
+                  and (m.get('outcome'), m.get('delivery'), m.get('status')) == ('response', 'delivered', 403)]
+        need(valid_keys and valid_failed and set(failed_keys) <= set(eligible) and failed.get('eligible') == eligible
+             and type(failed.get('attempts')) is int and failed['attempts'] > 0 and bool(denied)
+             and set(failed_keys) <= {k for m in denied for k in m.get('keys', [])}, 'reclamation fault mismatch')
+        deleted = {k for m in mutations if type(m) is dict and m.get('method') in ('DELETE', 'MULTI_DELETE')
+                   and m.get('outcome') == 'response' and m.get('delivery') == 'delivered'
+                   and m.get('status') in (200, 204) and type(m.get('keys')) is list
+                   and type(m.get('before')) is dict and type(m.get('after')) is dict
+                   for k in m['keys'] if m['before'].get(k) is not None and m['after'].get(k) is None}
+        need(valid_keys and set(eligible) <= deleted and set(eligible).isdisjoint(inv),
+             'reclamation disappearance unverified')
+        need(staged.get('objects') == failed.get('objects_before') == 256
+             and type(failed.get('objects_after_failure')) is int and failed['objects_after_failure'] >= 192
+             and type(cleaned.get('objects')) is int and cleaned['objects'] < 192
+             and valid_keys and cleaned.get('removed') == len(eligible)
+             and settled.get('reclaimed') == eligible and settled.get('retained_newer') == staged.get('newer')
+             and type(settled.get('objects')) is int and 0 <= settled['objects'] < 18
+             and type(settled.get('bytes')) is int and 0 <= settled['bytes'] < 13 * (1 << 20) // 4,
+             'reclamation cleanup mismatch')
+        need(interrupted.get('site') == 'owner-durable' and interrupted.get('mode') == 'inspect-stale'
+             and (drained.get('continuation'), drained.get('ready_tail_before'), drained.get('ready_tail_after')) == ('Low', 896, 709)
+             and (reopened.get('continuation'), reopened.get('ready_tail')) == ('Low', 328)
+             and cold.get('source_disabled') is True and cold.get('predecessor_excluded') is True
+             and type(cold.get('elapsed_ns')) is int and 0 <= cold['elapsed_ns'] <= 20_000_000_000
+             and update.get('after') == update.get('consumer') and bool(update.get('before'))
+             and update.get('before') != update.get('after') and bool(update.get('protected')),
+             'reclamation recovery mismatch')
+        positions = [next((i for i, r in enumerate(rows) if r['event'] == e), -1) for e in required]
+        need(all(i >= 0 for i in positions) and positions == sorted(positions), 'reclamation ordering invalid')
     elif campaign == 'paired':
         required = ('ms130_equal_endpoint', 'ms130_distinguished_endpoint', 'ms130_cold', 'ms130_continuation')
         need(one('ms130_continuation').get('distinguished') is True, 'missing distinguishing continuation')
