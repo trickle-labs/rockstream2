@@ -143,6 +143,10 @@ class TransitionTests(unittest.TestCase):
         run.bucket.inventory = lambda: {str(i): 1 for i in range(27)}
         with self.assertRaisesRegex(AssertionError, 'insufficient admission margin'):
             transitions.exercise(run, base, self.proof([]), 'replacement-drop')
+        run = FakeRun()
+        run.bucket.inventory = lambda: {str(i): 1 for i in range(25)}
+        with self.assertRaisesRegex(AssertionError, 'insufficient admission margin'):
+            transitions.exercise(run, base, self.proof([]), 'cancel-cold')
 
     def test_replacement_drop_end_and_recreate(self):
         run, events = FakeRun(), []

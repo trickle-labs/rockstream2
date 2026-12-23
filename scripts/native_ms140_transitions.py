@@ -68,6 +68,21 @@ def _prepare(run, ask, equal, require):
     return state
 
 
+def _settle(run, ask, state, equal, require):
+    ask('maintain')
+    time.sleep(2.3)
+    ask('collect')
+    stats = ask('stats')
+    inventory = run.bucket.inventory()
+    equal(stats['cut'], state['cut'])
+    equal(stats['delivery_live'], 1)
+    equal((stats['objects'], stats['bytes']), (len(inventory), sum(inventory.values())))
+    require(len(inventory) < 18 and sum(inventory.values()) < 13 * (1 << 20) // 4
+            and stats['wal'] <= 56 and not run.bucket.active(),
+            'insufficient admission margin for new build')
+    return stats, inventory
+
+
 def replacement_drop(run, base, proof):
     equal, require, record = base.equal, proof.require, proof.record
     run.ms140_target, run.ms140_sql, run.ms140_direct = 'view', W1_SQL, False
@@ -114,17 +129,7 @@ def replacement_drop(run, base, proof):
                 run.observe(ask, changed)
                 equal(ask('protected 1'), pin)
                 equal(client.pull(ask, client.token), {'status': 'end'})
-                ask('maintain')
-                time.sleep(2.3)
-                ask('collect')
-                stats = ask('stats')
-                inventory = run.bucket.inventory()
-                equal(stats['cut'], changed['cut'])
-                equal(stats['delivery_live'], 1)
-                equal((stats['objects'], stats['bytes']), (len(inventory), sum(inventory.values())))
-                require(len(inventory) < 18 and sum(inventory.values()) < 13 * (1 << 20) // 4
-                        and stats['wal'] <= 56 and not run.bucket.active(),
-                        'insufficient admission margin for retirement control')
+                stats, inventory = _settle(run, ask, changed, equal, require)
                 count = len(run.bucket.mutation_events)
                 command = f"build 4 0 {changed['cut']}"
                 equal(ask(command), {'status': 'rejected'})
@@ -223,6 +228,7 @@ def cancel_cold(run, base, proof):
                 client.unit(ask, next_state, bag)
                 client.ack(ask)
 
+                _settle(run, ask, next_state, equal, require)
                 _control(ask, f"build 3 1 {next_state['cut']}", 'pending', require)
                 _control(ask, 'verify 3', 'verified', require)
                 _control(ask, f"activate 3 {next_state['cut']}", 'active', require)
