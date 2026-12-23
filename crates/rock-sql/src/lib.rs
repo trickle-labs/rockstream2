@@ -1,7 +1,7 @@
 //! Explicit-schema SQL binding into the typed relational algebra.
 
 use rock_algebra::{AggregateSlot, Expr, Node, Plan, PlanError, Projection};
-use rock_core::{FieldId, LogicalType, RelationId, Schema, Value};
+use rock_core::{Field, FieldId, LogicalType, RelationId, Schema, Value};
 use sqlparser::ast::{
     BinaryOperator, CastKind, DataType, ExactNumberInfo, Expr as SqlExpr, Function, FunctionArg,
     FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, JoinConstraint, JoinOperator,
@@ -21,6 +21,137 @@ pub enum BindError {
     UnknownField(String),
     AmbiguousField(String),
     InvalidPlan(PlanError),
+}
+
+/// One of the seven fixed MS-130 application queries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApplicationQuery {
+    Left,
+    NullableLeft,
+    Distinct,
+    Semi,
+    Anti,
+    Grouped,
+    Scalar,
+}
+
+impl ApplicationQuery {
+    pub const fn sql(self) -> &'static str {
+        match self {
+            Self::Left => {
+                "SELECT c.customer_id, c.region, o.amount FROM customers c LEFT OUTER JOIN orders o ON c.customer_id = o.customer_id;"
+            }
+            Self::NullableLeft => {
+                "SELECT c.customer_id, c.region, o.amount FROM customers c LEFT OUTER JOIN orders o ON NULLIF(c.customer_id, 0) = NULLIF(o.customer_id, 0);"
+            }
+            Self::Distinct => "SELECT DISTINCT NULLIF(o.customer_id, 0) FROM orders o;",
+            Self::Semi => {
+                "SELECT c.region FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE NULLIF(o.customer_id, 0) = NULLIF(c.customer_id, 0));"
+            }
+            Self::Anti => {
+                "SELECT c.region FROM customers c WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE NULLIF(o.customer_id, 0) = NULLIF(c.customer_id, 0));"
+            }
+            Self::Grouped => {
+                "SELECT NULLIF(o.customer_id, 0), MIN(NULLIF(o.amount, 0)), MAX(NULLIF(o.amount, 0)) FROM orders o GROUP BY NULLIF(o.customer_id, 0);"
+            }
+            Self::Scalar => {
+                "SELECT MIN(NULLIF(o.amount, 0)), MAX(NULLIF(o.amount, 0)) FROM orders o;"
+            }
+        }
+    }
+
+    pub const fn id(self) -> u8 {
+        match self {
+            Self::Left => 1,
+            Self::NullableLeft => 2,
+            Self::Distinct => 3,
+            Self::Semi => 4,
+            Self::Anti => 5,
+            Self::Grouped => 6,
+            Self::Scalar => 7,
+        }
+    }
+
+    pub const fn from_id(id: u8) -> Option<Self> {
+        match id {
+            1 => Some(Self::Left),
+            2 => Some(Self::NullableLeft),
+            3 => Some(Self::Distinct),
+            4 => Some(Self::Semi),
+            5 => Some(Self::Anti),
+            6 => Some(Self::Grouped),
+            7 => Some(Self::Scalar),
+            _ => None,
+        }
+    }
+
+    pub const fn output_types(self) -> &'static [&'static str] {
+        match self {
+            Self::Left | Self::NullableLeft => &["bigint", "text", "numeric"],
+            Self::Distinct => &["bigint"],
+            Self::Semi | Self::Anti => &["text"],
+            Self::Grouped => &["bigint", "numeric", "numeric"],
+            Self::Scalar => &["numeric", "numeric"],
+        }
+    }
+}
+
+const APPLICATION_QUERIES: [ApplicationQuery; 7] = [
+    ApplicationQuery::Left,
+    ApplicationQuery::NullableLeft,
+    ApplicationQuery::Distinct,
+    ApplicationQuery::Semi,
+    ApplicationQuery::Anti,
+    ApplicationQuery::Grouped,
+    ApplicationQuery::Scalar,
+];
+
+/// Admit only the fixed MS-130 SQL forms against the ordered W1-G catalog.
+pub fn bind_application(
+    sql: &str,
+    relations: &[Relation<'_>],
+) -> Result<ApplicationQuery, BindError> {
+    let body = parse_query(sql)?;
+    if !application_catalog_matches(relations) {
+        return Err(BindError::Unsupported);
+    }
+    for query in APPLICATION_QUERIES {
+        if body == parse_query(query.sql())? {
+            return Ok(query);
+        }
+    }
+    Err(BindError::Unsupported)
+}
+
+fn application_catalog_matches(relations: &[Relation<'_>]) -> bool {
+    if relations.len() != 2
+        || relations[0].name != "customers"
+        || relations[1].name != "orders"
+        || relations[0].id == relations[1].id
+    {
+        return false;
+    }
+    let [customer_id, region] = relations[0].schema.fields() else {
+        return false;
+    };
+    if !application_field_matches(customer_id, 1, "customer_id", LogicalType::BigInt)
+        || !application_field_matches(region, 2, "region", LogicalType::BinaryUtf8V1)
+    {
+        return false;
+    }
+    let [order_id, order_customer_id, amount] = relations[1].schema.fields() else {
+        return false;
+    };
+    application_field_matches(order_id, 1, "order_id", LogicalType::BigInt)
+        && application_field_matches(order_customer_id, 2, "customer_id", LogicalType::BigInt)
+        && amount.id == FieldId(3)
+        && amount.name == "amount"
+        && matches!(amount.data_type, LogicalType::Decimal(decimal) if decimal.precision() == 18 && decimal.scale() == 2)
+        && !amount.nullable
+}
+
+fn application_field_matches(field: &Field, id: u64, name: &str, data_type: LogicalType) -> bool {
+    field.id == FieldId(id) && field.name == name && field.data_type == data_type && !field.nullable
 }
 
 /// Bind one query against a named input relation at a caller-supplied schema.
@@ -1006,7 +1137,7 @@ fn column(name: &Ident, schema: &Schema) -> Result<(Expr, Option<LogicalType>), 
     Ok((Expr::Column(field.id), Some(field.data_type)))
 }
 
-/// A caller-supplied catalog entry for the bounded two-table join binder.
+/// A caller-supplied catalog entry for bounded SQL binders.
 pub struct Relation<'a> {
     pub name: &'a str,
     pub id: RelationId,
