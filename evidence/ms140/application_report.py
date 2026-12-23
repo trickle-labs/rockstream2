@@ -34,6 +34,7 @@ OBSERVATIONS = ('ms140_limits_handoff', 'ms140_limits_accepted', 'ms140_limits_r
     'ms140_transition_auto_update', 'ms140_transition_lag_pending', 'ms140_transition_lag_cancelled',
     'ms140_transition_lag_result', 'ms140_transition_drop', 'ms140_transition_recreated', 'ms140_transition_backfill_interrupted',
     'ms140_transition_cold_cancelled', 'ms140_lineage_fault_hit', 'ms140_lineage_old_head',
+    'ms140_lineage_pending_envelope', 'ms140_lineage_fixture_slot_disposed',
     'ms140_lineage_rebootstrap', 'ms140_direct_receipt', 'ms140_direct_results',
     'ms140_direct_missing_required_object', 'ms140_direct_recovered', 'ms140_reclaim_delete_failed',
     'ms140_reclaim_cleanup', 'ms140_reclaim_cold', 'ms140_reclaim_first_update', 'ms140_reclaim_settled', 'ms140_rejection', 'ms140_before_image_absent', 'ms140_cold')
@@ -87,13 +88,25 @@ def reduce_case(rows, campaign, expected, pins):
     opened = one('ms140_store_open')
     inv = opened.get('inventory')
     need(inv == {}, 'initial inventory missing or nonempty')
-    inv = dict(inv) if type(inv) is dict else {}
+    stocks = {'initial': {}, 'successor': {}}
+    switched = False
+    same_source = campaign == 'lineage' and not expected.endswith('-new-source')
     closes = all_of('ms140_store_close')
     need(bool(closes), 'store close missing')
     mutations = []
     denied_count = 0
     peaks = dict(peak_count=0, peak_bytes=0, requests=0)
     for close in closes:
+        installation = close.get('installation', 'initial')
+        if installation == 'successor':
+            need(same_source and bool(stocks['initial']), 'unexpected successor inventory')
+            switched = True
+        elif installation != 'initial':
+            need(False, 'unknown installation')
+            continue
+        elif switched:
+            need(close.get('mutations') == [], 'excluded predecessor changed')
+        inv = stocks[installation]
         need(close.get('truncated') is False and type(close.get('mutations')) is list, 'mutation trace missing or truncated')
         for m in close.get('mutations', []):
             mutations.append(m)
@@ -137,14 +150,26 @@ def reduce_case(rows, campaign, expected, pins):
                  and stats.get('failed_deletes') == denied_count
                  and stats.get('containment_stops') == stats.get('transport_failure_total') == 0, 'close accounting mismatch')
             budget = stats.get('request_budget', {})
-            for k, v in (('peak_count', stats.get('peak_count')), ('peak_bytes', stats.get('peak_bytes')),
-                         ('requests', budget.get('total') if isinstance(budget, dict) else None)):
+            # Per-proxy peaks exclude the other bucket. Only the successor
+            # can grow once the old proxy has stopped. Requests share one ledger.
+            prior = stocks['initial'] if installation == 'successor' else {}
+            for k, extra, ceiling in (('peak_count', len(prior), 768),
+                                      ('peak_bytes', sum(prior.values()), 48 << 20)):
+                v = stats.get(k)
                 if type(v) is int:
-                    peaks[k] = max(peaks[k], v)
+                    peaks[k] = max(peaks[k], v + extra)
+                    need(peaks[k] < ceiling, 'aggregate physical ceiling exceeded')
+            if type(budget) is dict and type(budget.get('total')) is int:
+                need(budget['total'] >= peaks['requests'], 'request ledger regressed')
+                peaks['requests'] = max(peaks['requests'], budget['total'])
             need(type(budget) is dict and all(type(budget.get(k)) is int and 0 <= budget[k] <= bound
                  for k, bound in (('total', 8192), ('product', 8072), ('control', 120), ('cleanup', 32), ('refused', 0))), 'request budget mismatch')
         else:
             need(False, 'invalid close inventory')
+    if switched:
+        need(bool(stocks['successor']) and closes[-1].get('installation', 'initial') == 'initial',
+             'missing final predecessor or successor stock')
+    inv = {(label, key): size for label, stock in stocks.items() for key, size in stock.items()}
     need(all(r.get('failures') == {} and r.get('transport_failure_events') == []
              and (r.get('failed_deletes') in (0, one('ms140_reclaim_delete_failed').get('attempts')) if campaign == 'reclaim'
                   else r.get('failed_deletes') == 0) for r in all_of('drain')), 'drain failure or missing accounting')
@@ -235,24 +260,54 @@ def reduce_case(rows, campaign, expected, pins):
              and recovered.get('prepublication_invisible') is (not committed) and done.get('old_pin_released') is True,
              'combined fault or recovery mismatch')
     elif campaign == 'lineage':
-        if expected.endswith('-new-source'):
-            required = ('ms140_lineage_rebootstrap',)
-            boot = one(required[0])
-            need(boot.get('reason') == expected.removesuffix('-new-source')
-                 and boot.get('old_cursor_refused') is True and boot.get('same_images') is True
-                 and boot.get('initial') != boot.get('following') and bool(boot.get('initial'))
-                 and bool(boot.get('following')), 'lineage rebootstrap mismatch')
+        boot = one('ms140_lineage_rebootstrap')
+        seed, tail = boot.get('initial'), boot.get('following')
+        def valid_cut(c):
+            return (type(c) is list and len(c) == 3
+                    and all(type(n) is int and n >= 0 for n in c))
+        need(valid_cut(seed) and valid_cut(tail) and seed[0] == 1 and tail[0] == 2
+             and seed[1] < tail[1] and boot.get('old_cursor_refused') is True and boot.get('sql_query') == 1
+             and boot.get('protection') == dict(pin_cut=seed[1], cuts=[tail[1]],
+                                                acknowledged=[tail[1], None, None]),
+             'successor protection or continuation mismatch')
+        delivered = [r.get('boundary') for r in all_of('ms140_applied')]
+        required = ('ms140_lineage_rebootstrap',)
+        if not same_source:
+            need(boot.get('mode') == 'foreign-postgres' and boot.get('same_images') is True
+                 and boot.get('reason') == expected.removesuffix('-new-source')
+                 and delivered == [seed, tail], 'foreign source mismatch')
         else:
-            required = ('ms140_lineage_before_loss', 'ms140_lineage_fault_hit', 'ms140_lineage_old_head')
-            before, hit, head = (one(e) for e in required)
-            need(hit.get('reason') == expected and hit.get('inactive') is True
+            required = ('ms140_lineage_pending_envelope', 'ms140_lineage_before_loss', 'ms140_lineage_fault_hit',
+                        'ms140_lineage_old_head', 'ms140_lineage_fixture_slot_disposed', 'ms140_lineage_rebootstrap')
+            pending_unit, before, hit, head, disposed, boot = (one(e) for e in required)
+            start_cut, end_cut = head.get('pre_loss_acknowledged_boundary'), head.get('boundary')
+            gap = head.get('gap_commit')
+            need(all(events.count(e) == 1 for e in required)
+                 and [events.index(e) for e in required] == sorted(events.index(e) for e in required),
+                 'lineage events absent or out of order')
+            need(valid_cut(start_cut) and valid_cut(end_cut) and start_cut[0] == 1 and end_cut[0] == 2
+                 and pending_unit.get('acknowledged') == start_cut
+                 and pending_unit.get('pending') == head.get('unacknowledged_boundary') == end_cut
+                 and delivered == [start_cut, end_cut, seed, tail]
+                 and head.get('protection') == dict(pin_cut=start_cut[1], cuts=[start_cut[1], end_cut[1]],
+                                                     acknowledged=[start_cut[1], None, None])
+                 and head.get('old_inventory') == stocks['initial'] and head.get('old_key_survived') is True
+                 and before.get('confirmed') == end_cut[1] and before.get('boundary') == hit.get('boundary') == end_cut
+                 and before.get('gap_commit') == hit.get('gap_commit') == gap
+                 and type(gap) is int and valid_cut(seed) and start_cut[1] < end_cut[1] < gap <= seed[1]
+                 and hit.get('inactive') is True and hit.get('reason') == disposed.get('reason') == expected
+                 and disposed.get('confirmed') == head.get('confirmed') == hit.get('confirmed') in (None, end_cut[1])
                  and head.get('owner_excluded') is True and type(head.get('elapsed_ns')) is int
-                 and 0 <= head['elapsed_ns'] <= 20_000_000_000
-                 and before.get('boundary') == hit.get('boundary') == head.get('boundary')
-                 and bool(head.get('boundary')) and before.get('gap_commit') == hit.get('gap_commit') == head.get('gap_commit')
-                 and type(hit.get('gap_commit')) is int and hit['gap_commit'] > 0
-                 and head.get('confirmed') == hit.get('confirmed')
-                 and head.get('pre_loss_acknowledged_boundary') == head.get('boundary'), 'lineage fault or old head mismatch')
+                 and 0 <= head['elapsed_ns'] <= 20_000_000_000, 'lineage fault or old head mismatch')
+            need(switched and disposed.get('scope') == 'isolated-fixture-teardown'
+                 and disposed.get('slot') == boot.get('slot_recreated') == 'wfslot'
+                 and disposed.get('owner_excluded') is True and bool(disposed.get('system_identity'))
+                 and disposed.get('system_identity') == boot.get('system_identity')
+                 and boot.get('mode') == 'same-postgres-new-store' and boot.get('same_postgres_system') is True
+                 and boot.get('old_key_survived') is True and boot.get('gap_commit_in_seed') is True
+                 and bool(boot.get('new_store')) and bool(boot.get('old_store'))
+                 and head.get('old_store') == boot.get('old_store') != boot.get('new_store'),
+                 'missing same-system rebootstrap')
     elif campaign == 'direct':
         required = ('ms140_direct_receipt', 'ms140_direct_results', 'ms140_direct_protection',
                     'ms140_direct_missing_required_object', 'ms140_direct_recovered')
@@ -448,6 +503,8 @@ def reduce_case(rows, campaign, expected, pins):
                    'stale_cursor_rejected', 'healthy_subscriber_after_cancel', 'pin_released',
                    'manual_progress_commands', 'automatic_polls', 'active_slots', 'fault_unset',
                    'source_cut_held', 'response_elapsed_ms', 'responsive_continued', 'only_disconnected_expired',
+                   'same_postgres_system', 'old_cursor_refused', 'old_key_survived', 'gap_commit_in_seed',
+                   'pre_loss_acknowledged_boundary', 'unacknowledged_boundary', 'gap_commit', 'initial', 'following',
                    'changes', 'bytes', 'max_frame_bytes', 'confirmed', 'attempted', 'parent', 'seed', 'a', 'b',
                    'pinned', 'lag', 'duplicate', 'slot', 'frames_before_revocation', 'last', 'earliest', 'mapping')
     def safe(value):

@@ -231,10 +231,47 @@ class Controls(unittest.TestCase):
                     row.update(campaign=campaign, case=case)
             rows[-1:-1] = extra
             return rows
+        start, end, seed, tail = [1, 10, 1], [2, 20, 2], [1, 40, 3], [2, 50, 4]
         lineage = check('lineage', 'idle_timeout', [
-            dict(event='ms140_lineage_before_loss', boundary=[1], gap_commit=2),
-            dict(event='ms140_lineage_fault_hit', reason='idle_timeout', inactive=True, boundary=[1], gap_commit=2, confirmed=1),
-            dict(event='ms140_lineage_old_head', owner_excluded=True, elapsed_ns=1, boundary=[1], gap_commit=2, confirmed=1, pre_loss_acknowledged_boundary=[1])])
+            *[dict(event='ms140_applied', boundary=cut) for cut in (start, end, seed, tail)],
+            dict(event='ms140_lineage_pending_envelope', acknowledged=start, pending=end),
+            dict(event='ms140_lineage_before_loss', boundary=end, gap_commit=30, confirmed=20),
+            dict(event='ms140_lineage_fault_hit', reason='idle_timeout', inactive=True, boundary=end, gap_commit=30, confirmed=20),
+            dict(event='ms140_lineage_old_head', owner_excluded=True, elapsed_ns=1, boundary=end,
+                 gap_commit=30, confirmed=20, pre_loss_acknowledged_boundary=start, unacknowledged_boundary=end,
+                 protection=dict(pin_cut=10, cuts=[10, 20], acknowledged=[10, None, None]),
+                 old_inventory={'private': 3}, old_store='private-old', old_key_survived=True),
+            dict(event='ms140_lineage_fixture_slot_disposed', scope='isolated-fixture-teardown', slot='wfslot',
+                 reason='idle_timeout', confirmed=20, owner_excluded=True, system_identity='private'),
+            dict(event='ms140_lineage_rebootstrap', mode='same-postgres-new-store', same_postgres_system=True,
+                 initial=seed, following=tail, old_cursor_refused=True, sql_query=1, slot_recreated='wfslot',
+                 protection=dict(pin_cut=40, cuts=[50], acknowledged=[50, None, None]),
+                 old_store='private-old', new_store='private-new', system_identity='private',
+                 gap_commit_in_seed=True, old_key_survived=True)])
+        lineage = [r for r in lineage if r['event'] != 'ms140_applied' or 'boundary' in r]
+        index = next(i for i, r in enumerate(lineage) if r['event'] == 'ms140_store_close')
+        new, last = (copy.deepcopy(lineage[index]) for _ in range(2))
+        new.update(installation='successor', prior_count=1, prior_bytes=3)
+        last['mutations'] = []
+        new['stats']['request_budget'].update(total=2, product=2)
+        last['stats']['request_budget'].update(total=3, product=2, control=1)
+        lineage[index+1:index+1] = [new, last]
+        observe = lambda r: report.reduce_case(r, 'lineage', 'idle_timeout', PINS)
+        self.assertEqual(observe(lineage)['observed_highs'], dict(peak_count=2, peak_bytes=6, requests=3))
+        self.assertEqual(observe(lineage)['final_objects'], 2)
+        for event, key, value in [('ms140_lineage_old_head', 'pre_loss_acknowledged_boundary', end),
+                                  ('ms140_lineage_rebootstrap', 'system_identity', 'different'),
+                                  ('ms140_lineage_rebootstrap', 'new_store', 'private-old'),
+                                  ('ms140_lineage_fixture_slot_disposed', 'owner_excluded', False)]:
+            broken = copy.deepcopy(lineage)
+            next(r for r in broken if r['event'] == event)[key] = value
+            self.assertEqual(observe(broken)['status'], 'incomplete')
+        for key, value in [('peak_count', 767), ('peak_bytes', (48 << 20) - 3),
+                           ('request_budget', dict(total=0, control=0, product=0, cleanup=0, refused=0))]:
+            broken = copy.deepcopy(lineage)
+            broken[index+1]['stats'][key] = value
+            self.assertEqual(observe(broken)['status'], 'incomplete')
+        self.assertEqual(observe([r for r in lineage if r is not last])['status'], 'incomplete')
         direct = check('direct', 'direct-pin-cold', [
             *[r for i in range(1, 5) for r in (
                 dict(event='ms140_direct_receipt', sequence=i, parent=i, cut=i+1, xid=1, replayable=True),
