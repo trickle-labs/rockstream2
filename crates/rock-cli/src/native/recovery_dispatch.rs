@@ -128,47 +128,30 @@ impl Dispatch {
 #[async_trait]
 impl HttpService for Dispatch {
     async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
-        let put = match self.classify(&request) {
-            Ok(put) => put,
-            Err(err) => {
-                #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
-                eprintln!(
-                    "DISPATCH_CLASSIFY_DENIED method={} len={}",
-                    request.method(),
-                    request.body().content_length(),
-                );
-                return Err(err);
-            }
-        };
+        let put = self.classify(&request)?;
         if !self.charge.charge(put) {
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
-            eprintln!(
-                "BUDGET_DENIED method={} bytes={} class={}",
-                request.method(),
-                put.map_or(0, |(_, n)| n),
-                put.map_or("non-put", |(k, _)| k.split('/').nth(2).unwrap_or("other")),
-            );
+            {
+                let class = match put.and_then(|(k, _)| k.split('/').nth(2)) {
+                    Some("wal") => "wal",
+                    Some("manifest") => "manifest",
+                    Some("compacted") => "compacted",
+                    Some("compactions") => "compactions",
+                    Some("gc") => "gc",
+                    Some(_) => "other",
+                    None => "non-put",
+                };
+                eprintln!(
+                    "BUDGET_DENIED method={} bytes={} class={class}",
+                    request.method(),
+                    put.map_or(0, |(_, n)| n),
+                );
+            }
             return Err(denied(self.charge.as_ref()));
         }
         let put_bytes = put.map(|(_, n)| n);
         // Errors and cancellation never refund an attempt or confirm a write.
-        let response = match self.inner.execute(request).await {
-            Ok(response) => response,
-            Err(err) => {
-                #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
-                {
-                    let mut chain = format!("{err}");
-                    let mut src = std::error::Error::source(&err);
-                    while let Some(s) = src {
-                        chain.push_str(" <- ");
-                        chain.push_str(&s.to_string());
-                        src = s.source();
-                    }
-                    eprintln!("DISPATCH_EXECUTE_ERR kind={:?} chain={chain}", err.kind());
-                }
-                return Err(err);
-            }
-        };
+        let response = self.inner.execute(request).await?;
         let charge = self.charge.clone();
         if let Some(length) = response.headers().get("content-length")
             && length
@@ -177,8 +160,6 @@ impl HttpService for Dispatch {
                 .and_then(|v| v.parse::<usize>().ok())
                 .is_none_or(|n| n > BODY_BYTES)
         {
-            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
-            eprintln!("DISPATCH_CONTENT_LENGTH_DENIED");
             return Err(denied(charge.as_ref()));
         }
         if let Some(bytes) = put_bytes
@@ -188,8 +169,6 @@ impl HttpService for Dispatch {
         }
         Ok(response.map(|body| {
             HttpResponseBody::new(Limited::new(body, BODY_BYTES).map_err(move |error| {
-                #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
-                eprintln!("DISPATCH_BODY_ERR err={error}");
                 match error.downcast::<HttpError>() {
                     Ok(error) => *error,
                     Err(_) => denied(charge.as_ref()),

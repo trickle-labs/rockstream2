@@ -328,19 +328,6 @@ async fn prepare(
             if requires_drain != drain
                 && !(drain && early_drain_allowed(verified.files, epoch_gap, verified.continuation))
             {
-                #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
-                eprintln!(
-                    "DRAIN_GATE_MISMATCH drain={} files={} manifest_epoch={} verified_epoch={} epoch_gap={} fences={} cont={:?} ready_tail={} low_retry={}",
-                    drain,
-                    verified.files,
-                    manifest.writer_epoch(),
-                    verified.epoch,
-                    epoch_gap,
-                    ownerless_fences,
-                    verified.continuation,
-                    verified.ready_tail,
-                    low_manifest_retry,
-                );
                 return Err(if drain {
                     "drain requires a 63–68 file suffix or an interrupted open"
                 } else {

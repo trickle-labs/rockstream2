@@ -323,7 +323,7 @@ class Run(base.Run):
 
     def check_budget(self, reserve_seconds=0):
         require(
-            self.workers <= 20 and time.monotonic() + reserve_seconds < self.deadline,
+            self.workers <= self.max_workers and time.monotonic() + reserve_seconds < self.deadline,
             "fixture budget",
         )
         stats = self.bucket.stats()
