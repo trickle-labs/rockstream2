@@ -169,7 +169,8 @@ cancellation requires a new operation to build again.
 
 The [reservation](../design/consistency-and-storage.md#online-view-lifecycle-ms-120)
 covers 32 current rows, four retained transactions and 32 retained changes
-in total. The head is capped at 96 KiB. The [ledger](../../crates/rock-cli/src/native/recovery_budget.rs)
+in total. The head is capped at 32 KiB for two groups and 96 KiB for
+five results. The [ledger](../../crates/rock-cli/src/native/recovery_budget.rs)
 admits a pending append through 56 replay files, 26 effective objects
 and strictly below 3.25 MiB, subject also to all identifier and successor
 checks. Temporary growth during compaction or outstanding deletes can

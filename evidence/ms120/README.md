@@ -50,10 +50,12 @@ Automatic runs offered 15 mutations in nine transactions each, 1.76–2.18 mutat
 | First new rows check after reply including SQL and any pin end | 18–95 ms |
 | Unrelated reads, 225 samples | Run means 2.54–2.82 ms, maximum 3.052 ms |
 | Worker CPU and child RSS high water per run | 0.801–0.918 CPU seconds and 52,674,560–53,886,976 bytes |
-| Maximum charged activation work by configuration | 10,421,713 and 12,843,426 units of 100 million |
+| Charged worker startup work by configuration | 10,421,713 and 12,843,426 units of 100 million |
 | Worker wire traffic per run | 765–826 requests and 1,327,907–1,429,569 request plus response bytes |
 | Peak physical inventory per run | 25–26 objects, 22,227–25,387 bytes |
 | Maintenance call including sampling | 20–181 ms |
+
+At the last reader sample in every repetition the cumulative counters showed 137 state rows read and 141 rows copied for two groups, 354 and 358 for five results. The [static work bound](../../crates/rock-cli/src/native/state/lifecycle.rs) for eight backfill turns, four replay turns and two verifications is 96,215,040 units. Startup work is measured separately.
 
 Readers ran sequentially in 90 sampling rounds spanning source updates and activation. These samples and the activation round trip cannot establish continuous availability. The interruption flag is a fixture label. One active plan, one private candidate, one copied reader, the start image and up to four complete transactions coexist under the [fixed reservation](../../docs/reference/native.md#experimental-ms-120-online-view). The reader holds its own bounded rows. Storage becomes collectible independently of the copy. RSS includes child high water and differs from the evaluator's 32 MiB charge. Across all 67 fixtures the separate maxima were 256 objects, 73,079 bytes and 3,432 budgeted requests. The fixture budget includes operations outside the measured worker wire totals.
 
