@@ -274,6 +274,27 @@ installation key and are bound to identity and position; tokens are not
 authentication. Wrong scope, revocation, expiry and missing protected history
 fail explicitly. A durable read pin is separate from subscription retention.
 
+Start a fresh slot at generation 0 and mutation request 1. Registration returns
+its new generation, a snapshot handle and a binding. Each begin, rows and end
+frame repeats the binding, snapshot flag, source sequence, cut and xid. The
+binding identifies the schema with `v1.sales.`, `v1.orders-balances.` or
+`v1.view.N.` for query N, followed by the tag. The last cell of each row
+is its signed multiplicity. Pass the most recent token to each pull within a
+unit. Only an end token can acknowledge that unit. An interrupted client
+discards uncommitted frames and starts again from its snapshot handle or
+previous acknowledged end. A lost acknowledgement can be retried with the
+same request number and token. A pending acknowledgement makes no durable
+promise. Resolve it before consuming the next unit. On `RS_CURSOR_EXPIRED`
+(SQLSTATE `55000`) register a new snapshot. At the upper, `current` means
+no successor yet and `end` means the stream has been sealed by drop.
+
+The owner uses `protect N`, `protected N` and `release N` with increasing pin
+IDs beginning at 1. For a view the response identifies the logical generation,
+physical plan at publication, sequence, xid and mapping revision. The old cut
+stays readable across same-semantics replacement and drop until release or
+expiry. A pin is independent of grants on application slots. An expired read
+returns `RS_SNAPSHOT_EXPIRED`.
+
 For a separate direct-source installation set `ROCKSTREAM_NATIVE_MS140_DIRECT=1`.
 The trusted owner uses `direct status GENERATION_TOKEN` and
 `direct write GENERATION_TOKEN SEQUENCE JSON` with the registered generation
