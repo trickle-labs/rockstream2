@@ -1,15 +1,24 @@
 """Bounded MS-140 source-discontinuity and stale-head schedule."""
 import json
+import os
+import stat
 import time
 
+from native_silo import Store
+
+from native_ms130_oracle import snapshot, verify_view
 from native_ms140_oracle import boundary, sales
 
 CASES = ('idle_timeout', 'wal_removed')
+UNACKNOWLEDGED = 'UPDATE orders SET amount=25 WHERE order_id=102;'
 DISCONTINUITY = 'UPDATE orders SET amount=26 WHERE order_id=102;'
 
 SLOT_STATE = """
-    SELECT json_build_object('inactive',NOT active AND active_pid IS NULL,
-        'since',inactive_since,'reason',invalidation_reason,'status',wal_status,
+    SELECT json_build_object('name',slot_name,'database',database,'plugin',plugin,
+        'slot_type',slot_type,'temporary',temporary,'two_phase',two_phase,'failover',failover,
+        'synced',synced,'active',active,'active_pid',active_pid,
+        'inactive',NOT active AND active_pid IS NULL,'since',inactive_since,
+        'reason',invalidation_reason,'status',wal_status,
         'confirmed',confirmed_flush_lsn-'0/0','insert',pg_current_wal_insert_lsn()-'0/0')
     FROM pg_replication_slots WHERE slot_name='wfslot' AND database=current_database()
       AND slot_type='logical' AND plugin='pgoutput' AND NOT temporary
@@ -19,10 +28,25 @@ SLOT_STATE = """
 
 def _slot_state(run):
     value = json.loads(run.sql(SLOT_STATE))
-    if (type(value) is not dict or set(value) !=
-            {'inactive', 'since', 'reason', 'status', 'confirmed', 'insert'}):
+    fields = {'name', 'database', 'plugin', 'slot_type', 'temporary', 'two_phase',
+              'failover', 'synced', 'active', 'active_pid', 'inactive', 'since',
+              'reason', 'status', 'confirmed', 'insert'}
+    if type(value) is not dict or set(value) != fields:
         raise AssertionError('source slot identity disappeared or changed shape')
     return value
+
+
+def _system_identity(run):
+    return run.sql("SELECT system_identifier::text || ':' || timeline_id::text "
+                   "FROM pg_control_system(),pg_control_checkpoint()")
+
+
+def _key_identity(path):
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+            or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size != 32):
+        raise AssertionError('MS-140 key custody lost')
+    return info.st_dev, info.st_ino, info.st_size, stat.S_IMODE(info.st_mode)
 
 
 def _invalidate(run, base, state, proof, equal, reason):
@@ -75,49 +99,263 @@ def _invalidate(run, base, state, proof, equal, reason):
 
 
 def _active_installation(run, base, proof, subscription_type):
-    from native_ms130_oracle import snapshot, verify_view
-
     sub = subscription_type(0, run.ms140_credentials[0], proof.record)
     with run.process('init', fault='manual', kill=True) as (ask, _):
         ready = ask()
-        state = run.snapshot()
-        base.equal(ready, {'ready': state['cut']})
-        run.observe(ask, state)
-        proof.require(bool(sales(state)), 'independent sales snapshot is empty')
-        for command, expected in ((f"build 1 0 {state['cut']}", 'pending'),
+        initial = run.snapshot()
+        base.equal(ready, {'ready': initial['cut']})
+        run.observe(ask, initial)
+        proof.require(bool(sales(initial)), 'independent sales snapshot is empty')
+        for command, expected in ((f"build 1 0 {initial['cut']}", 'pending'),
                                   ('verify 1', 'verified'),
-                                  (f"activate 1 {state['cut']}", 'active')):
+                                  (f"activate 1 {initial['cut']}", 'active')):
             base.equal(ask(command)['status'], expected)
-        old_bag = snapshot(run.sql, 1)
-        verify_view(ask('view'), query=1, generation=1, plan='scan', cut=state['cut'],
-                    sequence=state['sequence'], bag=old_bag)
+        initial_bag = snapshot(run.sql, 1)
+        verify_view(ask('view'), query=1, generation=1, plan='scan', cut=initial['cut'],
+                    sequence=initial['sequence'], bag=initial_bag)
         base.equal(ask('grant 0 1 1'), {'status': 'granted', 'revision': 1})
         sub.register(ask)
-        sub.unit(ask, state, snapshot=True)
+        sub.unit(ask, initial, snapshot=True)
         old_cursor = sub.token
         sub.ack(ask)
-    if type(old_cursor) is not str or not old_cursor:
-        raise AssertionError('missing acknowledged cursor')
-    identity = {'installation': run.bucket.name, 'source': state['source'],
-                'slot': run.slot, 'boundary': boundary(state), 'generation': sub.generation}
-    # Return the cursor and its exact installation identity in memory only. Never trace tokens.
-    return state, sub, old_cursor, identity, old_bag
+        pin_rows = [[*row] for row, weight in sorted(sales(initial).items()) for _ in range(weight)]
+        pin = {'status': 'protected', 'id': 1, 'cut': initial['cut'], 'rows': pin_rows}
+        base.equal(ask('protect 1'), pin)
+        base.equal(ask('protected 1'), pin)
+
+        head = run.change(initial, UNACKNOWLEDGED, [('O', 102)])
+        proof.require(sales(head) != sales(initial), 'unacknowledged envelope is not distinguishing')
+        run.observe(ask, head)
+        head_bag = snapshot(run.sql, 1)
+        proof.require(head_bag != initial_bag, 'unacknowledged SQL query did not change')
+        verify_view(ask('view'), query=1, generation=1, plan='scan', cut=head['cut'],
+                    sequence=head['sequence'], bag=head_bag)
+        sub.unit(ask, head)
+    if sub.client.boundary != boundary(head) or sub.client.pending is not None:
+        raise AssertionError('distinguishing envelope was not fully consumed')
+    if type(sub.token) is not str or sub.token == old_cursor or sub.client.cursor != sub.token:
+        raise AssertionError('missing unacknowledged delivery cursor')
+    base.equal(run.slot_status()['confirmed'], head['cut'])
+    identity = {'installation': run.bucket.name, 'source': head['source'],
+                'slot': run.slot, 'boundary': boundary(head), 'generation': sub.generation}
+    proof.record('ms140_lineage_pending_envelope', acknowledged=boundary(initial),
+                 pending=boundary(head), changed_sql_rows=len(head_bag))
+    return initial, head, sub, old_cursor, identity, head_bag
+
+
+def _verify_protection(base, lifecycle, pin_cut, cuts, acknowledged):
+    expected = {'pin_cut': pin_cut, 'cuts': cuts, 'acknowledged': acknowledged}
+    base.equal(lifecycle.get('protection'), expected)
+
+
+def _dispose_fixture_slot(run, base, proof, reason, confirmed, system_identity):
+    proof.require(run.last_drain_reconciled, 'slot disposal preceded owner exclusion')
+    base.equal(run.sql("SELECT slot_name FROM pg_replication_slots ORDER BY slot_name"), 'wfslot')
+    slot = _slot_state(run)
+    base.equal([slot['name'], slot['database'], slot['plugin'], slot['slot_type']],
+               ['wfslot', run.sql('SELECT current_database()'), 'pgoutput', 'logical'])
+    base.equal([slot['temporary'], slot['two_phase'], slot['failover'], slot['synced'],
+                slot['active'], slot['active_pid'], slot['inactive']],
+               [False, False, False, False, False, None, True])
+    proof.require(bool(slot['since']), 'invalidated slot has no inactivity witness')
+    base.equal(slot['reason'], reason)
+    base.equal(slot['confirmed'], confirmed)
+    if reason == 'wal_removed':
+        base.equal(slot['status'], 'lost')
+    base.equal(_system_identity(run), system_identity)
+    # Only this witnessed, inactive fixture slot is retired; the product owner never drops it.
+    run.sql("SELECT pg_drop_replication_slot('wfslot')")
+    base.equal(run.sql('SELECT slot_name FROM pg_replication_slots ORDER BY slot_name'), '')
+    base.equal(_system_identity(run), system_identity)
+    proof.record('ms140_lineage_fixture_slot_disposed', scope='isolated-fixture-teardown',
+                 slot='wfslot', reason=reason, confirmed=confirmed,
+                 system_identity=system_identity, owner_excluded=True,
+                 inactive_since=slot['since'])
+
+
+def _same_system_rebootstrap(run, base, proof, subscription_type, gap, gap_images,
+                             old_cursor, old_generation, system_identity, old_key_path,
+                             old_key_identity, old_inventory):
+    old_bucket = run.bucket
+    old_name = old_bucket.name
+    new_key = old_key_path.with_name('key-successor')
+    fd = os.open(new_key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, 'wb') as key:
+        key.write(os.urandom(32))
+    new_key_identity = _key_identity(new_key)
+    close_summary = {}
+    rebootstrap_event = {}
+    success = False
+    old_fields = {'bucket': run.bucket, 'previous': run.previous,
+                  'expected_failed_deletes': run.expected_failed_deletes,
+                  'slot': run.slot, 'reason': run.reason, 'request': run.request,
+                  'key': run.ms140_key, 'key_identity': run.ms140_key_identity}
+    store = Store(old_bucket.upstream, old_bucket.attestation)
+    try:
+        with store.bucket(predecessor=old_bucket) as successor_bucket:
+            if successor_bucket.name == old_name:
+                raise AssertionError('rebootstrap reused the predecessor bucket')
+            proof.require(successor_bucket.request_budget is old_bucket.request_budget,
+                          'store split did not share the request ledger')
+            base.equal([successor_bucket.prior_count, successor_bucket.prior_bytes],
+                       [len(old_inventory), sum(old_inventory.values())])
+            base.equal(successor_bucket.deadline, run.deadline)
+            successor_bucket.trace_mutations = True
+            cursor = [0]
+
+            def close_successor(inventory, stats):
+                mutation_slice = successor_bucket.mutation_events[cursor[0]:]
+                budget = successor_bucket.request_budget.stats()
+                proof.require(not successor_bucket.mutation_truncated,
+                              'successor mutation inventory truncated')
+                proof.require(successor_bucket.prior_count + stats['peak_count'] < 768
+                              and successor_bucket.prior_bytes + stats['peak_bytes'] < 48 << 20
+                              and successor_bucket.prior_count + len(inventory) < 768
+                              and successor_bucket.prior_bytes + sum(inventory.values()) < 48 << 20,
+                              'combined old/new store physical bound')
+                proof.require(budget['total'] <= 8192 and budget['product'] <= 8072
+                              and budget['control'] <= 120 and budget['cleanup'] <= 32
+                              and budget['control'] - budget['cleanup'] <= 88,
+                              'shared old/new request budget')
+                proof.require(_key_identity(new_key) == new_key_identity,
+                              'successor key changed before store shutdown')
+                close_summary.update(inventory=dict(inventory), stats=stats,
+                                     request_budget=budget, mutations=len(mutation_slice))
+                proof.record('ms140_store_close', installation='successor',
+                             inventory=dict(inventory), stats=stats,
+                             marker_puts=successor_bucket.marker_puts,
+                             mutations=mutation_slice, truncated=successor_bucket.mutation_truncated,
+                             request_budget=budget,
+                             mutation_cursor={'start': cursor[0],
+                                              'end': cursor[0] + len(mutation_slice)},
+                             prior_count=successor_bucket.prior_count,
+                             prior_bytes=successor_bucket.prior_bytes)
+                cursor[0] += len(mutation_slice)
+
+            successor_bucket.stop_observer = close_successor
+            successor_bucket.set_deadline(run.deadline)
+            run.bucket = successor_bucket
+            run.previous = successor_bucket.stats()
+            run.expected_failed_deletes = 0
+            run.slot = 'wfslot'
+            run.reason = 'missing'
+            run.request = None
+            run.ms140_key = new_key
+            run.ms140_key_identity = new_key_identity[:2]
+            fresh_sub = subscription_type(0, run.ms140_credentials[0], proof.record)
+            with run.process('init', fault='manual') as (ask, _):
+                ready = ask()
+                state = run.snapshot()
+                base.equal(ready, {'ready': state['cut']})
+                base.equal(run.sql('SELECT slot_name FROM pg_replication_slots ORDER BY slot_name'),
+                           'wfslot')
+                slot = _slot_state(run)
+                base.equal([slot['name'], slot['database'], slot['plugin'], slot['slot_type']],
+                           ['wfslot', run.sql('SELECT current_database()'), 'pgoutput', 'logical'])
+                base.equal(slot['reason'], None)
+                proof.require(state['sequence'] == 1 and state['cut'] >= gap
+                              and state['lineage'].get('gap') is None,
+                              'fresh install did not start at the current PostgreSQL head')
+                base.equal(state['source'].split(':')[2:4], system_identity.split(':'))
+                base.equal(state['lineage']['images'], gap_images)
+                run.observe(ask, state)
+                seed_bag = snapshot(run.sql, 1)
+                for command, expected in ((f"build 1 0 {state['cut']}", 'pending'),
+                                          ('verify 1', 'verified'),
+                                          (f"activate 1 {state['cut']}", 'active')):
+                    base.equal(ask(command)['status'], expected)
+                verify_view(ask('view'), query=1, generation=1, plan='scan', cut=state['cut'],
+                            sequence=state['sequence'], bag=seed_bag)
+                base.equal(ask('grant 0 1 1'), {'status': 'granted', 'revision': 1})
+                fresh_sub.register(ask)
+                fresh_sub.unit(ask, state, snapshot=True)
+                fresh_sub.ack(ask)
+                pin_rows = [[*row] for row, weight in sorted(sales(state).items()) for _ in range(weight)]
+                pin = {'status': 'protected', 'id': 1, 'cut': state['cut'], 'rows': pin_rows}
+                base.equal(ask('protect 1'), pin)
+                base.equal(ask('protected 1'), pin)
+                base.equal(fresh_sub.generation, old_generation)
+                base.equal(fresh_sub.pull(ask, old_cursor), {'error': 'invalid cursor'})
+                base.equal(fresh_sub.pull(ask, fresh_sub.token), {'status': 'current'})
+                following = run.change(state, 'UPDATE orders SET amount=27 WHERE order_id=102;', [('O', 102)])
+                run.observe(ask, following)
+                proof.require(sales(following) != sales(state), 'successor tail is not distinguishing')
+                following_bag = snapshot(run.sql, 1)
+                proof.require(following_bag != seed_bag, 'successor SQL query did not change')
+                verify_view(ask('view'), query=1, generation=1, plan='scan', cut=following['cut'],
+                            sequence=following['sequence'], bag=following_bag)
+                fresh_sub.unit(ask, following)
+                fresh_sub.ack(ask)
+            if fresh_sub.client.boundary != boundary(following) or fresh_sub.client.pending is not None:
+                raise AssertionError('same-system successor did not acknowledge its tail')
+
+            with run.worker('inspect-stale') as child:
+                observed = json.loads(base.line(child.stdout))
+                base.equal(child.wait(timeout=20), 0)
+                base.equal(child.stdout.read(1), '')
+            run.drain()
+            lifecycle = observed.pop('lifecycle')
+            view = observed.pop('view')
+            base.equal(lifecycle['status'], 'active')
+            _verify_protection(base, lifecycle, state['cut'], [following['cut']],
+                               [following['cut'], None, None])
+            verify_view(view, query=1, generation=1, plan='scan', cut=following['cut'],
+                        sequence=following['sequence'], bag=following_bag)
+            proof.verify_inspection(observed, following, run.count)
+            base.equal(_system_identity(run), system_identity)
+            proof.require(_key_identity(old_key_path) == old_key_identity,
+                          'predecessor key changed during successor bootstrap')
+            rebootstrap_event.update(
+                same_postgres_system=True,
+                system_identity=system_identity,
+                slot_recreated='wfslot',
+                gap_commit=gap,
+                gap_commit_in_seed=gap <= state['cut'],
+                initial=boundary(state),
+                following=boundary(following),
+                old_cursor_refused=True,
+                sql_query=1,
+                sql_seed_rows=len(seed_bag),
+                sql_following_rows=len(following_bag),
+                protection=lifecycle['protection'],
+                old_store=old_name,
+                new_store=successor_bucket.name,
+                old_key_survived=True,
+                new_key_survived_through_close=True,
+            )
+        success = True
+    finally:
+        run.bucket = old_fields['bucket']
+        run.previous = old_fields['previous']
+        run.expected_failed_deletes = old_fields['expected_failed_deletes']
+        run.slot = old_fields['slot']
+        run.reason = old_fields['reason']
+        run.request = old_fields['request']
+        run.ms140_key = old_fields['key']
+        run.ms140_key_identity = old_fields['key_identity']
+    if not success or 'inventory' not in close_summary:
+        raise AssertionError('successor store did not close with an inventory witness')
+    base.equal(old_bucket.inventory_snapshot(), old_inventory)
+    proof.require(_key_identity(old_key_path) == old_key_identity,
+                  'predecessor key did not survive rebootstrap')
+    proof.record('ms140_lineage_rebootstrap', mode='same-postgres-new-store', **rebootstrap_event)
+    new_key.unlink()
 
 
 def exercise(run, base, proof, case, subscription_type):
-    """Invalidate the idle source with a disconnected app and inspect its certified old head."""
+    """Witness loss with an unacknowledged envelope, then rebootstrap the same PG cluster."""
     if case not in CASES:
         raise ValueError(f'unknown MS-140 lineage case: {case}')
     if run.count != 5 or getattr(run, 'ms140_target', None) != 'sales' or run.ms140_direct:
         raise ValueError('lineage case requires the five-result CDC sales fixture')
 
     equal, require, record = base.equal, proof.require, proof.record
-    initial, sub, old_cursor, identity, old_bag = _active_installation(run, base, proof, subscription_type)
-    gap, confirmed = _invalidate(run, base, initial, proof, equal, case)
+    system_identity = _system_identity(run)
+    initial, head, sub, old_cursor, identity, old_head_bag = (
+        _active_installation(run, base, proof, subscription_type))
+    gap, confirmed = _invalidate(run, base, head, proof, equal, case)
 
-    # The owner starts only after PostgreSQL has recorded the loss. The exact Rust
-    # wrapper includes the last durable cut in the error delivered to the caller.
-    reason = f'replication slot invalid: {case} (last committed cut {initial["cut"]})'
+    reason = f'replication slot invalid: {case} (last committed cut {head["cut"]})'
     equal(_slot_state(run)['confirmed'], confirmed)
     run.reject(reason)
     run.drain()
@@ -143,20 +381,37 @@ def exercise(run, base, proof, case, subscription_type):
     lifecycle = observed.pop('lifecycle')
     view = observed.pop('view')
     equal(lifecycle['status'], 'active')
-    from native_ms130_oracle import verify_view
-    verify_view(view, query=1, generation=1, plan='scan', cut=initial['cut'],
-                sequence=initial['sequence'], bag=old_bag)
-    epoch = proof.verify_inspection(observed, initial, run.count)
-    record('ms140_lineage_old_head', boundary=boundary(initial), gap_commit=gap,
+    _verify_protection(base, lifecycle, initial['cut'],
+                       [initial['cut'], head['cut']], [initial['cut'], None, None])
+    verify_view(view, query=1, generation=1, plan='scan', cut=head['cut'],
+                sequence=head['sequence'], bag=old_head_bag)
+    epoch = proof.verify_inspection(observed, head, run.count)
+    old_key_path = run.ms140_key
+    old_key_identity = _key_identity(old_key_path)
+    old_bucket = run.bucket
+    old_inventory = old_bucket.inventory()
+    base.equal(old_inventory, old_bucket.inventory_snapshot())
+    require(bool(old_inventory), 'predecessor installation has no protected objects')
+    prior_images = proof.images(run.sql)
+    record('ms140_lineage_old_head', boundary=boundary(head), gap_commit=gap,
            owner_excluded=True, elapsed_ns=elapsed, epoch=epoch, source_error=reason,
            confirmed=lost['confirmed'], pre_loss_subscriber_generation=sub.generation,
-           pre_loss_acknowledged_boundary=boundary(initial))
-    return {'old_cursor': old_cursor, 'identity': identity, 'images': proof.images(run.sql),
-            'case': case}
+           pre_loss_acknowledged_boundary=boundary(initial),
+           unacknowledged_boundary=boundary(head), protection=lifecycle['protection'],
+           old_store=old_bucket.name, old_inventory=old_inventory,
+           old_key_survived=True)
+    identity['boundary'] = boundary(head)
+
+    _dispose_fixture_slot(run, base, proof, case, confirmed, system_identity)
+    _same_system_rebootstrap(run, base, proof, subscription_type, gap, prior_images,
+                             old_cursor, sub.generation, system_identity, old_key_path,
+                             old_key_identity, old_inventory)
+    return {'old_cursor': old_cursor, 'identity': identity, 'images': prior_images,
+            'case': case, 'gap_commit': gap, 'system_identity': system_identity}
 
 
 def successor(run, base, proof, prior, subscription_type):
-    # Explicit new installation after teardown. Never extend or rewrite the old stream.
+    # Keep the original foreign-system negative as a separate fresh fixture.
     old = prior['identity']
     proof.require(old['installation'] != run.bucket.name, 'reused installation')
     base.commit(run.sql, DISCONTINUITY)
@@ -169,23 +424,52 @@ def successor(run, base, proof, prior, subscription_type):
         base.equal(state['lineage']['images'], prior['images'])
         proof.require(state['source'].split(':')[2] != old['source'].split(':')[2],
                       'source system identifier did not change')
-        base.equal(ask('grant 0 1 1'), {'status':'granted','revision':1})
+        bag = snapshot(run.sql, 1)
+        for command, expected in ((f"build 1 0 {state['cut']}", 'pending'),
+                                  ('verify 1', 'verified'),
+                                  (f"activate 1 {state['cut']}", 'active')):
+            base.equal(ask(command)['status'], expected)
+        verify_view(ask('view'), query=1, generation=1, plan='scan', cut=state['cut'],
+                    sequence=state['sequence'], bag=bag)
+        base.equal(ask('grant 0 1 1'), {'status': 'granted', 'revision': 1})
         sub = subscription_type(0, run.ms140_credentials[0], proof.record)
         sub.register(ask)
         sub.unit(ask, state, snapshot=True)
         sub.ack(ask)
+        pin_rows = [[*row] for row, weight in sorted(sales(state).items()) for _ in range(weight)]
+        pin = {'status': 'protected', 'id': 1, 'cut': state['cut'], 'rows': pin_rows}
+        base.equal(ask('protect 1'), pin)
+        base.equal(ask('protected 1'), pin)
         base.equal(sub.generation, old['generation'])
-        base.equal(sub.pull(ask, prior['old_cursor']), {'error':'invalid cursor'})
-        base.equal(sub.pull(ask, sub.token), {'status':'current'})
-        following = run.change(state, 'UPDATE orders SET amount=27 WHERE order_id=102;', [('O',102)])
+        base.equal(sub.pull(ask, prior['old_cursor']), {'error': 'invalid cursor'})
+        base.equal(sub.pull(ask, sub.token), {'status': 'current'})
+        following = run.change(state, 'UPDATE orders SET amount=27 WHERE order_id=102;', [('O', 102)])
         run.observe(ask, following)
         proof.require(sales(following) != sales(state), 'non-distinguishing change')
+        following_bag = snapshot(run.sql, 1)
+        proof.require(following_bag != bag, 'foreign successor SQL query did not change')
+        verify_view(ask('view'), query=1, generation=1, plan='scan', cut=following['cut'],
+                    sequence=following['sequence'], bag=following_bag)
         sub.unit(ask, following)
         sub.ack(ask)
-        base.equal(sub.mutate(ask, 'cancel'), {'status':'cancelled'})
-        proof.record('ms140_lineage_rebootstrap', reason=prior['case'], old_cursor_refused=True,
-                     same_images=True, initial=boundary(state), following=boundary(following))
-
+    with run.worker('inspect-stale') as child:
+        observed = json.loads(base.line(child.stdout))
+        base.equal(child.wait(timeout=20), 0)
+        base.equal(child.stdout.read(1), '')
+    run.drain()
+    lifecycle = observed.pop('lifecycle')
+    view = observed.pop('view')
+    base.equal(lifecycle['status'], 'active')
+    _verify_protection(base, lifecycle, state['cut'], [following['cut']],
+                       [following['cut'], None, None])
+    verify_view(view, query=1, generation=1, plan='scan', cut=following['cut'],
+                sequence=following['sequence'], bag=following_bag)
+    proof.verify_inspection(observed, following, run.count)
+    proof.record('ms140_lineage_rebootstrap', mode='foreign-postgres',
+                 reason=prior['case'], same_postgres_system=False, old_cursor_refused=True,
+                 same_images=True,
+                 initial=boundary(state), following=boundary(following),
+                 gap_commit_in_seed=True, sql_query=1, protection=lifecycle['protection'])
 
 def schedule(subscription_type):
     cases = []
