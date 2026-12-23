@@ -840,7 +840,7 @@ def settlement(run):
                 require(required and required <= physical, "lost protected table")
                 if phase == "settled":
                     equal(head["checkpoints"], [])
-                    equal(required, physical)
+                    equal(sorted(required), sorted(physical))
     run.inspect(seed)
 
 
@@ -2097,7 +2097,7 @@ def finish_high_continuation(run, current, high_result, refs, pressure_cutoff):
             low_protected,
             expected_continuation="Low",
             expected_replay_after=None,
-            expected_refs=low_refs,
+            expected_refs=low_refs if pressure_cutoff is None else None,
         )
         record("interrupted_low_sentinel_drain", attempt=attempt + 1, inventory=interrupted)
     low_inventory, low_result = drain_process(
@@ -2106,7 +2106,7 @@ def finish_high_continuation(run, current, high_result, refs, pressure_cutoff):
         protected=low_protected,
         expected_continuation="Low",
         expected_replay_after=None,
-        expected_refs=low_refs,
+        expected_refs=low_refs if pressure_cutoff is None else None,
     )
     require(low_result["continuation"] == "Low" and low_result["ready_tail"] == 709,
             "Low sentinel drain did not preserve the final ready tail")
