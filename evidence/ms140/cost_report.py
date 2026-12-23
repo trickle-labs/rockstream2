@@ -156,7 +156,7 @@ def reclamation_evidence(rows, mutations, need):
             need(all(any(k.endswith('/compacted/' + v + '.sst') for k in end) for v in l0 + compacted),
                  'referenced SST missing from inventory')
             compactions.append((l0, compacted, end, bool(valid_frontier and frontier and set(frontier) <= removed and not (set(frontier) & end.keys()))))
-        result.append({'window': index, 'written_wal': len(written), 'reclaimed_wal': len(reclaimed),
+        result.append({'window': index, 'pre_drain_written_wal': len(written), 'pre_drain_reclaimed_wal': len(reclaimed),
                        'prior_wal': len(prior), 'remaining_objects': len(end), 'remaining_bytes': sum(end.values()),
                        'unreferenced_objects': len(unref) if valid_refs else None,
                        'unreferenced_bytes': sum(unref.values()) if valid_refs else None,
@@ -275,6 +275,14 @@ def reduce_case(rows, expected):
              and reservation.get('available') == 21 and bool(b) and bool(c) and bool(recovery)
              and b.get('cut') is not None and recovery.get('cut') == b.get('cut') and rows.index(b) < rows.index(recovery) < rows.index(c),
              'recovery window or WAL reservation invalid')
+    required_units = 4 if arm == 'expiry' else 13 * count
+    need(events['oracle'] >= 13 and events['observed'] >= 13 and events['feedback'] >= 13
+         and events['ms140_wire'] > 0 and events['worker_exit_sample'] >= (2 if arm == 'recovery' else 1)
+         and events['ms140_pull'] >= required_units and events['ms140_signed_page'] >= required_units
+         and events['ms140_applied'] >= required_units
+         and (arm != 'recovery' or events['manual_stop'] >= 1 and events['drain_result'] >= 1)
+         and (arm != 'expiry' or events['ms140_economics_expiry'] == 3),
+         'oracle, feedback, delivery, recovery or wire evidence missing')
     timings = {}
     for event, field in [('ms140_economics_transaction', 'source_capture_ns'), ('ms140_economics_warmup', 'elapsed_ns'), ('ms140_economics_delivery', 'offer_to_client_ns'), ('ms140_economics_replay', 'offer_to_client_ns'), ('ms140_economics_replay', 'elapsed_ns'), ('ms140_economics_transaction', 'schedule_miss_ns'), ('ms140_economics_transaction', 'offer_to_verified_read_ns'), ('ms140_economics_transaction', 'commit_to_read_ns'), ('ms140_economics_delivery', 'commit_to_client_ns'), ('ms140_economics_replay', 'commit_to_client_ns'), ('ms140_economics_recovery', 'elapsed_ns'), ('ms140_economics_resnapshot', 'elapsed_ns'), ('ms140_control', 'latency_ns'), ('ms140_pull', 'latency_ns')]:
         timings[event + '.' + field] = distribution(values(rows, event, field))
@@ -352,6 +360,9 @@ def reduce_case(rows, expected):
     exits = [r for r in rows if r['event'] == 'worker_exit_sample']
     proxy_stats = [r.get('object_counters') for r in measures] + [r.get('stats') for r in closes]
     proxy_stats = [v for v in proxy_stats if type(v) is dict]
+    need(bool(proxy_stats) and all(nonnegative_int(v.get('peak_count')) and v['peak_count'] < 768
+             and nonnegative_int(v.get('peak_bytes')) and v['peak_bytes'] < 48 << 20 for v in proxy_stats),
+         'proxy physical peak missing or out of bounds')
     snapshot_times = []
     for i, row in enumerate(rows):
         if row['event'] == 'ms140_unit_bytes' and row.get('snapshot') is True:

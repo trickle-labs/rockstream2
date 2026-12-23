@@ -21,6 +21,10 @@ def fixture(point, identity):
                     postgresql_settings_sha256='settings', silo_image='image'),
               event('ms140_case', case=point, campaign='economics'),
               event('ms140_economics_start', arm=arm)]
+    result += [event(name) for name in ('oracle', 'observed', 'feedback') for _ in range(13)]
+    result += [event('ms140_wire', sent=1, received=1), event('worker_exit_sample', peak_rss_bytes=1, cpu_seconds=1)]
+    result += [event('manual_stop'), event('drain_result'), event('worker_exit_sample', peak_rss_bytes=1, cpu_seconds=1)] if arm == 'recovery' else []
+    result += [event('ms140_economics_expiry') for _ in range(3)] if arm == 'expiry' else []
     mutations = []
     for window in range(1, 4):
         for i in range(4):
@@ -53,13 +57,15 @@ def fixture(point, identity):
                    event('ms140_economics_debt', window=window, objects=len(settled), bytes=sum(settled.values()))]
     result += [event('ms140_economics_delivery_state', window=0, index=None,
                      **{k: 0 for k in report.costs.DELIVERY_STATS}) for _ in range(16)]
-    result += [event('ms140_economics_measure', process_roles={}) for _ in range(15)]
+    result += [event('ms140_economics_measure', process_roles={}, object_counters={'peak_count': 1, 'peak_bytes': 1}) for _ in range(15)]
     count = {'one': 1, 'three': 3, 'slow': 1, 'recovery': 1, 'expiry': 1}.get(arm, 0)
     delivery, replay = {'slow': (3, 9), 'expiry': (0, 0)}.get(arm, (12 * count, 0))
     result += [event('ms140_economics_delivery', commit_to_client_ns=1) for _ in range(delivery)]
     result += [event('ms140_economics_replay', commit_to_client_ns=1) for _ in range(replay)]
     units = 4 if arm == 'expiry' else 13 * count
     result += [event('ms140_unit_bytes', encoded_json_bytes=10, duplicate=False, snapshot=False) for _ in range(units)]
+    result += [event('ms140_pull', encoded_json_bytes=1, latency_ns=1) for _ in range(units)]
+    result += [event(name) for name in ('ms140_signed_page', 'ms140_applied') for _ in range(units)]
     result += [event('ms140_control', operation='ack', success=True, latency_ns=1) for _ in range(units)]
     result += [event('ms140_economics_reservation', window=3, wal_ids=11, available=21)] if arm == 'recovery' else []
     result += [event('ms140_economics_resnapshot', elapsed_ns=1) for _ in range(3)] if arm == 'expiry' else []
@@ -182,7 +188,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(result['proxy_peak_objects'], 46)
         self.assertEqual(result['proxy_peak_bytes'], 400)
         self.assertEqual(result['worker_exit_peak_rss_bytes'], 100)
-        self.assertEqual(result['worker_exit_cpu_seconds'], 2.5)
+        self.assertEqual(result['worker_exit_cpu_seconds'], 3.5)
         self.assertEqual(result['snapshot_first_pull_to_unit_ns']['values'], [70])
         self.assertEqual(result['observed_inventory_peak_objects'], 2)
         self.assertNotIn('ns/compacted/', json.dumps(result))
@@ -198,6 +204,15 @@ class Tests(unittest.TestCase):
             {'event': 'ms140_unit_bytes', 'slot': 0, 'ns': 3020, 'snapshot': True, 'duplicate': False, 'encoded_json_bytes': 1},
         ]
         self.assertEqual(report.reduce_case(rows, 'expiry-0')['snapshot_first_pull_to_unit_ns']['values'], [30])
+
+    def test_required_evidence_and_proxy_bounds(self):
+        for point, event_name in [('one-0', name) for name in ('oracle', 'observed', 'feedback', 'ms140_pull', 'ms140_signed_page', 'ms140_applied', 'ms140_wire', 'worker_exit_sample')] + [('recovery-0', 'manual_stop'), ('recovery-0', 'drain_result'), ('expiry-0', 'ms140_economics_expiry')]:
+            rows = fixture(point, 'one')
+            rows = [row for row in rows if row['event'] != event_name]
+            self.assertNotEqual(report.reduce_case(rows, point)['status'], 'observed', event_name)
+        rows = fixture('absent-0', 'one')
+        next(r for r in rows if r['event'] == 'ms140_economics_measure' and 'object_counters' in r)['object_counters']['peak_count'] = 9999
+        self.assertNotEqual(report.reduce_case(rows, 'absent-0')['status'], 'observed')
 
     def test_cpu_and_mutations(self):
         rows = fixture('absent-0', 'one')
