@@ -117,12 +117,204 @@ async fn lifecycle_wal_and_selected_tables_agree_on_generation_and_continuation(
         recovery_tail::verify(store.clone(), PATH, &db.manifest()).await?;
         // A retry must return the outcome without appending a second drop.
         append(&db, drop_batch).await?;
-        assert!(
-            recovery_tail::verify(store, PATH, &db.manifest())
-                .await
-                .is_err()
+        db.flush_with_options(FlushOptions {
+            flush_type: FlushType::MemTable,
+        })
+        .await?;
+        let duplicate = recovery_tail::verify(store, PATH, &db.manifest()).await;
+        eprintln!(
+            "duplicate flushed drop verification: {:?}",
+            duplicate.as_ref().err()
         );
         db.close().await?;
+        assert!(
+            duplicate.is_err(),
+            "replay accepted a duplicate flushed drop"
+        );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn mismatched_pending_snapshot_is_rejected_even_if_activation_rows_match() -> Outcome<()> {
+    let store = Arc::new(InMemory::new());
+    let db = Db::builder(PATH, store.clone())
+        .with_settings(Settings {
+            compactor_options: None,
+            garbage_collector_options: None,
+            flush_interval: None,
+            ..Default::default()
+        })
+        .build()
+        .await?;
+    let (plan, schemas) = crate::w1g_profile()?;
+    let mut engine = Engine {
+        sales: JoinCountEngine::new(&plan, MS110_LIMITS).unwrap(),
+        filtered: None,
+        schemas,
+        counters: Default::default(),
+    };
+    let mut state = State::new(SOURCE.into());
+    state.init_lifecycle();
+    let seed = Tx {
+        xid: 0,
+        lsn: SourceEnd(1),
+        bytes: 0,
+        changes: vec![Row::C(1, "N".into()), Row::O(1, 1, 2), Row::O(2, 2, -1)]
+            .into_iter()
+            .map(|row| Change {
+                old: None,
+                new: Some(row),
+                note: None,
+            })
+            .collect(),
+    };
+    let mut batch = state.apply(&mut engine, &seed)?;
+    batch.put(
+        b"owner",
+        recovery_tail::owner_value(PATH, 1, recovery_tail::Continuation::Normal, 1080),
+    );
+    append(&db, batch).await?;
+    state.select(Control::Build(1, 0, SourceEnd(1)), 1)?;
+    let mut value = serde_json::to_value(&state)?;
+    let snapshot = value["lifecycle"]["last"]["phase"]["pending"]["snapshot"]
+        .as_array_mut()
+        .ok_or("missing pending snapshot")?;
+    let original = serde_json::to_value(Row::O(2, 2, -1))?;
+    let entry = snapshot
+        .iter_mut()
+        .find(|row| **row == original)
+        .ok_or("missing unmatched order")?;
+    *entry = serde_json::to_value(Row::O(2, 3, -1))?;
+    let forged: State = serde_json::from_value(value)?;
+    let mut forged_batch = WriteBatch::new();
+    forged_batch.put(b"0head", serde_json::to_vec(&(forged, [3usize, 1, 2]))?);
+    append(&db, forged_batch).await?;
+    assert!(state.run_step(1, true)?);
+    state.select(Control::Activate(1, SourceEnd(1)), 1)?;
+    append(&db, state.control_batch()?).await?;
+    assert_eq!(state.read("view")["rows"], json!({"N": 1}));
+    let result = recovery_tail::verify(store, PATH, &db.manifest()).await;
+    eprintln!(
+        "mismatched snapshot verification: {:?}",
+        result.as_ref().err()
+    );
+    db.close().await?;
+    assert!(
+        result.is_err(),
+        "replay accepted a mismatched unmatched order"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn worst_case_control_burst_can_be_verified_and_hydrated_with_one_work_budget() -> Outcome<()>
+{
+    let store = Arc::new(InMemory::new());
+    let db = Db::builder(PATH, store.clone())
+        .with_settings(Settings {
+            compactor_options: None,
+            garbage_collector_options: None,
+            flush_interval: None,
+            ..Default::default()
+        })
+        .build()
+        .await?;
+    let (plan, schemas) = crate::w1g_profile()?;
+    let make = || Engine {
+        sales: JoinCountEngine::new(&plan, MS110_LIMITS).unwrap(),
+        filtered: Some(JoinCountEngine::new(&plan, MS110_LIMITS).unwrap()),
+        schemas: schemas.clone(),
+        counters: Default::default(),
+    };
+    let mut engine = make();
+    let mut state = State::new_overlap(SOURCE.into(), 5);
+    state.init_lifecycle();
+    let mut changes = Vec::new();
+    for id in 0..16 {
+        let region = format!(
+            "{}{}",
+            "\u{1}".repeat(31),
+            char::from(b'A' + u8::try_from(id)?)
+        );
+        for row in [Row::C(id, region), Row::O(id, id, 1)] {
+            changes.push(Change {
+                old: None,
+                new: Some(row),
+                note: None,
+            });
+        }
+    }
+    let seed = Tx {
+        xid: 0,
+        lsn: SourceEnd(1),
+        bytes: 0,
+        changes: changes[..8].to_vec(),
+    };
+    let mut batch = state.apply(&mut engine, &seed)?;
+    batch.put(
+        b"owner",
+        recovery_tail::owner_value(PATH, 1, recovery_tail::Continuation::Normal, 1080),
+    );
+    append(&db, batch).await?;
+    for (index, chunk) in changes[8..].chunks(8).enumerate() {
+        let sequence = u32::try_from(index)? + 2;
+        let tx = Tx {
+            xid: sequence,
+            lsn: SourceEnd(u64::from(sequence)),
+            bytes: 0,
+            changes: chunk.to_vec(),
+        };
+        append(&db, state.apply_bound(&mut engine, &tx, SOURCE, 1)?).await?;
+    }
+    state.select(Control::Build(1, 0, SourceEnd(4)), 1)?;
+    append(&db, state.control_batch()?).await?;
+    assert!(state.run_step(1, true)?);
+    state.select(Control::Activate(1, SourceEnd(4)), 1)?;
+    append(&db, state.control_batch()?).await?;
+    for id in 2..=20 {
+        state.select(Control::Build(id, 1, SourceEnd(4)), 1)?;
+        append(&db, state.control_batch()?).await?;
+        state.select(Control::Cancel(id), 1)?;
+        append(&db, state.control_batch()?).await?;
+    }
+    let mut recovered_engine = make();
+    let init_work = recovered_engine.init_work()?;
+    recovered_engine.counters.begin_work();
+    recovered_engine
+        .counters
+        .charge_work(crate::native::state::lifecycle::activation_work(false)?)?;
+    recovered_engine.counters.charge_read_work(init_work)?;
+    let verification = recovery_tail::verify_with_work(
+        store.clone(),
+        PATH,
+        &db.manifest(),
+        &mut recovered_engine.counters,
+    )
+    .await;
+    eprintln!(
+        "burst WAL verification: {:?}, work={}",
+        verification.as_ref().err(),
+        recovered_engine.counters.work_spent()
+    );
+    let hydration = if verification.is_ok() {
+        Some(State::restore_mode(&db, &mut recovered_engine, Some(5)).await)
+    } else {
+        None
+    };
+    eprintln!(
+        "burst hydration: {:?}, work={}",
+        hydration.as_ref().and_then(|r| r.as_ref().err()),
+        recovered_engine.counters.work_spent()
+    );
+    db.close().await?;
+    assert!(
+        verification.is_ok(),
+        "admitted control burst must fit replay budget"
+    );
+    assert!(
+        hydration.is_some_and(|result| result.is_ok()),
+        "admitted control burst must hydrate"
+    );
     Ok(())
 }
