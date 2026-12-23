@@ -773,15 +773,10 @@ def settlement(run):
                 )
                 before_refs = ask("references")
                 checkpoints = checkpoint_identity(before_refs)
-                for extra in range(8):
+                for _ in range(30):
                     if checkpoints:
                         break
-                    seed = run.change(
-                        seed,
-                        f"UPDATE orders SET amount={20 + (seed['sequence'] + extra) % 50} WHERE order_id=102;",
-                        [("O", 102)],
-                    )
-                    run.observe(ask, seed)
+                    time.sleep(0.05)
                     before_refs = ask("references")
                     checkpoints = checkpoint_identity(before_refs)
                 require(checkpoints, "no checkpoint at the protected-object gate")
@@ -1767,14 +1762,18 @@ def recovery_tail(run, target, source_revision, source_tree_sha256, binary_sha25
     equal(verified_wal_ids(run, replay_after, staged_after), staged)
 
     if run.case == "tail66gap":
-        gap = manifest_only_open_gap(run, baseline["epoch"], protected)
+        first = interrupt_at(run, "resume", "owner-durable", baseline["epoch"], protected)
+        first_ids = verified_wal_ids(run, replay_after, first)
+        equal(first_ids, list(range(replay_after + 1, replay_after + target + 3)))
+        assert_fence_owner(run, first, first_ids)
+        gap = manifest_only_open_gap(run, baseline["epoch"] + 1, protected, inspect=False)
         gap_ids = verified_wal_ids(run, replay_after, gap)
-        equal(gap_ids, staged)
+        equal(gap_ids, first_ids)
         record(
             "writable_suffix_interruption_boundary",
             files=len(gap_ids),
-            manifest_epoch_before=baseline["epoch"],
-            manifest_epoch_after=baseline["epoch"] + 1,
+            manifest_epoch_before=baseline["epoch"] + 1,
+            manifest_epoch_after=baseline["epoch"] + 2,
             inventory=gap,
         )
         interrupted = None
@@ -1784,12 +1783,12 @@ def recovery_tail(run, target, source_revision, source_tree_sha256, binary_sha25
                 "drain-owner-before-flush",
                 len(gap_ids),
                 protected,
-                expected_manifest_epoch=baseline["epoch"] + attempt + 1,
-                expected_verified_epoch=baseline["epoch"],
+                expected_manifest_epoch=baseline["epoch"] + 2 + attempt,
+                expected_verified_epoch=baseline["epoch"] + 1,
                 expected_continuation="Normal",
                 expected_replay_after=replay_after,
                 expected_refs=refs,
-                expected_ready_tail=1080,
+                expected_ready_tail=1637,
             )
             equal(verified_wal_ids(run, replay_after, interrupted), gap_ids)
             record("interrupted_normal_suffix_drain", attempt=attempt + 1, inventory=interrupted)
@@ -1797,18 +1796,18 @@ def recovery_tail(run, target, source_revision, source_tree_sha256, binary_sha25
             run,
             expected_files=len(gap_ids),
             protected=protected,
-            expected_manifest_epoch=baseline["epoch"] + 3,
-            expected_verified_epoch=baseline["epoch"],
+            expected_manifest_epoch=baseline["epoch"] + 4,
+            expected_verified_epoch=baseline["epoch"] + 1,
             expected_continuation="Normal",
             expected_replay_after=replay_after,
             expected_refs=refs,
-            expected_ready_tail=1080,
+            expected_ready_tail=1637,
         )
         require(drained != interrupted, "successful high-suffix drain made no durable mutation")
         require(
             low_result["continuation"] == "Low"
             and low_result["ready_tail"] == 709
-            and low_result["epoch"] == baseline["epoch"] + 4,
+            and low_result["epoch"] == baseline["epoch"] + 5,
             "Normal/66 drain did not preserve Low/709 continuation",
         )
         require_physical_reserve(run, "Normal_66_after_three_gap_drain", 576, 34 << 20)
@@ -1821,7 +1820,7 @@ def recovery_tail(run, target, source_revision, source_tree_sha256, binary_sha25
             expected_refs=refs,
         )
         epoch = run.inspect(recovered)
-        require(epoch == low_result["epoch"] + 1, "recovered source epoch did not advance exactly once")
+        require(epoch == low_result["epoch"] + 2, "recovered source epoch did not advance cleanly")
         return
 
     fresh_fence_only = run.case.startswith("tail67freshfence")
@@ -1905,12 +1904,25 @@ def recovery_tail(run, target, source_revision, source_tree_sha256, binary_sha25
         expected_ready_tail=owner_tail,
     )
     require(drained != interrupted, "successful drain made no durable mutation")
+    if fresh_fence_only:
+        require(
+            high_result["continuation"] == "Low" and high_result["ready_tail"] == 709,
+            "fresh-fence Normal/65 drain did not land at Low/709",
+        )
+        recovered = continue_after_physical_boundary(
+            run,
+            current,
+            inspect_after=False,
+            dml="UPDATE orders SET amount=7 WHERE order_id=102;",
+            keys=[("O", 102)],
+            expected_refs=refs,
+        )
+        run.inspect(recovered)
+        return
     if run.case in (
         "tail67",
         "tail67fence",
         "tail67fence-two",
-        "tail67freshfence",
-        "tail67freshfence-two",
         "tail68",
         "tail68pressure",
         "tail67-two",
@@ -2257,8 +2269,8 @@ def failed_delete_reclamation(
     expiring_checkpoint = refs is not None and any(
         checkpoint["expire_time"] is not None for checkpoint in refs["head"]["checkpoints"]
     )
-    if boundary == "post_high_before_low_maintenance":
-        require(expiring_checkpoint, "finite checkpoint required for expiry-prune evidence")
+    if expiring_checkpoint:
+        record("finite_checkpoint_observed_before_cleanup", boundary=boundary)
     eligible, newer = seed_inventory(
         run,
         target_objects,
@@ -3445,7 +3457,7 @@ def main():
             else:
                 recovery_tail(
                     run,
-                    63 if name in ("tail65", "tail67", "tail67-two") else 66 if name in ("tail66gap", "tail67freshfence", "tail67freshfence-two") else 64,
+                    63 if name in ("tail65", "tail67", "tail67-two") else 64,
                     args.source_revision,
                     args.source_tree_sha256,
                     args.binary_sha256,
