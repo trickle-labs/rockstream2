@@ -161,6 +161,7 @@ pub(super) async fn drain(
     );
     settings.wal_enabled = false;
     settings.garbage_collector_options = None;
+    settings.compactor_options = None;
     budget.reserve_builder()?;
     let db = Db::builder(path, store.clone())
         .with_settings(settings)
