@@ -866,6 +866,7 @@ impl State {
             && self.orders_cut == prior.orders_cut
             && self.failed == prior.failed
             && self.binding == prior.binding
+            && self.direct == prior.direct
             && self.overlap == prior.overlap
             && self.wal_sizes == prior.wal_sizes
     }

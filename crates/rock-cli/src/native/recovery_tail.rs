@@ -766,12 +766,20 @@ fn installation_suffix(path: &str, prefix: &str) -> bool {
 }
 
 fn installation(path: &str) -> Outcome<&str> {
-    path.strip_prefix("ms110-v3/")
+    let value = path
+        .strip_prefix("ms110-v3/")
         .or_else(|| path.strip_prefix("ms120-v1/"))
         .or_else(|| path.strip_prefix("ms130-v1/"))
         .or_else(|| path.strip_prefix("ms140-v2/"))
         .filter(|installation| !installation.is_empty() && !installation.contains('/'))
-        .ok_or_else(|| "wrong store identity".into())
+        .ok_or("wrong store identity")?;
+    if path.starts_with("ms140-v2/direct-") {
+        return value
+            .strip_prefix("direct-")
+            .filter(|installation| !installation.is_empty())
+            .ok_or_else(|| "wrong direct store identity".into());
+    }
+    Ok(value)
 }
 
 fn online_path(path: &str) -> Outcome<bool> {
@@ -820,6 +828,7 @@ fn decode_head(path: &str, row: &RowEntry) -> Outcome<([usize; 3], Box<State>)> 
             && state
                 .application_query()
                 .is_some_and(|q| rock_sql::ApplicationQuery::from_id(q.id()).is_none())
+        || state.direct_mode() != path.starts_with("ms140-v2/direct-")
     {
         return Err("store/head format mismatch".into());
     }
@@ -827,7 +836,12 @@ fn decode_head(path: &str, row: &RowEntry) -> Outcome<([usize; 3], Box<State>)> 
         return Err("oversized WAL head".into());
     }
     let source = state.binding_source().ok_or("source format mismatch")?;
-    let (version, _, _, _) = super::cdc::binding(source)?;
+    let version = if state.direct_mode() {
+        state.validate_direct(installation(path)?)?;
+        1
+    } else {
+        super::cdc::binding(source)?.0
+    };
     state.validate_boundary()?;
     state.check_revision(row.seq)?;
     state.validate_recovered_head(sizes)?;
@@ -1642,6 +1656,9 @@ pub(super) mod tests {
         );
         assert!(online_path("ms140-v2/test")?);
         assert_eq!(installation("ms140-v2/test")?, "test");
+        assert!(online_path("ms140-v2/direct-test")?);
+        assert_eq!(installation("ms140-v2/direct-test")?, "test");
+        assert!(installation("ms140-v2/direct-").is_err());
         Ok(())
     }
 

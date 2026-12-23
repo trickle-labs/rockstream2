@@ -1,0 +1,326 @@
+//! Bounded direct-write commands for the isolated MS-140 direct source.
+use super::{
+    Authority, BatchKind, Engine, Outcome, State, bounded, online, state::direct as direct_state,
+    subscription,
+};
+use ring::{digest, hmac};
+use serde::Deserialize;
+use serde_json::{Value, json};
+const GEN_DOMAIN: &[u8] = b"rockstream/ms140/direct-generation/v1\0";
+const WRITE_DOMAIN: &[u8] = b"rockstream/ms140/direct-write/v1\0";
+const MAX_MUTATIONS: usize = 32;
+const MAX_BYTES: usize = 16 * 1024;
+const MAX_FRAME: usize = MAX_BYTES + 512;
+pub(super) const INPUT_LIMIT: usize = MAX_FRAME + 1;
+
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct Mutations(
+    #[serde(deserialize_with = "super::state::bounded_sequence::<_, _, MAX_MUTATIONS>")]
+    Vec<direct_state::Mutation>,
+);
+
+pub(super) fn configured(query: Option<rock_sql::ApplicationQuery>) -> Outcome<bool> {
+    match std::env::var("ROCKSTREAM_NATIVE_MS140_DIRECT") {
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Ok(value) if value == "1" => {
+            if !subscription::enabled() || query.is_none() {
+                return Err("invalid direct profile".into());
+            }
+            Ok(true)
+        }
+        _ => Err("invalid direct profile".into()),
+    }
+}
+
+pub(super) fn enabled() -> bool {
+    std::env::var("ROCKSTREAM_NATIVE_MS140_DIRECT").as_deref() == Ok("1")
+}
+
+pub(super) fn store_prefix(bucket: &str, direct: bool, ms140: bool) -> Outcome<String> {
+    if !direct {
+        if ms140 && bucket.starts_with("direct-") {
+            return Err("reserved direct installation".into());
+        }
+        return Ok(bucket.to_owned());
+    }
+    if !(3..=56).contains(&bucket.len())
+        || bucket.starts_with('-')
+        || bucket.ends_with('-')
+        || !bucket
+            .bytes()
+            .all(|v| v.is_ascii_lowercase() || v.is_ascii_digit() || v == b'-')
+    {
+        return Err("invalid direct installation".into());
+    }
+    Ok(format!("direct-{bucket}"))
+}
+
+pub(super) fn source_identity(installation: &str) -> String {
+    format!("direct-ms140:{installation}:1")
+}
+
+pub(super) fn generation_token(installation: &str, generation: u64) -> Outcome<String> {
+    let sig = hmac::sign(
+        subscription::delivery_key()?,
+        &generation_payload(installation, generation),
+    );
+    Ok(format!("g1.{generation}.{}", hex(sig.as_ref())))
+}
+
+fn generation_payload(installation: &str, generation: u64) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(GEN_DOMAIN.len() + installation.len() + 16);
+    payload.extend_from_slice(GEN_DOMAIN);
+    append_string(&mut payload, installation);
+    payload.extend_from_slice(&generation.to_be_bytes());
+    payload
+}
+
+fn check_generation(token: &str, installation: &str, generation: u64) -> Outcome<()> {
+    let mut parts = token.split('.');
+    let generation_text = generation.to_string();
+    if parts.next() != Some("g1") || parts.next() != Some(generation_text.as_str()) {
+        return Err("invalid generation".into());
+    }
+    let signature = parts.next().ok_or("invalid generation")?;
+    if parts.next().is_some() {
+        return Err("invalid generation".into());
+    }
+    let signature = unhex(signature).ok_or("invalid generation")?;
+    hmac::verify(
+        subscription::delivery_key()?,
+        &generation_payload(installation, generation),
+        &signature,
+    )
+    .map_err(|_| "invalid generation".into())
+}
+
+fn append_string(payload: &mut Vec<u8>, value: &str) {
+    payload.extend_from_slice(&(value.len() as u16).to_be_bytes());
+    payload.extend_from_slice(value.as_bytes());
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        output.push(DIGITS[(byte >> 4) as usize] as char);
+        output.push(DIGITS[(byte & 15) as usize] as char);
+    }
+    output
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    if text.len() != 64
+        || !text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return None;
+    }
+    let mut output = Vec::with_capacity(32);
+    for pair in text.as_bytes().as_chunks::<2>().0 {
+        let high = (pair[0] as char).to_digit(16)?;
+        let low = (pair[1] as char).to_digit(16)?;
+        output.push(((high << 4) | low) as u8);
+    }
+    Some(output)
+}
+
+fn receipt_payload(
+    installation: &str,
+    generation: u64,
+    receipt: &direct_state::Receipt,
+) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(WRITE_DOMAIN.len() + installation.len() + 96);
+    payload.extend_from_slice(WRITE_DOMAIN);
+    append_string(&mut payload, installation);
+    payload.extend_from_slice(&generation.to_be_bytes());
+    payload.extend_from_slice(&receipt.sequence.to_be_bytes());
+    payload.extend_from_slice(&receipt.parent.0.to_be_bytes());
+    payload.extend_from_slice(&receipt.cut.0.to_be_bytes());
+    payload.extend_from_slice(&receipt.xid.to_be_bytes());
+    payload.extend_from_slice(&receipt.digest);
+    payload
+}
+
+fn write_token(
+    installation: &str,
+    generation: u64,
+    receipt: &direct_state::Receipt,
+) -> Outcome<String> {
+    let signature = hmac::sign(
+        subscription::delivery_key()?,
+        &receipt_payload(installation, generation, receipt),
+    );
+    Ok(format!(
+        "w1.{}.{}.{}",
+        receipt.sequence,
+        receipt.cut.0,
+        hex(signature.as_ref())
+    ))
+}
+
+fn error(message: impl AsRef<str>) -> Value {
+    json!({"error":message.as_ref()})
+}
+
+fn check_input(
+    state: &State,
+    generation: u64,
+    sequence: u64,
+    payload: &str,
+) -> Outcome<direct_state::Check> {
+    let Mutations(mutations) =
+        serde_json::from_str::<Mutations>(payload).map_err(|_| "invalid transaction")?;
+    if mutations.is_empty() || mutations.len() > MAX_MUTATIONS {
+        return Err("invalid transaction".into());
+    }
+    let canonical = serde_json::to_vec(&mutations)?;
+    if canonical.len() > MAX_BYTES {
+        return Err("direct transaction capacity".into());
+    }
+    let digest: [u8; 32] = digest::digest(&digest::SHA256, &canonical)
+        .as_ref()
+        .try_into()?;
+    state.check_direct(generation, sequence, digest, payload.len(), &mutations)
+}
+
+pub(super) async fn request(
+    authority: &Authority,
+    state: &mut State,
+    engine: &mut Engine<'_>,
+    turns: &mut subscription::Turns,
+    command: &str,
+) -> Outcome<Value> {
+    if command.len() > MAX_FRAME {
+        return Ok(error("direct frame capacity"));
+    }
+    let mut parts = command.splitn(4, ' ');
+    if parts.next() != Some("direct") {
+        return Ok(error("invalid direct command"));
+    }
+    let action = parts.next();
+    let token = match parts.next() {
+        Some(token) if !token.is_empty() => token,
+        _ => return Ok(error("invalid direct command")),
+    };
+    let installation = state
+        .direct_installation()
+        .ok_or("missing direct installation")?
+        .to_owned();
+    let generation = state.direct_generation()?;
+    if let Err(reason) = check_generation(token, &installation, generation) {
+        return Ok(error(reason.to_string()));
+    }
+    match action {
+        Some("status") if parts.next().is_none() => {
+            let last = state.direct_receipt();
+            Ok(json!({
+                "status":"active",
+                "generation":generation,
+                "generation_token":generation_token(&installation, generation)?,
+                "floor":state.direct_floor()?,
+                "cut":state.cut.0,
+                "last_token":last.map(|receipt| write_token(&installation, generation, receipt)).transpose()?,
+            }))
+        }
+        Some("write") => {
+            let sequence = match parts.next().and_then(|v| v.parse::<u64>().ok()) {
+                Some(sequence) => sequence,
+                None => return Ok(error("invalid request sequence")),
+            };
+            let payload = match parts.next() {
+                Some(payload) if payload.len() <= MAX_BYTES => payload,
+                Some(_) => return Ok(error("direct transaction capacity")),
+                None => return Ok(error("invalid direct command")),
+            };
+            engine.counters.begin_work();
+            if let Err(reason) = engine.counters.charge_work(subscription::TURN_WORK) {
+                engine.counters.finish_activation();
+                return Err(reason.into());
+            }
+            let checked = check_input(state, generation, sequence, payload);
+            engine.counters.finish_activation();
+            let check = match checked {
+                Ok(check) => check,
+                Err(reason) => return Ok(error(reason.to_string())),
+            };
+            match check {
+                direct_state::Check::Reject(reason) => Ok(error(reason)),
+                direct_state::Check::Replay(receipt) => Ok(json!({
+                    "status":"accepted",
+                    "cut":receipt.cut.0,
+                    "token":write_token(&installation, generation, &receipt)?,
+                    "replayed":true,
+                })),
+                direct_state::Check::Apply(prepared) => {
+                    if !turns.before_input(authority, state).await? {
+                        return Ok(error("acknowledgement grace"));
+                    }
+                    if state.pending()
+                        && !bounded("extend build", authority.admit_pending()).await?
+                    {
+                        state.abort_view(super::state::lifecycle::Reason::Capacity)?;
+                        bounded(
+                            "cancel under pressure",
+                            authority.commit(state.control_batch()?, BatchKind::Cancel, 1),
+                        )
+                        .await?;
+                    }
+                    if !state.pending() {
+                        bounded("direct admission", subscription::barrier(authority)).await?;
+                    }
+                    let applied = state.apply_direct(engine, prepared)?;
+                    let direct_state::Applied::Commit(batch, receipt) = applied;
+                    let rows = state.batch_rows();
+                    bounded(
+                        "direct commit",
+                        authority.commit(batch, BatchKind::Data, rows),
+                    )
+                    .await?;
+                    if !state.pending() {
+                        bounded("direct checkpoint", online::checkpoint(&authority.db)).await?;
+                    }
+                    authority.check()?;
+                    Ok(json!({
+                        "status":"accepted",
+                        "cut":receipt.cut.0,
+                        "token":write_token(&installation, generation, &receipt)?,
+                    }))
+                }
+            }
+        }
+        _ => Ok(error("invalid direct command")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokens_bind_installation_and_generation() -> Outcome<()> {
+        subscription::test_key();
+        let token = generation_token("direct-test", 4)?;
+        check_generation(&token, "direct-test", 4)?;
+        assert!(check_generation(&token, "other", 4).is_err());
+        assert!(check_generation(&token, "direct-test", 5).is_err());
+        assert!(check_generation("g1.4.00", "direct-test", 4).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn store_namespace_is_separate_and_bounded() -> Outcome<()> {
+        assert_eq!(store_prefix("tenant-a", true, true)?, "direct-tenant-a");
+        assert_eq!(store_prefix("tenant-a", false, true)?, "tenant-a");
+        assert!(store_prefix("", true, true).is_err());
+        assert!(store_prefix(&"a".repeat(57), true, true).is_err());
+        assert!(store_prefix("direct-tenant-a", false, true).is_err());
+        assert_eq!(
+            store_prefix("direct-tenant-a", false, false)?,
+            "direct-tenant-a"
+        );
+        Ok(())
+    }
+}

@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod delivery;
 pub(super) use delivery::Target;
+pub(super) mod direct;
 pub(super) mod lifecycle;
 mod replacement;
 mod seal;
@@ -379,6 +380,8 @@ pub(super) struct State {
     lifecycle: Option<lifecycle::Lifecycle>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delivery: Option<delivery::Delivery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    direct: Option<direct::Direct>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     seal: Option<[u8; 32]>,
     #[serde(skip)]

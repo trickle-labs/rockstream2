@@ -3,6 +3,7 @@
 mod cdc;
 mod counters;
 mod db;
+mod direct;
 mod identity;
 mod online;
 #[cfg(test)]
@@ -117,7 +118,13 @@ fn hit(site: &str) -> Result<()> {
 fn command(input: &mut impl BufRead) -> Result<String> {
     let mut line = String::new();
     input
-        .take(if subscription::enabled() { 2048 } else { 64 })
+        .take(if direct::enabled() {
+            direct::INPUT_LIMIT as u64
+        } else if subscription::enabled() {
+            2048
+        } else {
+            64
+        })
         .read_line(&mut line)
         .map_err(|_| "input")?;
     if !line.ends_with('\n') {
@@ -437,6 +444,10 @@ async fn start(
     let (plan, schemas) = super::w1g_profile()?;
     let query = application_query(&schemas)?;
     subscription::configure(query)?;
+    let direct = direct::configured(query)?;
+    if direct && (overlap != Some(5) || replacement.is_some()) {
+        return Err("invalid direct profile".into());
+    }
     let new_engine = |limits| -> Outcome<Engine<'_>> {
         Ok(Engine {
             sales: JoinCountEngine::new(&plan, limits).map_err(|_| "W1-G plan")?,
@@ -495,10 +506,24 @@ async fn start(
     )
     .await?;
     let (mut state, mut source, seed) = if fresh {
-        let (source, tx, id) = if authority.ms110() {
-            Source::bootstrap_native(snapshot_gate)?
+        let (source, tx, id) = if direct {
+            (
+                None,
+                Tx {
+                    xid: 0,
+                    lsn: SourceEnd(1),
+                    bytes: 0,
+                    changes: Vec::new(),
+                },
+                direct::source_identity(bucket),
+            )
         } else {
-            Source::bootstrap(snapshot_gate)?
+            let (source, tx, id) = if authority.ms110() {
+                Source::bootstrap_native(snapshot_gate)?
+            } else {
+                Source::bootstrap(snapshot_gate)?
+            };
+            (Some(source), tx, id)
         };
         let mut state = match overlap {
             Some(mode) => State::new_overlap(id, mode),
@@ -512,8 +537,11 @@ async fn start(
         if subscription::enabled() {
             state.init_delivery(bucket)?;
         }
+        if direct {
+            state.init_direct(bucket)?;
+        }
         let batch = state.apply(&mut engine, &tx)?;
-        (state, Some(source), batch)
+        (state, source, batch)
     } else {
         let state = if let Some(mode) = overlap {
             if let Some(request) = replacement.as_ref() {
@@ -553,6 +581,7 @@ async fn start(
         if state.delivering() != subscription::enabled()
             || state.application_query() != query
             || state.online() != online
+            || state.direct_mode() != direct
             || authority.ms110() != state.binding_source().is_some()
         {
             return Err("source format mismatch".into());
@@ -638,14 +667,17 @@ async fn start(
     online::expire(&authority, &mut state).await?;
     if inspection.is_none() {
         let mut source = match source {
-            Some(seed) => seed,
-            None => {
+            Some(seed) => Some(seed),
+            None if direct => None,
+            None => Some(
                 close_on_resume_error(Source::resume(&state.source, state.cut), authority.close())
-                    .await?
-            }
+                    .await?,
+            ),
         };
         online::expire(&authority, &mut state).await?;
-        if authority.ms110() {
+        if authority.ms110()
+            && let Some(source) = &mut source
+        {
             source.require_mapping(state.mapping_version())?;
         }
         if Instant::now() >= deadline {
@@ -725,7 +757,7 @@ fn ready_write(fd: impl std::os::fd::AsFd, bytes: &[u8], deadline: Instant) -> O
 
 async fn serve(
     authority: &Authority,
-    mut source: Source,
+    mut source: Option<Source>,
     engine: &mut Engine<'_>,
     state: &mut State,
     _overlap: Option<u8>,
@@ -749,7 +781,7 @@ async fn serve(
     let mut turns = subscription::Turns::default();
     let mut waiting = None;
     online::expire(authority, state).await?;
-    let mut lag = source.retention()?;
+    let mut lag = source.as_mut().map_or(Ok(0), Source::retention)?;
     let mut maintenance = None;
     let mut monitored = Instant::now();
     authority.check()?;
@@ -762,7 +794,9 @@ async fn serve(
     }
     online::expire(authority, state).await?;
     state.check_delivery_time()?;
-    source.ack(state.cut, Some(deadline))?;
+    if let Some(source) = &mut source {
+        source.ack(state.cut, Some(deadline))?;
+    }
     #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
     if state.replacement_seed() {
         hit("feedback")?;
@@ -788,11 +822,18 @@ async fn serve(
     // Slow clients cannot hold the writer or an expired snapshot.
     if authority.ms110() {
         online::expire(authority, state).await?;
-        ready_write(
-            io::stdout(),
-            format!("{}\n", json!({"ready":state.cut})).as_bytes(),
-            deadline,
-        )?;
+        let ready = if state.direct_mode() {
+            json!({
+                "ready":state.cut,
+                "generation_token":direct::generation_token(
+                    state.direct_installation().ok_or("missing direct installation")?,
+                    state.direct_generation()?,
+                )?,
+            })
+        } else {
+            json!({"ready":state.cut})
+        };
+        ready_write(io::stdout(), format!("{ready}\n").as_bytes(), deadline)?;
         thread::spawn(move || {
             let mut input = io::stdin().lock();
             let mut output = io::stdout().lock();
@@ -846,7 +887,9 @@ async fn serve(
     loop {
         authority.check()?;
         if monitored.elapsed() >= Duration::from_secs(1) {
-            lag = source.retention()?;
+            if let Some(source) = &mut source {
+                lag = source.retention()?;
+            }
             if !state.pending() {
                 bounded("maintenance", authority.monitor(&mut maintenance)).await?;
             }
@@ -867,6 +910,15 @@ async fn serve(
             {
                 outbox.try_send(turns.handle(authority, state, &cmd).await?)?;
             }
+            Ok(cmd) if state.direct_mode() && cmd.starts_with("direct ") => {
+                let prior = state.cut;
+                let reply = direct::request(authority, state, engine, &mut turns, &cmd).await?;
+                if prior != state.cut {
+                    reader.expire(true);
+                    online::expire(authority, state).await?;
+                }
+                outbox.try_send(reply)?;
+            }
             Ok(cmd) if cmd.len() >= 64 => {
                 outbox.try_send(json!({"error":"command too long"}))?;
             }
@@ -875,7 +927,9 @@ async fn serve(
                     && let Some(control) = state::lifecycle::Control::parse(cmd) =>
             {
                 use state::lifecycle::Control;
-                if matches!(control, Control::Build(..) | Control::Activate(..)) {
+                if matches!(control, Control::Build(..) | Control::Activate(..))
+                    && let Some(source) = &mut source
+                {
                     source.recheck(state.cut)?;
                 }
                 outbox.try_send(online::command(authority, state, control).await?)?;
@@ -906,8 +960,8 @@ async fn serve(
                 if state.delivering() {
                     state.delivery_stats(&mut reply, subscription::now()?)?;
                 }
-                reply["queued"] = json!(source.queued());
-                reply["peak_queued"] = json!(source.peak_queued);
+                reply["queued"] = json!(source.as_ref().map_or(0, Source::queued));
+                reply["peak_queued"] = json!(source.as_ref().map_or(0, |s| s.peak_queued));
                 reply["source_restart_lag"] = json!(lag);
                 reply["access"] = engine.counters.json();
                 #[cfg(feature = "test-retry-notifications")]
@@ -925,7 +979,9 @@ async fn serve(
             Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
             Err(mpsc::TryRecvError::Empty) => {}
         }
-        if waiting.is_none() {
+        if waiting.is_none()
+            && let Some(source) = &mut source
+        {
             waiting = source.next(0)?;
         }
         if waiting.is_some() && !turns.before_input(authority, state).await? {
@@ -938,7 +994,9 @@ async fn serve(
                 eprintln!("HIT pending");
                 let start = Instant::now();
                 while start.elapsed() < Duration::from_secs(20) {
-                    if source.next(50)?.is_some() {
+                    if let Some(source) = &mut source
+                        && source.next(50)?.is_some()
+                    {
                         return Err("unexpected test input".into());
                     }
                 }
@@ -963,6 +1021,7 @@ async fn serve(
             let prior = state.cut;
             let r3_failed = state.r3_failed();
             let batch = if authority.ms110() {
+                let source = source.as_mut().ok_or("missing CDC source")?;
                 source.recheck(tx.lsn)?;
                 state.apply_bound(engine, &tx, source.incarnation(), source.mapping_version())?
             } else {
@@ -1005,7 +1064,9 @@ async fn serve(
             authority.check()?;
             online::expire(authority, state).await?;
             state.check_delivery_time()?;
-            source.ack(state.cut, None)?;
+            if let Some(source) = &mut source {
+                source.ack(state.cut, None)?;
+            }
             if prior != state.cut
                 && let Some(socket) = &trace
             {
