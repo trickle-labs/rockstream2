@@ -1227,7 +1227,7 @@ def drain_state(line):
         r"DRAIN VERIFIED files=(\d+) after=(\d+) through=(\d+) seq=(\d+) "
         r"manifest_epoch=(\d+) verified_epoch=(\d+) continuation=(Normal|High|Low) "
         r"ready_tail=(\d+) "
-        r"checkpoints=([-\d:,]+)",
+        r"checkpoints=([-\da-f:,]+)",
         line,
     )
     require(match is not None, f"invalid verified drain line: {line}")
@@ -1345,7 +1345,7 @@ def drain_process(
             require(opened is not None, "missing post-fence drain observation")
             opened_match = re.fullmatch(
                 r"DRAIN OPENED prior_epoch=(\d+) writer_epoch=(\d+) files=(\d+) "
-                r"continuation=(Normal|High|Low) checkpoints=([-\d:,]+)",
+                r"continuation=(Normal|High|Low) checkpoints=([-\da-f:,]+)",
                 opened,
             )
             require(opened_match is not None, f"invalid post-fence drain observation: {opened}")
@@ -1415,7 +1415,7 @@ def drain_process(
             require(opened is not None, "missing post-fence drain observation")
             opened_match = re.fullmatch(
                 r"DRAIN OPENED prior_epoch=(\d+) writer_epoch=(\d+) files=(\d+) "
-                r"continuation=(Normal|High|Low) checkpoints=([-\d:,]+)",
+                r"continuation=(Normal|High|Low) checkpoints=([-\da-f:,]+)",
                 opened,
             )
             require(opened_match is not None, f"invalid post-fence drain observation: {opened}")
@@ -1425,7 +1425,7 @@ def drain_process(
             assert_checkpoint_state(expected_refs, opened_match.group(5))
             match = re.fullmatch(
                 r"DRAIN COMPLETE files=(\d+) epoch=(\d+) replay_after=(\d+) last_l0_seq=(\d+) "
-                r"next_wal=(\d+) continuation=(Normal|High|Low) ready_tail=(\d+) checkpoints=([-\d:,]+)",
+                r"next_wal=(\d+) continuation=(Normal|High|Low) ready_tail=(\d+) checkpoints=([-\da-f:,]+)",
                 complete,
             )
             require(match is not None, f"invalid drain confirmation: {complete}")
@@ -1978,7 +1978,7 @@ def finish_high_continuation(run, current, high_result, refs, pressure_cutoff):
         stage="Low_1264_to_1080",
     )
     require_physical_reserve(run, "second_low_stock_open", 576, 34 << 20)
-    second = continue_after_physical_boundary(
+    second, low_refs = continue_after_physical_boundary(
         run,
         first,
         inspect_after=False,
@@ -1988,6 +1988,7 @@ def finish_high_continuation(run, current, high_result, refs, pressure_cutoff):
         expected_ready_tail_before=1080,
         expected_ready_tail_after=896,
         stage="Low_1080_to_896",
+        return_refs=True,
     )
     require_physical_reserve(
         run,
@@ -2017,7 +2018,7 @@ def finish_high_continuation(run, current, high_result, refs, pressure_cutoff):
             protected,
             expected_continuation="Low",
             expected_replay_after=None,
-            expected_refs=refs,
+            expected_refs=low_refs,
         )
         record("interrupted_low_sentinel_drain", attempt=attempt + 1, inventory=interrupted)
     low_inventory, low_result = drain_process(
@@ -2026,7 +2027,7 @@ def finish_high_continuation(run, current, high_result, refs, pressure_cutoff):
         protected=protected,
         expected_continuation="Low",
         expected_replay_after=None,
-        expected_refs=refs,
+        expected_refs=low_refs,
     )
     require(low_result["continuation"] == "Low" and low_result["ready_tail"] == 709,
             "Low sentinel drain did not preserve the final ready tail")
@@ -2498,7 +2499,9 @@ def continue_after_physical_boundary(
     expected_ready_tail_before=None,
     expected_ready_tail_after=None,
     stage=None,
+    return_refs=False,
 ):
+    updated_references = None
     with run.process("resume") as (ask, _):
         equal(ask(), {"ready": current["cut"]})
         references = ask("references")
@@ -2550,6 +2553,8 @@ def continue_after_physical_boundary(
     )
     if inspect_after:
         run.inspect(next_state)
+    if return_refs:
+        return next_state, updated_references
     return next_state
 
 
