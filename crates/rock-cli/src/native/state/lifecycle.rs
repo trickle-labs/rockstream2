@@ -1092,6 +1092,10 @@ pub(in crate::native) enum Control {
 }
 
 impl Control {
+    pub(in crate::native) fn needs_idle_delivery(&self) -> bool {
+        matches!(self, Self::Build(..) | Self::Drop(..) | Self::Activate(..))
+    }
+
     pub(in crate::native) fn parse(cmd: &str) -> Option<Self> {
         let args: Vec<_> = cmd.split_ascii_whitespace().collect();
         let num = |s: &str| s.parse::<u64>().ok();

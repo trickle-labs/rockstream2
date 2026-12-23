@@ -923,3 +923,13 @@ fn delivery_after_inline_capacity_cancellation_keeps_the_fifth_input() -> Outcom
     }
     Ok(())
 }
+
+#[test]
+fn response_window_blocks_even_noncanonical_catalog_commands() {
+    for command in [" build 2 1 3", "drop\t2 1 3", "activate 1 3"] {
+        assert!(Control::parse(command).unwrap().needs_idle_delivery());
+    }
+    for command in ["cancel 2", "status"] {
+        assert!(!Control::parse(command).unwrap().needs_idle_delivery());
+    }
+}

@@ -933,9 +933,7 @@ async fn serve(
             }
             Ok(ref cmd)
                 if turns.responding(Instant::now())
-                    && (cmd.starts_with("build ")
-                        || cmd.starts_with("drop ")
-                        || matches!(cmd.as_str(), "collect" | "maintain" | "references")) =>
+                    && matches!(cmd.as_str(), "collect" | "maintain" | "references") =>
             {
                 outbox.try_send(json!({"error":"acknowledgement grace"}))?;
             }
@@ -944,12 +942,16 @@ async fn serve(
                     && let Some(control) = state::lifecycle::Control::parse(cmd) =>
             {
                 use state::lifecycle::Control;
-                if matches!(control, Control::Build(..) | Control::Activate(..))
-                    && let Some(source) = &mut source
-                {
-                    source.recheck(state.cut)?;
+                if turns.responding(Instant::now()) && control.needs_idle_delivery() {
+                    outbox.try_send(json!({"error":"acknowledgement grace"}))?;
+                } else {
+                    if matches!(control, Control::Build(..) | Control::Activate(..))
+                        && let Some(source) = &mut source
+                    {
+                        source.recheck(state.cut)?;
+                    }
+                    outbox.try_send(online::command(authority, state, control).await?)?;
                 }
-                outbox.try_send(online::command(authority, state, control).await?)?;
             }
             Ok(cmd)
                 if state.pending()
@@ -997,6 +999,13 @@ async fn serve(
             )?)?,
             Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
             Err(mpsc::TryRecvError::Empty) => {}
+        }
+        // Polling may synchronously recheck the source catalog.
+        if turns.responding(Instant::now())
+            && !turns.input_allowed(state, Instant::now(), subscription::now()?)?
+        {
+            thread::sleep(Duration::from_millis(2));
+            continue;
         }
         if waiting.is_none()
             && let Some(source) = &mut source
