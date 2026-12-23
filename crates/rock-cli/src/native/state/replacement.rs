@@ -31,7 +31,7 @@ struct Frozen {
     failed: usize,
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Binding {
     source: String,
@@ -171,7 +171,8 @@ impl State {
         let (Some(old), Some(new)) = (&prior.binding, &self.binding) else {
             return false;
         };
-        if self.receipt.0 != self.cut
+        if !self.matches_extension(prior)
+            || self.receipt.0 != self.cut
             || (self.receipt.1 == 0) != self.replacement_seed()
             || Self::validate_notes(
                 &self.receipt.2,
@@ -292,7 +293,8 @@ impl State {
     ) -> Outcome<WriteBatch> {
         // Check identity before consulting even an equal-end receipt.
         let b = self.binding.as_mut().ok_or("missing binding")?;
-        if b.source != source
+        if self.lifecycle.is_some() && mapping != 1
+            || b.source != source
             || mapping < b.mapping
             || (tx.lsn == self.cut && mapping != b.mapping)
             || mapping > 2
@@ -503,6 +505,16 @@ impl State {
         Ok(())
     }
 
+    pub(super) fn valid_online_binding(&self) -> bool {
+        self.binding.as_ref().is_some_and(|b| {
+            b.mapping == 1
+                && b.gaps.is_empty()
+                && b.orders.is_none()
+                && b.r3.is_none()
+                && b.source.starts_with("ms110:1:")
+        })
+    }
+
     pub(super) fn restore_binding(&mut self, owner: Option<&[u8]>) -> Outcome<()> {
         let Some(b) = &self.binding else {
             return if self.source.starts_with("ms110:") {
@@ -514,7 +526,11 @@ impl State {
         let (installation, writer, _, _) =
             super::super::recovery_tail::decode_owner(owner.ok_or("missing owner")?)?;
         let bucket = installation
-            .strip_prefix("ms110-v3/")
+            .strip_prefix(if self.online() {
+                "ms120-v1/"
+            } else {
+                "ms110-v3/"
+            })
             .ok_or("invalid owner")?;
         if bucket.is_empty()
             || bucket.contains('/')
@@ -571,6 +587,9 @@ impl State {
     }
 
     pub(in crate::native) fn read(&self, cmd: &str) -> serde_json::Value {
+        if self.online() && cmd == "view" {
+            return self.view();
+        }
         let mut result = self.result(cmd);
         if self.binding.is_some()
             && (result.get("rows").is_some() || result.get("failed").is_some())

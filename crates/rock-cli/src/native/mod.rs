@@ -12,6 +12,7 @@ mod recovery_tail;
 #[cfg(feature = "test-retry-notifications")]
 mod retry_notifications;
 mod state;
+mod view;
 
 use cdc::Source;
 use db::Authority;
@@ -153,10 +154,13 @@ impl Pin {
             Self::None if cmd == "begin" => {
                 // Copy the bounded group results. No native
                 // iterator or object reference lives across collection.
-                let values: Vec<_> = ["sales", "orders stale", "r2", "r3 stale", "r4", "r5"]
+                let mut values: Vec<_> = ["sales", "orders stale", "r2", "r3 stale", "r4", "r5"]
                     .iter()
                     .map(|cmd| state.read(cmd))
                     .collect();
+                if state.online() {
+                    values.push(state.read("view"));
+                }
                 if !snapshot_fits(&values) {
                     return json!({"error":"snapshot capacity"});
                 }
@@ -173,6 +177,7 @@ impl Pin {
                 "r3" | "r3 stale" => values[3].clone(),
                 "r4" => values[4].clone(),
                 "r5" => values[5].clone(),
+                "view" if state.online() => values[6].clone(),
                 "begin" => json!({"error":"already pinned"}),
                 _ => json!({"error":"unsupported command"}),
             },
@@ -189,7 +194,13 @@ fn measured_read(
     reader.expire(false);
     let held = matches!(reader, Pin::Held(..));
     let value = reader.read(state, cmd);
-    let rows = |v: &Value| v.get("rows").and_then(Value::as_array).map_or(0, Vec::len);
+    let rows = |v: &Value| {
+        v.get("rows").map_or(0, |rows| match rows {
+            Value::Array(a) => a.len(),
+            Value::Object(m) => m.len(),
+            _ => 0,
+        })
+    };
     let visits = if cmd == "begin" && !held {
         match reader {
             Pin::Held(_, values) => values.iter().try_fold(0usize, |n, v| {
@@ -553,6 +564,10 @@ fn inspect(
 ) -> Outcome<Value> {
     let mut result = inspection_result(state, command, overlap, counts)?;
     if authority.ms110() {
+        if state.online() {
+            result["view"] = state.read("view");
+            result["lifecycle"] = state.status();
+        }
         result["epoch"] = json!(authority.epoch);
         result["lineage"] = state.lineage();
     }

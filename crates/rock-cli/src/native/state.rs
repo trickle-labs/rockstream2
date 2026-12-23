@@ -11,6 +11,7 @@ use serde_json::{from_slice, json, to_vec};
 use slatedb::{Db, WriteBatch};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) mod lifecycle;
 mod replacement;
 use replacement::Binding;
 
@@ -361,6 +362,10 @@ pub(super) struct State {
     overlap: Option<Overlap>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     binding: Option<Binding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lifecycle: Option<lifecycle::Lifecycle>,
+    #[serde(skip)]
+    wal_sizes: [usize; 3],
     #[serde(skip)]
     pub source: String,
     #[serde(skip)]
@@ -373,7 +378,7 @@ pub(super) struct State {
     paired: BTreeMap<i64, (i64, i64)>,
 }
 
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Overlap {
     mode: u8,
@@ -405,6 +410,13 @@ impl Row {
 }
 
 impl State {
+    fn catalog_name(&self, name: &str) -> String {
+        if self.online() {
+            format!("{name}/region-count-v1")
+        } else {
+            name.to_owned()
+        }
+    }
     pub fn new(source: String) -> Self {
         Self {
             source,
@@ -556,7 +568,8 @@ impl State {
             } else {
                 (CATALOG, crate::VIEW_SQL)
             };
-            let catalog = to_vec(&(catalog, sql, &self.source))?;
+            let name = self.catalog_name(catalog);
+            let catalog = to_vec(&(name, sql, &self.source))?;
             if catalog.len() > MAX_RECORD {
                 return Err("catalog capacity".into());
             }
@@ -634,13 +647,14 @@ impl State {
         if self.binding.is_some() {
             self.check_maps()?;
         }
-        let head = to_vec(&(&*self, self.counts()))?;
+        self.advance_view(parent)?;
+        let mut head = to_vec(&(&*self, self.counts()))?;
+        if self.pending() && head.len() > self.head_limit() {
+            self.abort_view(lifecycle::Reason::Capacity)?;
+            head = to_vec(&(&*self, self.counts()))?;
+        }
         engine.counters.head_bytes(head.len())?;
-        let head_limit = if self.overlap.is_some() {
-            MAX_OVERLAP_HEAD
-        } else {
-            MAX_HEAD
-        };
+        let head_limit = self.head_limit();
         if head.len() > head_limit {
             return Err("head capacity".into());
         }
@@ -931,7 +945,7 @@ impl State {
                     } else {
                         (CATALOG, crate::VIEW_SQL)
                     };
-                    if (catalog.as_str(), sql.as_str()) != expected {
+                    if catalog != state.catalog_name(expected.0) || sql != expected.1 {
                         return Err("incompatible catalog".into());
                     }
                     state.source = source;
@@ -965,6 +979,7 @@ impl State {
         state.restore_binding(owner.as_deref())?;
         state.validate_boundary()?;
         state.verify(engine)?;
+        state.restore_view()?;
         if selected_request {
             // Keep the work cap active through the complete selected-state
             // scan and verification; subsequent ordinary work starts after it.

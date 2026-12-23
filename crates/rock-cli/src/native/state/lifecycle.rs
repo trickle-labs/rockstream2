@@ -1,0 +1,696 @@
+//! MS-120. The writer discards scratch on any uncertain outcome.
+use super::*;
+use crate::native::view::{Plan, View};
+use serde::{Deserialize, Serialize};
+use serde_json::Value as Json;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const ROWS: usize = 32;
+const TAIL: usize = 4;
+const TURN: usize = 4;
+const WINDOW_MS: u64 = 20_000;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Operation(u64);
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Generation(u64);
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Selected {
+    generation: Generation,
+    plan: Plan,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(in crate::native) enum Reason {
+    Operator,
+    Timeout,
+    Capacity,
+    Evaluation,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Boundary {
+    sequence: u64,
+    end: SourceEnd,
+    xid: u32,
+}
+
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Delta {
+    parent: SourceEnd,
+    next: Boundary,
+    #[serde(deserialize_with = "bounded_sequence::<_, _, ROWS>")]
+    changes: Vec<Change>,
+}
+
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Build {
+    started_ms: u64,
+    #[serde(deserialize_with = "bounded_sequence::<_, _, ROWS>")]
+    snapshot: Vec<Row>,
+    #[serde(deserialize_with = "bounded_sequence::<_, _, TAIL>")]
+    tail: Vec<Delta>,
+}
+
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Phase {
+    Pending(Build),
+    Active(Boundary),
+    Cancelled(Boundary, Reason),
+    Dropped,
+}
+
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Intent {
+    id: Operation,
+    parent: Option<Selected>,
+    start: Boundary,
+    phase: Phase,
+}
+impl Intent {
+    fn target(&self) -> Selected {
+        Selected {
+            generation: Generation(self.id.0),
+            plan: match self.parent.map(|p| p.plan) {
+                Some(Plan::Scan) => Plan::Indexed,
+                _ => Plan::Scan,
+            },
+        }
+    }
+    fn active(&self) -> Option<Selected> {
+        match self.phase {
+            Phase::Pending(_) | Phase::Cancelled(..) => self.parent,
+            Phase::Active(_) => Some(self.target()),
+            Phase::Dropped => None,
+        }
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Lifecycle {
+    last: Option<Intent>,
+    #[serde(deserialize_with = "bounded_result_map")]
+    rows: BTreeMap<String, i64>,
+    #[serde(skip)]
+    live: Option<View>,
+    #[serde(skip)]
+    scratch: Option<Scratch>,
+}
+
+struct Scratch {
+    view: View,
+    copied: usize,
+    applied: usize,
+    verified: Option<(u64, Operation, Boundary)>,
+}
+
+fn clock() -> Option<u64> {
+    u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_millis(),
+    )
+    .ok()
+}
+
+fn inserts(rows: impl Iterator<Item = Row>) -> Vec<Change> {
+    rows.map(|r| Change {
+        old: None,
+        new: Some(r),
+        note: None,
+    })
+    .collect()
+}
+
+impl Lifecycle {
+    fn active(&self) -> Option<Selected> {
+        self.last.as_ref().and_then(Intent::active)
+    }
+    fn pending(&self) -> Option<&Build> {
+        match &self.last.as_ref()?.phase {
+            Phase::Pending(b) => Some(b),
+            _ => None,
+        }
+    }
+    fn id(&self) -> Operation {
+        self.last.as_ref().map_or(Operation(0), |r| r.id)
+    }
+    fn cancel(&mut self, at: Boundary, reason: Reason) -> Outcome<()> {
+        let r = self.last.as_mut().ok_or("no build")?;
+        if !matches!(r.phase, Phase::Pending(_)) {
+            return Err("stale cancellation".into());
+        }
+        r.phase = Phase::Cancelled(at, reason);
+        self.scratch = None;
+        Ok(())
+    }
+}
+
+impl Build {
+    fn expired(&self, now: Option<u64>) -> bool {
+        now.and_then(|t| t.checked_sub(self.started_ms))
+            .is_none_or(|age| age >= WINDOW_MS)
+    }
+    fn fits(&self, changes: usize) -> bool {
+        self.tail.len() < TAIL
+            && self
+                .tail
+                .iter()
+                .try_fold(changes, |n, d| n.checked_add(d.changes.len()))
+                .is_some_and(|n| n <= ROWS)
+    }
+}
+impl Build {
+    fn validate(&self, mut point: Boundary, state: &State) -> Outcome<()> {
+        if self.started_ms.checked_add(WINDOW_MS).is_none()
+            || self.snapshot.windows(2).any(|w| w[0].key() >= w[1].key())
+        {
+            return Err("invalid build snapshot".into());
+        }
+        let mut remaining = ROWS;
+        for d in &self.tail {
+            remaining = remaining
+                .checked_sub(d.changes.len())
+                .ok_or("tail capacity")?;
+            if d.parent != point.end
+                || d.next.end <= point.end
+                || d.next.xid == 0
+                || point.sequence.checked_add(1) != Some(d.next.sequence)
+                || d.changes.is_empty()
+            {
+                return Err("discontinuous build".into());
+            }
+            State::validate_notes(&d.changes, false)?;
+            point = d.next;
+        }
+        if point != state.boundary()
+            || self
+                .tail
+                .last()
+                .is_some_and(|d| d.changes != state.receipt.2)
+        {
+            return Err("missing build input".into());
+        }
+        Ok(())
+    }
+}
+impl State {
+    fn boundary(&self) -> Boundary {
+        Boundary {
+            sequence: self.sequence.0,
+            end: self.cut,
+            xid: self.receipt.1,
+        }
+    }
+    pub(in crate::native) fn init_lifecycle(&mut self) {
+        self.lifecycle = Some(Lifecycle::default());
+    }
+    pub(in crate::native) fn online(&self) -> bool {
+        self.lifecycle.is_some()
+    }
+    pub(in crate::native) fn pristine(&self) -> bool {
+        self.lifecycle.as_ref().is_none_or(|l| l.last.is_none())
+    }
+    pub(in crate::native) fn remember_sizes(&mut self, sizes: [usize; 3]) {
+        self.wal_sizes = sizes;
+    }
+    pub(in crate::native) fn pending(&self) -> bool {
+        self.lifecycle
+            .as_ref()
+            .is_some_and(|l| l.pending().is_some())
+    }
+    pub(in crate::native) fn expired(&self) -> bool {
+        self.lifecycle
+            .as_ref()
+            .and_then(Lifecycle::pending)
+            .is_some_and(|b| b.expired(clock()))
+    }
+
+    pub(super) fn view(&self) -> Json {
+        let Some(l) = &self.lifecycle else {
+            return json!({"error":"unsupported command"});
+        };
+        let Some(a) = l.active() else {
+            return json!({"error":"absent"});
+        };
+        json!({"generation":a.generation,"plan":a.plan,"cut":self.cut,"sequence":self.sequence,"rows":l.rows})
+    }
+
+    pub(in crate::native) fn status(&self) -> Json {
+        let Some(l) = &self.lifecycle else {
+            return json!({"status":"rejected"});
+        };
+        let Some(r) = &l.last else {
+            return json!({"status":"absent"});
+        };
+        let (status, at, reason) = match &r.phase {
+            Phase::Dropped => ("dropped", r.start, None),
+            Phase::Cancelled(at, why) => ("cancelled", *at, Some(why)),
+            Phase::Active(at) => ("active", *at, None),
+            Phase::Pending(_) if l.scratch.as_ref().is_some_and(|s| s.verified.is_some()) => {
+                ("verified", self.boundary(), None)
+            }
+            Phase::Pending(_) => ("pending", self.boundary(), None),
+        };
+        let s = l.scratch.as_ref();
+        let b = l.pending();
+        json!({"status":status,"operation":r.id,"parent":r.parent,"active":l.active(),
+            "start":r.start,"at":at,"reason":reason,"copied":s.map_or(0,|s|s.copied),
+            "applied":s.map_or(0,|s|s.applied),"retained":b.map_or(0,|b|b.tail.len()),
+            "started_ms":b.map(|b|b.started_ms)})
+    }
+    pub(super) fn advance_view(&mut self, parent: SourceEnd) -> Outcome<()> {
+        let next = self.boundary();
+        let Some(l) = &mut self.lifecycle else {
+            return Ok(());
+        };
+        if self.images.len() > ROWS || self.receipt.2.len() > ROWS {
+            return Err("online source capacity".into());
+        }
+        if let Some(live) = &mut l.live {
+            live.apply(&self.receipt.2)?;
+            l.rows.clone_from(live.counts());
+        }
+        if let Some(Intent {
+            phase: Phase::Pending(b),
+            ..
+        }) = &mut l.last
+        {
+            if let Some(s) = &mut l.scratch {
+                s.verified = None;
+            }
+            if !b.fits(self.receipt.2.len()) {
+                l.cancel(next, Reason::Capacity)?;
+            } else {
+                b.tail.push(Delta {
+                    parent,
+                    next,
+                    changes: self.receipt.2.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn restore_view(&mut self) -> Outcome<()> {
+        self.validate_lifecycle(self.counts())?;
+        let Some(l) = &mut self.lifecycle else {
+            return Ok(());
+        };
+        if let Some(active) = l.active() {
+            let mut view = View::new(active.plan);
+            view.apply(&inserts(self.images.values().cloned()))?;
+            view.verify(&self.images)?;
+            if view.counts() != &l.rows {
+                return Err("selected view mismatch".into());
+            }
+            l.live = Some(view);
+        }
+        if let Some(b) = l.pending() {
+            let mut test = View::new(l.last.as_ref().ok_or("missing build")?.target().plan);
+            test.apply(&inserts(b.snapshot.iter().cloned()))?;
+            for d in &b.tail {
+                test.apply(&d.changes)?;
+            }
+            test.verify(&self.images)?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::native) fn validate_lifecycle(&self, sizes: [usize; 3]) -> Outcome<()> {
+        let Some(l) = &self.lifecycle else {
+            return Ok(());
+        };
+        if !self.valid_online_binding()
+            || sizes.into_iter().any(|n| n > ROWS)
+            || l.rows.len() > ROWS
+            || (l.active().is_none() && !l.rows.is_empty())
+            || self.overlap.as_ref().is_some_and(|o| {
+                o.mode != 5
+                    || [o.r2.len(), o.r3.len(), o.r4.len(), o.r5.len()]
+                        .into_iter()
+                        .any(|n| n > ROWS)
+            })
+        {
+            return Err("invalid online binding".into());
+        }
+        if let Some(r) = &l.last {
+            let at = match &r.phase {
+                Phase::Pending(b) => {
+                    b.validate(r.start, self)?;
+                    self.boundary()
+                }
+                Phase::Cancelled(at, _) | Phase::Active(at) => *at,
+                Phase::Dropped if r.parent.is_some() => r.start,
+                Phase::Dropped => return Err("drop without generation".into()),
+            };
+            if r.id.0 == 0
+                || r.parent
+                    .is_some_and(|p| p.generation.0 == 0 || p.generation.0 >= r.id.0)
+                || r.start.end.0 == 0
+                || r.start.sequence == 0
+                || !r.start.precedes(at)
+                || !at.precedes(self.boundary())
+            {
+                return Err("invalid lifecycle outcome".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Boundary {
+    fn precedes(self, other: Self) -> bool {
+        (self.sequence == 1) == (self.xid == 0)
+            && (self == other || self.sequence < other.sequence && self.end < other.end)
+    }
+}
+impl State {
+    // A control batch changes only the lifecycle field. The size tuple
+    // describes the three external maps and must also remain unchanged.
+    pub(in crate::native) fn matches_control(&self, prior: &Self) -> bool {
+        let (Some(a), Some(b)) = (&prior.lifecycle, &self.lifecycle) else {
+            return false;
+        };
+        if self.boundary() != prior.boundary()
+            || self.receipt != prior.receipt
+            || self.orders_cut != prior.orders_cut
+            || self.failed != prior.failed
+            || self.binding != prior.binding
+            || self.overlap != prior.overlap
+            || self.wal_sizes != prior.wal_sizes
+        {
+            return false;
+        }
+        let Some(new) = &b.last else { return false };
+        if let Some(old) = &a.last
+            && matches!(old.phase, Phase::Pending(_))
+        {
+            return new.id == old.id
+                && new.parent == old.parent
+                && new.start == old.start
+                && match new.phase {
+                    Phase::Cancelled(at, _) => at == self.boundary() && a.rows == b.rows,
+                    Phase::Active(at) => {
+                        at == self.boundary() && (old.parent.is_none() || a.rows == b.rows)
+                    }
+                    _ => false,
+                };
+        }
+        a.id().0.checked_add(1) == Some(new.id.0)
+            && new.parent == a.active()
+            && new.start == self.boundary()
+            && match &new.phase {
+                Phase::Pending(build) => {
+                    build.tail.is_empty()
+                        && build.snapshot.len() == self.wal_sizes[0]
+                        && a.rows == b.rows
+                }
+                Phase::Dropped => new.parent.is_some() && b.rows.is_empty(),
+                _ => false,
+            }
+    }
+
+    pub(super) fn matches_extension(&self, prior: &Self) -> bool {
+        let (Some(a), Some(b)) = (&prior.lifecycle, &self.lifecycle) else {
+            return self.online() == prior.online();
+        };
+        let Some(before) = a.pending() else {
+            return a.last == b.last;
+        };
+        let (Some(old), Some(new)) = (&a.last, &b.last) else {
+            return false;
+        };
+        if old.id != new.id || old.parent != new.parent || old.start != new.start {
+            return false;
+        }
+        match &new.phase {
+            Phase::Cancelled(at, Reason::Capacity) => *at == self.boundary(),
+            Phase::Pending(after) => {
+                after.started_ms == before.started_ms
+                    && after.snapshot == before.snapshot
+                    && after.tail.split_last().is_some_and(|(last, prefix)| {
+                        prefix == before.tail
+                            && last.parent == prior.cut
+                            && last.next == self.boundary()
+                            && last.changes == self.receipt.2
+                    })
+            }
+            _ => false,
+        }
+    }
+}
+#[derive(Clone, Copy)]
+pub(in crate::native) enum Control {
+    Build(u64, u64, SourceEnd),
+    Drop(u64, u64, SourceEnd),
+    Step(u64),
+    Verify(u64),
+    Activate(u64, SourceEnd),
+    Cancel(u64),
+    Status,
+}
+
+impl Control {
+    pub(in crate::native) fn parse(cmd: &str) -> Option<Self> {
+        let args: Vec<_> = cmd.split_ascii_whitespace().collect();
+        let num = |s: &str| s.parse::<u64>().ok();
+        Some(match args.as_slice() {
+            ["build", id, parent, cut] => Self::Build(num(id)?, num(parent)?, SourceEnd(num(cut)?)),
+            ["drop", id, parent, cut] => Self::Drop(num(id)?, num(parent)?, SourceEnd(num(cut)?)),
+            ["step", id] => Self::Step(num(id)?),
+            ["verify", id] => Self::Verify(num(id)?),
+            ["activate", id, cut] => Self::Activate(num(id)?, SourceEnd(num(cut)?)),
+            ["cancel", id] => Self::Cancel(num(id)?),
+            ["status"] => Self::Status,
+            _ => return None,
+        })
+    }
+}
+
+pub(in crate::native) enum Decision {
+    Reject,
+    Report,
+    Start,
+    Finish,
+    Progress(bool),
+}
+
+impl State {
+    pub(in crate::native) fn decide(&self, cmd: Control, epoch: u64) -> Decision {
+        use Decision::*;
+        let Some(l) = &self.lifecycle else {
+            return Reject;
+        };
+        match cmd {
+            Control::Status => Report,
+            Control::Build(id, parent, at) | Control::Drop(id, parent, at) => {
+                let drop = matches!(cmd, Control::Drop(..));
+                if let Some(r) = &l.last
+                    && r.id == Operation(id)
+                {
+                    return if r.parent.map_or(0, |p| p.generation.0) == parent
+                        && at == r.start.end
+                        && matches!(r.phase, Phase::Dropped) == drop
+                    {
+                        Report
+                    } else {
+                        Reject
+                    };
+                }
+                if l.pending().is_some()
+                    || l.id().0.checked_add(1) != Some(id)
+                    || self.cut != at
+                    || l.active().map_or(0, |p| p.generation.0) != parent
+                {
+                    return Reject;
+                }
+                if !drop {
+                    Start
+                } else if parent != 0 {
+                    Finish
+                } else {
+                    Reject
+                }
+            }
+            Control::Activate(id, cut) => {
+                let Some(r) = &l.last else { return Reject };
+                if Operation(id) != r.id {
+                    return Reject;
+                }
+                if matches!(r.phase,Phase::Active(at) if at.end==cut) {
+                    return Report;
+                }
+                if cut == self.cut
+                    && l.pending().is_some()
+                    && l.scratch.as_ref().and_then(|s| s.verified)
+                        == Some((epoch, r.id, self.boundary()))
+                {
+                    Finish
+                } else {
+                    Reject
+                }
+            }
+            Control::Cancel(id) if Operation(id) == l.id() && l.pending().is_some() => Finish,
+            Control::Cancel(id)
+                if Operation(id) == l.id()
+                    && l.last
+                        .as_ref()
+                        .is_some_and(|r| matches!(r.phase, Phase::Cancelled(..))) =>
+            {
+                Report
+            }
+            Control::Step(id) | Control::Verify(id)
+                if Operation(id) == l.id() && l.pending().is_some() =>
+            {
+                Progress(matches!(cmd, Control::Verify(_)))
+            }
+            _ => Reject,
+        }
+    }
+
+    fn progress(&mut self, epoch: u64, drain: bool) -> Outcome<()> {
+        self.validate_lifecycle(self.counts())?;
+        let point = self.boundary();
+        let l = self.lifecycle.as_mut().ok_or("no lifecycle")?;
+        let r = l.last.as_ref().ok_or("no operation")?;
+        let Phase::Pending(b) = &r.phase else {
+            return Err("no pending intent".into());
+        };
+
+        let s = l.scratch.get_or_insert_with(|| Scratch {
+            view: View::new(r.target().plan),
+            copied: 0,
+            applied: 0,
+            verified: None,
+        });
+        for _ in 0..=ROWS.div_ceil(TURN) + TAIL {
+            if s.copied < b.snapshot.len() {
+                let to = s
+                    .copied
+                    .checked_add(TURN)
+                    .ok_or("snapshot offset")?
+                    .min(b.snapshot.len());
+                s.view
+                    .apply(&inserts(b.snapshot[s.copied..to].iter().cloned()))?;
+                s.copied = to;
+            } else if let Some(d) = b.tail.get(s.applied) {
+                s.view.apply(&d.changes)?;
+                s.applied = s.applied.checked_add(1).ok_or("catchup offset")?;
+            } else {
+                s.view.verify(&self.images)?;
+                if let Some(live) = &l.live {
+                    live.verify(&self.images)?;
+                    if live.counts() != s.view.counts() || live.counts() != &l.rows {
+                        return Err("unequal views".into());
+                    }
+                }
+                if s.view.plan() != r.target().plan
+                    || s.applied != b.tail.len()
+                    || s.copied != b.snapshot.len()
+                {
+                    return Err("wrong candidate".into());
+                }
+                s.verified = Some((epoch, r.id, point));
+                return Ok(());
+            }
+            if !drain {
+                return Ok(());
+            }
+        }
+        Err("catchup limit".into())
+    }
+    pub(in crate::native) fn run_step(&mut self, epoch: u64, drain: bool) -> Outcome<bool> {
+        if self.progress(epoch, drain).is_err() {
+            self.abort_view(Reason::Evaluation)?;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    pub(in crate::native) fn abort_view(&mut self, why: Reason) -> Outcome<()> {
+        let at = self.boundary();
+        self.lifecycle
+            .as_mut()
+            .ok_or("no lifecycle")?
+            .cancel(at, why)
+    }
+
+    pub(in crate::native) fn select(&mut self, cmd: Control, epoch: u64) -> Outcome<()> {
+        if !matches!(self.decide(cmd, epoch), Decision::Start | Decision::Finish) {
+            return Err("stale lifecycle control".into());
+        }
+        let at = self.boundary();
+        let l = self.lifecycle.as_mut().ok_or("no lifecycle")?;
+        match cmd {
+            Control::Build(id, ..) | Control::Drop(id, ..) => {
+                let parent = l.active();
+                let phase = if matches!(cmd, Control::Drop(..)) {
+                    l.live = None;
+                    l.rows.clear();
+                    Phase::Dropped
+                } else {
+                    Phase::Pending(Build {
+                        started_ms: clock().ok_or("clock unavailable")?,
+                        snapshot: self.images.values().cloned().collect(),
+                        tail: vec![],
+                    })
+                };
+                l.last = Some(Intent {
+                    id: Operation(id),
+                    parent,
+                    start: at,
+                    phase,
+                });
+            }
+            Control::Activate(..) => {
+                let r = l.last.as_mut().ok_or("missing intent")?;
+                let candidate = l.scratch.take().ok_or("missing candidate")?.view;
+                candidate.verify(&self.images)?;
+                if candidate.plan() != r.target().plan
+                    || l.live.as_ref().is_some_and(|live| {
+                        live.verify(&self.images).is_err()
+                            || live.counts() != candidate.counts()
+                            || live.counts() != &l.rows
+                    })
+                {
+                    return Err("invalid candidate".into());
+                }
+                l.rows.clone_from(candidate.counts());
+                l.live = Some(candidate);
+                r.phase = Phase::Active(at);
+            }
+            Control::Cancel(_) => l.cancel(at, Reason::Operator)?,
+            _ => return Err("not a selection".into()),
+        }
+        Ok(())
+    }
+
+    pub(in crate::native) fn control_batch(&self) -> Outcome<WriteBatch> {
+        self.validate_lifecycle(self.counts())?;
+        let mut batch = WriteBatch::new();
+        let bytes = to_vec(&(self, self.counts()))?;
+        if bytes.len() > self.head_limit() {
+            return Err("control head capacity".into());
+        }
+        batch.put(b"0head", bytes);
+        Ok(batch)
+    }
+
+    pub(super) fn head_limit(&self) -> usize {
+        if self.overlap.is_some() {
+            MAX_OVERLAP_HEAD
+        } else {
+            MAX_HEAD
+        }
+    }
+}
