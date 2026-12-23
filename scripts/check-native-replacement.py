@@ -840,6 +840,20 @@ def settlement(run):
                 require(required and required <= physical, "lost protected table")
                 if phase == "settled":
                     equal(head["checkpoints"], [])
+                    if sorted(required) != sorted(physical):
+                        # A compaction that completed during this cycle can leave
+                        # SSTs younger than SlateDB's 1-second min_age_ms grace.
+                        time.sleep(1.2)
+                        equal(ask("collect")["cut"], seed["cut"])
+                        refs = ask("references")
+                        inventory = run.bucket.inventory()
+                        head = refs["head"]
+                        equal(head["checkpoints"], [])
+                        required = set()
+                        for manifest in [head, *refs["protected"]]:
+                            views = manifest["l0"] + [v for r in manifest["compacted"] for v in r["sst_views"]]
+                            required.update(prefix + "compacted/" + v["sst"]["id"] + ".sst" for v in views)
+                        physical = {k for k in inventory if "/compacted/" in k}
                     equal(sorted(required), sorted(physical))
     run.inspect(seed)
 
