@@ -1,0 +1,175 @@
+use super::*;
+use crate::{native::LIMITS, w1g_profile};
+use rock_engine::JoinCountEngine;
+
+const BOOT: &str = "ms110:1:13:1:postgres:2:wfpub:3:4:5:wfslot:1";
+
+fn engine<'a>(plan: &'a rock_algebra::Plan, schemas: &[rock_meta::RelationSchema; 2]) -> Engine<'a> {
+    Engine { sales: JoinCountEngine::new(plan, LIMITS).unwrap(), filtered: None,
+        schemas: schemas.clone(), counters: Default::default() }
+}
+fn tx(lsn: u64, changes: Vec<Change>) -> Tx {
+    Tx { xid: if lsn == 1 { 0 } else { (lsn - 1) as u32 }, lsn: SourceEnd(lsn), changes, bytes: 0 }
+}
+fn insert(row: Row) -> Change { Change { old: None, new: Some(row), note: None } }
+fn seed(engine: &mut Engine<'_>) -> Outcome<State> {
+    let mut state = State::new(BOOT.into());
+    state.init_lifecycle();
+    state.apply(engine, &tx(1, vec![insert(Row::C(1, "North".into())), insert(Row::O(7, 1, 50))]))?;
+    state.remember_sizes(state.counts());
+    Ok(state)
+}
+fn copied_head(state: &State) -> Outcome<State> {
+    let bytes = serde_json::to_vec(&(state, state.counts()))?;
+    let (mut copied, _counts): (State, [usize; 3]) = serde_json::from_slice(&bytes)?;
+    copied.source.clone_from(&state.source);
+    copied.images.clone_from(&state.images);
+    copied.sales.clone_from(&state.sales);
+    copied.paired.clone_from(&state.paired);
+    copied.wal_sizes = state.wal_sizes;
+    Ok(copied)
+}
+fn build(state: &mut State, epoch: u64) -> Outcome<()> {
+    let cmd = Control::Build(1, 0, state.cut);
+    assert!(matches!(state.decide(cmd, epoch), Decision::Start));
+    state.select(cmd, epoch)?;
+    state.control_batch()?;
+    assert!(matches!(state.decide(cmd, epoch), Decision::Report));
+    Ok(())
+}
+
+#[test]
+fn equal_output_new_cut_invalidates_verified_candidate_until_caught_up() -> Outcome<()> {
+    let (plan, schemas) = w1g_profile()?;
+    let mut engine = engine(&plan, &schemas);
+    let mut state = seed(&mut engine)?;
+    let prior = copied_head(&state)?;
+    build(&mut state, 7)?;
+    assert!(state.matches_control(&prior));
+    assert!(state.run_step(7, true)?);
+    assert_eq!(state.status()["status"], "verified");
+    let original = state.read("sales");
+
+    // This changes continuation state but not the view's joined rows.
+    let before = copied_head(&state)?;
+    state.apply_bound(&mut engine, &tx(2, vec![insert(Row::O(8, 99, 500))]), BOOT, 1)?;
+    state.remember_sizes(state.counts());
+    let advanced = state.read("sales");
+    assert_eq!(advanced["rows"], original["rows"]);
+    assert_ne!(advanced["cut"], original["cut"]);
+    assert!(state.matches_extension(&before));
+    assert!(matches!(state.decide(Control::Activate(1, state.cut), 7), Decision::Reject));
+    assert!(state.run_step(8, true)?);
+    assert!(matches!(state.decide(Control::Activate(1, state.cut), 7), Decision::Reject));
+    let activate = Control::Activate(1, state.cut);
+    assert!(matches!(state.decide(activate, 8), Decision::Finish));
+    state.select(activate, 8)?;
+    assert_eq!(state.view()["rows"], json!({"North": 1}));
+    state.restore_view()?;
+    assert!(matches!(state.decide(activate, 8), Decision::Report));
+    Ok(())
+}
+
+#[test]
+fn copied_head_replays_pending_tail_and_rejects_missing_or_duplicate_input() -> Outcome<()> {
+    let (plan, schemas) = w1g_profile()?;
+    let mut hot = engine(&plan, &schemas);
+    let mut state = seed(&mut hot)?;
+    build(&mut state, 3)?;
+    let delta = tx(2, vec![insert(Row::O(8, 99, 25))]);
+    let before_wrong_owner = state.boundary();
+    assert!(state.apply_bound(&mut hot, &delta, "other-source", 1).is_err());
+    assert!(state.boundary() == before_wrong_owner);
+    state.apply_bound(&mut hot, &delta, BOOT, 1)?;
+    let sequence = state.sequence.0;
+    let retained = state.status()["retained"].clone();
+    assert!(state.apply_bound(&mut hot, &delta, BOOT, 1)?.is_empty());
+    assert_eq!(state.sequence.0, sequence);
+    assert_eq!(state.status()["retained"], retained);
+    let mut cold = copied_head(&state)?;
+    cold.restore_view()?;
+    assert!(cold.pending());
+    assert!(cold.run_step(4, true)?);
+    let activate = Control::Activate(1, cold.cut);
+    assert!(matches!(cold.decide(activate, 4), Decision::Finish));
+    cold.select(activate, 4)?;
+    assert_eq!(cold.view()["rows"], json!({"North": 1}));
+
+    let mut missing = copied_head(&state)?;
+    if let Some(Intent { phase: Phase::Pending(b), .. }) = missing.lifecycle.as_mut().and_then(|l| l.last.as_mut()) {
+        b.tail.clear();
+    }
+    assert!(missing.restore_view().is_err());
+    let mut duplicate = copied_head(&state)?;
+    if let Some(Intent { phase: Phase::Pending(b), .. }) = duplicate.lifecycle.as_mut().and_then(|l| l.last.as_mut()) {
+        let first = &b.tail[0];
+        b.tail.push(Delta { parent: first.parent, next: first.next, changes: first.changes.clone() });
+    }
+    assert!(duplicate.restore_view().is_err());
+    Ok(())
+}
+
+#[test]
+fn tail_four_is_retained_and_fifth_cancels_without_exposing_a_view() -> Outcome<()> {
+    let (plan, schemas) = w1g_profile()?;
+    let mut engine = engine(&plan, &schemas);
+    let mut state = seed(&mut engine)?;
+    build(&mut state, 1)?;
+    for lsn in 2..=5 {
+        let prior = copied_head(&state)?;
+        state.apply_bound(&mut engine, &tx(lsn, vec![insert(Row::O(lsn as i64 + 10, 99, 10))]), BOOT, 1)?;
+        assert!(state.matches_extension(&prior));
+        assert!(state.pending());
+        assert_eq!(state.status()["retained"], lsn - 1);
+    }
+    let prior = copied_head(&state)?;
+    state.apply_bound(&mut engine, &tx(6, vec![insert(Row::O(16, 99, 10))]), BOOT, 1)?;
+    assert!(state.matches_extension(&prior));
+    assert!(!state.pending());
+    assert_eq!(state.status()["status"], "cancelled");
+    assert_eq!(state.status()["reason"], "capacity");
+    assert_eq!(state.sequence.0, 6);
+    assert_eq!(state.read("view"), json!({"error":"absent"}));
+    Ok(())
+}
+
+#[test]
+fn cancellation_drop_and_recreate_use_terminal_results_and_monotone_generations() -> Outcome<()> {
+    let (plan, schemas) = w1g_profile()?;
+    let mut first = engine(&plan, &schemas);
+    let mut cancelled = seed(&mut first)?;
+    build(&mut cancelled, 1)?;
+    let cancel = Control::Cancel(1);
+    assert!(matches!(cancelled.decide(cancel, 1), Decision::Finish));
+    cancelled.select(cancel, 1)?;
+    assert_eq!(cancelled.status()["status"], "cancelled");
+    assert!(matches!(cancelled.decide(cancel, 1), Decision::Report));
+    assert_eq!(cancelled.view(), json!({"error":"absent"}));
+
+    let mut second = engine(&plan, &schemas);
+    let mut state = seed(&mut second)?;
+    build(&mut state, 1)?;
+    assert!(state.run_step(1, true)?);
+    let activate = Control::Activate(1, state.cut);
+    state.select(activate, 1)?;
+    assert!(matches!(state.decide(activate, 1), Decision::Report));
+
+    let before_drop = copied_head(&state)?;
+    let drop = Control::Drop(2, 1, state.cut);
+    assert!(matches!(state.decide(drop, 1), Decision::Finish));
+    state.select(drop, 1)?;
+    assert!(matches!(state.decide(drop, 1), Decision::Report));
+    assert!(state.matches_control(&before_drop));
+    assert_eq!(state.status()["status"], "dropped");
+
+    let before_recreate = copied_head(&state)?;
+    let recreate = Control::Build(3, 0, state.cut);
+    assert!(matches!(state.decide(recreate, 1), Decision::Start));
+    state.select(recreate, 1)?;
+    assert!(state.matches_control(&before_recreate));
+    assert!(state.run_step(1, true)?);
+    let selected = Control::Activate(3, state.cut);
+    state.select(selected, 1)?;
+    assert_eq!(state.view()["generation"], json!(3));
+    Ok(())
+}
