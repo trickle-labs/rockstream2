@@ -1,10 +1,46 @@
-"""Bounded predecessor cases using the supervised MS-110 fixture."""
+"""Bounded predecessor cases using the supervised native fixture."""
+import importlib.util
+from pathlib import Path
 
 COUNTS = {
     "twin0a": 0, "twin5a": 5, "rows32": 5, "rows33": 5,
     "admission": 5, "tail66": 5, "tail67fence-two": 0,
     "tail68": 5, "tail577": 5,
+    "ms105-twin0": 0, "ms105-twin1": 0, "ms105-unavailable": 0,
+    "ms106-group-positive": 5, "ms106-group-negative": 5,
 }
+
+
+def overlap_driver():
+    spec = importlib.util.spec_from_file_location(
+        "native_overlap_predecessor", Path(__file__).with_name("check-native-overlap.py")
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def supervised(original, run):
+    original.worker = run.worker
+    original.process = run.process
+    original.drain = run.drain
+    return original
+
+
+def unavailable(run, base):
+    with run.process("init") as (ask, _):
+        base.equal(ask(), {"ready": run.seed()})
+    cut = run.cuts[-1]
+    expected = base.oracle(run.sql, cut)
+    deleted = run.bucket.stats()["deletions"]
+    run.bucket.arm("deny")
+    run.reject("native: ", mode="inspect")
+    run.bucket.wait()
+    run.bucket.release()
+    run.drain()
+    base.equal(run.bucket.stats()["deletions"], deleted)
+    base.equal(base.confirmed(run.sql), cut)
+    run.inspect(expected)
 
 
 def exercise(run, base, proof, site, pins):
@@ -19,7 +55,18 @@ def exercise(run, base, proof, site, pins):
     base.equal(run.bucket.inventory(), {})
     run.case = site
     proof.record("predecessor_start", site=site, count=run.count)
-    if site in ("twin0a", "twin5a"):
+    if site.startswith("ms105-"):
+        original = supervised(base.Run(run.binary, run.root, run.sql, run.bucket), run)
+        if site == "ms105-unavailable":
+            unavailable(original, base)
+        else:
+            base.twins(original, int(site[-1]), False)
+    elif site.startswith("ms106-"):
+        overlap = overlap_driver()
+        original = supervised(overlap.Run(run.binary, run.root, run.sql, run.bucket), run)
+        original.result_count = "5"
+        overlap.group_failure(original, 60 if site.endswith("positive") else -60)
+    elif site in ("twin0a", "twin5a"):
         proof.continuation(run, -2, repeat=site == "twin5a")
     elif site in ("rows32", "rows33"):
         proof.replacement_guard(run, site)
