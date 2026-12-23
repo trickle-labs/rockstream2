@@ -252,6 +252,8 @@ The first keyset-pagination subset requires a complete deterministic order with 
 
 ## 5. Subscriptions and external delivery
 
+**MS-140 development profile.** The private [native application profile](native.md#experimental-ms-140-application-profile) implements bounded direct-source commands and authenticated, grant-checked snapshot and commit delivery for one selected target, including a two-member group. Its client stages complete units and durably applies the cursor with the resulting bags before acknowledgement. It uses installation-bound HMAC tokens and explicit expiry; these do not confer authorization. This is a development interface, not pgwire, a general SQL or external delivery qualification. The earlier MS-105 subset described above remains unchanged.
+
 The proposed `SUBSCRIBE relation` API provides a snapshot followed by committed changes. Its durable logical output is ordered by domain commit/version and contains row multiplicities. Network delivery can repeat frames. Consumers apply complete commits transactionally or deduplicate by the cursor; exactly-once client side effects are not implied by a reliable server log.
 
 At subscription creation, the catalog chooses and pins version V, registers a retention lease covering V and the following output log, then returns the snapshot and start cursor atomically with respect to that registration. Snapshot streaming ends before changes strictly after V are emitted. Concurrent publication cannot create a gap because the tail position was registered before snapshot consumption. If snapshot transfer is interrupted, the protocol resumes a qualified snapshot page or restarts the same pinned snapshot; it never switches silently to a newer baseline.
