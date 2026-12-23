@@ -232,3 +232,98 @@ def exercise(run, base, proof):
            child_rss_bytes=child_rss,
            cycles=6, final_cut=expected["cut"], final_generation=active_generation,
            final_plan=active_plan, drain_count=1)
+
+
+def race(run, base, proof):
+    """Offer another write between whole-transaction replay turns, twice."""
+    from native_lifecycle_faults import boundary
+    import json
+
+    equal, record, require = base.equal, proof.record, proof.require
+    old = {"generation": 1, "plan": "scan"}
+
+    def check_live(ask, point, binding):
+        run.observe(ask, point)
+        counts, positive = snapshot(run.sql)
+        verify_view(ask("view"), **binding, cut=point["cut"], sequence=point["sequence"], counts=counts)
+        if run.count:
+            equal(ask("r4")["rows"], [list(pair) for pair in sorted(positive.items())])
+
+    def arrival(ask, point, amount):
+        changed = run.change(point, f"UPDATE orders SET amount={amount} WHERE order_id=101;", [("O", 101)])
+        check_live(ask, changed, old)
+        return changed
+
+    def catch_up(ask, point, backlog, amount):
+        equal(ask(f"activate 2 {point['cut']}")["status"], "rejected")
+        start = time.monotonic_ns()
+        for copied in (4, 5):
+            s = ask("step 2")
+            equal((s["active"], s["copied"], s["retained"], s["applied"]), (old, copied, backlog, 0))
+        replay = time.monotonic_ns()
+        turns = []
+
+        def step(offset, retained):
+            turn = time.monotonic_ns()
+            s = ask("step 2")
+            turns.append(time.monotonic_ns() - turn)
+            equal((s["status"], s["retained"], s["applied"]), ("pending", retained, offset))
+
+        step(1, backlog)
+        point = arrival(ask, point, amount)
+        for offset in range(2, backlog + 2):
+            step(offset, backlog + 1)
+        verified = ask("step 2")
+        equal((verified["status"], verified["at"]), ("verified", boundary(point)))
+        record("replay_window", cold=backlog == 3, backlog_mutations=backlog, arriving_mutations=1,
+               applied=verified["applied"], remaining=verified["retained"]-verified["applied"],
+               elapsed_ns=time.monotonic_ns()-replay, turns_ns=turns, backfill_ns=replay-start,
+               cut=point["cut"])
+        return point
+
+    with run.process("init", fault="manual", kill=True) as (ask, _):
+        ready = ask()
+        initial = run.snapshot()
+        equal(ready, {"ready": initial["cut"]})
+        cut = initial["cut"]
+        equal(ask(f"build 1 0 {cut}")["status"], "pending")
+        equal(ask("verify 1")["status"], "verified")
+        equal(ask(f"activate 1 {cut}")["status"], "active")
+        equal(ask(f"build 2 1 {cut}")["status"], "pending")
+        first = arrival(ask, initial, -1)
+        second = arrival(ask, first, 12)
+        third = catch_up(ask, second, 2, -2)
+        equal(ask("begin"), {"ok": True})
+        check_live(ask, third, old)
+    time.sleep(1.2)
+    start = time.monotonic_ns()
+    with run.worker("inspect-stale") as child:
+        recovered = json.loads(base.line(child.stdout))
+        equal(child.wait(timeout=20), 0)
+        equal(child.stdout.read(1), "")
+    require(time.monotonic_ns()-start <= 20_000_000_000, "cold inspection deadline")
+    run.drain()
+    active, s = recovered.pop("view"), recovered.pop("lifecycle")
+    proof.verify_inspection(recovered, third, run.count)
+    equal((s["operation"], s["start"], s["at"], s["status"], s["parent"], s["active"]),
+          (2, boundary(initial), boundary(third), "pending", old, old))
+    equal((s["copied"], s["applied"], s["retained"]), (0, 0, 3))
+    verify_view(active, **old, cut=third["cut"], sequence=third["sequence"], counts=snapshot(run.sql)[0])
+    record("replacement_recovered", status=s, elapsed_ns=time.monotonic_ns()-start)
+    proof.drain_process(run, expected_files=0, expected_continuation="Low",
+                        expected_ready_tail=896, allow_prior_expiring=True)
+    time.sleep(1.2)
+    with run.process(fault="manual") as (ask, _):
+        equal(ask(), {"ready": third["cut"]})
+        check_live(ask, third, old)
+        fourth = catch_up(ask, third, 3, 14)
+        equal(ask("begin"), {"ok": True})
+        previous = ask("view")
+        equal(ask(f"activate 2 {fourth['cut']}")["status"], "active")
+        equal(ask("view"), previous)
+        equal(ask("end"), {"ok": True})
+        new = {"generation": 2, "plan": "indexed"}
+        check_live(ask, fourth, new)
+        last = run.change(fourth, "DELETE FROM orders WHERE order_id=101;", [("O", 101)])
+        check_live(ask, last, new)
+        record("replay_continuation", cut=last["cut"], elapsed_ns=time.monotonic_ns()-start)
