@@ -25,7 +25,9 @@ def fixture(point, identity):
     for window in range(1, 4):
         for i in range(4):
             result.append(event('ms140_economics_transaction', arm=arm, window=window, index=i, mutations=4,
-                                schedule_miss_ns=0, offer_to_verified_read_ns=1, commit_to_read_ns=1))
+                                schedule_miss_ns=0, offer_to_verified_read_ns=1, commit_to_read_ns=1, cut=window * 10 + i))
+            if arm == 'recovery' and window == 3 and i == 1:
+                result.append(event('ms140_economics_recovery', elapsed_ns=1, cut=window * 10 + i))
         written = [f'ns/wal/{window * 10 + i:020}.sst' for i in range(4)]
         previous = [f'ns/wal/{window:020}.sst']
         start_inventory = {previous[0]: 1}
@@ -33,10 +35,14 @@ def fixture(point, identity):
         settled = {f'ns/compacted/{sst}.sst': 10}
         if window == 1:
             settled['ns/compacted/old2.sst'] = 10
+        mutations.append({'method': 'DELETE', 'keys': previous + written[:2], 'outcome': 'response',
+                          'delivery': 'delivered', 'status': 200, 'request_bytes': 0, 'started_ns': window * 100 + 10,
+                          'before': {k: 1 for k in previous + written[:2]}, 'after': {k: None for k in previous + written[:2]}})
         mutations.extend({'method': 'PUT', 'keys': [key], 'outcome': 'response',
                           'status': 200, 'request_bytes': 1, 'started_ns': window * 100 + i} for i, key in enumerate(written))
         result += [event('ms140_economics_measure', window=window, phase='window_start', monotonic_ns=window * 100 - 1, process_roles={}),
-                   event('ms140_economics_reclamation', window=window, ns=window * 100 + 90, written_wal=written,
+                   event('ms140_drain_read', window=window, cut=window * 10 + 3, inventory=settled, frontier=[]),
+                   event('ms140_economics_reclamation', window=window, ns=window * 100 + 90, retired_frontier=[], written_wal=written,
                          reclaimed_wal=written[:2], previous_wal=previous, inventory_start=start_inventory),
                    event('ms140_economics_references', window=window, inventory=settled,
                          protected=list(settled), unreferenced={}, eligible_ssts={}, delete_attempts_still_present=[],
@@ -55,7 +61,7 @@ def fixture(point, identity):
     units = 4 if arm == 'expiry' else 13 * count
     result += [event('ms140_unit_bytes', encoded_json_bytes=10, duplicate=False, snapshot=False) for _ in range(units)]
     result += [event('ms140_control', operation='ack', success=True, latency_ns=1) for _ in range(units)]
-    result += [event('ms140_economics_recovery', elapsed_ns=1)] if arm == 'recovery' else []
+    result += [event('ms140_economics_reservation', window=3, wal_ids=11, available=21)] if arm == 'recovery' else []
     result += [event('ms140_economics_resnapshot', elapsed_ns=1) for _ in range(3)] if arm == 'expiry' else []
     result += [event('ms140_store_close', truncated=False, mutations=mutations),
                event('ms140_economics_complete', arm=arm, transactions=12, logical_mutations=48, elapsed_ns=1),
@@ -108,6 +114,9 @@ class Tests(unittest.TestCase):
             lambda rows: first(rows, 'ms140_economics_references').update(protected=[]),
             lambda rows: first(rows, 'ms140_economics_debt').update(bytes=11),
             lambda rows: first(rows, 'ms140_store_close').update(mutations=[]),
+            lambda rows: first(rows, 'ms140_drain_read').update(cut=-1),
+            lambda rows: first(rows, 'ms140_economics_reclamation').update(retired_frontier=['private/compacted/missing.sst']),
+            lambda rows: first(rows, 'ms140_economics_references').update(unreferenced={'private/metadata': 1}),
         ]
         for change in changes:
             rows = copy.deepcopy(self.rows)
@@ -138,6 +147,30 @@ class Tests(unittest.TestCase):
         for ref in [r for r in rows if r['event'] == 'ms140_economics_references']:
             ref['compacted'] = []
         self.assertIn('compaction and physical prior L0 removal not established', report.reduce_case(rows, 'absent-0')['issues'])
+
+    def test_removed_wal_and_metadata_debt(self):
+        rows = fixture('absent-0', 'one')
+        close = next(r for r in rows if r['event'] == 'ms140_store_close')
+        close['mutations'] = [m for m in close['mutations'] if m['method'] != 'DELETE']
+        self.assertIn('WAL write or physical disappearance not established', report.reduce_case(rows, 'absent-0')['issues'])
+        rows = fixture('absent-0', 'one')
+        ref = [r for r in rows if r['event'] == 'ms140_economics_references'][1]
+        ref['inventory']['ns/metadata'] = 1
+        ref['unreferenced']['ns/metadata'] = 1
+        next(r for r in rows if r['event'] == 'ms140_economics_window' and r['window'] == 2)['inventory_after'] = dict(ref['inventory'])
+        next(r for r in rows if r['event'] == 'ms140_economics_debt' and r['window'] == 2).update(objects=len(ref['inventory']), bytes=sum(ref['inventory'].values()))
+        self.assertIn('settled deletion debt grew', report.reduce_case(rows, 'absent-0')['issues'])
+
+    def test_recovery_reservation_and_placement(self):
+        rows = fixture('recovery-0', 'one')
+        self.assertNotIn('recovery window or WAL reservation invalid', report.reduce_case(rows, 'recovery-0')['issues'])
+        next(r for r in rows if r['event'] == 'ms140_economics_reservation')['wal_ids'] = 10
+        self.assertIn('recovery window or WAL reservation invalid', report.reduce_case(rows, 'recovery-0')['issues'])
+        rows = fixture('recovery-0', 'one')
+        recovery = next(r for r in rows if r['event'] == 'ms140_economics_recovery')
+        rows.remove(recovery)
+        rows.insert(3, recovery)
+        self.assertIn('recovery window or WAL reservation invalid', report.reduce_case(rows, 'recovery-0')['issues'])
 
     def test_cpu_and_mutations(self):
         rows = fixture('absent-0', 'one')

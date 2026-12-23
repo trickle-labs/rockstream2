@@ -90,9 +90,16 @@ def reclamation_evidence(rows, mutations, need):
                          for key in m.get('keys', []) if type(key) is str}
         need(len(starts) == 1 and nonnegative_int(starts[0]) and nonnegative_int(end_ns)
              and starts[0] <= end_ns and written <= window_writes, 'window WAL writes not established')
-        actual_prior = {k for k in start if wal_key(k) not in (None, 0)}
+        actual_prior = {k for k, size in start.items() if wal_key(k) is not None and size > 0}
+        removed = {key for m in mutations if type(m) is dict and m.get('method') in ('DELETE', 'MULTI_DELETE')
+                   and m.get('outcome') == 'response' and m.get('delivery') == 'delivered'
+                   and m.get('status') in (200, 204) and nonnegative_int(m.get('started_ns'))
+                   and len(starts) == 1 and nonnegative_int(starts[0]) and nonnegative_int(end_ns)
+                   and starts[0] <= m['started_ns'] <= end_ns
+                   and type(m.get('before')) is dict and type(m.get('after')) is dict
+                   for key in m.get('keys', []) if key in m['before'] and key in m['after'] and m['before'][key] and m['after'][key] is None}
         need(len(written) >= 4 and bool(reclaimed) and reclaimed <= written and written <= writes
-             and prior == actual_prior and not ((reclaimed | prior) & end.keys()),
+             and prior == actual_prior and (reclaimed | prior) <= removed and not ((reclaimed | prior) & end.keys()),
              'WAL write or physical disappearance not established')
         replay, suffix = ref.get('replay_after_wal_id'), ref.get('verified_suffix_files')
         high = ref.get('highwaters')
@@ -121,6 +128,18 @@ def reclamation_evidence(rows, mutations, need):
                 need(all(a is None or b is None or (b[0] <= a[0] and b[1] <= a[1])
                          for a, b in zip(previous_debts, debt)), 'settled deletion debt grew')
             previous_debts = debt
+        drains = [r for r in rows if r['event'] == 'ms140_drain_read' and r.get('window') == index]
+        terminal = [r for r in rows if r['event'] == 'ms140_economics_transaction'
+                    and r.get('window') == index and r.get('index') == 3]
+        frontier = claim.get('retired_frontier')
+        valid_frontier = (type(frontier) is list and all(type(k) is str and '/compacted/' in k for k in frontier)
+                          and len(frontier) == len(set(frontier)))
+        need(len(drains) == len(terminal) == 1 and inventory(drains[0].get('inventory'))
+             and drains[0].get('cut') is not None and drains[0].get('cut') == terminal[0].get('cut')
+             and valid_frontier and drains[0].get('frontier') == frontier
+             and set(frontier) <= drains[0]['inventory'].keys() and set(frontier) <= removed
+             and not (set(frontier) & end.keys()) and rows.index(drains[0]) < rows.index(claim),
+             'terminal drain pin or retired L0 evidence missing')
         l0 = views(ref.get('l0'))
         runs = ref.get('compacted')
         compacted = []
@@ -136,7 +155,7 @@ def reclamation_evidence(rows, mutations, need):
         if l0 is not None and compacted is not None:
             need(all(any(k.endswith('/compacted/' + v + '.sst') for k in end) for v in l0 + compacted),
                  'referenced SST missing from inventory')
-            compactions.append((l0, compacted, end))
+            compactions.append((l0, compacted, end, bool(valid_frontier and frontier and set(frontier) <= removed and not (set(frontier) & end.keys()))))
         result.append({'window': index, 'written_wal': len(written), 'reclaimed_wal': len(reclaimed),
                        'prior_wal': len(prior), 'remaining_objects': len(end), 'remaining_bytes': sum(end.values()),
                        'unreferenced_objects': len(unref) if valid_refs else None,
@@ -147,10 +166,10 @@ def reclamation_evidence(rows, mutations, need):
                        'compacted_files': len(compacted) if compacted is not None else None,
                        'replay_after_wal_id': replay if nonnegative_int(replay) else None,
                        'verified_suffix_files': suffix if nonnegative_int(suffix) else None})
-    merged = any(len(old_l0) >= 2 and new_compacted and set(new_compacted) - set(old_compacted)
+    merged = any(frontier for _, _, _, frontier in compactions) or any(len(old_l0) >= 2 and new_compacted and set(new_compacted) - set(old_compacted)
                  and all(not any(k.endswith('/compacted/' + v + '.sst') for k in new_inventory) for v in old_l0)
-                 for i, (old_l0, old_compacted, _) in enumerate(compactions)
-                 for _, new_compacted, new_inventory in compactions[i+1:])
+                 for i, (old_l0, old_compacted, _, _) in enumerate(compactions)
+                 for _, new_compacted, new_inventory, _ in compactions[i+1:])
     need(merged, 'compaction and physical prior L0 removal not established')
     return result, merged
 
@@ -247,6 +266,15 @@ def reduce_case(rows, expected):
          'delivery observations missing')
     need(events['ms140_economics_recovery'] == (1 if arm == 'recovery' else 0)
          and events['ms140_economics_resnapshot'] == (3 if arm == 'expiry' else 0), 'arm-specific evidence missing')
+    if arm == 'recovery':
+        reservation = one('ms140_economics_reservation')
+        recovery = one('ms140_economics_recovery')
+        b = next((r for r in transactions if r.get('window') == 3 and r.get('index') == 1), {})
+        c = next((r for r in transactions if r.get('window') == 3 and r.get('index') == 2), {})
+        need(reservation.get('window') == 3 and reservation.get('wal_ids') == 11
+             and reservation.get('available') == 21 and bool(b) and bool(c) and bool(recovery)
+             and b.get('cut') is not None and recovery.get('cut') == b.get('cut') and rows.index(b) < rows.index(recovery) < rows.index(c),
+             'recovery window or WAL reservation invalid')
     timings = {}
     for event, field in [('ms140_economics_transaction', 'source_capture_ns'), ('ms140_economics_warmup', 'elapsed_ns'), ('ms140_economics_delivery', 'offer_to_client_ns'), ('ms140_economics_replay', 'offer_to_client_ns'), ('ms140_economics_replay', 'elapsed_ns'), ('ms140_economics_transaction', 'schedule_miss_ns'), ('ms140_economics_transaction', 'offer_to_verified_read_ns'), ('ms140_economics_transaction', 'commit_to_read_ns'), ('ms140_economics_delivery', 'commit_to_client_ns'), ('ms140_economics_replay', 'commit_to_client_ns'), ('ms140_economics_recovery', 'elapsed_ns'), ('ms140_economics_resnapshot', 'elapsed_ns'), ('ms140_control', 'latency_ns'), ('ms140_pull', 'latency_ns')]:
         timings[event + '.' + field] = distribution(values(rows, event, field))
