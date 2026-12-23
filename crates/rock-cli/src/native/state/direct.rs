@@ -1,6 +1,7 @@
 //! MS-140 direct input identities share the selected head and data commit.
 use super::{Change, Engine, Outcome, Row, SourceEnd, State};
 use crate::native::Tx;
+use ring::digest;
 use serde::{Deserialize, Serialize};
 use slatedb::WriteBatch;
 use std::collections::BTreeMap;
@@ -124,6 +125,67 @@ fn image(mutation: &Mutation) -> Result<([u8; 9], Option<Row>), &'static str> {
     }
 }
 
+fn receipt_digest(changes: &[Change]) -> Outcome<[u8; 32]> {
+    let mutations = changes
+        .iter()
+        .map(|change| {
+            if change.note.is_some() {
+                return Err("invalid direct receipt".into());
+            }
+            let mutation = match (&change.old, &change.new) {
+                (None, Some(Row::C(id, region))) => Mutation::Insert {
+                    table: Table::Customers,
+                    id: *id,
+                    region: Some(region.clone()),
+                    customer_id: None,
+                    amount: None,
+                },
+                (Some(Row::C(old_id, _)), Some(Row::C(id, region))) if old_id == id => {
+                    Mutation::Update {
+                        table: Table::Customers,
+                        id: *id,
+                        region: Some(region.clone()),
+                        customer_id: None,
+                        amount: None,
+                    }
+                }
+                (Some(Row::C(id, _)), None) => Mutation::Delete {
+                    table: Table::Customers,
+                    id: *id,
+                },
+                (None, Some(Row::O(id, customer_id, amount))) => Mutation::Insert {
+                    table: Table::Orders,
+                    id: *id,
+                    region: None,
+                    customer_id: Some(*customer_id),
+                    amount: Some(*amount),
+                },
+                (Some(Row::O(old_id, _, _)), Some(Row::O(id, customer_id, amount)))
+                    if old_id == id =>
+                {
+                    Mutation::Update {
+                        table: Table::Orders,
+                        id: *id,
+                        region: None,
+                        customer_id: Some(*customer_id),
+                        amount: Some(*amount),
+                    }
+                }
+                (Some(Row::O(id, _, _)), None) => Mutation::Delete {
+                    table: Table::Orders,
+                    id: *id,
+                },
+                _ => return Err("invalid direct receipt".into()),
+            };
+            Ok(mutation)
+        })
+        .collect::<Outcome<Vec<_>>>()?;
+    let canonical = serde_json::to_vec(&mutations)?;
+    Ok(digest::digest(&digest::SHA256, &canonical)
+        .as_ref()
+        .try_into()?)
+}
+
 fn normalize(
     images: &BTreeMap<[u8; 9], Row>,
     mutations: &[Mutation],
@@ -218,7 +280,7 @@ impl State {
         let Some(direct) = &self.direct else {
             return Err("missing direct installation".into());
         };
-        if generation != direct.generation {
+        if generation != 1 || direct.generation != 1 {
             return Ok(Check::Reject("invalid generation"));
         }
         if bytes > 16 * 1024 {
@@ -300,8 +362,9 @@ impl State {
             || !installation
                 .bytes()
                 .all(|v| v.is_ascii_lowercase() || v.is_ascii_digit() || v == b'-')
-            || d.generation == 0
-            || d.generation_floor != d.generation
+            || d.generation != 1
+            || d.generation_floor != 1
+            || d.request_floor.checked_add(1) != Some(self.sequence.0)
             || self.binding_source() != Some(source.as_str())
             || !self.source.is_empty() && self.source != source
             || self.application_query().is_none()
@@ -318,9 +381,12 @@ impl State {
             (Some(last), floor)
                 if floor == last.sequence
                     && last.sequence > 0
+                    && last.sequence.checked_add(1) == Some(last.cut.0)
                     && last.parent.0.checked_add(1) == Some(last.cut.0)
+                    && last.cut.0 == self.sequence.0
                     && last.cut == self.cut
                     && last.xid == self.receipt.1
+                    && last.digest == receipt_digest(&self.receipt.2)?
                     && !self.receipt.2.is_empty() => {}
             _ => return Err("invalid direct receipt".into()),
         }
@@ -564,6 +630,101 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    fn direct_state_with_receipt() -> Outcome<State> {
+        let mutations = vec![
+            Mutation::Insert {
+                table: Table::Customers,
+                id: 1,
+                region: Some("North".into()),
+                customer_id: None,
+                amount: None,
+            },
+            Mutation::Insert {
+                table: Table::Orders,
+                id: 10,
+                region: None,
+                customer_id: Some(1),
+                amount: Some(100),
+            },
+            Mutation::Update {
+                table: Table::Orders,
+                id: 10,
+                region: None,
+                customer_id: Some(1),
+                amount: Some(250),
+            },
+            Mutation::Delete {
+                table: Table::Orders,
+                id: 10,
+            },
+        ];
+        let changes = normalize(&BTreeMap::new(), &mutations)?;
+        let canonical = serde_json::to_vec(&mutations)?;
+        let digest: [u8; 32] = ring::digest::digest(&ring::digest::SHA256, &canonical)
+            .as_ref()
+            .try_into()?;
+        let mut state = State::new_overlap("direct-ms140:test:1".into(), 5);
+        state.init_application(rock_sql::ApplicationQuery::Left);
+        state.init_delivery("test")?;
+        state.init_direct("test")?;
+        state.cut = SourceEnd(2);
+        state.sequence.0 = 2;
+        state.receipt = (SourceEnd(2), 1, changes);
+        let direct = state.direct.as_mut().ok_or("missing direct installation")?;
+        direct.request_floor = 1;
+        direct.last = Some(Receipt {
+            sequence: 1,
+            digest,
+            parent: SourceEnd(1),
+            cut: SourceEnd(2),
+            xid: 1,
+        });
+        Ok(state)
+    }
+
+    fn validate_sealed_direct(state: State) -> Outcome<()> {
+        let encoded = state.encode_head()?;
+        let (mut recovered, sizes): (State, [usize; 3]) = serde_json::from_slice(&encoded)?;
+        recovered.verify_seal(sizes)?;
+        recovered.validate_direct("test")?;
+        recovered.validate_boundary()?;
+        Ok(())
+    }
+
+    #[test]
+    fn direct_recovery_binds_generation_sequence_and_canonical_receipt() -> Outcome<()> {
+        crate::native::subscription::test_key();
+        validate_sealed_direct(direct_state_with_receipt()?)?;
+
+        let mut wrong = direct_state_with_receipt()?;
+        let direct = wrong.direct.as_mut().ok_or("missing direct installation")?;
+        direct.generation = 2;
+        direct.generation_floor = 2;
+        assert!(validate_sealed_direct(wrong).is_err());
+
+        let mut wrong = direct_state_with_receipt()?;
+        wrong.sequence.0 = 3;
+        assert!(validate_sealed_direct(wrong).is_err());
+
+        let mut wrong = direct_state_with_receipt()?;
+        let direct = wrong.direct.as_mut().ok_or("missing direct installation")?;
+        let last = direct.last.as_mut().ok_or("missing direct receipt")?;
+        last.sequence = 2;
+        direct.request_floor = 2;
+        wrong.sequence.0 = 3;
+        assert!(validate_sealed_direct(wrong).is_err());
+
+        let mut wrong = direct_state_with_receipt()?;
+        wrong
+            .direct
+            .as_mut()
+            .and_then(|direct| direct.last.as_mut())
+            .ok_or("missing direct receipt")?
+            .digest[0] ^= 1;
+        assert!(validate_sealed_direct(wrong).is_err());
         Ok(())
     }
 }
