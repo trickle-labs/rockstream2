@@ -481,6 +481,7 @@ impl Build {
             row.validate()?;
         }
         let mut remaining = ROWS;
+        let mut mapped = false;
         for d in &self.tail {
             remaining = remaining
                 .checked_sub(d.changes.len())
@@ -496,7 +497,12 @@ impl Build {
             if !state.group_cuts_fit(point, d.next) {
                 return Err("frozen group contradicts retained input".into());
             }
-            State::validate_mutations(&d.changes, false, false)?;
+            // A retained build may straddle the first pgoutput relation with an unused note.
+            if state.delivering() && state.mapping_version() == 2 {
+                mapped |= d.changes.iter().any(|change| change.note.is_some());
+                State::check_delivery_notes(&d.changes)?;
+            }
+            State::validate_mutations(&d.changes, false, mapped)?;
             point = d.next;
         }
         if point != state.boundary()
@@ -905,6 +911,10 @@ impl State {
         if advance == 0
             || self.cut <= prior.cut
             || self.binding != prior.binding
+                && !(self.delivering()
+                    && self.binding_source() == prior.binding_source()
+                    && prior.mapping_version() == 1
+                    && self.mapping_version() == 2)
             || b.source_revision
                 .checked_sub(a.revision)
                 .is_none_or(|n| n < advance)

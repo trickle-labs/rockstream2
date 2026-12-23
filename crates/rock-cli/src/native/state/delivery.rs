@@ -1,4 +1,4 @@
-//! The selected sales history is a suffix of complete bags. Slot state
+//! The selected delivery history is a suffix of complete bags. Slot state
 //! protects a position, never a physical SlateDB snapshot.
 use super::{Outcome, SourceEnd, State, bounded_sequence, to_vec};
 use serde::{Deserialize, Serialize};
@@ -277,7 +277,7 @@ impl State {
         self.validate_delivery(&installation, target)
     }
 
-    pub(in crate::native) fn verify_delivery_sales(&self) -> Outcome<()> {
+    pub(in crate::native) fn verify_delivery_output(&self) -> Outcome<()> {
         let d = self.delivery.as_ref().ok_or("missing delivery")?;
         if self.images.len() > 32
             || !self.target_sealed() && d.head()?.rows != Output::select(self, d.target)?

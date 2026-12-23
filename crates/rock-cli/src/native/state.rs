@@ -535,7 +535,22 @@ impl State {
         {
             return Err("invalid boundary receipt".into());
         }
+        if self.delivering() {
+            Self::check_delivery_notes(changes)?;
+        }
         Self::validate_mutations(changes, initial, !initial && self.mapping_version() == 2)
+    }
+
+    fn check_delivery_notes(changes: &[Change]) -> Outcome<()> {
+        if changes.iter().any(|change| {
+            change
+                .note
+                .as_ref()
+                .is_some_and(|(old, new)| old.iter().chain(new.iter()).any(|s| s.len() > 32))
+        }) {
+            return Err("delivery note limit".into());
+        }
+        Ok(())
     }
 
     fn validate_mutations(changes: &[Change], initial: bool, mapped: bool) -> Outcome<()> {
@@ -591,15 +606,8 @@ impl State {
                 Err("conflicting replay".into())
             };
         }
-        if self.delivering()
-            && tx.changes.iter().any(|change| {
-                change
-                    .note
-                    .as_ref()
-                    .is_some_and(|(old, new)| old.iter().chain(new.iter()).any(|s| s.len() > 32))
-            })
-        {
-            return Err("delivery note limit".into());
+        if self.delivering() {
+            Self::check_delivery_notes(&tx.changes)?;
         }
         let parent = self.cut;
         self.cut = tx.lsn;
@@ -1032,7 +1040,7 @@ impl State {
         state.verify(engine)?;
         state.restore_view()?;
         if state.delivering() {
-            state.verify_delivery_sales()?;
+            state.verify_delivery_output()?;
         }
         if selected_request {
             // Keep the work cap active through the complete selected-state

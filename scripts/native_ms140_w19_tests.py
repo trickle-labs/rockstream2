@@ -1,6 +1,7 @@
 """Offline group fixture and client fault controls."""
 import json
 import unittest
+from unittest.mock import patch
 from types import SimpleNamespace
 
 from native_ms130_driver_tests import FakeRun as PriorRun
@@ -86,7 +87,8 @@ class FakeRun(PriorRun):
             sub['acked'] = position
             return {'status': 'acked'}
         if sub.get('acked') is not None and len(self.history)-1-sub['acked'] > 3:
-            return {'error': 'RS_CURSOR_EXPIRED'}
+            return {'error': 'RS_CURSOR_EXPIRED', 'sqlstate': '55000',
+                    'last': self.history[sub['acked']]['sequence'], 'earliest': self.history[-1]['sequence'], 'resnapshot': True}
         if offset == 4:
             position += 1
             offset, snapshot = 0, False
@@ -113,11 +115,13 @@ class FakeRun(PriorRun):
 
 
 class W19Tests(unittest.TestCase):
-    def test_exercise_and_negative_control(self):
+    @patch('native_ms140_w19.sleep')
+    def test_exercise_and_negative_control(self, wait):
         records = []
         proof = SimpleNamespace(record=lambda *a, **kw: records.append((a, kw)))
         run = FakeRun()
         w19.exercise(run, base, proof)
+        wait.assert_called_once()
         self.assertEqual(run.ms140_target, 'group')
         self.assertEqual(len([r for r in records if r[0] == ('ms140_group_applied',)]), 18)
         self.assertNotIn('secret', repr(records))

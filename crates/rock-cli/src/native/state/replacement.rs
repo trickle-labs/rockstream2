@@ -310,7 +310,7 @@ impl State {
     ) -> Outcome<WriteBatch> {
         // Check identity before consulting even an equal-end receipt.
         let b = self.binding.as_mut().ok_or("missing binding")?;
-        if self.lifecycle.is_some() && mapping != 1
+        if self.lifecycle.is_some() && self.delivery.is_none() && mapping != 1
             || b.source != source
             || mapping < b.mapping
             || (tx.lsn == self.cut && mapping != b.mapping)
@@ -527,7 +527,11 @@ impl State {
         let (1, _, "wfslot", end) = binding(&b.source)? else {
             return Err("invalid online binding".into());
         };
-        if b.mapping != 1 || !b.gaps.is_empty() || b.orders.is_some() || b.r3.is_some() {
+        if !(b.mapping == 1 || (self.delivering() && b.mapping == 2))
+            || !b.gaps.is_empty()
+            || b.orders.is_some()
+            || b.r3.is_some()
+        {
             return Err("invalid online binding".into());
         }
         Ok(SourceEnd(end))

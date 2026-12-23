@@ -107,8 +107,16 @@ pub(super) async fn request(a: &Authority, s: &mut State, cmd: &str) -> Outcome<
     if serde_json::to_vec(&result)?.len() > 8192 {
         return Err("delivery frame capacity".into());
     }
-    if result.get("token").is_some() && !s.check_release(cmd, now()?)? {
-        return Ok(json!({"error":"RS_CURSOR_EXPIRED"}));
+    if result.get("token").is_some() {
+        let release = now()?;
+        if !s.check_release(cmd, release)? {
+            // Re-evaluate only the same read or exact registration retry, now expired.
+            let (expired, changed) = s.delivery_request(cmd, release)?;
+            if changed || expired["error"] != "RS_CURSOR_EXPIRED" {
+                return Err("inconsistent delivery expiry".into());
+            }
+            return Ok(expired);
+        }
     }
     if result["status"] == "protected" && !s.pin_release_valid(now()?)? {
         return Ok(json!({"error":"RS_SNAPSHOT_EXPIRED"}));

@@ -277,6 +277,8 @@ class Run(base.Run):
                 stderr=diagnostics,
                 start_new_session=True,
             ) as child:
+                if self.case == "ms140":
+                    self.worker_pid = child.pid
                 deadline_hit = threading.Event()
 
                 def kill_group():
@@ -303,6 +305,8 @@ class Run(base.Run):
                     yield child
                 finally:
                     timer.cancel()
+                    if self.case == "ms140":
+                        self.worker_pid = None
                     if child.poll() is None:
                         kill_group()
                     child.wait(timeout=5)

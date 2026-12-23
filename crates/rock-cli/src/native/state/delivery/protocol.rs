@@ -257,6 +257,19 @@ impl State {
             return reject("inactive");
         }
         let upper = d.head()?.delivery_sequence;
+        let throttle = match action {
+            Action::Register if old.generation.0 != 0 && (!old.live() || expired) => {
+                Some(old.created)
+            }
+            Action::Renew if old.renewed != 0 && old.live() => Some(old.renewed),
+            _ => None,
+        };
+        if let Some(last) = throttle {
+            let until = last.checked_add(5000).ok_or("invalid throttle deadline")?;
+            if ms < until {
+                return Ok((json!({"error":"throttled","retry_at_ms":until}), false));
+            }
+        }
         let Some(next) = old.transition(action, upper, ms) else {
             return reject("invalid transition");
         };

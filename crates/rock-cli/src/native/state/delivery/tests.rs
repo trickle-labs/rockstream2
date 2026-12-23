@@ -328,3 +328,71 @@ fn view_replacement_keeps_old_frames_and_drop_seals_only_the_old_generation() ->
     assert_eq!(ask(&mut recover(&s)?, "protected 1", false)?, pin);
     Ok(())
 }
+
+#[test]
+fn slot_churn_limit_survives_cold_reuse() -> Outcome<()> {
+    let mut s = seed()?;
+    let ms = subscription::now()?;
+    command(&mut s, "sub 0 0 1 register", ms, true)?;
+    command(&mut s, "sub 0 1 2 renew", ms + 500, true)?;
+    command(&mut s, "sub 0 1 3 cancel", ms + 501, true)?;
+    let mut cold = recover(&s)?;
+    // The sealed head carries counts. Hydration supplies the three external maps.
+    cold.images = s.images;
+    cold.sales = s.sales;
+    cold.paired = s.paired;
+    let register = "sub 0 1 4 register";
+    assert_eq!(
+        command(&mut cold, register, ms + 4999, false)?,
+        json!({"error":"throttled", "retry_at_ms":ms+5000})
+    );
+    command(&mut cold, register, ms + 5000, true)?;
+    let renew = "sub 0 2 5 renew";
+    assert_eq!(
+        command(&mut cold, renew, ms + 5499, false)?,
+        json!({"error":"throttled", "retry_at_ms":ms+5500})
+    );
+    command(&mut cold, renew, ms + 5500, true)?;
+    Ok(())
+}
+
+#[test]
+fn additive_mapping_protects_prior_pages_and_pending_build() -> Outcome<()> {
+    use crate::native::state::lifecycle::Control::Build;
+    let (plan, _) = crate::w1g_profile()?;
+    let (mut s, mut engine) = start(&plan)?;
+    let ms = subscription::now()?;
+    let registered = command(&mut s, "sub 0 0 1 register", ms, true)?;
+    let pull = format!("sub 0 1 0 pull {}", registered["token"].as_str().unwrap());
+    let first = command(&mut s, &pull, ms, false)?;
+    let snapshot = recover(&s)?;
+    s.select(Build(1, 0, SourceEnd(1)), 1)?;
+    s.control_batch()?;
+    let pending = recover(&s)?;
+    let tx = |n| Tx {
+        xid: 2,
+        lsn: SourceEnd(2),
+        bytes: 200,
+        changes: vec![Change {
+            old: Some(Row::O(1, 1, 42)),
+            new: Some(Row::O(1, 1, 43)),
+            note: Some((None, Some("a".repeat(n)))),
+        }],
+    };
+    s.apply_bound(&mut engine, &tx(32), SOURCE, 2)?;
+    let after = recover(&s)?;
+    after.check_selected_parent(&pending, "test", 1)?;
+    after.check_selected_parent(&snapshot, "test", 1)?;
+    assert_eq!(command(&mut s, &pull, subscription::now()?, false)?, first);
+    assert_eq!(s.mapping_version(), 2);
+    assert!(s.run_step(1, true)?);
+    let (mut big, mut engine) = start(&plan)?;
+    assert_eq!(
+        big.apply_bound(&mut engine, &tx(33), SOURCE, 2)
+            .err()
+            .unwrap()
+            .to_string(),
+        "delivery note limit"
+    );
+    Ok(())
+}

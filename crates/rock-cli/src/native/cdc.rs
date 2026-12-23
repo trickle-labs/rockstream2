@@ -371,7 +371,11 @@ fn read_catalog(sql: &mut Connection, native: bool) -> Result<(String, [u32; 2],
           AND (a.atttypid<>25 OR a.attcollation='"C"'::regcollation)
         ORDER BY c.relname,a.attnum LIMIT 6"#,
     )?;
-    let mapping = catalog_mapping(native, super::online_profile().map_err(msg)?, rows.len())?;
+    let mapping = catalog_mapping(
+        native,
+        super::online_profile().map_err(msg)? && !super::subscription::enabled(),
+        rows.len(),
+    )?;
     let mut rel = [0; 2];
     let mut actual = rows.iter();
     for i in 0..2 {

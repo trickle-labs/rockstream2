@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from time import sleep
 from collections import Counter
 from pathlib import Path
 
@@ -60,6 +61,7 @@ class Subscription:
                 or any(type(value[k]) is not str or not value[k] for k in ('token', 'binding'))):
             raise AssertionError('registration failed')
         self.generation, self.token, self.binding = value['generation'], value['token'], value['binding']
+        self.registered = time.monotonic()
         self.client = Client(self.directory, self.binding, MEMBERS)
 
     def pull(self, ask, token):
@@ -178,6 +180,10 @@ def exercise(run, base, proof):
                 clients[0].token = previous_token
                 clients[0].unit(ask, first, first_bags)
                 clients[0].ack(ask)
+                # Revocation does not release the persisted registration throttle.
+                remaining = max(c.registered for c in clients[1:]) + 5.01 - time.monotonic()
+                if remaining > 0:
+                    sleep(remaining)
                 for slot in (1, 2):
                     grant(ask, slot, 3)
                     # A new generation owns a fresh local database and snapshot.
@@ -203,8 +209,10 @@ def exercise(run, base, proof):
                 if time.monotonic() - started >= 60:
                     raise AssertionError('age expiry could mask lag refusal')
                 expired = clients[0].pull(ask, clients[0].token)
-                if expired != {'error': 'RS_CURSOR_EXPIRED'}:
+                if expired != {'error': 'RS_CURSOR_EXPIRED', 'sqlstate': '55000',
+                               'last': second['sequence'], 'earliest': last['sequence'], 'resnapshot': True}:
                     raise AssertionError('lagging group cursor did not expire')
+                record('ms140_group_expiry', **expired)
         finally:
             for client in clients:
                 client.close()
