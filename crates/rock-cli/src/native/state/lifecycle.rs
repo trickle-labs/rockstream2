@@ -541,6 +541,11 @@ impl State {
         l.active()?;
         l.app.as_ref()
     }
+    pub(super) fn source_is_latest_revision(&self) -> bool {
+        self.lifecycle
+            .as_ref()
+            .is_some_and(|l| l.source_revision == l.revision)
+    }
     pub(super) fn physical_generation(&self) -> Option<u64> {
         self.lifecycle.as_ref()?.active().map(|a| a.generation.0)
     }
