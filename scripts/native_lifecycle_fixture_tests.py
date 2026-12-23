@@ -137,6 +137,26 @@ class FixtureTests(unittest.TestCase):
                     proof.stop_at_idle(child, bucket)
             record.assert_called_with("manual_timeout", signalled=True, stopped=True, handlers=1, operations=0)
 
+    def test_sql_stop_releases_one_empty_connection_within_original_deadline(self):
+        proof = fixture.replacement
+        idle = dict(wire_handler_iterations=0, operations_inflight=0, transport_failure_total=0, requests=3)
+        busy = dict(idle, wire_handler_iterations=1)
+        stopped = (proof.signal.SIGSTOP << 8) | 0x7f
+        for again in (False, True):
+            child, bucket = Mock(pid=42), Mock()
+            samples = iter([idle, idle, busy, busy, idle, idle])
+            bucket.stats.side_effect = lambda: next(samples, busy if again else idle)
+            with (patch.object(os, "waitpid", return_value=(42, stopped)),
+                  patch.object(proof.time, "sleep"), patch.object(proof, "record"),
+                  patch.object(proof.time, "monotonic", side_effect=[i/10 for i in range(11)])):
+                if again:
+                    with self.assertRaisesRegex(AssertionError, "idle proxy"):
+                        proof.stop_at_idle(child, bucket, sql_gate=True)
+                else:
+                    proof.stop_at_idle(child, bucket, sql_gate=True)
+                self.assertEqual([c.args[0] for c in child.send_signal.call_args_list],
+                                 [proof.signal.SIGSTOP, proof.signal.SIGCONT, proof.signal.SIGSTOP])
+
     def test_online_cutoff_drives_two_flushes_but_requires_completed_job(self):
         proof = fixture.replacement
         run = Mock(case="lifecycle")

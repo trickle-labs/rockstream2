@@ -146,10 +146,11 @@ def verify_inspection(value, expected, count):
     return epoch
 
 
-def stop_at_idle(child, bucket):
+def stop_at_idle(child, bucket, *, sql_gate=False):
     # Freeze only manual crash cases. Intentional in-flight faults must keep their timing.
     deadline = time.monotonic() + 1
     signalled = stopped = False
+    waiting = resumed = False
     idle_at = None
     handlers = operations = None
     while time.monotonic() < deadline:
@@ -165,6 +166,17 @@ def stop_at_idle(child, bucket):
             stats = bucket.stats()
             require(not stats["transport_failure_total"], "transport failure before manual crash")
             handlers, operations = stats["wire_handler_iterations"], stats["operations_inflight"]
+            # A manual SQL crash can catch a maintenance connection before
+            # send. Let that worker finish once, still inside the same second.
+            if sql_gate and stopped and not resumed and handlers == 1 and not operations:
+                if waiting and stats["requests"] == before:
+                    record("manual_resume", requests=before, handlers=handlers)
+                    child.send_signal(signal.SIGCONT)
+                    resumed = True
+                    signalled = stopped = False
+                waiting = True
+            else:
+                waiting = False
             # A stopped client cannot finish sending a partially written request.
             quiet = None if handlers or operations else stats["requests"]
             if quiet is not None and idle_at == quiet:
@@ -361,7 +373,10 @@ class Run(base.Run):
             yield bounded_ask, child
             if ((self.case in ("lifecycle", "ms140") or self.case.startswith("ms130-")) and kwargs.get("kill") and kwargs.get("fault") == "manual"
                     and not kwargs.get("delayed")):
-                stop_at_idle(child, self.bucket)
+                if self.case == "ms140" and getattr(self, "ms140_sql_gate", False):
+                    stop_at_idle(child, self.bucket, sql_gate=True)
+                else:
+                    stop_at_idle(child, self.bucket)
         self.check_budget()
 
     def reject(self, reason, mode="resume", exclusive=True):

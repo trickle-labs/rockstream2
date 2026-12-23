@@ -117,6 +117,7 @@ def verify_view(value, query, state, bag, generation=1, plan='scan'):
 def exercise(run, base, proof, query_id, direct):
     if type(query_id) is not int or query_id not in range(1, 11) or type(direct) is not bool:
         raise ValueError('invalid matrix selection')
+    run.ms140_sql_gate = True
     run.ms140_target, run.ms140_sql, run.ms140_direct = 'view', SQL[query_id - 1], direct
     if direct:
         return exercise_direct(run, base, proof, query_id)
