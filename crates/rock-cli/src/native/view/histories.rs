@@ -361,6 +361,9 @@ fn edge_limit_skew_and_failed_batches_preserve_each_result() -> Outcome<()> {
             check_cut(&view, query, &images)?;
 
             let before = observed(view.application_rows());
+            let extra = change(None, Some(Row::O(200, 1, 0)));
+            assert!(view.apply(&[extra]).is_err());
+            check_cut(&view, query, &images)?;
             let too_many = (100..133)
                 .map(|id| change(None, Some(Row::C(id, "Rejected".into()))))
                 .collect::<Vec<_>>();
@@ -503,6 +506,23 @@ fn fixed_update_separates_bucket_visits_from_whole_image_copies() -> Outcome<()>
                 );
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn deleting_thirty_equal_extrema_exposes_only_the_final_successor() -> Outcome<()> {
+    let hot = |id| Row::O(id, 1, -100);
+    let mut seed = vec![
+        change(None, Some(Row::C(1, "N".into()))),
+        change(None, Some(Row::O(31, 1, 200))),
+    ];
+    seed.extend((1..=30).map(|id| change(None, Some(hot(id)))));
+    let remove = (1..=29).map(|id| change(Some(hot(id)), None)).collect();
+    let last = vec![change(Some(hot(30)), None)];
+    let history = [seed, remove, last];
+    for query in queries() {
+        exercise_history(query, &history)?;
     }
     Ok(())
 }
