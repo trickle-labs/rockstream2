@@ -2974,10 +2974,14 @@ CASES = (
 )
 
 
-def fixture_network_matches(network, container_id, fixture_id):
+def fixture_network_matches(network, container_id, fixture_id, require_internal=True):
     return (
         network.get("Name") != "bridge"
-        and network.get("Internal") is True
+        and (
+            network.get("Internal") is True
+            if require_internal
+            else isinstance(network.get("Internal"), bool)
+        )
         and network.get("Scope") == "local"
         and network.get("Driver") == "bridge"
         and network.get("Labels", {}).get("rockstream.ms110.fixture") == fixture_id
@@ -2992,7 +2996,7 @@ def silo_data_is_ephemeral(container):
     )
 
 
-def silo_attestation(container_id, fixture_id, port):
+def silo_attestation(container_id, fixture_id, port, require_internal=True):
     require(re.fullmatch(r"[0-9a-f]{64}", container_id), "Silo container must use its full ID")
     require(re.fullmatch(r"[0-9a-f]{32}", fixture_id), "invalid Silo fixture ID")
     result = subprocess.run(
@@ -3035,7 +3039,7 @@ def silo_attestation(container_id, fixture_id, port):
     network = json.loads(network_result.stdout)[0]
     # Docker Desktop cannot publish ports from an internal bridge network.
     require(
-        fixture_network_matches(network, container_id, fixture_id),
+        fixture_network_matches(network, container_id, fixture_id, require_internal=require_internal),
         "Silo network is not a dedicated fixture bridge",
     )
     labeled = subprocess.run(
@@ -3145,7 +3149,7 @@ def fixture_network_ids(fixture_id):
 
 
 @contextmanager
-def backend(port, container_id=None, fixture_id=None):
+def backend(port, container_id=None, fixture_id=None, require_internal=True):
     if port is None:
         with base.silo() as store:
             yield store
@@ -3153,7 +3157,7 @@ def backend(port, container_id=None, fixture_id=None):
         require(container_id is not None and fixture_id is not None, "pinned Silo needs container and fixture IDs")
         attestation = None
         try:
-            attestation = silo_attestation(container_id, fixture_id, port)
+            attestation = silo_attestation(container_id, fixture_id, port, require_internal=require_internal)
             yield Store(port, attestation)
         finally:
             container = inspect_fixture_container(container_id)
@@ -3253,6 +3257,7 @@ def main():
     parser.add_argument("--source-tree-sha256")
     parser.add_argument("--binary-sha256")
     parser.add_argument("--pg-settings-sha256")
+    parser.add_argument("--allow-non-internal-bridge", action="store_true")
     parser.add_argument("--print-source-pin", action="store_true")
     args = parser.parse_args()
     if args.print_source_pin:
@@ -3272,7 +3277,12 @@ def main():
         )
     count = 0 if name in TWO_GROUP_RECOVERY else int(name[4]) if name in TWINS else 5
     with (
-        backend(args.silo_port, args.silo_container_id, args.fixture_id) as store,
+        backend(
+            args.silo_port,
+            args.silo_container_id,
+            args.fixture_id,
+            require_internal=not args.allow_non_internal_bridge,
+        ) as store,
         base.scenario(binary, store, name, bounded=True) as (raw, _),
     ):
         run = Run(raw, count, name)
