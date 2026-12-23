@@ -53,10 +53,18 @@ def check_status(status, site, initial, current, equal, require):
     return phase
 
 
-def exercise(run, base, proof, site):
+def exercise(run, base, proof, site, ms130_query=None):
     if site not in SITES:
         raise ValueError("unknown lifecycle fault site")
     equal, require, record = base.equal, proof.require, proof.record
+
+    def check_view(value, *, generation, plan, cut, sequence, counts):
+        if ms130_query is None:
+            verify_view(value, generation=generation, plan=plan, cut=cut, sequence=sequence, counts=counts)
+        else:
+            from native_ms130_oracle import snapshot as sql_bag, verify_view as check_bag
+            check_bag(value, query=ms130_query, generation=generation, plan=plan, cut=cut,
+                      sequence=sequence, bag=sql_bag(run.sql, ms130_query))
 
     def control(ask, command, status):
         got = ask(command)
@@ -70,7 +78,7 @@ def exercise(run, base, proof, site):
         initial = run.snapshot()
         equal(ready, {"ready": initial["cut"]})
         run.observe(ask, initial)
-        verify_view(ask("view"), generation=None, plan=None, cut=None, sequence=None, counts=None)
+        check_view(ask("view"), generation=None, plan=None, cut=None, sequence=None, counts=None)
         current = initial
         build = f"build 1 0 {initial['cut']}"
         if site != "before-build" and site != "build-durable":
@@ -95,7 +103,7 @@ def exercise(run, base, proof, site):
                 blocked = f"activate 1 {current['cut']}"
         expected_generation = 1 if site.startswith("drop-") else None
         counts, positive = snapshot(run.sql)
-        verify_view(ask("view"), generation=expected_generation,
+        check_view(ask("view"), generation=expected_generation,
                     plan="scan" if expected_generation else None, cut=current["cut"],
                     sequence=current["sequence"], counts=counts)
         if run.count == 5:
@@ -130,7 +138,7 @@ def exercise(run, base, proof, site):
     phase = check_status(status, site, initial, current, equal, require)
     counts, _ = snapshot(run.sql)
     generation = 1 if phase == "active" else None
-    verify_view(observed, generation=generation, plan="scan" if generation else None,
+    check_view(observed, generation=generation, plan="scan" if generation else None,
                 cut=current["cut"], sequence=current["sequence"], counts=counts)
     slot = run.slot_status()
     equal([slot["active"], slot["confirmed"]], [False, current["cut"]])
@@ -182,7 +190,7 @@ def exercise(run, base, proof, site):
         run.observe(ask, current)
         counts, positive = snapshot(run.sql)
         require(counts != positive, "missing sign/predicate control")
-        verify_view(ask("view"), generation=operation, plan="scan", cut=current["cut"],
+        check_view(ask("view"), generation=operation, plan="scan", cut=current["cut"],
                     sequence=current["sequence"], counts=counts)
         record("fault_continuation", site=site, generation=operation, cut=current["cut"])
 

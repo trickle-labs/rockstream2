@@ -168,6 +168,26 @@ class FaultTests(unittest.TestCase):
                         run.bucket.release.assert_called_once_with("drop" if outcome == "pending" else "lose")
                     self.assertEqual(sum(c.startswith("blocked:") for c in run.commands), 1)
 
+    def test_ms130_fault_driver_checks_typed_view_at_each_cut(self):
+        import native_ms130_oracle
+        run = FakeRun('catchup', 'pending')
+        run.sql = object()
+        base = SimpleNamespace(equal=lambda actual, expected: self.assertEqual(actual, expected),
+                               line=lambda stream: stream.readline().rstrip('\n'))
+        proof = SimpleNamespace(require=lambda condition, message: self.assertTrue(condition, message),
+                                record=lambda *a, **k: None,
+                                verify_inspection=lambda value, expected, count: self.assertEqual(value, expected),
+                                drain_process=lambda target, **kwargs: ({}, {'continuation': 'Low'}))
+        with (patch.object(faults, 'snapshot', side_effect=lambda sql: run.counts()),
+              patch.object(faults.time, 'sleep'),
+              patch.object(native_ms130_oracle, 'snapshot', return_value={'bag': 1}) as read_bag,
+              patch.object(native_ms130_oracle, 'verify_view') as verify):
+            faults.exercise(run, base, proof, 'catchup', ms130_query=6)
+        self.assertEqual(verify.call_count, 4)
+        self.assertEqual(read_bag.call_count, 4)
+        self.assertTrue(all(call.kwargs['query'] == 6 and call.kwargs['bag'] == {'bag': 1}
+                            for call in verify.call_args_list))
+
     def test_status_rejects_stale_identity_and_unreset_scratch(self):
         initial = FakeRun.point(10, 1)
         current = FakeRun.point(11, 2)

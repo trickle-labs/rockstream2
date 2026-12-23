@@ -223,8 +223,11 @@ class Run(base.Run):
         )
         with tempfile.TemporaryDirectory(dir="/private/tmp") as scratch:
             env = {"HOME": scratch, "TMPDIR": scratch, "ROCKSTREAM_NATIVE_MS110": "1"}
-            if self.case == "lifecycle":
+            if self.case == "lifecycle" or self.case in {f"ms130-{i}" for i in range(1, 8)}:
                 env["ROCKSTREAM_NATIVE_MS120"] = "1"
+                if self.case.startswith("ms130-"):
+                    from native_ms130_oracle import SQL
+                    env["ROCKSTREAM_NATIVE_SQL"] = SQL[int(self.case[-1]) - 1]
                 del env["ROCKSTREAM_NATIVE_MS110"]
             elif self.case in ("ms105-twin0", "ms105-twin1", "ms105-unavailable",
                                 "ms106-group-positive", "ms106-group-negative"):
@@ -309,7 +312,7 @@ class Run(base.Run):
                 return result
 
             yield bounded_ask, child
-            if (self.case == "lifecycle" and kwargs.get("kill") and kwargs.get("fault") == "manual"
+            if ((self.case == "lifecycle" or self.case.startswith("ms130-")) and kwargs.get("kill") and kwargs.get("fault") == "manual"
                     and not kwargs.get("delayed")):
                 stop_at_idle(child, self.bucket)
         self.check_budget()
@@ -1634,7 +1637,7 @@ def drain_process(
         )
         equal(operation_class_delta["manifest"]["PUT"]["requests"], 1)
         new_objects = {key: size for key, size in interrupted_inventory.items() if key not in before}
-        namespace = "ms120-v1" if run.case == "lifecycle" else "ms110-v3"
+        namespace = "ms130-v1" if run.case.startswith("ms130-") else "ms120-v1" if run.case == "lifecycle" else "ms110-v3"
         manifest_prefix = f"{namespace}/{run.bucket.name}/manifest/"
         before_manifest_ids = [
             int(Path(key).stem) for key in before if key.startswith(manifest_prefix)
@@ -2351,7 +2354,7 @@ def low577_recovery(run, source_revision, source_tree_sha256, binary_sha256, pg_
 
 
 def reference_keys(run, refs):
-    namespace = "ms120-v1" if run.case == "lifecycle" else "ms110-v3"
+    namespace = "ms130-v1" if run.case.startswith("ms130-") else "ms120-v1" if run.case == "lifecycle" else "ms110-v3"
     prefix = f"{namespace}/{run.bucket.name}/"
     required = set()
     for manifest in [refs["head"], *refs["protected"]]:
@@ -2592,7 +2595,7 @@ def seed_inventory(run, objects, byte_count, cutoff_ms, eligible_objects=None, e
         require(remaining - eligible_bytes <= newer_count * (2 << 20), "newer fixture payload capacity")
     else:
         require(remaining <= additions * (2 << 20), "physical fixture object payload capacity")
-    namespace = "ms120-v1" if run.case == "lifecycle" else "ms110-v3"
+    namespace = "ms130-v1" if run.case.startswith("ms130-") else "ms120-v1" if run.case == "lifecycle" else "ms110-v3"
     prefix = f"{namespace}/{run.bucket.name}/compacted/"
     ids = {Path(key).stem for key in before if key.startswith(prefix)}
     eligible, newer = [], None
