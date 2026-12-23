@@ -19,11 +19,13 @@ const MAX_IN_FLIGHT: usize = ORDINARY + 4;
 const MAX_OBJECTS: usize = 768;
 const MAX_BYTES: u64 = 48 << 20;
 const MAX_WAL_BYTES: u64 = 1 << 20;
-// Three indexed maps, the head, catalog and owner.
+// Three external indexed maps, the head, catalog and owner.
 pub(super) const MAX_BATCH_ROWS: usize = 3 * MAX_ROWS + 3;
 // Rust 1.100.1 B-trees have at most three levels and eleven comparisons per level here.
 const MAX_HEAD_COMPARE_STEPS: usize = 33;
-const MAX_HEAD_MAP_ITEMS: usize = 4 * MAX_ROWS;
+const MAX_LEGACY_HEAD_MAP_ITEMS: usize = 4 * MAX_ROWS;
+const MAX_HEAD_MAP_ITEMS: usize = 5 * MAX_ROWS;
+const MAX_HEAD_MAP_COUNT: usize = MAX_HEAD_MAP_ITEMS + 1;
 // Pinned Rust B=6: 33 comparisons, 3 split levels, 12 key/value moves per level,
 // two internal levels of 12 edge moves and 11 link updates, and at most 3 allocations.
 const MAX_HEAD_ENTRY_WORK: usize =
@@ -97,12 +99,45 @@ impl<'de> serde::Deserialize<'de> for OverlapMapItems {
                         map.next_value::<serde::de::IgnoredAny>()?;
                         0
                     };
-                    entries = entries.saturating_add(count).min(MAX_HEAD_MAP_ITEMS);
+                    entries = entries.saturating_add(count).min(MAX_HEAD_MAP_COUNT);
                 }
                 Ok(entries)
             }
         }
         deserializer.deserialize_map(Maps).map(Self)
+    }
+}
+
+struct LifecycleMapItems(usize);
+
+impl<'de> serde::Deserialize<'de> for LifecycleMapItems {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Lifecycle;
+        impl<'de> serde::de::Visitor<'de> for Lifecycle {
+            type Value = usize;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("bounded lifecycle state")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut entries = 0usize;
+                while let Some(key) = map.next_key::<String>()? {
+                    let count = if key == "rows" {
+                        map.next_value::<HeadMapItems>()?.0
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                        0
+                    };
+                    entries = entries.saturating_add(count).min(MAX_ROWS);
+                }
+                Ok(entries)
+            }
+        }
+        deserializer.deserialize_map(Lifecycle).map(Self)
     }
 }
 
@@ -124,13 +159,15 @@ impl<'de> serde::Deserialize<'de> for StateMapItems {
             ) -> Result<Self::Value, A::Error> {
                 let mut entries = 0usize;
                 while let Some(key) = map.next_key::<String>()? {
-                    let count = if key == "overlap" {
-                        map.next_value::<OverlapMapItems>()?.0
-                    } else {
-                        map.next_value::<serde::de::IgnoredAny>()?;
-                        0
+                    let count = match key.as_str() {
+                        "overlap" => map.next_value::<OverlapMapItems>()?.0,
+                        "lifecycle" => map.next_value::<LifecycleMapItems>()?.0,
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                            0
+                        }
                     };
-                    entries = entries.saturating_add(count).min(MAX_HEAD_MAP_ITEMS);
+                    entries = entries.saturating_add(count).min(MAX_HEAD_MAP_COUNT);
                 }
                 Ok(entries)
             }
@@ -460,35 +497,43 @@ struct Selected {
 }
 
 fn charge_record(
+    path: &str,
     work: &mut Option<&mut Counters>,
     row: &RowEntry,
     versions_seen: usize,
 ) -> Outcome<()> {
-    if let Some(counters) = work.as_deref_mut() {
-        if row.key == b"0head"[..] {
-            match &row.value {
-                ValueDeletable::Value(value) => {
-                    if value.len() > MAX_OVERLAP_HEAD {
-                        return Err("oversized WAL head".into());
-                    }
+    if row.key == b"0head"[..] {
+        match &row.value {
+            ValueDeletable::Value(value) => {
+                if value.len() > MAX_OVERLAP_HEAD {
+                    return Err("oversized WAL head".into());
+                }
+                if let Some(counters) = work.as_deref_mut() {
                     counters.charge_read_work(head_preflight_work(value.len())?)?;
-                    let entries = count_head_maps(value)?;
+                }
+                let entries = count_head_maps(value)?;
+                check_head_map_count(path, entries)?;
+                if let Some(counters) = work.as_deref_mut() {
                     counters.charge_read_work(head_recovery_work(value.len(), entries)?)?;
                     counters.charge_read_work(version_entry_work(row.key.len(), versions_seen)?)?;
                 }
-                _ => counters.charge_read_work(record_recovery_work(
-                    row.key.len(),
-                    row.value.len(),
-                    versions_seen,
-                )?)?,
             }
-        } else {
-            counters.charge_read_work(record_recovery_work(
-                row.key.len(),
-                row.value.len(),
-                versions_seen,
-            )?)?;
+            _ => {
+                if let Some(counters) = work.as_deref_mut() {
+                    counters.charge_read_work(record_recovery_work(
+                        row.key.len(),
+                        row.value.len(),
+                        versions_seen,
+                    )?)?;
+                }
+            }
         }
+    } else if let Some(counters) = work.as_deref_mut() {
+        counters.charge_read_work(record_recovery_work(
+            row.key.len(),
+            row.value.len(),
+            versions_seen,
+        )?)?;
     }
     Ok(())
 }
@@ -531,7 +576,7 @@ async fn selected(
         }
         for block in 0..file.index().await?.len() {
             for row in file.read_block(block).await? {
-                charge_record(work, &row, versions.0.len())?;
+                charge_record(path, work, &row, versions.0.len())?;
                 if row.seq == 0 || row.seq > manifest.last_l0_seq() {
                     return Err("invalid selected sequence".into());
                 }
@@ -546,11 +591,17 @@ async fn selected(
                 } else {
                     versions.observe(&row, expected, MAX_VERSIONS)?;
                     // An owner-only flush leaves the logical head at an older sequence.
-                    if row.key == b"0head"[..] && row.seq > head_seq {
-                        let (_, head) = decode_head(&row)?;
-                        previous = Some(head);
-                        previous_bytes = row.value.len();
-                        head_seq = row.seq;
+                    if row.key == b"0head"[..] {
+                        // Validate every selected head version, including
+                        // superseded records that remain in an overlapping
+                        // SST. A later compatible head cannot mask a mixed
+                        // MS-110/MS-120 store history.
+                        let (_, head) = decode_head(path, &row)?;
+                        if row.seq > head_seq {
+                            previous = Some(head);
+                            previous_bytes = row.value.len();
+                            head_seq = row.seq;
+                        }
                     }
                 }
                 if row.seq == manifest.last_l0_seq() {
@@ -584,6 +635,7 @@ enum Body {
     Fence,
     Seed(Box<State>, usize),
     Owner(Epoch, Continuation, u64),
+    Control(Box<State>, usize),
     Data(Box<State>, usize),
 }
 
@@ -595,7 +647,37 @@ fn canonical<T: serde::de::DeserializeOwned + serde::Serialize>(bytes: &[u8]) ->
     Ok(value)
 }
 
-fn decode_head(row: &RowEntry) -> Outcome<([usize; 3], Box<State>)> {
+fn installation_suffix(path: &str, prefix: &str) -> bool {
+    path.strip_prefix(prefix)
+        .is_some_and(|installation| !installation.is_empty() && !installation.contains('/'))
+}
+
+fn online_path(path: &str) -> Outcome<bool> {
+    if installation_suffix(path, "ms110-v3/") {
+        Ok(false)
+    } else if installation_suffix(path, "ms120-v1/") {
+        Ok(true)
+    } else {
+        Err("wrong store identity".into())
+    }
+}
+
+fn head_map_limit(path: &str) -> Outcome<usize> {
+    Ok(if online_path(path)? {
+        MAX_HEAD_MAP_ITEMS
+    } else {
+        MAX_LEGACY_HEAD_MAP_ITEMS
+    })
+}
+
+fn check_head_map_count(path: &str, entries: usize) -> Outcome<()> {
+    if entries > head_map_limit(path)? {
+        return Err("oversized WAL head".into());
+    }
+    Ok(())
+}
+
+fn decode_head(path: &str, row: &RowEntry) -> Outcome<([usize; 3], Box<State>)> {
     let ValueDeletable::Value(value) = &row.value else {
         return Err("missing WAL head".into());
     };
@@ -603,9 +685,17 @@ fn decode_head(row: &RowEntry) -> Outcome<([usize; 3], Box<State>)> {
         return Err("oversized WAL head".into());
     }
     let (state, sizes): (State, [usize; 3]) = canonical(value)?;
+    let online_path = online_path(path)?;
+    if state.online() != online_path {
+        return Err("store/head format mismatch".into());
+    }
+    if value.len() > state.head_limit() {
+        return Err("oversized WAL head".into());
+    }
     let source = state.binding_source().ok_or("source format mismatch")?;
     let (version, _, _, _) = super::cdc::binding(source)?;
     state.validate_boundary()?;
+    state.validate_lifecycle(sizes)?;
     if state.sequence.0 == 1 && state.receipt_changes().len() != sizes[0] {
         return Err("WAL snapshot count".into());
     }
@@ -613,11 +703,16 @@ fn decode_head(row: &RowEntry) -> Outcome<([usize; 3], Box<State>)> {
         || (state.sequence.0 == 1 && state.mapping_version() != version)
         || sizes.iter().any(|&n| n > MAX_ROWS)
         || state.sequence.0 > row.seq
-        || (state.sequence.0 == 1) != (row.seq == 1 || state.replacement_seed())
+        || (state.sequence.0 == 1)
+            != (row.seq == 1
+                || state.replacement_seed()
+                || (state.sequence.0 == 1 && state.online() && !state.pristine()))
         || (row.seq == 1 && state.replacement_seed())
     {
         return Err("invalid WAL head".into());
     }
+    let mut state = state;
+    state.remember_sizes(sizes);
     Ok((sizes, Box::new(state)))
 }
 
@@ -709,8 +804,10 @@ fn check_receipt_images(head: &State, rows: &[RowEntry]) -> Outcome<()> {
 }
 
 // WriteBatch emits one sorted, deduplicated sequence. Only the seed may
-// contain both owner and data. State::restore owns semantic validation.
+// contain owner, catalog and source data together; an online control is a
+// single canonical head record. State::restore owns data semantics.
 fn classify(path: &str, rows: &[RowEntry]) -> Outcome<Body> {
+    let is_online = online_path(path)?;
     let Some(first) = rows.first() else {
         return Ok(Body::Fence);
     };
@@ -735,7 +832,7 @@ fn classify(path: &str, rows: &[RowEntry]) -> Outcome<Body> {
             b"owner" => epoch = Some(owner(path, row)?),
             b"0head" => {
                 head_bytes = row.value.len();
-                head = Some(decode_head(row)?);
+                head = Some(decode_head(path, row)?);
             }
             b"catalog" => {
                 let ValueDeletable::Value(value) = &row.value else {
@@ -747,7 +844,15 @@ fn classify(path: &str, rows: &[RowEntry]) -> Outcome<Body> {
             _ => counts[data_column(row)?] += 1,
         }
     }
-    if let Some((_, state)) = &head {
+    let online_control = is_online
+        && rows.len() == 1
+        && first.key == b"0head"[..]
+        && head
+            .as_ref()
+            .is_some_and(|(_, state)| state.online() && !state.pristine() && first.seq > 1);
+    if let Some((_, state)) = &head
+        && !online_control
+    {
         check_receipt_images(state, rows)?;
     }
     match (epoch, head) {
@@ -755,6 +860,7 @@ fn classify(path: &str, rows: &[RowEntry]) -> Outcome<Body> {
             if first.seq == 1
                 && sizes == counts
                 && catalog
+                && head.pristine()
                 && !rows.iter().any(|r| r.value.is_tombstone()) =>
         {
             Ok(Body::Seed(head, head_bytes))
@@ -762,8 +868,21 @@ fn classify(path: &str, rows: &[RowEntry]) -> Outcome<Body> {
         (Some((e, continuation, ready_tail)), None) if rows.len() == 1 && first.seq > 1 => {
             Ok(Body::Owner(e, continuation, ready_tail))
         }
+        (None, Some((_, head))) if online_control => Ok(Body::Control(head, head_bytes)),
         (None, Some((_, head)))
-            if (counts[0] > 0 || head.replacement_seed()) && !catalog && first.seq > 1 =>
+            if is_online
+                && counts[0] > 0
+                && !head.replacement_seed()
+                && !catalog
+                && first.seq > 1 =>
+        {
+            Ok(Body::Data(head, head_bytes))
+        }
+        (None, Some((_, head)))
+            if !is_online
+                && (counts[0] > 0 || head.replacement_seed())
+                && !catalog
+                && first.seq > 1 =>
         {
             Ok(Body::Data(head, head_bytes))
         }
@@ -772,10 +891,8 @@ fn classify(path: &str, rows: &[RowEntry]) -> Outcome<Body> {
 }
 
 fn identity(path: &str, manifest: &VersionedManifest) -> Outcome<()> {
-    if !path
-        .strip_prefix("ms110-v3/")
-        .is_some_and(|s| !s.is_empty() && !s.contains('/'))
-        || !manifest.initialized()
+    online_path(path)?;
+    if !manifest.initialized()
         || !manifest.external_dbs().is_empty()
         || manifest.wal_object_store_uri().is_some()
         || !manifest.segments().is_empty()
@@ -927,7 +1044,7 @@ async fn verify_inner(
             if rows.len() == MAX_BATCH_ROWS {
                 return Err("WAL batch capacity".into());
             }
-            charge_record(&mut work, &row, 0)?;
+            charge_record(path, &mut work, &row, 0)?;
             rows.push(row);
         }
         if (size == 0) != rows.is_empty() {
@@ -987,6 +1104,22 @@ async fn verify_inner(
                 ready_tail = tail;
                 ownerless_fences = 0;
             }
+            Body::Control(head, head_bytes) if index < ORDINARY && !recovering => {
+                ownerless_fences = 0;
+                let prior = previous.as_ref().ok_or("missing selected head")?;
+                if let Some(counters) = work.as_deref_mut() {
+                    counters.charge_read_work(head_match_work(
+                        previous_bytes,
+                        head_bytes,
+                        false,
+                    )?)?;
+                }
+                if !head.online() || !prior.online() || !head.matches_control(prior) {
+                    return Err("discontinuous lifecycle control".into());
+                }
+                previous = Some(head);
+                previous_bytes = head_bytes;
+            }
             // A recovered owner flushes before any new ordinary work.
             Body::Data(head, head_bytes) if index < ORDINARY && !recovering => {
                 ownerless_fences = 0;
@@ -1001,12 +1134,16 @@ async fn verify_inner(
                 // Selection is the first input after the owner-only activation
                 // flush. A quarantined orders group never mutates its P keys.
                 let installation = path
-                    .strip_prefix("ms110-v3/")
+                    .strip_prefix(if head.online() {
+                        "ms120-v1/"
+                    } else {
+                        "ms110-v3/"
+                    })
                     .ok_or("invalid installation")?;
                 if head.replacement_seed()
                     && let Some(previous_head) = batch.iter().find(|row| row.key == b"0head"[..])
                 {
-                    charge_record(&mut work, previous_head, 0)?;
+                    charge_record(path, &mut work, previous_head, 0)?;
                 }
                 if head.replacement_seed()
                     && (manifest.last_l0_seq().checked_add(1) != Some(seq)
@@ -1282,10 +1419,16 @@ pub(super) mod tests {
         let tuple = |state: String| format!("[{state},[0,0,0]]");
         let empty = tuple(r#"{"overlap":{"r2":{},"r3":{},"r4":{},"r5":{}}}"#.into());
         let one = tuple(r#"{"overlap":{"r2":{"North":1},"r3":{},"r4":{},"r5":{}}}"#.into());
+        let lifecycle = tuple(
+            r#"{"lifecycle":{"rows":{"North":1}},"overlap":{"r2":{},"r3":{},"r4":{},"r5":{}}}"#
+                .into(),
+        );
         let empty_maps = count_head_maps(empty.as_bytes())?;
         let one_maps = count_head_maps(one.as_bytes())?;
+        let lifecycle_maps = count_head_maps(lifecycle.as_bytes())?;
         assert_eq!(empty_maps, 0);
         assert_eq!(one_maps, 1);
+        assert_eq!(lifecycle_maps, 1);
         assert!(
             head_recovery_work(one.len(), one_maps)? > head_recovery_work(empty.len(), empty_maps)?
         );
@@ -1294,7 +1437,7 @@ pub(super) mod tests {
             .collect::<Vec<_>>()
             .join(",");
         let escaped_full = tuple(format!(
-            r#"{{"\u006fverlap":{{"r2":{{{entries}}},"r3":{{{entries}}},"r4":{{{entries}}},"r5":{{{entries}}}}}}}"#
+            r#"{{"lifecycle":{{"rows":{{{entries}}}}},"\u006fverlap":{{"r2":{{{entries}}},"r3":{{{entries}}},"r4":{{{entries}}},"r5":{{{entries}}}}}}}"#
         ));
         let maps = count_head_maps(escaped_full.as_bytes())?;
         assert_eq!(maps, MAX_HEAD_MAP_ITEMS);
@@ -1331,7 +1474,7 @@ pub(super) mod tests {
         counters.begin_work();
         counters.charge_read_work(super::super::LIMITS.work - 1)?;
         assert_eq!(
-            charge_record(&mut Some(&mut counters), &row, 0)
+            charge_record(PATH, &mut Some(&mut counters), &row, 0)
                 .unwrap_err()
                 .to_string(),
             "replacement work limit"
@@ -1351,7 +1494,7 @@ pub(super) mod tests {
         head_counters
             .charge_read_work(super::super::LIMITS.work - (preliminary + insertion - 1))?;
         assert_eq!(
-            charge_record(&mut Some(&mut head_counters), &head, MAX_VERSIONS - 1)
+            charge_record(PATH, &mut Some(&mut head_counters), &head, MAX_VERSIONS - 1,)
                 .unwrap_err()
                 .to_string(),
             "replacement work limit"
@@ -1362,7 +1505,7 @@ pub(super) mod tests {
             ..row
         };
         assert_eq!(
-            charge_record(&mut Some(&mut counters), &tombstone, MAX_VERSIONS - 1)
+            charge_record(PATH, &mut Some(&mut counters), &tombstone, MAX_VERSIONS - 1,)
                 .unwrap_err()
                 .to_string(),
             "replacement work limit"
@@ -1374,7 +1517,7 @@ pub(super) mod tests {
     fn escaped_binding_source_is_charged_before_decode() -> Outcome<()> {
         let source = serde_json::to_string(&format!("{}:1", "x\n".repeat(100_000)))?;
         let head = format!(
-            r#"[{{"cut":1,"sequence":1,"receipt":[1,0,[]],"orders_cut":1,"failed":null,"binding":{{"source":{source},"mapping":1,"gaps":[],"orders":null,"r3":null}}}},[0,0,0]]"#
+            r#"[{{"cut":1,"sequence":1,"receipt":[1,0,[]],"orders_cut":1,"failed":null,"overlap":{{"mode":5,"r3_cut":0,"r3_failed":null,"r2":{{}},"r3":{{}},"r4":{{}},"r5":{{}}}},"binding":{{"source":{source},"mapping":1,"gaps":[],"orders":null,"r3":null}}}},[0,0,0]]"#
         )
         .into_bytes();
         assert!(head.len() <= MAX_OVERLAP_HEAD);
@@ -1395,7 +1538,7 @@ pub(super) mod tests {
         short.begin_work();
         short.charge_read_work(super::super::LIMITS.work - (required - 1))?;
         assert_eq!(
-            charge_record(&mut Some(&mut short), &row, 0)
+            charge_record(PATH, &mut Some(&mut short), &row, 0)
                 .unwrap_err()
                 .to_string(),
             "replacement work limit"
@@ -1404,9 +1547,9 @@ pub(super) mod tests {
         let mut exact = Counters::default();
         exact.begin_work();
         exact.charge_read_work(super::super::LIMITS.work - required)?;
-        charge_record(&mut Some(&mut exact), &row, 0)?;
+        charge_record(PATH, &mut Some(&mut exact), &row, 0)?;
         assert_eq!(exact.work_spent(), super::super::LIMITS.work);
-        let decoded = decode_head(&row);
+        let decoded = decode_head(PATH, &row);
         match decoded {
             Err(error) => assert_eq!(error.to_string(), "source identity size"),
             Ok(_) => return Err("oversized escaped source was accepted".into()),

@@ -191,14 +191,11 @@ impl View {
 
         let mut regional_delta = BTreeMap::new();
         for order_id in affected_orders {
-            if let Some(Row::O(_, customer_id, _)) = self.images.get(&order_key(order_id)) {
-                if let Some(Row::C(_, region)) = self.images.get(&customer_key(*customer_id)) {
-                    add_delta(&mut regional_delta, region, -1)?;
-                }
-            }
-            if let Some(Row::O(_, customer_id, _)) = candidate.images.get(&order_key(order_id)) {
-                if let Some(Row::C(_, region)) = candidate.images.get(&customer_key(*customer_id)) {
-                    add_delta(&mut regional_delta, region, 1)?;
+            for (view, weight) in [(&*self, -1), (&candidate, 1)] {
+                if let Some(Row::O(_, customer_id, _)) = view.images.get(&order_key(order_id))
+                    && let Some(Row::C(_, region)) = view.images.get(&customer_key(*customer_id))
+                {
+                    add_delta(&mut regional_delta, region, weight)?;
                 }
             }
         }
@@ -307,10 +304,10 @@ fn insert_index_entry(
     customer_id: i64,
     order_id: i64,
 ) -> Outcome<()> {
-    if let Some(index) = index {
-        if !index.entry(customer_id).or_default().insert(order_id) {
-            return Err("duplicate view order index entry".into());
-        }
+    if let Some(index) = index
+        && !index.entry(customer_id).or_default().insert(order_id)
+    {
+        return Err("duplicate view order index entry".into());
     }
     Ok(())
 }
@@ -336,10 +333,10 @@ fn remove_index_entry(
 
 fn collect_customer_orders(images: &Images, customers: &BTreeSet<i64>, orders: &mut BTreeSet<i64>) {
     for row in images.values() {
-        if let Row::O(id, customer_id, _) = row {
-            if customers.contains(customer_id) {
-                orders.insert(*id);
-            }
+        if let Row::O(id, customer_id, _) = row
+            && customers.contains(customer_id)
+        {
+            orders.insert(*id);
         }
     }
 }
