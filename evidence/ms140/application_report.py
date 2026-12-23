@@ -23,7 +23,7 @@ SCHEDULES = {
     'reclaim': ['failed-aged-delete-recovery'],
 }
 OBSERVATIONS = ('oracle', 'observed', 'feedback', 'ms140_applied', 'ms140_group_applied',
-    'ms140_sql_view', 'ms140_direct_replay', 'ms140_combined_applied', 'ms140_combined_fault_hit',
+    'ms140_sql_view', 'ms140_sql_continued', 'ms140_direct_replay', 'ms140_combined_applied', 'ms140_combined_fault_hit',
     'ms140_combined_recovered', 'ms140_combined_complete', 'ms140_fault_hit', 'ms140_fault_resolved',
     'ms140_fault_cold_worker', 'ms140_fault_retry', 'ms140_expiry_renewal_won', 'ms140_expiry_renewal_lost',
     'ms140_transition_drop', 'ms140_transition_recreated', 'ms140_transition_backfill_interrupted',
@@ -242,7 +242,13 @@ def reduce_case(rows, campaign, expected, pins):
         required = ('ms130_equal_endpoint', 'ms130_distinguished_endpoint', 'ms130_cold', 'ms130_continuation')
         need(one('ms130_continuation').get('distinguished') is True, 'missing distinguishing continuation')
     elif campaign == 'sql':
-        required = ('ms140_sql_view',)
+        required = ('ms140_sql_view', 'ms140_sql_continued')
+        continued, applied = one('ms140_sql_continued'), all_of('ms140_combined_applied')
+        need(len(applied) == 2 and applied[0].get('snapshot') is True and applied[1].get('snapshot') is False
+             and isinstance(applied[0].get('boundary'), list) and len(applied[0]['boundary']) == 3
+             and continued.get('pinned') == applied[0]['boundary'][1]
+             and continued.get('boundary') == applied[1].get('boundary') and rows.index(applied[1]) < rows.index(continued),
+             'SQL pin or continuation mismatch')
         mode, query = expected.split('-') if expected != 'unexpected' else ('', '0')
         views = all_of('ms140_sql_view')
         need(bool(views) and all(v.get('query') == int(query) and v.get('direct') is (mode == 'direct') for v in views), 'SQL observations mismatch')
@@ -310,9 +316,9 @@ def reduce_case(rows, campaign, expected, pins):
         else:
             need(all(all_of(e) for e in ('ms140_signed_page', 'ms140_applied')),
                  'application client evidence missing')
-    if campaign in ('combined', 'transitions'):
+    if campaign in ('combined', 'transitions', 'sql'):
         frames, bags, applied = (all_of(e) for e in ('ms140_client_frame', 'ms140_client_bags', 'ms140_combined_applied'))
-        minimum = 3 if expected == 'replacement-drop' else 4
+        minimum = 2 if campaign == 'sql' else 3 if expected == 'replacement-drop' else 4
         need(len(bags) >= minimum and len(applied) == len(bags)
              and all(sum(f.get('kind') == kind for f in frames) >= len(bags) for kind in ('begin', 'rows', 'end'))
              and all(type(b.get('bags')) is dict and b.get('boundary') == a.get('boundary')

@@ -35,6 +35,27 @@ class Controls(unittest.TestCase):
         self.assertFalse(report.reduce_campaign(fixture(), 'application', PINS)['campaign_complete'])
 
 
+    def test_sql_requires_pinned_snapshot_and_client_continuation(self):
+        rows = fixture()
+        for r in rows:
+            if r['event'] in ('ms140_case', 'ms140_case_complete'):
+                r.update(campaign='sql', case='cdc-1')
+        events = [dict(event='ms140_sql_view', query=1, direct=False)]
+        for i in (1, 2):
+            events.extend(dict(event='ms140_client_frame', kind=k) for k in ('begin', 'rows', 'end'))
+            events.extend([dict(event='ms140_client_bags', slot=0, boundary=[i,i,1], bags={}),
+                           dict(event='ms140_combined_applied', slot=0, boundary=[i,i,1], snapshot=i == 1)])
+        events.append(dict(event='ms140_sql_continued', pinned=1, boundary=[2,2,1]))
+        rows[4:4] = events
+        def status():
+            return report.reduce_case(rows, 'sql', 'cdc-1', PINS)['status']
+        self.assertEqual(status(), 'observed')
+        events[-1]['pinned'] = 2
+        self.assertEqual(status(), 'incomplete')
+        events[-1]['pinned'] = 1
+        rows.remove(events[-2])
+        self.assertEqual(status(), 'incomplete')
+
     def test_client_evidence_is_required(self):
         for event in ('ms140_signed_page', 'ms140_applied'):
             rows = [r for r in fixture() if r['event'] != event]
