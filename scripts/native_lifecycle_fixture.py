@@ -91,6 +91,8 @@ def quiet_diagnostics():
 
     def safe_record(event, **values):
         text = values.pop("stderr", None)
+        if "diagnostics" in values:
+            text = values.pop("diagnostics")
         if text is not None:
             values["bytes"] = len(text.encode())
             values["digest"] = hashlib.sha256(text.encode()).hexdigest()

@@ -106,6 +106,11 @@ def exercise(run, base, proof):
     verify_view(observed, generation=2, plan="indexed", cut=hidden["cut"],
                 sequence=hidden["sequence"], counts=counts)
     record("cold", elapsed_ns=time.monotonic_ns() - cold, status=status["status"], view=observed)
+    # The source-disabled inspection is a writable activation. It selects
+    # Low/896, requiring an exclusive owner flush before stock resume.
+    _, drained = proof.drain_process(run, expected_files=0, expected_continuation="Low",
+                                     expected_ready_tail=896, allow_prior_expiring=True)
+    equal(drained["continuation"], "Low")
     with run.process(fault="manual") as (ask, _):
         equal(ask(), {"ready": hidden["cut"]})
         run.observe(ask, hidden)
