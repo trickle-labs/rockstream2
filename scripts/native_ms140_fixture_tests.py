@@ -54,9 +54,10 @@ class FixtureTests(unittest.TestCase):
                             self.assertEqual(run.ms140_key_identity, (info.st_dev, info.st_ino))
                             if fail:
                                 raise ValueError('synthetic failure')
-                    except ValueError:
+                    except RuntimeError as error:
                         if not fail:
                             raise
+                        self.assertIn('raw diagnostics suppressed', str(error))
                     if fail:
                         self.assertTrue(key.is_file())
                         cleanup.assert_not_called()

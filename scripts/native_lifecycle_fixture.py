@@ -278,7 +278,7 @@ def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case):
             frames = traceback.extract_tb(error.__traceback__, limit=-12)
             replacement.record("failure", kind=type(error).__name__,
                                locations=[(Path(f.filename).name, f.lineno, f.name) for f in frames])
-            if reconcile:
+            if launch_pending or interrupted(error):
                 raise
             raise RuntimeError("fixture or case failed; raw diagnostics suppressed") from None
         finally:
