@@ -3,6 +3,7 @@ import importlib.util
 import json
 import time
 from pathlib import Path
+from uuid import uuid4
 
 from native_lifecycle_costs import settle
 from native_ms130_oracle import SQL, snapshot, verify_view
@@ -25,13 +26,51 @@ def _view(run, ask, state):
                 sequence=state['sequence'], bag=bag)
 
 
-def _low_drain(run, proof, equal):
+def _drain_low_896_to_709(run, proof, equal):
     _, drained = proof.drain_process(
         run, expected_files=0, expected_continuation='Low', expected_ready_tail=896,
         allow_prior_expiring=True)
-    equal(drained['continuation'], 'Low')
-    equal(drained['ready_tail'], 896)
-    proof.record('ms140_reclaim_low_sentinel', continuation='Low', ready_tail=896)
+    equal((drained['continuation'], drained['ready_tail']), ('Low', 709))
+    return drained
+
+
+def _stage_delete_sentinels(run, proof, cutoff_ms, required, equal, require):
+    require(type(cutoff_ms) is int and cutoff_ms > 0, 'missing aged-object cutoff')
+    run.check_budget(10)
+    before = run.bucket.inventory()
+    require(len(before) + 2 < 256 and sum(before.values()) < 16 << 20,
+            'staged deletion sentinels exceed ordinary work limits')
+    prefix = f'ms140-v2/{run.bucket.name}/compacted/'
+    ids = {Path(key).stem for key in before if key.startswith(prefix)}
+    old_ms = cutoff_ms - 1
+    future_ms = max(cutoff_ms + 60_000, int(time.time() * 1000) + 3_600_000)
+    require(future_ms < 1 << 48, 'future fixture ULID timestamp overflow')
+    keys = []
+    for timestamp_ms in (old_ms, future_ms):
+        value = (timestamp_ms << 80) | (uuid4().int & ((1 << 80) - 1))
+        object_id = proof.fixture_ulid(value)
+        require(object_id not in ids, 'staged SST ULID collision')
+        require(proof.ulid_timestamp_ms(object_id) == timestamp_ms,
+                'staged SST timestamp misses collection boundary')
+        key = prefix + object_id + '.sst'
+        run.check_budget(10)
+        status, _, _, _ = proof.silo_request(
+            'PUT', f'/{run.bucket.name}/{key}', value=b'',
+            base=f'http://127.0.0.1:{run.bucket.port}')
+        equal(status, 200)
+        run.check_budget()
+        ids.add(object_id)
+        keys.append(key)
+    staged = run.bucket.inventory()
+    eligible, newer = {keys[0]}, keys[1]
+    require(set(keys) <= staged.keys(), 'staged deletion sentinel disappeared before fault')
+    require(not eligible & required, 'eligible sentinel unexpectedly became protected')
+    require(len(staged) < 256 and sum(staged.values()) < 16 << 20,
+            'staged deletion sentinels exceed ordinary work limits')
+    proof.record('ms140_reclaim_sentinels_staged', cutoff_ms=cutoff_ms,
+                 eligible=sorted(eligible), newer=newer,
+                 objects=len(staged), bytes=sum(staged.values()))
+    return staged, eligible, newer
 
 
 def _cold_inspect(run, base, proof, state):
@@ -53,23 +92,9 @@ def _cold_inspect(run, base, proof, state):
     verify_view(view, query=1, generation=1, plan='scan', cut=state['cut'],
                 sequence=state['sequence'], bag=snapshot(run.sql, 1))
     run.drain()
-    _low_drain(run, proof, equal)
     proof.record('ms140_reclaim_cold', boundary=boundary(state), elapsed_ns=elapsed,
-                 source_disabled=True, predecessor_excluded=True)
-
-
-def _aged_unreferenced(run, proof, refs, cutoff_ms, inventory):
-    proof.require(type(cutoff_ms) is int and cutoff_ms > 0, 'missing aged-object cutoff')
-    required = proof.reference_keys(run, refs)
-    eligible = {
-        key for key in inventory
-        if '/compacted/' in key and key not in required
-        and proof.ulid_timestamp_ms(Path(key).stem) < cutoff_ms
-    }
-    proof.require(eligible, 'no aged, unreferenced Silo object for deletion fault')
-    proof.require(required and required <= inventory.keys(), 'protected reference missing before collection')
-    sentinel = min(required)
-    return required, eligible, sentinel
+                 source_disabled=True, predecessor_excluded=True,
+                 preceding_drain_tail=709, offline_drain_after_inspection=False)
 
 
 def exercise(run, base, proof, case):
@@ -94,7 +119,8 @@ def exercise(run, base, proof, case):
         equal(ask(f"activate 1 {current['cut']}")['status'], 'active')
         _view(run, ask, current)
 
-        # Use existing real compaction/GC evidence to select an actually aged SST.
+        # Use the real collection cutoff, then stage an old unreferenced SST so
+        # automatic GC cannot consume the only delete-fault candidate first.
         current, cutoff_ms = proof.gc_boundary(run, current, ask)
         run.observe(ask, current)
         _view(run, ask, current)
@@ -113,54 +139,68 @@ def exercise(run, base, proof, case):
         _view(run, ask, successor)
         equal(ask('protect 1'), pin)
         refs = ask('references')
-        inventory = run.bucket.inventory()
-        required, eligible, sentinel = _aged_unreferenced(run, proof, refs, cutoff_ms, inventory)
-
-        failures_before = run.bucket.stats()['failed_deletes']
-        event_start = len(run.bucket.mutation_events)
-        run.bucket.arm('deletes')
-        ask('collect')
-        run.bucket.release()
-        failures = run.bucket.stats()['failed_deletes'] - failures_before
-        events = run.bucket.mutation_events[event_start:]
-        failed_keys = {
-            key for event in events
-            if event['method'] in ('DELETE', 'MULTI_DELETE')
-            and event.get('status') == FAILED_DELETE_STATUS
-            for key in event['keys']
-        }
-        require(failures > 0 and eligible & failed_keys,
-                'real aged Silo deletion fault did not hit an eligible object')
-        after_failure = proof.assert_failed_delete_inventory(
-            run, inventory, eligible, sentinel)
-        require(required <= after_failure.keys(), 'failed deletion removed a protected dependency')
-        _view(run, ask, successor)
-        equal(ask('protect 1'), pin)
+        required = proof.reference_keys(run, refs)
+        require(required, 'missing protected objects before collection')
+        # Stage the unreferenced sentinels only after this owner exits.
         # The application can read the successor while the old protected cut remains pinned.
         consumer.unit(ask, successor)
         consumer.token = snapshot_token
         equal(ask('protect 1'), pin)
-        record('ms140_reclaim_delete_failed', attempts=failures,
-               aged_objects=sorted(eligible), failed_keys=sorted(eligible & failed_keys),
-               protected=sorted(required), sentinel=sentinel)
 
     run.drain()
-    _low_drain(run, proof, equal)
 
     # Interrupt the next cold owner recovery at its durable boundary.
     with run.worker('inspect-stale', fault='owner-durable') as child:
-        require(base.line(child.stderr).startswith('OWNER_EPOCH '), 'missing owner epoch')
+        owner_epoch = base.line(child.stderr)
+        require(owner_epoch.startswith('OWNER_EPOCH '), 'missing owner epoch')
         equal(base.line(child.stderr), 'HIT owner-durable')
         child.kill()
         equal(child.wait(timeout=5), -9)
+    record('ms140_reclaim_recovery_interrupted', site='owner-durable',
+           mode='inspect-stale', owner_epoch=owner_epoch, cut=successor['cut'])
     run.drain()
-    _low_drain(run, proof, equal)
-    record('ms140_reclaim_recovery_interrupted', site='owner-durable', cut=successor['cut'])
+    inventory, eligible, newer = _stage_delete_sentinels(
+        run, proof, cutoff_ms, required, equal, require)
+    require(required <= inventory.keys() and newer not in required,
+            'staged sentinels overlap or omit a protected dependency')
+
+    failures_before = run.bucket.stats()['failed_deletes']
+    event_start = len(run.bucket.mutation_events)
+    run.bucket.arm('deletes')
+    try:
+        drained = _drain_low_896_to_709(run, proof, equal)
+    finally:
+        run.bucket.release()
+    run.bucket.drain()
+    failures = run.bucket.stats()['failed_deletes'] - failures_before
+    events = run.bucket.mutation_events[event_start:]
+    failed_keys = {
+        key for event in events
+        if event['method'] in ('DELETE', 'MULTI_DELETE')
+        and event.get('status') == FAILED_DELETE_STATUS
+        for key in event['keys']
+    }
+    require(failures > 0 and eligible & failed_keys,
+            'real aged Silo deletion fault did not hit an eligible object')
+    after_failure = proof.assert_failed_delete_inventory(run, inventory, eligible, newer)
+    require(required <= after_failure.keys(), 'failed deletion removed a protected dependency')
+    run.expected_failed_deletes = run.bucket.stats()['failed_deletes']
+    run.drain()
+    record('ms140_reclaim_delete_failed', attempts=failures, mode='drain',
+           eligible=sorted(eligible), newer=newer, failed_keys=sorted(eligible & failed_keys),
+           protected=sorted(required), objects_before=len(inventory),
+           objects_after_failure=len(after_failure), bytes_before=sum(inventory.values()),
+           bytes_after_failure=sum(after_failure.values()))
+    proof.record('ms140_reclaim_low_drain', continuation=drained['continuation'],
+                 ready_tail_before=896, ready_tail_after=drained['ready_tail'])
 
     _cold_inspect(run, base, proof, successor)
 
     with run.process('resume', fault='manual') as (ask, _):
         equal(ask(), {'ready': successor['cut']})
+        refs = ask('references')
+        equal(refs['recovery'], {'continuation': 'Low', 'ready_tail': 328})
+        record('ms140_reclaim_low_reopen', continuation='Low', ready_tail=328)
         run.observe(ask, successor)
         _view(run, ask, successor)
         equal(ask('protect 1'), pin)
@@ -188,7 +228,8 @@ def exercise(run, base, proof, case):
         final_refs = proof.reference_keys(run, ask('references'))
         require(final_refs <= settled.keys(), 'current protected objects missing after settlement')
         require(eligible.isdisjoint(settled), 'aged object remained after bounded reclamation')
+        require(newer in settled, 'not-yet-aged sentinel was reclaimed')
         require(len(settled) < 18 and sum(settled.values()) < 13 * (1 << 20) // 4,
                 'settlement exceeded accepted object or byte ceiling')
         record('ms140_reclaim_settled', objects=len(settled), bytes=sum(settled.values()),
-               reclaimed=sorted(eligible), debt=debt)
+               reclaimed=sorted(eligible), retained_newer=newer, debt=debt)
