@@ -60,7 +60,7 @@ class FakeBucket:
         self.pending = command
         self.inflight = 1
         self.run.trace.append('fault-held')
-        self.events.append({'started_ns': self.run.clock.monotonic_ns, 'ended_ns': None,
+        self.events.append({'started_ns': self.run.clock.monotonic_ns - 200_000_000_000_000, 'ended_ns': None,
                             'method': 'PUT', 'keys': [key], 'request_bytes': len(body), 'marker': marker,
                             'before': {key: None}, 'after': {key: None},
                             'status': None, 'delivery': 'unobserved', 'outcome': 'pending'})
@@ -87,7 +87,7 @@ class FakeBucket:
         else:
             raise AssertionError('unknown fault resolution')
         self.pending = None
-        self.inflight = 0
+        self.inflight = int(action == 'lose')
         self.fault = None
         self.run.trace.append(f'fault-{action}')
 
@@ -150,6 +150,8 @@ class FakeRun(SourceRun):
         return state
 
     def snapshot(self):
+        if 'snapshot' in self.trace:
+            raise AssertionError('cannot rebootstrap a resumed installation')
         self.trace.append('snapshot')
         return self.state()
 
@@ -336,7 +338,7 @@ class FakeRun(SourceRun):
     def process(self, mode='resume', fault=None, kill=False, delayed=False):
         self.processes.append((mode, fault, kill, delayed))
         self.trace.append(f'process-{mode}-start')
-        child = SimpleNamespace(stdin=FakeStdin(self.bucket), stdout=io.BytesIO())
+        child = SimpleNamespace(poll=lambda: None, stdin=FakeStdin(self.bucket), stdout=io.BytesIO())
         try:
             yield self.ask, child
         finally:
@@ -355,6 +357,8 @@ class FakeRun(SourceRun):
                               wait=lambda timeout: 0)
 
     def drain(self):
+        if self.trace[-1] == 'process-init-end' and 'fault-lose' in self.trace:
+            self.bucket.inflight = 0
         if self.bucket.active():
             raise AssertionError('cannot drain while a request is held')
         self.drains += 1
@@ -411,7 +415,11 @@ class FaultScheduleTests(unittest.TestCase):
         self.assertLess(run.trace.index('process-init-start'), run.trace.index('fault-held'))
         self.assertLess(run.trace.index('fault-held'), run.trace.index('process-init-end'))
         fault_end = run.trace.index('fault-lose') if case != 'register-dropped' else run.trace.index('fault-drop')
-        self.assertLess(run.trace.index('process-init-end'), fault_end)
+        if case == 'register-dropped':
+            self.assertLess(run.trace.index('process-init-end'), fault_end)
+        else:
+            self.assertLess(fault_end, run.trace.index('process-init-end'))
+            self.assertEqual(len(events(proof, 'ms140_fault_remote_held')), 1)
         first_drain = run.trace.index('drain')
         inspect = run.trace.index('worker-inspect-stale')
         second_drain = run.trace.index('drain', first_drain + 1)

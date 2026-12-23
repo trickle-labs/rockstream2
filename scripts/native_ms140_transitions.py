@@ -210,7 +210,7 @@ def cancel_cold(run, base, proof):
                        pending_ack=True, healthy_subscriber=client.generation)
 
             # Startup collection has no deletion credit before minimum age.
-            time.sleep(1.2)
+            time.sleep(2.3)
             observed_view, lifecycle = _inspect(run, base, proof, current)
             _view(lambda command: observed_view, current, sales(current), 1, 'scan')
             require(lifecycle.get('status') == 'pending' and lifecycle.get('operation') == 2,

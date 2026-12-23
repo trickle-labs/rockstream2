@@ -270,11 +270,8 @@ def _hold_control(run, proof, child, sub, operation, *, token=None):
         raise AssertionError('app control PUT was not a WAL mutation')
     if type(event['before']) is not dict or set(event['before']) != {key} or event['before'][key] is not None:
         raise AssertionError('app control WAL key was not a fresh native_silo mutation')
-    origin = getattr(run, 'ms140_origin', None)
-    if type(origin) is not int or origin < 0:
-        raise AssertionError('missing supervised delivery clock origin')
-    selected_ms_upper = (origin + (event['started_ns'] + 999_999) // 1_000_000
-                        + CLOCK_UNCERTAINTY_MS)
+    # Proxy timestamps can use a different epoch than the supervised lease clock.
+    selected_ms_upper = _supervised_ms(run) + CLOCK_UNCERTAINTY_MS
     _require(proof, run.bucket.active() == 1, 'storage request was not held in flight')
     if select.select([child.stdout], [], [], 0.15)[0]:
         raise AssertionError('app control replied while its durable PUT was stalled')
@@ -285,7 +282,8 @@ def _hold_control(run, proof, child, sub, operation, *, token=None):
 
 
 def _resolve_control(run, proof, operation, sub, event_start, resolution):
-    run.bucket.release(resolution)
+    if resolution == 'drop':
+        run.bucket.release(resolution)
     run.drain()
     if not getattr(run, 'last_drain_reconciled', False):
         raise AssertionError('predecessor was not excluded and reconciled before inspection')
@@ -436,13 +434,20 @@ def exercise(run, base, proof, case):
                 if case == 'expiry-renew-replay' and selected_ms_upper >= registered_floor_ms + LEASE_MS:
                     raise AssertionError('renewal was selected at or after the original lease expiry')
 
+                if resolution == 'lose':
+                    run.bucket.release('lose')
+                    _require(proof, child.poll() is None and run.bucket.active() > 0
+                             and not select.select([child.stdout], [], [], 0.15)[0],
+                             'control reply escaped before post-commit kill')
+                    _record(proof, 'ms140_fault_remote_held', operation=operation, upstream=200)
+
             _resolve_control(run, proof, operation, sub, event_start, resolution)
             selected_state = initial if live is None else live
             _cold_inspection(run, base, proof, selected_state)
 
             with run.process('resume', fault='manual') as (ask, _):
                 ready = ask()
-                recovered = run.snapshot()
+                recovered = selected_state
                 base.equal(ready, {'ready': recovered['cut']})
                 run.observe(ask, recovered)
                 _record(proof, 'ms140_fault_resume', case=case, boundary=boundary(recovered))
