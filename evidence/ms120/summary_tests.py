@@ -1,6 +1,7 @@
-"""Offline tests for the sanitized pilot log reducer."""
+"""Synthetic offline tests for automatic lifecycle evidence reduction."""
 
 import gzip
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,34 +9,74 @@ from pathlib import Path
 import summary
 
 
+def fixture(count=0, shift=0):
+    rows = [{"event": "lifecycle_start", "mode": "automatic", "count": count, "ns": 100}]
+    for cycle in range(1, 7):
+        plan = "scan" if cycle % 2 else "indexed"
+        rows.extend([
+            {"event": "lifecycle_progress", "cycle": cycle, "copied": 3, "applied": 1},
+            {"event": "lifecycle_cycle", "cycle": cycle, "plan": plan,
+             "time_to_verified_ns": 20 + shift, "time_to_active_ns": 30 + shift},
+        ])
+        source = {"event": "lifecycle_source_change", "cycle": cycle, "cut": cycle,
+                  "sequence": cycle, "mutations": 2, "ns": 200 + cycle * 100}
+        rows.append(source)
+        rows.extend([
+            {"event": "lifecycle_caught_up", "cycle": cycle, "cut": cycle,
+             "sequence": cycle, "ns": source["ns"] + 10 + shift},
+            {"event": "lifecycle_readers", "cycle": cycle,
+             "samples": [{"query": "sales", "latency_ns": 5 + shift}]},
+            {"event": "lifecycle_storage", "cycle": cycle,
+             "tracked_peak_objects": 10 + shift, "tracked_peak_bytes": 100 + shift},
+        ])
+        if cycle in (2, 4, 6):
+            rows.append({"event": "lifecycle_settled_debt", "cycle": cycle,
+                         "objects": 5 + shift, "bytes": 50 + shift,
+                         "reclaimed_previous_wal": ["w"]})
+    rows.append({"event": "lifecycle_complete", "ns": 2000 + shift,
+                 "worker_cpu_seconds": 0.2 + shift / 1000,
+                 "child_rss_bytes": 2000 + shift, "wire_requests": 100 + shift,
+                 "wire_bytes": 1000 + shift})
+    return rows
+
+
 class SummaryTests(unittest.TestCase):
-    def test_negative_inventory_ceiling_self_test(self):
-        self.assertTrue(summary.self_test())
+    def write(self, path, rows, compressed=False):
+        opener = gzip.open if compressed else open
+        with opener(path, "wt", encoding="utf-8") as stream:
+            for row in rows:
+                stream.write(json.dumps(row) + "\n")
 
-    def test_reads_compressed_jsonl(self):
+    def test_synthetic_automatic_runs_group_by_count_with_ranges(self):
         with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "case.jsonl.gz"
-            with gzip.open(path, "wt", encoding="utf-8") as stream:
-                stream.write('{"event":"health","setup_requests":2}\n')
-            self.assertEqual(summary.read_log(path), [{"event": "health", "setup_requests": 2}])
+            first, second = Path(tmp) / "one.jsonl", Path(tmp) / "two.jsonl.gz"
+            self.write(first, fixture())
+            self.write(second, fixture(0, 10), compressed=True)
+            result = summary.summarize([first, second])
+        self.assertEqual(result["groups"][0]["sample_size"], 2)
+        self.assertEqual(result["groups"][0]["ranges"]["activation_max_ns"],
+                         {"n": 2, "min": 30, "max": 40})
+        self.assertEqual(result["runs"][0]["offered_mutations"], 12)
+        self.assertEqual(result["runs"][0]["caught_up_transactions"], 6)
 
-    def test_three_run_group_reports_variability_and_coverage(self):
-        cases = [
-            {"count": 5, "scenario_seconds": value,
-             "source_changes_per_second": 6 / value}
-            for value in (3.0, 3.2, 2.8)
-        ]
-        grouped = summary.group_cases(cases)
-        self.assertEqual(len(grouped), 1)
-        self.assertEqual(grouped[0]["runs_seen"], 3)
-        self.assertEqual(grouped[0]["coverage_rate"], 1.0)
-        self.assertIsNotNone(grouped[0]["metrics"]["scenario_seconds"]["sample_stdev"])
+    def test_rejects_missing_exact_catchup(self):
+        rows = fixture()
+        rows = [row for row in rows if not (row.get("event") == "lifecycle_caught_up"
+                                             and row.get("cycle") == 3)]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "incomplete.jsonl"
+            self.write(path, rows)
+            with self.assertRaises(summary.EvidenceError):
+                summary.reduce_run(path)
 
-    def test_single_run_has_no_fabricated_variability(self):
-        grouped = summary.group_cases([{"count": 0, "scenario_seconds": 3.0}])
-        self.assertFalse(grouped[0]["three_run_summary_ready"])
-        self.assertIsNone(grouped[0]["metrics"]["scenario_seconds"]["sample_stdev"])
-        self.assertEqual(grouped[0]["automatic_metrics"]["scenario_seconds"]["n"], 0)
+    def test_rejects_nonautomatic_case(self):
+        rows = fixture()
+        rows[0]["mode"] = "manual"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "manual.jsonl"
+            self.write(path, rows)
+            with self.assertRaises(summary.EvidenceError):
+                summary.reduce_run(path)
 
 
 if __name__ == "__main__":
