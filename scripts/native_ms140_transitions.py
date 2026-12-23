@@ -281,12 +281,14 @@ def lag_grace(run, base, proof):
         try:
             with run.process('init', fault='manual', kill=True) as (ask, _):
                 initial = _prepare(run, ask, equal, require)
-                responsive = _subscription(run, ask, proof, initial, directory,
-                                           slot=0, snapshot=True, acknowledge=False)
+                snapshot = _subscription(run, ask, proof, initial, directory,
+                                         slot=0, snapshot=True, acknowledge=False)
                 disconnected = _subscription(run, ask, proof, initial, directory,
                                              slot=1, snapshot=False)
-                clients = [responsive, disconnected]
-                settled, inventory = _settle(run, ask, initial, equal, require, live=2)
+                grace = _subscription(run, ask, proof, initial, directory,
+                                      slot=2, snapshot=True, acknowledge=True)
+                clients = [snapshot, disconnected, grace]
+                settled, inventory = _settle(run, ask, initial, equal, require, live=3)
                 effective_objects = len(inventory) + 8
                 require(effective_objects <= 26,
                         f'ordinary admission exceeds 26 effective objects: {effective_objects}')
@@ -301,20 +303,34 @@ def lag_grace(run, base, proof):
                     _check_view(ask, next_state, 1, 'scan', equal)
                     states.append(next_state)
                     current = next_state
+                    if amount == 21:
+                        grace.unit(ask, next_state, sales(next_state))
+                        grace_request = grace.request
+                        pending = grace.call(ask, 'ack', grace.token, mutation=True)
+                        require(pending == {'status': 'pending'},
+                                f'A acknowledgement was not deferred: {pending!r}')
+                        require(grace.request == grace_request,
+                                'pending A acknowledgement advanced the client request')
 
-                request_before = responsive.request
-                pending = responsive.call(ask, 'ack', responsive.token, mutation=True)
-                require(pending == {'status': 'pending'},
-                        f'snapshot acknowledgement was not deferred: {pending!r}')
-                require(responsive.request == request_before,
+                snapshot_request = snapshot.request
+                pending_snapshot = snapshot.call(ask, 'ack', snapshot.token, mutation=True)
+                require(pending_snapshot == {'status': 'pending'},
+                        f'snapshot acknowledgement was not deferred: {pending_snapshot!r}')
+                require(snapshot.request == snapshot_request,
                         'pending snapshot acknowledgement advanced the client request')
+                require(grace.request == grace_request,
+                        'pending A acknowledgement advanced its request before terminal resolution')
                 pending_status = ask('status')
                 require(pending_status.get('status') == 'pending'
                         and pending_status.get('operation') == 2,
                         f'backfill attempt was lost before D: {pending_status!r}')
                 record('ms140_transition_lag_pending', operation=2, boundary=boundary(current),
-                       slot=0, request=request_before + 1, ack_status='pending',
-                       disconnected_slot=1, pending_operation=pending_status['status'])
+                       slot=0, request=snapshot_request + 1, ack_status='pending',
+                       snapshot_slot=0, snapshot_request=snapshot_request + 1,
+                       snapshot_ack_status='pending', grace_slot=2,
+                       grace_request=grace_request + 1, grace_ack_status='pending',
+                       grace_ack_boundary=boundary(states[0]), disconnected_slot=1,
+                       pending_operation=pending_status['status'])
 
                 response_started = time.monotonic_ns()
                 later = run.change(
@@ -335,30 +351,65 @@ def lag_grace(run, base, proof):
                 stats = ask('stats')
                 equal(stats['cut'], current['cut'])
                 equal(cancelled.get('reason'), 'capacity')
-
-                # Retry the deferred snapshot ack, then fetch and acknowledge A
-                # while D remains queued behind the production grace gate.
-                responsive.ack(ask)
-                responsive.unit(ask, states[0], sales(states[0]))
-                responsive.ack(ask)
                 response_ms = (time.monotonic_ns() - response_started + 999_999) // 1_000_000
                 require(response_ms <= 2000,
                         f'responsive subscriber exceeded the two-second window: {response_ms} ms')
-                slot0_before_d = _slot_status(ask, responsive)
-                equal(slot0_before_d.get('status'), 'Tail')
+
+                # Terminal resolution leaves the confirmed S and queued A positions
+                # distinguishable from a status that merely says Tail.
+                snapshot_at_resolution = _slot_status(ask, snapshot)
+                grace_at_resolution = _slot_status(ask, grace)
+                equal((snapshot_at_resolution.get('status'), snapshot_at_resolution.get('request'),
+                       snapshot_at_resolution.get('last')),
+                      ('Snapshot', snapshot_request, None))
+                equal((grace_at_resolution.get('status'), grace_at_resolution.get('request'),
+                       grace_at_resolution.get('last')),
+                      ('Tail', grace_request, 0))
+
+                snapshot.ack(ask)
+                snapshot_after_s = _slot_status(ask, snapshot)
+                equal((snapshot_after_s['status'], snapshot_after_s['request'],
+                       snapshot_after_s['last']), ('Tail', snapshot.request, 0))
+                snapshot.unit(ask, states[0], sales(states[0]))
+                snapshot.ack(ask)
+                grace.ack(ask)
+                snapshot_after_a = _slot_status(ask, snapshot)
+                grace_after_a = _slot_status(ask, grace)
+                equal((snapshot_after_a['status'], snapshot_after_a['request'],
+                       snapshot_after_a['last']), ('Tail', snapshot.request, 1))
+                equal((grace_after_a['status'], grace_after_a['request'],
+                       grace_after_a['last']), ('Tail', grace.request, 1))
                 record('ms140_transition_lag_cancelled', operation=2,
                        status=cancelled['status'], reason=cancelled['reason'],
                        head_before_d=boundary(current), d_queued=boundary(later),
-                       source_cut_held=stats['cut'], response_elapsed_ms=response_ms)
+                       source_cut_held=stats['cut'], response_elapsed_ms=response_ms,
+                       snapshot_status_before_retry=snapshot_at_resolution['status'],
+                       snapshot_request_before_retry=snapshot_at_resolution['request'],
+                       snapshot_last_before_retry=snapshot_at_resolution['last'],
+                       grace_status_before_retry=grace_at_resolution['status'],
+                       grace_request_before_retry=grace_at_resolution['request'],
+                       grace_last_before_retry=grace_at_resolution['last'],
+                       snapshot_request_after_s=snapshot_after_s['request'],
+                       snapshot_last_after_s=snapshot_after_s['last'],
+                       snapshot_request_after_a=snapshot_after_a['request'],
+                       snapshot_last_after_a=snapshot_after_a['last'],
+                       grace_request_after_a=grace_after_a['request'],
+                       grace_last_after_a=grace_after_a['last'],
+                       acknowledged_boundary=boundary(states[0]))
 
                 run.observe(ask, later)
                 _check_view(ask, later, 1, 'scan', equal)
                 for next_state in states[1:] + [later]:
-                    responsive.unit(ask, next_state, sales(next_state))
-                    responsive.ack(ask)
-                slot0 = _slot_status(ask, responsive)
+                    for client in (snapshot, grace):
+                        client.unit(ask, next_state, sales(next_state))
+                        client.ack(ask)
+                slot0 = _slot_status(ask, snapshot)
                 slot1 = _slot_status(ask, disconnected)
+                slot2 = _slot_status(ask, grace)
                 equal(slot0.get('status'), 'Tail')
+                equal(slot0.get('last'), len(states) + 1)
+                equal(slot2.get('status'), 'Tail')
+                equal(slot2.get('last'), len(states) + 1)
                 require(type(slot1) is dict and slot1.get('error') == 'RS_CURSOR_EXPIRED',
                         f'disconnected sibling did not expire independently: {slot1!r}')
                 expired = disconnected.pull(ask, disconnected.token)
@@ -366,11 +417,15 @@ def lag_grace(run, base, proof):
                         f'disconnected slot pull did not report expiry: {expired!r}')
                 record('ms140_transition_lag_result', operation=2,
                        boundary=boundary(later), slot0_status=slot0['status'],
+                       slot0_request=slot0['request'], slot0_last=slot0['last'],
                        slot0_boundary=boundary(later), slot1_error=slot1['error'],
-                       slot1_pull_error=expired['error'], response_elapsed_ms=response_ms,
+                       slot1_pull_error=expired['error'], slot2_status=slot2['status'],
+                       slot2_request=slot2['request'], slot2_last=slot2['last'],
+                       slot2_boundary=boundary(later), response_elapsed_ms=response_ms,
                        responsive_continued=True, only_disconnected_expired=True,
                        effective_objects=effective_objects, wal=settled['wal'])
-                equal(responsive.call(ask, 'cancel', mutation=True), {'status': 'cancelled'})
+                equal(snapshot.call(ask, 'cancel', mutation=True), {'status': 'cancelled'})
+                equal(grace.call(ask, 'cancel', mutation=True), {'status': 'cancelled'})
                 equal(ask('stats')['delivery_live'], 0)
         finally:
             for client in clients:
@@ -496,14 +551,23 @@ def verified_cold(run, base, proof):
                        pin_boundary=boundary(initial), pin_id=pin['id'],
                        verify_elapsed_ms=verify_elapsed_ms)
 
+            # Match the minimum object age before stale inspection, as in cancel-cold.
+            time.sleep(2.3)
             observed_view, lifecycle = _inspect(run, base, proof, state_a)
             _view(lambda command: observed_view, state_a, sales(state_a), 1, 'scan')
+            expected_protection = {
+                'pin_cut': initial['cut'],
+                'cuts': [initial['cut'], state_a['cut']],
+                'acknowledged': [initial['cut'], None, None],
+            }
+            equal(lifecycle.get('protection'), expected_protection)
             require(lifecycle.get('status') == 'pending'
                     and lifecycle.get('operation') == 2,
                     f'cold reopen changed the pending candidate: {lifecycle!r}')
             record('ms140_transition_verified_cold', operation=2,
                    boundary=boundary(state_a), active_generation=1, active_plan='scan',
                    status=lifecycle['status'], volatile_verification_invalidated=True,
+                   protection=lifecycle['protection'],
                    pin_boundary=boundary(initial), pin_id=pin['id'])
 
             with run.process('resume', fault='manual') as (ask, _):

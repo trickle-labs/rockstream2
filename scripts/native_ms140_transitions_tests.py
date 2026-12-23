@@ -24,7 +24,7 @@ class FakeRun(CombinedRun):
         self.dropped = False
         self.auto_steps = 0
         self.transition_commands = []
-        self.deferred_ack = None
+        self.deferred_acks = {}
         self.queued_d = None
         self.cancelled_before_d = False
         self.cancel_reason = 'capacity'
@@ -72,7 +72,8 @@ class FakeRun(CombinedRun):
         if statement.startswith(ddl) != (mapping != self.mapping):
             raise AssertionError('additive note mapping and DDL do not agree')
         defer_d = (self.defer_input_with_ack and self.phase == 'pending'
-                   and self.deferred_ack is not None)
+                   and any(self.slot_lag(self.subs[slot]) >= 3
+                           for slot in self.deferred_acks if slot in self.subs))
         state = super(CombinedRun, self).change(
             prior, statement.removeprefix(ddl), keys, freeze)
         self.mapping = mapping
@@ -96,7 +97,17 @@ class FakeRun(CombinedRun):
             'generation': self.generation, 'plan': self.plan}
         return {'status': self.phase, 'operation': self.operation,
                 'parent': self.parent, 'active': active,
-                'reason': getattr(self, 'reason', None)}
+                'reason': getattr(self, 'reason', None),
+                'protection': {
+                    'pin_cut': None if self.pin is None else self.pin['cut'],
+                    'cuts': [state['cut'] for state in self.deliveries
+                             if self.pin is None or state['cut'] >= self.pin['cut']],
+                    'acknowledged': [
+                        (self.deliveries[sub['acked']]['cut']
+                         if (sub := self.subs.get(slot)) is not None
+                         and sub.get('acked') is not None else None)
+                        for slot in range(3)],
+                }}
 
     def ask(self, command=None):
         if command is not None:
@@ -159,7 +170,7 @@ class FakeRun(CombinedRun):
                 return {'status': 'rejected'}
             self.build, self.verified, self.phase = None, None, 'cancelled'
             self.reason = 'Operator'
-            self.deferred_ack = None
+            self.deferred_acks.clear()
             return {'status': 'cancelled'}
         if command and command.startswith('app ') and command.split()[5] == 'cancel':
             words = command.split()
@@ -190,17 +201,17 @@ class FakeRun(CombinedRun):
                         'last': sub['acked']}
             if operation == 'ack' and self.phase in ('pending', 'verified'):
                 self.commands.append(command)
-                self.deferred_ack = (slot, generation, request, words[6])
+                self.deferred_acks[slot] = (slot, generation, request, words[6])
                 return {'status': 'pending'}
             if operation == 'pull':
                 sub = self.subs.get(slot)
                 if sub is not None and self.slot_expired(sub):
                     return {'error': 'RS_CURSOR_EXPIRED', 'sqlstate': '55000',
                             'last': sub['acked'], 'earliest': 1, 'resnapshot': True}
-            if operation == 'ack' and self.deferred_ack == (slot, generation, request, words[6]):
+            if operation == 'ack' and self.deferred_acks.get(slot) == (slot, generation, request, words[6]):
                 result = super().ask(command)
                 if result.get('status') == 'acked':
-                    self.deferred_ack = None
+                    self.deferred_acks.pop(slot)
                 return result
             if words[5] == 'pull' and self.dropped:
                 token = words[6]
@@ -297,25 +308,42 @@ class TransitionTests(unittest.TestCase):
                             and data['indexed_view_verified'] and data['protected_pin']
                             for name, data in events))
 
-    def test_queued_input_waits_for_responsive_slot_and_expires_only_disconnected_slot(self):
+    def test_queued_input_waits_for_ack_grace_and_expires_only_disconnected_slot(self):
         run, events = FakeRun(), []
         run.defer_input_with_ack = True
         transitions.exercise(run, base, self.proof(events), 'lag-grace')
         self.assertEqual(run.processes, [('init', 'manual', True, False)])
         self.assertTrue(run.cancelled_before_d)
         self.assertIsNone(run.queued_d)
+        self.assertEqual(len(run.subs), 3)
         pending = next(data for name, data in events
                        if name == 'ms140_transition_lag_pending')
-        cancelled = next(data for name, data in events
-                         if name == 'ms140_transition_lag_cancelled')
+        terminal = next(data for name, data in events
+                        if name == 'ms140_transition_lag_cancelled')
         result = next(data for name, data in events
                       if name == 'ms140_transition_lag_result')
-        self.assertEqual((pending['operation'], pending['ack_status']), (2, 'pending'))
-        self.assertEqual((cancelled['operation'], cancelled['status'], cancelled['reason']),
-                         (2, 'cancelled', 'capacity'))
-        self.assertLessEqual(cancelled['response_elapsed_ms'], 2000)
-        self.assertEqual((result['slot0_status'], result['slot1_error']),
-                         ('Tail', 'RS_CURSOR_EXPIRED'))
+        self.assertEqual((pending['operation'], pending['snapshot_ack_status'],
+                          pending['grace_ack_status'], pending['disconnected_slot']),
+                         (2, 'pending', 'pending', 1))
+        self.assertEqual((terminal['status'], terminal['reason']), ('cancelled', 'capacity'))
+        self.assertEqual((terminal['snapshot_status_before_retry'],
+                          terminal['snapshot_request_before_retry'],
+                          terminal['snapshot_last_before_retry']), ('Snapshot', 1, None))
+        self.assertEqual((terminal['grace_status_before_retry'],
+                          terminal['grace_request_before_retry'],
+                          terminal['grace_last_before_retry']), ('Tail', 2, 0))
+        self.assertEqual((terminal['snapshot_request_after_s'],
+                          terminal['snapshot_last_after_s'],
+                          terminal['snapshot_request_after_a'],
+                          terminal['snapshot_last_after_a'],
+                          terminal['grace_request_after_a'],
+                          terminal['grace_last_after_a']),
+                         (2, 0, 3, 1, 3, 1))
+        self.assertEqual((result['slot0_status'], result['slot0_request'], result['slot0_last'],
+                          result['slot2_status'], result['slot2_request'], result['slot2_last'],
+                          result['slot1_error']),
+                         ('Tail', 6, 4, 'Tail', 6, 4, 'RS_CURSOR_EXPIRED'))
+        self.assertLessEqual(terminal['response_elapsed_ms'], 2000)
         self.assertLessEqual(result['effective_objects'], 26)
         self.assertFalse(any(sub['active'] and not run.slot_expired(sub)
                              for sub in run.subs.values()))
@@ -324,7 +352,9 @@ class TransitionTests(unittest.TestCase):
 
     def test_verified_replacement_cold_reopens_pending_then_catches_up_b(self):
         run, events = FakeRun(), []
-        transitions.exercise(run, base, self.proof(events), 'verified-cold')
+        with patch.object(transitions.time, 'sleep') as pause:
+            transitions.exercise(run, base, self.proof(events), 'verified-cold')
+        self.assertIn(2.3, [call.args[0] for call in pause.call_args_list])
         self.assertEqual(run.processes, [('init', 'manual', True, False),
                                          ('resume', 'manual', False, False)])
         self.assertEqual((run.generation, run.plan, run.mapping), (2, 'indexed', 2))
@@ -350,6 +380,11 @@ class TransitionTests(unittest.TestCase):
                          ('pending', 1, 'scan'))
         self.assertEqual(cold['pin_boundary'], before['pin_boundary'])
         self.assertEqual(cold['boundary'], before['boundary'])
+        self.assertEqual(cold['protection'], {
+            'pin_cut': before['pin_boundary'][1],
+            'cuts': [before['pin_boundary'][1], before['boundary'][1]],
+            'acknowledged': [before['pin_boundary'][1], None, None],
+        })
         self.assertEqual(protection['pin']['cut'], before['pin_boundary'][1])
         self.assertEqual(protection['inspected_boundary'], before['boundary'])
         self.assertEqual((rejected['status'], rejected['active_generation']), ('rejected', 1))
