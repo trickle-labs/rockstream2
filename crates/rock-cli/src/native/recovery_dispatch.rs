@@ -156,7 +156,16 @@ impl HttpService for Dispatch {
             Ok(response) => response,
             Err(err) => {
                 #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
-                eprintln!("DISPATCH_EXECUTE_ERR kind={:?} err={:?}", err.kind(), err);
+                {
+                    let mut chain = format!("{err}");
+                    let mut src = std::error::Error::source(&err);
+                    while let Some(s) = src {
+                        chain.push_str(" <- ");
+                        chain.push_str(&s.to_string());
+                        src = s.source();
+                    }
+                    eprintln!("DISPATCH_EXECUTE_ERR kind={:?} chain={chain}", err.kind());
+                }
                 return Err(err);
             }
         };
