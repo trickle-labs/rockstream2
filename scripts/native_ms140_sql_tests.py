@@ -2,6 +2,7 @@
 import unittest
 import json
 from types import SimpleNamespace
+from contextlib import contextmanager
 from unittest.mock import patch
 
 from native_ms130_driver_tests import FakeRun as PriorRun
@@ -91,6 +92,83 @@ class MatrixDriverTests(unittest.TestCase):
                 self.assertEqual(run.ms140_target, 'view')
                 self.assertEqual(run.ms140_sql, matrix.SQL[query - 1])
                 self.assertEqual(run.processes, [('init', 'manual', True), ('resume', 'manual', False)])
+                self.assertEqual(run.generation, 2)
+
+
+class DirectRun(MatrixRun):
+    def __init__(self, query):
+        super().__init__(query)
+        self.side = MatrixRun(query)
+        self.customers, self.orders = {}, {}
+        self.cut = self.sequence = 1
+        self.writes = 0
+
+    def sql(self, statement):
+        if statement.startswith('WITH q('):
+            return self.side.sql(statement)
+        return json.dumps([[[k, v] for k, v in self.side.customers.items()],
+                           [[k, *v] for k, v in self.side.orders.items()]])
+
+    def sql_commit(self, sql, statement):
+        if ' IN (101,103,106)' in statement:
+            statement = ''.join(f'DELETE FROM orders WHERE order_id={i};' for i in (101, 103, 106))
+        import re
+        keys = []
+        for clause in statement.split(';'):
+            clause = clause.strip()
+            if not clause:
+                continue
+            match = re.search(r'(?:VALUES \((\d+)|(?:customer_id|order_id)=(\d+)$)', clause)
+            if match:
+                key = int(match.group(1) or match.group(2))
+                tag = 'C' if 'customers' in clause else 'O'
+                if (tag, key) not in keys:
+                    keys.append((tag, key))
+        self.side.change(self.side.state(), statement, keys)
+
+    def ask(self, command=None):
+        if command is None:
+            return {'ready': self.cut, 'generation_token': 'g1.test'}
+        if command.startswith('direct status '):
+            return {'generation_token': 'g1.test', 'floor': self.writes,
+                    'cut': self.cut, 'last_token': 'w1.test'}
+        if command.startswith('direct write '):
+            _, _, token, number, changes = command.split(' ', 4)
+            assert token == 'g1.test' and int(number) == self.writes + 1
+            for item in json.loads(changes):
+                table = self.customers if item['table'] == 'customers' else self.orders
+                key = item['id']
+                if item['op'] == 'delete':
+                    del table[key]
+                elif item['table'] == 'customers':
+                    table[key] = item['region']
+                else:
+                    table[key] = [item['customer_id'], item['amount']]
+            self.writes += 1
+            self.cut += 1
+            self.sequence += 1
+            return {'status': 'accepted', 'cut': self.cut, 'token': 'w1.test'}
+        return super().ask(command)
+
+    @contextmanager
+    def process(self, mode='resume', fault=None, kill=False):
+        self.processes.append((mode, fault, kill))
+        yield self.ask, None
+
+
+class DirectMatrixTests(unittest.TestCase):
+    def test_all_direct_definitions_recover_and_continue(self):
+        for query in range(1, 11):
+            with self.subTest(query=query):
+                run = DirectRun(query)
+                def require(condition, message):
+                    if not condition:
+                        raise AssertionError(message)
+                proof = SimpleNamespace(record=lambda *a, **k: None, require=require,
+                                        drain_process=lambda *a, **k: None)
+                with patch.object(matrix.time, 'sleep'), patch.object(base, 'commit', run.sql_commit):
+                    matrix.exercise(run, base, proof, query, True)
+                self.assertTrue(run.ms140_direct)
                 self.assertEqual(run.generation, 2)
 
 

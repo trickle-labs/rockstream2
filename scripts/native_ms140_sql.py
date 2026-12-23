@@ -218,6 +218,11 @@ def exercise_direct(run, base, proof, query):
                 or type(reply.get('cut')) is not int or reply['cut'] != sequence + 1
                 or type(reply.get('token')) is not str or not reply['token']):
             raise AssertionError('direct write was not durably accepted')
+        status = ask(f'direct status {token}')
+        if (type(status) is not dict or status.get('generation_token') != token
+                or status.get('floor') != sequence or status.get('cut') != reply['cut']
+                or status.get('last_token') != reply['token']):
+            raise AssertionError('direct status does not confirm the write')
         if sql:
             base.commit(run.sql, sql)
         return state(reply['cut'])
