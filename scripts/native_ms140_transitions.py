@@ -7,7 +7,7 @@ from pathlib import Path
 from native_ms140_combined import W1_SQL, ViewSubscription, _view
 from native_ms140_oracle import boundary, sales
 
-CASES = ('replacement-drop', 'cancel-cold', 'auto-progress', 'lag-grace')
+CASES = ('replacement-drop', 'cancel-cold', 'auto-progress', 'lag-grace', 'verified-cold')
 
 
 def _control(ask, command, status, require):
@@ -457,6 +457,119 @@ def cancel_cold(run, base, proof):
                 client.close()
 
 
+def verified_cold(run, base, proof):
+    equal, require, record = base.equal, proof.require, proof.record
+    run.ms140_target, run.ms140_sql, run.ms140_direct = 'view', W1_SQL, False
+    with tempfile.TemporaryDirectory(prefix='ms140-verified-cold-') as directory:
+        client = None
+        try:
+            with run.process('init', fault='manual', kill=True) as (ask, _):
+                initial = _prepare(run, ask, equal, require)
+                pin = _pin(run, ask, initial, equal)
+                client = _subscription(run, ask, proof, initial, directory)
+                _settle(run, ask, initial, equal, require)
+                _control(ask, f"build 2 1 {initial['cut']}", 'pending', require)
+                build_started = time.monotonic_ns()
+
+                state_a = run.change(
+                    initial,
+                    'UPDATE orders SET amount=21 WHERE order_id=102;', [('O', 102)])
+                run.observe(ask, state_a)
+                bag_a = _check_view(ask, state_a, 1, 'scan', equal)
+                client.unit(ask, state_a, bag_a)
+                pending_ack = client.call(ask, 'ack', client.token, mutation=True)
+                require(pending_ack == {'status': 'pending'},
+                        f'A acknowledgement was not retained during build: {pending_ack!r}')
+                _control(ask, 'verify 2', 'verified', require)
+                verified_status = ask('status')
+                require(verified_status.get('status') == 'verified'
+                        and verified_status.get('operation') == 2,
+                        f'candidate was not verified at applied A: {verified_status!r}')
+                verify_elapsed_ms = (time.monotonic_ns() - build_started) // 1_000_000
+                require(verify_elapsed_ms <= 20_000,
+                        f'replacement verify exceeded its 20-second window: {verify_elapsed_ms} ms')
+                _check_view(ask, state_a, 1, 'scan', equal)
+                equal(ask('protected 1'), pin)
+                record('ms140_transition_verified_before_crash', operation=2,
+                       boundary=boundary(state_a), active_generation=1, active_plan='scan',
+                       subscriber_boundary=boundary(state_a), ack_status='pending',
+                       pin_boundary=boundary(initial), pin_id=pin['id'],
+                       verify_elapsed_ms=verify_elapsed_ms)
+
+            observed_view, lifecycle = _inspect(run, base, proof, state_a)
+            _view(lambda command: observed_view, state_a, sales(state_a), 1, 'scan')
+            require(lifecycle.get('status') == 'pending'
+                    and lifecycle.get('operation') == 2,
+                    f'cold reopen changed the pending candidate: {lifecycle!r}')
+            record('ms140_transition_verified_cold', operation=2,
+                   boundary=boundary(state_a), active_generation=1, active_plan='scan',
+                   status=lifecycle['status'], volatile_verification_invalidated=True,
+                   pin_boundary=boundary(initial), pin_id=pin['id'])
+
+            with run.process('resume', fault='manual') as (ask, _):
+                equal(ask(), {'ready': state_a['cut']})
+                run.observe(ask, state_a)
+                cold_pin = ask('protected 1')
+                equal(cold_pin, pin)
+                record('ms140_transition_verified_protection', pin=cold_pin,
+                       pin_boundary=boundary(initial), inspected_boundary=boundary(state_a))
+                pending_status = ask('status')
+                require(pending_status.get('status') == 'pending'
+                        and pending_status.get('operation') == 2,
+                        f'pending candidate was not reconstituted: {pending_status!r}')
+
+                rejected = ask(f"activate 2 {state_a['cut']}")
+                require(type(rejected) is dict and rejected.get('status') == 'rejected',
+                        f'unverified candidate activated after resume: {rejected!r}')
+                equal(ask('status').get('status'), 'pending')
+                _check_view(ask, state_a, 1, 'scan', equal)
+                equal(ask('protected 1'), pin)
+                record('ms140_transition_verified_reject_unverified', operation=2,
+                       boundary=boundary(state_a), status='rejected',
+                       active_generation=1, pin_boundary=boundary(initial), pin_id=pin['id'])
+
+                # The nullable note changes the input mapping without changing W1 output.
+                state_b = run.change(
+                    state_a,
+                    'ALTER TABLE orders ADD COLUMN note text COLLATE "C";'
+                    'UPDATE orders SET amount=22 WHERE order_id=102;', [('O', 102)], mapping=2)
+                run.observe(ask, state_b)
+                equal(state_b['lineage']['mapping'], 2)
+                bag_b = _check_view(ask, state_b, 1, 'scan', equal)
+                require(bag_b != bag_a, 'B did not distinguish the preserved subscriber history')
+                equal(ask('protected 1'), pin)
+
+                _control(ask, 'verify 2', 'verified', require)
+                reverified = ask('status')
+                require(reverified.get('operation') == 2 and reverified.get('status') == 'verified',
+                        f'catchup through B did not re-verify the candidate: {reverified!r}')
+                _control(ask, f"activate 2 {state_b['cut']}", 'active', require)
+                _check_view(ask, state_b, 2, 'indexed', equal)
+                client.ack(ask)
+                client.unit(ask, state_b, bag_b)
+                client.ack(ask)
+                equal(ask('protected 1'), pin)
+                elapsed_ms = (time.monotonic_ns() - build_started) // 1_000_000
+                require(elapsed_ms <= 20_000,
+                        f'cold re-verify and activation exceeded its 20-second window: {elapsed_ms} ms')
+                require(time.monotonic() - client.registered < 60,
+                        'subscriber exceeded its 60-second clock before B acknowledgement')
+                record('ms140_transition_verified_catchup', operation=2,
+                       boundary=boundary(state_b), mapping=2,
+                       bag=[[list(row), weight] for row, weight in sorted(bag_b.items())],
+                       distinct_from_a=True, subscriber_boundary=boundary(state_b),
+                       pin_boundary=boundary(initial), pin_id=pin['id'])
+                record('ms140_transition_verified_active', operation=2, generation=2,
+                       boundary=boundary(state_b), plan='indexed',
+                       subscriber_boundary=boundary(state_b), protected_pin=True,
+                       pin_boundary=boundary(initial), elapsed_ms=elapsed_ms)
+                equal(ask('release 1'), {'status': 'released', 'id': 1})
+                equal(client.call(ask, 'cancel', mutation=True), {'status': 'cancelled'})
+        finally:
+            if client is not None:
+                client.close()
+
+
 def exercise(run, base, proof, case):
     if case not in CASES:
         raise ValueError('unknown transition case')
@@ -466,5 +579,7 @@ def exercise(run, base, proof, case):
         cancel_cold(run, base, proof)
     elif case == 'auto-progress':
         auto_progress(run, base, proof)
-    else:
+    elif case == 'lag-grace':
         lag_grace(run, base, proof)
+    else:
+        verified_cold(run, base, proof)

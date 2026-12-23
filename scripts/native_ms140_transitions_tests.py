@@ -14,6 +14,7 @@ import native_ms140_transitions as transitions
 
 class FakeRun(CombinedRun):
     def __init__(self):
+        self.mapping = 1
         super().__init__()
         self.bucket.mutation_events = []
         self.bucket.inventory = lambda: {'wal': 1}
@@ -27,6 +28,22 @@ class FakeRun(CombinedRun):
         self.queued_d = None
         self.cancelled_before_d = False
         self.cancel_reason = 'capacity'
+        self.defer_input_with_ack = False
+        self.keep_volatile_verify = False
+        self.unsafe_unverified_activate = False
+
+    def state(self):
+        state = super().state()
+        state['lineage']['mapping'] = self.mapping
+        return state
+
+    @contextmanager
+    def process(self, mode='resume', fault=None, kill=False, delayed=False):
+        with super().process(mode, fault=fault, kill=kill, delayed=delayed) as channel:
+            yield channel
+        if (self.phase == 'verified' and self.build is not None
+                and not self.keep_volatile_verify):
+            self.phase, self.verified = 'pending', None
 
     def auto_tick(self):
         automatic = bool(self.processes and self.processes[-1][1] is None)
@@ -50,9 +67,16 @@ class FakeRun(CombinedRun):
         if self.build is not None and self.phase in ('pending', 'verified'):
             self.phase, self.verified, self.auto_steps = 'pending', None, 0
 
-    def change(self, prior, statement, keys, freeze=False):
-        defer_d = self.phase == 'pending' and self.deferred_ack is not None
-        state = super(CombinedRun, self).change(prior, statement, keys, freeze)
+    def change(self, prior, statement, keys, freeze=False, mapping=1):
+        ddl = 'ALTER TABLE orders ADD COLUMN note text COLLATE "C";'
+        if statement.startswith(ddl) != (mapping != self.mapping):
+            raise AssertionError('additive note mapping and DDL do not agree')
+        defer_d = (self.defer_input_with_ack and self.phase == 'pending'
+                   and self.deferred_ack is not None)
+        state = super(CombinedRun, self).change(
+            prior, statement.removeprefix(ddl), keys, freeze)
+        self.mapping = mapping
+        state['lineage']['mapping'] = mapping
         if defer_d:
             self.queued_d = state
             self.phase, self.build, self.verified = 'cancelled', None, None
@@ -111,6 +135,8 @@ class FakeRun(CombinedRun):
             return result
         if command and command.startswith('activate '):
             previous_plan = self.plan
+            if self.unsafe_unverified_activate and self.phase == 'pending':
+                self.verified = int(command.split()[2])
             result = super().ask(command)
             if result.get('status') == 'active':
                 self.phase = 'active'
@@ -273,6 +299,7 @@ class TransitionTests(unittest.TestCase):
 
     def test_queued_input_waits_for_responsive_slot_and_expires_only_disconnected_slot(self):
         run, events = FakeRun(), []
+        run.defer_input_with_ack = True
         transitions.exercise(run, base, self.proof(events), 'lag-grace')
         self.assertEqual(run.processes, [('init', 'manual', True, False)])
         self.assertTrue(run.cancelled_before_d)
@@ -295,6 +322,54 @@ class TransitionTests(unittest.TestCase):
         self.assertTrue(result['only_disconnected_expired'])
         self.assertFalse(any(command == 'step 2' for command in run.transition_commands))
 
+    def test_verified_replacement_cold_reopens_pending_then_catches_up_b(self):
+        run, events = FakeRun(), []
+        transitions.exercise(run, base, self.proof(events), 'verified-cold')
+        self.assertEqual(run.processes, [('init', 'manual', True, False),
+                                         ('resume', 'manual', False, False)])
+        self.assertEqual((run.generation, run.plan, run.mapping), (2, 'indexed', 2))
+        self.assertIsNone(run.pin)
+        self.assertFalse(any(sub['active'] for sub in run.subs.values()))
+        before = next(data for name, data in events
+                      if name == 'ms140_transition_verified_before_crash')
+        cold = next(data for name, data in events
+                    if name == 'ms140_transition_verified_cold')
+        rejected = next(data for name, data in events
+                        if name == 'ms140_transition_verified_reject_unverified')
+        protection = next(data for name, data in events
+                          if name == 'ms140_transition_verified_protection')
+        catchup = next(data for name, data in events
+                       if name == 'ms140_transition_verified_catchup')
+        active = next(data for name, data in events
+                      if name == 'ms140_transition_verified_active')
+        self.assertEqual((before['active_generation'], before['active_plan']), (1, 'scan'))
+        self.assertEqual(before['ack_status'], 'pending')
+        self.assertLess(before['pin_boundary'][0], before['boundary'][0])
+        self.assertTrue(cold['volatile_verification_invalidated'])
+        self.assertEqual((cold['status'], cold['active_generation'], cold['active_plan']),
+                         ('pending', 1, 'scan'))
+        self.assertEqual(cold['pin_boundary'], before['pin_boundary'])
+        self.assertEqual(cold['boundary'], before['boundary'])
+        self.assertEqual(protection['pin']['cut'], before['pin_boundary'][1])
+        self.assertEqual(protection['inspected_boundary'], before['boundary'])
+        self.assertEqual((rejected['status'], rejected['active_generation']), ('rejected', 1))
+        self.assertEqual(catchup['mapping'], 2)
+        self.assertTrue(catchup['distinct_from_a'])
+        self.assertEqual((active['generation'], active['plan']), (2, 'indexed'))
+        self.assertLessEqual(active['elapsed_ms'], 20_000)
+
+    def test_verified_candidate_must_lose_volatile_verification_on_cold_open(self):
+        run = FakeRun()
+        run.keep_volatile_verify = True
+        with self.assertRaisesRegex(AssertionError, 'cold reopen changed the pending candidate'):
+            transitions.exercise(run, base, self.proof([]), 'verified-cold')
+
+    def test_unverified_activation_after_cold_open_is_a_schedule_failure(self):
+        run = FakeRun()
+        run.unsafe_unverified_activate = True
+        with self.assertRaisesRegex(AssertionError, 'unverified candidate activated after resume'):
+            transitions.exercise(run, base, self.proof([]), 'verified-cold')
+
     def test_automatic_stall_is_not_reported_as_verified(self):
         clock = iter((0.0, 0.0, 21.0))
         with patch.object(transitions.time, 'monotonic', side_effect=lambda: next(clock)):
@@ -305,6 +380,7 @@ class TransitionTests(unittest.TestCase):
 
     def test_wrong_input_cancellation_reason_cannot_pass_lag_schedule(self):
         run = FakeRun()
+        run.defer_input_with_ack = True
         run.cancel_reason = 'Timeout'
         with self.assertRaises(AssertionError):
             transitions.exercise(run, base, self.proof([]), 'lag-grace')
