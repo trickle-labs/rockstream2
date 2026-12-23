@@ -48,7 +48,7 @@ fn count(bag: &Bag, row: Vec<Value>) -> Option<&i64> {
     bag.get(&Value::Array(row).to_string())
 }
 
-fn observed(rows: Vec<(Vec<Value>, i64)>) -> Bag {
+pub(in crate::native) fn observed(rows: Vec<(Vec<Value>, i64)>) -> Bag {
     let mut bag = Bag::new();
     for (row, weight) in rows {
         assert!(
@@ -74,7 +74,7 @@ fn null_safe_join_key(left: i64, right: i64) -> bool {
 
 /// Raw nested-loop SQL semantics over canonical source images. This does not
 /// call the incremental operator or its physical indexes.
-fn raw_bag(query: ApplicationQuery, images: &BTreeMap<[u8; 9], Row>) -> Bag {
+pub(in crate::native) fn raw_bag(query: ApplicationQuery, images: &BTreeMap<[u8; 9], Row>) -> Bag {
     let customers = images
         .values()
         .filter_map(|row| match row {

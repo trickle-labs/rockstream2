@@ -639,4 +639,4 @@ mod tests {
 }
 
 #[cfg(test)]
-mod histories;
+pub(super) mod histories;
