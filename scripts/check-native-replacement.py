@@ -1441,7 +1441,7 @@ def drain_process(
             require(opened_match.group(4) == continuation, "drain continuation changed during open")
             opened_checkpoints = checkpoint_state(opened_match.group(5))
             if allow_prior_expiring:
-                equal(opened_checkpoints, checkpoints)
+                require(opened_checkpoints == checkpoints, "checkpoints changed during drain open")
             else:
                 assert_checkpoint_state(expected_refs, opened_checkpoints)
             record(
@@ -1517,7 +1517,7 @@ def drain_process(
             require(opened_match.group(4) == continuation_before, "drain continuation changed during open")
             opened_checkpoints = checkpoint_state(opened_match.group(5))
             if allow_prior_expiring:
-                equal(opened_checkpoints, checkpoints)
+                require(opened_checkpoints == checkpoints, "checkpoints changed during drain open")
             else:
                 assert_checkpoint_state(expected_refs, opened_checkpoints)
             match = re.fullmatch(
@@ -1541,7 +1541,7 @@ def drain_process(
             )
             complete_checkpoints = checkpoint_state(match.group(8))
             if allow_prior_expiring:
-                equal(complete_checkpoints, checkpoints)
+                require(complete_checkpoints == checkpoints, "checkpoints changed during drain completion")
             else:
                 assert_checkpoint_state(expected_refs, complete_checkpoints)
             require(next_wal == replay_after + 1 and last_l0_seq == verified_seq + 1, "wrong drain result")
