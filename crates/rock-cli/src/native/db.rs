@@ -109,7 +109,7 @@ async fn inventory(store: &dyn ObjectStore, path: &str) -> Outcome<Inventory> {
     Ok(total)
 }
 
-fn settings(ms110: bool) -> Settings {
+pub(super) fn settings(ms110: bool) -> Settings {
     let tick = Duration::from_millis(250);
     let mut settings = Settings {
         flush_interval: None,
@@ -913,7 +913,21 @@ impl Authority {
             if let Some(budget) = &self.budget {
                 budget.reserve_sequence_rows(commit_rows)?;
             }
+            let expected = if self.path.starts_with("ms120-v1/") {
+                Some(
+                    self.db
+                        .snapshot()?
+                        .seq()
+                        .checked_add(1)
+                        .ok_or("native sequence exhausted")?,
+                )
+            } else {
+                None
+            };
             let handle = self.db.write(batch).await?;
+            if expected.is_some_and(|seq| seq != handle.seqnum()) {
+                return Err("unexpected native sequence".into());
+            }
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
             if !activation {
                 super::hit("before")?;

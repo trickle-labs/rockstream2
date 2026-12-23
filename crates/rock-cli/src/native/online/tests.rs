@@ -212,12 +212,7 @@ async fn worst_case_control_burst_can_be_verified_and_hydrated_with_one_work_bud
 {
     let store = Arc::new(InMemory::new());
     let db = Db::builder(PATH, store.clone())
-        .with_settings(Settings {
-            compactor_options: None,
-            garbage_collector_options: None,
-            flush_interval: None,
-            ..Default::default()
-        })
+        .with_settings(crate::native::db::settings(true))
         .build()
         .await?;
     let (plan, schemas) = crate::w1g_profile()?;
@@ -273,6 +268,7 @@ async fn worst_case_control_burst_can_be_verified_and_hydrated_with_one_work_bud
     state.select(Control::Activate(1, SourceEnd(4)), 1)?;
     append(&db, state.control_batch()?).await?;
     for id in 2..=20 {
+        tokio::time::timeout(std::time::Duration::from_secs(12), checkpoint(&db)).await??;
         state.select(Control::Build(id, 1, SourceEnd(4)), 1)?;
         append(&db, state.control_batch()?).await?;
         state.select(Control::Cancel(id), 1)?;

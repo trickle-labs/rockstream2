@@ -515,6 +515,9 @@ async fn start(
     )
     .await?;
     bounded("authority.activate", authority.activate()).await?;
+    if online {
+        state.set_owner_sequence(authority.db.snapshot()?.seq());
+    }
     online::recover(&authority, &mut state).await?;
     if !state.pending() {
         bounded("authority.collect", authority.collect()).await?;
@@ -869,7 +872,13 @@ async fn serve(
                 env::var("ROCKSTREAM_NATIVE_FAULT").as_deref() == Ok("hold-checkpoints");
             #[cfg(not(all(debug_assertions, feature = "test-publication-gate")))]
             let hold_checkpoints = false;
-            if prior != state.cut && state.sequence.0.is_multiple_of(16) && !hold_checkpoints {
+            if state.online() && !state.pending() {
+                bounded("source checkpoint", online::checkpoint(&authority.db)).await?;
+            } else if !state.online()
+                && prior != state.cut
+                && state.sequence.0.is_multiple_of(16)
+                && !hold_checkpoints
+            {
                 bounded("authority.flush", authority.flush()).await?;
             }
             reader.expire(

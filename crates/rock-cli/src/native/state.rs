@@ -651,7 +651,7 @@ impl State {
         self.validate_lifecycle(self.counts())?;
         let mut head = to_vec(&(&*self, self.counts()))?;
         if self.pending() && head.len() > self.head_limit() {
-            self.abort_view(lifecycle::Reason::Capacity)?;
+            self.cancel_in_source_batch()?;
             head = to_vec(&(&*self, self.counts()))?;
         }
         engine.counters.head_bytes(head.len())?;
@@ -1036,7 +1036,9 @@ impl State {
             })
             .collect();
         engine.counters.recovery(changes.len(), 0)?;
-        for batch in changes.chunks(HYDRATION_BATCH) {
+        // At 32 rows the two joins cost less with single inserts,
+        // including distinct maximally escaped regions.
+        for batch in changes.chunks(if self.online() { 1 } else { HYDRATION_BATCH }) {
             engine.advance(batch)?;
             if self.overlap.as_ref().is_some_and(|o| o.mode == 5) {
                 engine.advance_filtered(batch)?;

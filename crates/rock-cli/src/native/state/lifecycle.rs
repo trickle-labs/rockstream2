@@ -96,6 +96,13 @@ impl Intent {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Lifecycle {
+    revision: u64,
+    source_revision: u64,
+    before: Parent,
+    #[serde(deserialize_with = "bounded_sequence::<_, _, ROWS>")]
+    coverage: Vec<Row>,
+    #[serde(skip)]
+    owner: u64,
     last: Option<Intent>,
     #[serde(deserialize_with = "bounded_result_map")]
     rows: BTreeMap<String, i64>,
@@ -107,6 +114,165 @@ pub(super) struct Lifecycle {
     scratch: Option<Scratch>,
 }
 
+// A MemTable flush may collapse successive versions. Keep only the
+// predecessor facts needed to validate the retained transition.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Parent {
+    revision: u64,
+    operation: Operation,
+    active: Option<Selected>,
+    pending: bool,
+}
+
+impl Lifecycle {
+    fn parent(&self) -> Parent {
+        Parent {
+            revision: self.revision,
+            operation: self.id(),
+            active: self.active(),
+            pending: self.pending().is_some(),
+        }
+    }
+    fn begin(&mut self, data: bool) -> Outcome<()> {
+        self.before = self.parent();
+        self.revision = self
+            .revision
+            .max(self.owner)
+            .checked_add(1)
+            .ok_or("native revision exhausted")?;
+        if data {
+            self.source_revision = self.revision;
+        }
+        Ok(())
+    }
+    fn legal(&self, point: Boundary) -> bool {
+        let p = self.before;
+        if self.revision <= p.revision
+            || self.source_revision == 0
+            || self.source_revision > self.revision
+        {
+            return false;
+        }
+        if self.revision == 1 {
+            return p == Parent::default() && self.last.is_none() && point.sequence == 1;
+        }
+        if p.revision == 0 {
+            return false;
+        }
+        if self.revision == self.source_revision {
+            return self.id() == p.operation
+                && self.active() == p.active
+                && (p.pending == self.pending().is_some()
+                    || (p.pending
+                        && matches!(&self.last,Some(r) if matches!(r.phase,Phase::Cancelled(at,Reason::Capacity) if at==point))));
+        }
+        let Some(r) = &self.last else { return false };
+        r.parent == p.active
+            && self.source_revision <= p.revision
+            && match &r.phase {
+                Phase::Pending(_) | Phase::Dropped => {
+                    !p.pending && p.operation.0.checked_add(1) == Some(r.id.0) && r.start == point
+                }
+                Phase::Cancelled(at, _) | Phase::Active(at) => {
+                    p.pending && r.id == p.operation && *at == point
+                }
+            }
+    }
+}
+
+// Validate all old images, including unmatched orders, without running
+// a full join on every historical transaction.
+fn replay<'a>(
+    rows: &'a [Row],
+    transactions: impl Iterator<Item = &'a [Change]>,
+    expected: &[Row],
+) -> bool {
+    let mut images: BTreeMap<_, _> = rows.iter().map(|r| (r.key(), r)).collect();
+    if images.len() != rows.len() {
+        return false;
+    }
+    for changes in transactions {
+        for change in changes {
+            if let Some(old) = &change.old
+                && images.remove(&old.key()) != Some(old)
+            {
+                return false;
+            }
+            if let Some(new) = &change.new
+                && images.insert(new.key(), new).is_some()
+            {
+                return false;
+            }
+        }
+        if images.len() > ROWS {
+            return false;
+        }
+    }
+    images.into_values().eq(expected)
+}
+
+impl State {
+    pub(in crate::native) fn set_owner_sequence(&mut self, seq: u64) {
+        if let Some(l) = &mut self.lifecycle {
+            l.owner = seq;
+        }
+    }
+    pub(in crate::native) fn check_revision(&self, seq: u64) -> Outcome<()> {
+        if self.lifecycle.as_ref().is_some_and(|l| l.revision != seq) {
+            return Err("wrong native head revision".into());
+        }
+        Ok(())
+    }
+    pub(in crate::native) fn check_selected_parent(
+        &self,
+        prior: &Self,
+        installation: &str,
+        epoch: u64,
+    ) -> Outcome<()> {
+        let l = self.lifecycle.as_ref().ok_or("missing lifecycle")?;
+        let prev = prior
+            .lifecycle
+            .as_ref()
+            .ok_or("missing previous lifecycle")?;
+        if l.before.revision < prev.revision || l.source_revision < prev.source_revision {
+            return Err("regressing selected head".into());
+        }
+        // Compaction may have discarded intermediate batches.
+        if l.before.revision == prev.revision {
+            let valid = if l.source_revision == l.revision {
+                self.matches_parent(prior, installation, epoch)
+            } else {
+                self.matches_control(prior)
+            };
+            if !valid {
+                return Err("discontinuous selected head".into());
+            }
+        }
+        Ok(())
+    }
+    pub(in crate::native) fn source_revision(&self) -> Option<u64> {
+        self.lifecycle.as_ref().map(|l| l.source_revision)
+    }
+
+    fn check_live(&self) -> Outcome<()> {
+        let Some(l) = &self.lifecycle else {
+            return Ok(());
+        };
+        if !self.images.values().eq(&l.coverage)
+            || l.active().map(|a| a.plan) != l.live.as_ref().map(View::plan)
+        {
+            return Err("wrong live continuation".into());
+        }
+        if let Some(live) = &l.live {
+            live.verify(&self.images)?;
+            if live.counts() != &l.rows {
+                return Err("wrong live rows".into());
+            }
+        }
+        Ok(())
+    }
+}
 struct Scratch {
     view: View,
     copied: usize,
@@ -291,6 +457,8 @@ impl State {
         if self.images.len() > ROWS || self.receipt.2.len() > ROWS {
             return Err("online source capacity".into());
         }
+        l.begin(true)?;
+        l.coverage = self.images.values().cloned().collect();
         if let Some(live) = &mut l.live {
             live.apply(&self.receipt.2)?;
             l.rows.clone_from(live.counts());
@@ -324,28 +492,19 @@ impl State {
         if let Some(active) = l.active() {
             let mut view = View::new(active.plan);
             view.apply(&inserts(self.images.values().cloned()))?;
-            view.verify(&self.images)?;
-            if view.counts() != &l.rows {
-                return Err("selected view mismatch".into());
-            }
             l.live = Some(view);
         }
-        if let Some(b) = l.pending() {
-            let mut test = View::new(l.last.as_ref().ok_or("missing build")?.target().plan);
-            test.apply(&inserts(b.snapshot.iter().cloned()))?;
-            for d in &b.tail {
-                test.apply(&d.changes)?;
-            }
-            test.verify(&self.images)?;
-        }
-        Ok(())
+        self.check_live()
     }
 
     pub(in crate::native) fn validate_lifecycle(&self, sizes: [usize; 3]) -> Outcome<()> {
         let Some(l) = &self.lifecycle else {
             return Ok(());
         };
-        if !self.valid_online_binding()
+        if !l.legal(self.boundary())
+            || l.coverage.len() != sizes[0]
+            || l.coverage.windows(2).any(|w| w[0].key() >= w[1].key())
+            || !self.valid_online_binding()
             || sizes.into_iter().any(|n| n > ROWS)
             || l.rows.len() > ROWS
             || (l.active().is_none() && !l.rows.is_empty())
@@ -362,6 +521,13 @@ impl State {
             let at = match &r.phase {
                 Phase::Pending(b) => {
                     b.validate(r.start, self)?;
+                    if !replay(
+                        &b.snapshot,
+                        b.tail.iter().map(|d| d.changes.as_slice()),
+                        &l.coverage,
+                    ) {
+                        return Err("wrong build coverage".into());
+                    }
                     self.boundary()
                 }
                 Phase::Cancelled(at, _) | Phase::Active(at) => *at,
@@ -396,7 +562,10 @@ impl State {
         let (Some(a), Some(b)) = (&prior.lifecycle, &self.lifecycle) else {
             return false;
         };
-        if self.boundary() != prior.boundary()
+        if b.before != a.parent()
+            || b.source_revision != a.source_revision
+            || b.coverage != a.coverage
+            || self.boundary() != prior.boundary()
             || self.receipt != prior.receipt
             || self.orders_cut != prior.orders_cut
             || self.failed != prior.failed
@@ -439,6 +608,16 @@ impl State {
         let (Some(a), Some(b)) = (&prior.lifecycle, &self.lifecycle) else {
             return self.online() == prior.online();
         };
+        if b.before != a.parent()
+            || b.source_revision != b.revision
+            || !replay(
+                &a.coverage,
+                std::iter::once(self.receipt.2.as_slice()),
+                &b.coverage,
+            )
+        {
+            return false;
+        }
         let Some(before) = a.pending() else {
             return a.last == b.last;
         };
@@ -574,7 +753,6 @@ impl State {
     }
 
     fn progress(&mut self, epoch: u64, drain: bool) -> Outcome<()> {
-        self.validate_lifecycle(self.counts())?;
         let point = self.boundary();
         let l = self.lifecycle.as_mut().ok_or("no lifecycle")?;
         let r = l.last.as_ref().ok_or("no operation")?;
@@ -607,11 +785,10 @@ impl State {
                 crate::native::hit("catchup")?;
             } else {
                 s.view.verify(&self.images)?;
-                if let Some(live) = &l.live {
-                    live.verify(&self.images)?;
-                    if live.counts() != s.view.counts() || live.counts() != &l.rows {
-                        return Err("unequal views".into());
-                    }
+                if let Some(live) = &l.live
+                    && live.counts() != s.view.counts()
+                {
+                    return Err("unequal views".into());
                 }
                 if s.view.plan() != r.target().plan
                     || s.applied != b.tail.len()
@@ -629,6 +806,8 @@ impl State {
         Err("catchup limit".into())
     }
     pub(in crate::native) fn run_step(&mut self, epoch: u64, drain: bool) -> Outcome<bool> {
+        self.validate_lifecycle(self.counts())?;
+        self.check_live()?;
         if self.progress(epoch, drain).is_err() {
             self.abort_view(Reason::Evaluation)?;
             return Ok(false);
@@ -636,12 +815,19 @@ impl State {
         Ok(true)
     }
 
-    pub(in crate::native) fn abort_view(&mut self, why: Reason) -> Outcome<()> {
+    pub(super) fn cancel_in_source_batch(&mut self) -> Outcome<()> {
         let at = self.boundary();
         self.lifecycle
             .as_mut()
-            .ok_or("no lifecycle")?
-            .cancel(at, why)
+            .ok_or("missing intent")?
+            .cancel(at, Reason::Capacity)
+    }
+
+    pub(in crate::native) fn abort_view(&mut self, why: Reason) -> Outcome<()> {
+        let at = self.boundary();
+        let l = self.lifecycle.as_mut().ok_or("no lifecycle")?;
+        l.begin(false)?;
+        l.cancel(at, why)
     }
 
     pub(in crate::native) fn select(&mut self, cmd: Control, epoch: u64) -> Outcome<()> {
@@ -650,6 +836,7 @@ impl State {
         }
         let at = self.boundary();
         let l = self.lifecycle.as_mut().ok_or("no lifecycle")?;
+        l.begin(false)?;
         match cmd {
             Control::Build(id, ..) | Control::Drop(id, ..) => {
                 let parent = l.active();
@@ -706,7 +893,9 @@ impl State {
     }
 
     pub(in crate::native) fn head_limit(&self) -> usize {
-        if self.overlap.is_some() {
+        if self.online() && self.overlap.is_some() {
+            ONLINE_HEAD
+        } else if self.overlap.is_some() {
             MAX_OVERLAP_HEAD
         } else {
             MAX_HEAD
@@ -714,11 +903,14 @@ impl State {
     }
 }
 
-// Fixed reservation in units of 32 logical rows. Current + snapshot,
+// Five maps, two source images, two 32-change receipts and the
+// bounded binding all fit below this narrower online overlap cap.
+pub(in crate::native) const ONLINE_HEAD: usize = 96 << 10;
+// Fixed reservation in units of 32 logical rows. Current + coverage + snapshot,
 // receipt + suffix old/new, two queued old/new, seven selected maps
 // and reader copies, two three-map views and one index directory.
 // Transient keys and staging are charged separately as workspace.
-const STATE_ROWS: usize = (2 + 4 + 4 + 14 + 6 + 1) * ROWS;
+const STATE_ROWS: usize = (3 + 4 + 4 + 14 + 6 + 1) * ROWS;
 const RESULT_ROWS: usize = (14 + 2) * ROWS;
 // Four records per row for tree nodes, payloads, batch and staging,
 // one session, four heads and temporary maps, queue and codecs.
@@ -739,8 +931,12 @@ pub(in crate::native) fn activation_work(fresh: bool) -> Outcome<usize> {
     if fresh {
         return Ok(8_000_000);
     }
-    (APPLY_WORK * (2 + TAIL) + 2 * VERIFY_WORK)
-        .checked_add(head_restore_work(MAX_OVERLAP_HEAD)?)
+    // 32 selected plus 32 transient rows, at most three B-tree levels.
+    let maps = 64 * MAX_RESTORE_MAP_LOOKUPS_PER_ROW * 33 * MAX_RESTORE_KEY_BYTES
+        + 64 * 33 * 48
+        + 64 * 33 * 9;
+    (APPLY_WORK + 2 * VERIFY_WORK)
+        .checked_add(maps + 7 * ONLINE_HEAD)
         .ok_or_else(|| "view work overflow".into())
 }
 

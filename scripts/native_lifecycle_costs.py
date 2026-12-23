@@ -39,7 +39,7 @@ def exercise(run, base, proof):
             equal(ask("r4")["rows"], [list(pair) for pair in sorted(positive.items())])
         record("lifecycle_view", phase=phase, latency_ns=latency,
                generation=generation, plan=plan, cut=expected["cut"],
-               rows=observed["rows"], counts=counts)
+               rows=observed.get("rows"), counts=counts)
         return observed
 
     def readers(ask, expected, generation, plan, cycle):

@@ -45,6 +45,9 @@ const MAX_BINDING_VALIDATE_WORK: usize = 256 * MAX_BINDING_COMPARE_STEPS * 48 + 
 // A drain may retain obsolete keys and multiple versions of each live key.
 // Bound their aggregate independently of the current image.
 const MAX_VERSIONS: usize = MAX_BATCH_ROWS * MAX_OBJECTS;
+// A (key, sequence, flag) entry including its key and B-tree slack
+// fits 256 bytes. Reserve 2 MiB inside online recovery workspace.
+const ONLINE_VERSIONS: usize = 8192;
 pub(super) type Images = BTreeMap<Vec<u8>, Vec<u8>>;
 
 struct HeadMapItems(usize);
@@ -549,11 +552,19 @@ async fn selected(
     work: &mut Option<&mut Counters>,
 ) -> Outcome<Selected> {
     let mut versions = Versions::default();
+    let limit = if online_path(path)? {
+        ONLINE_VERSIONS
+    } else {
+        MAX_VERSIONS
+    };
     let paths = PathResolver::new(path, manifest);
     let mut tables = BTreeSet::new();
     let mut views = BTreeSet::new();
     let mut newest = (0, Epoch(0), Continuation::Normal, 0);
     let mut head_seq = 0;
+    let mut heads = BTreeMap::new();
+    let mut head_space = 1usize << 20;
+    let mut latest_data = 0u64;
     let mut previous = None;
     let mut previous_bytes = 0;
     let mut batch = Vec::new();
@@ -588,19 +599,39 @@ async fn selected(
                         newest = (row.seq, epoch, continuation, ready_tail);
                     }
                 } else {
-                    versions.observe(&row, expected, MAX_VERSIONS)?;
+                    versions.observe(&row, expected, limit)?;
                     // An owner-only flush leaves the logical head at an older sequence.
                     if row.key == b"0head"[..] {
                         // Validate every selected head version, including
                         // superseded records that remain in an overlapping
                         // SST. A later compatible head cannot mask a mixed
                         // MS-110/MS-120 store history.
-                        let (_, head) = decode_head(path, &row)?;
-                        if row.seq > head_seq {
-                            previous = Some(head);
-                            previous_bytes = row.value.len();
-                            head_seq = row.seq;
+                        if online_path(path)? {
+                            head_space = head_space
+                                .checked_sub(row.value.len())
+                                .ok_or("selected head space")?;
+                            let ValueDeletable::Value(value) = &row.value else {
+                                return Err("missing selected head".into());
+                            };
+                            // Copy only the head. A slice could retain an entire block.
+                            heads.insert(
+                                row.seq,
+                                RowEntry {
+                                    key: b"0head".as_slice().into(),
+                                    value: ValueDeletable::Value(value.to_vec().into()),
+                                    ..row.clone()
+                                },
+                            );
+                        } else {
+                            let (_, head) = decode_head(path, &row)?;
+                            if row.seq > head_seq {
+                                previous = Some(head);
+                                previous_bytes = row.value.len();
+                                head_seq = row.seq;
+                            }
                         }
+                    } else {
+                        latest_data = latest_data.max(row.seq);
                     }
                 }
                 if row.seq == manifest.last_l0_seq() {
@@ -611,6 +642,28 @@ async fn selected(
                 }
             }
         }
+    }
+    for row in heads.into_values() {
+        let (_, head) = decode_head(path, &row)?;
+        if let Some(prior) = previous.as_ref() {
+            if let Some(counters) = work.as_deref_mut() {
+                counters.charge_read_work(head_match_work(
+                    previous_bytes,
+                    row.value.len(),
+                    false,
+                )?)?;
+            }
+            head.check_selected_parent(prior, installation(path)?, newest.1.0)?;
+        }
+        previous = Some(head);
+        previous_bytes = row.value.len();
+    }
+    if previous
+        .as_ref()
+        .and_then(|s| s.source_revision())
+        .is_some_and(|seq| seq < latest_data)
+    {
+        return Err("data newer than selected source".into());
     }
     if manifest.last_l0_seq() != 0 && (newest.0 == 0 || batch.is_empty() || previous.is_none()) {
         return Err("missing selected owner, head or batch".into());
@@ -624,7 +677,7 @@ async fn selected(
         continuation: newest.2,
         ready_tail: newest.3,
         batch,
-        versions_left: MAX_VERSIONS - versions.0.len(),
+        versions_left: limit - versions.0.len(),
         previous,
         previous_bytes,
     })
@@ -701,6 +754,7 @@ fn decode_head(path: &str, row: &RowEntry) -> Outcome<([usize; 3], Box<State>)> 
     let source = state.binding_source().ok_or("source format mismatch")?;
     let (version, _, _, _) = super::cdc::binding(source)?;
     state.validate_boundary()?;
+    state.check_revision(row.seq)?;
     state.validate_lifecycle(sizes)?;
     if state.sequence.0 == 1 && state.receipt_changes().len() != sizes[0] {
         return Err("WAL snapshot count".into());
@@ -910,16 +964,27 @@ fn identity(path: &str, manifest: &VersionedManifest) -> Outcome<()> {
 }
 
 // The maintenance flush must have selected exactly its own owner marker.
-pub(super) async fn verify_drain(
+#[cfg(test)]
+async fn verify_drain(
     store: &dyn ObjectStore,
     path: &str,
     manifest: &VersionedManifest,
     expected: &Images,
     continuation: Continuation,
 ) -> Outcome<()> {
+    verify_drain_with_work(store, path, manifest, expected, continuation, None).await
+}
+
+pub(super) async fn verify_drain_with_work(
+    store: &dyn ObjectStore,
+    path: &str,
+    manifest: &VersionedManifest,
+    expected: &Images,
+    continuation: Continuation,
+    mut work: Option<&mut Counters>,
+) -> Outcome<()> {
     identity(path, manifest)?;
     let mut remaining = MAX_BYTES;
-    let mut work = None;
     let Selected { epoch, batch, .. } = selected(
         store,
         path,

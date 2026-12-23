@@ -217,7 +217,18 @@ pub(super) async fn drain(
     {
         return Err("unconfirmed drain".into());
     }
-    recovery_tail::verify_drain(store.as_ref(), path, &manifest, &images, continuation).await?;
+    let work = path
+        .starts_with("ms120-v1/")
+        .then_some(&mut engine.counters);
+    recovery_tail::verify_drain_with_work(
+        store.as_ref(),
+        path,
+        &manifest,
+        &images,
+        continuation,
+        work,
+    )
+    .await?;
     #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
     eprintln!(
         "DRAIN COMPLETE files={} epoch={} replay_after={} last_l0_seq={} next_wal={} continuation={:?} ready_tail={} checkpoints={}",

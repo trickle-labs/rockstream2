@@ -3,6 +3,24 @@ use super::state::lifecycle::{Control, Decision, Reason};
 use super::{Authority, BatchKind, Outcome, State, bounded};
 use serde_json::{Value, json};
 
+// At most three earlier batches plus admission, four input transactions
+// and one terminal control can accumulate before the next checkpoint.
+pub(super) async fn checkpoint(db: &slatedb::Db) -> Outcome<()> {
+    let written = db.snapshot()?.seq();
+    let flushed = db.manifest().last_l0_seq();
+    if written
+        .checked_sub(flushed)
+        .ok_or("checkpoint regression")?
+        >= 4
+    {
+        db.flush_with_options(slatedb::config::FlushOptions {
+            flush_type: slatedb::config::FlushType::MemTable,
+        })
+        .await?;
+    }
+    Ok(())
+}
+
 async fn commit(a: &Authority, s: &State, kind: BatchKind) -> Outcome<()> {
     let batch = s.control_batch()?;
     bounded("view commit", a.commit(batch, kind, 1)).await?;
@@ -74,6 +92,7 @@ pub(super) async fn command(a: &Authority, s: &mut State, c: Control) -> Outcome
         Decision::Start => {
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
             super::hit("before-build")?;
+            bounded("view checkpoint", checkpoint(&a.db)).await?;
             if !bounded("build admission", a.admit_pending()).await? {
                 return Ok(refused);
             }
@@ -85,6 +104,7 @@ pub(super) async fn command(a: &Authority, s: &mut State, c: Control) -> Outcome
                 a.terminal_wal()?;
             } else {
                 bounded("drop admission", a.admit()).await?;
+                bounded("view checkpoint", checkpoint(&a.db)).await?;
             }
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
             if matches!(c, Control::Activate(..)) {
