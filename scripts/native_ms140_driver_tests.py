@@ -114,7 +114,8 @@ class DriverTests(unittest.TestCase):
         from native_lifecycle_fixture import base
         with patch.object(driver.native_lifecycle_costs, 'settle'):
             driver.exercise(run, base, proof)
-        self.assertEqual(run.processes, [('init', 'manual', True), ('resume', 'manual', False)])
+        self.assertEqual(run.processes, [('init', 'manual', True), ('resume', 'manual', False),
+                                          ('resume', 'manual', False)])
         self.assertFalse(run.subs[1]['active'])
         self.assertTrue(any(c.startswith('build 2 ') for c in run.commands))
 

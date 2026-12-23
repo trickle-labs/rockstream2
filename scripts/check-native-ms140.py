@@ -104,6 +104,8 @@ def exercise(run, base, proof):
         equal(ask('verify 1')['status'], 'verified')
         equal(ask(f"activate 1 {s['cut']}")['status'], 'active')
         sales(s)
+        registration_ms = time.time_ns() // 1_000_000
+        started = time.monotonic_ns()
         for client in (slow, fast, revoked):
             client.register(ask)
         equal(revoked.mutate(ask, 'revoke'), {'status': 'revoked'})
@@ -176,6 +178,8 @@ def exercise(run, base, proof):
                   for amount in (26, 27, 28)))):
             prior = last
             last = change(ask, last, sql, changed_keys)
+            if index == 0:
+                first_after_c = last
             if index == 3:
                 break
             previous_token = fast.token
@@ -184,8 +188,16 @@ def exercise(run, base, proof):
                 fast.token = previous_token
                 fast.unit(ask, last)
             fast.ack(ask)
+            if index == 2:
+                # Lag three still protects the exact successor of C.
+                slow.unit(ask, first_after_c, stop_after=0)
+                slow.client.discard()
+                record('ms140_protected', slot=0, lag=3, successor=boundary(first_after_c))
         error(slow.pull(ask, slow.token), 'RS_CURSOR_EXPIRED')
-        record('ms140_expired', slot=0, last=slow.client.boundary, current=boundary(last))
+        elapsed_ms = time.time_ns() // 1_000_000 - registration_ms
+        require(0 <= elapsed_ms < 60_000 and time.monotonic_ns()-started < 60_000_000_000,
+                'age expiry could mask lag refusal')
+        record('ms140_expired', slot=0, elapsed_ms=elapsed_ms, last=slow.client.boundary, current=boundary(last))
         before = run.bucket.inventory()
         native_lifecycle_costs.settle(run, ask, proof, 1, before)
         refs = ask('references')
@@ -197,8 +209,16 @@ def exercise(run, base, proof):
                      if job['status'] == 'Completed' and job['destination'] is not None}
         require(bool(runs & completed), 'no completed compaction in selected references')
         record('ms140_compaction', runs=sorted(runs), completed=sorted(completed),
-               highwaters=refs['highwaters'])
+               highwaters=refs['highwaters'], required=sorted(proof.reference_keys(run, refs)),
+               inventory=inventory)
+    # Reopen from the settled store before any reader can release the final pair.
+    time.sleep(1.2)
+    with run.process(fault='manual') as (ask, _):
+        equal(ask(), {'ready': last['cut']})
+        run.observe(ask, last)
+        error(slow.pull(ask, slow.token), 'RS_CURSOR_EXPIRED')
         fast.unit(ask, last)
+        record('ms140_cold_survivor', boundary=fast.client.boundary)
         fast.ack(ask)
         equal(fast.mutate(ask, 'cancel'), {'status': 'cancelled'})
         equal(ask(f"build 2 1 {last['cut']}")['status'], 'pending')
