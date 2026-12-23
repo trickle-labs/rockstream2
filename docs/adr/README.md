@@ -29,7 +29,7 @@ This index is the navigation map for consequential architectural decisions, thei
 | [0021](0021-dependency-and-authority-boundaries.md) | Dependency direction and correctness-critical authority boundaries | Proposed consolidation; #492 scoped executable safeguards, independent protocol/semantic evidence remains required |
 | [0022](0022-zero-cost-branching.md) | Zero-copy, zero-replay branching of incremental databases | Proposed P2.10 after G2. Read-only forks and replay-based experiments are intermediate steps. No physical layout selected for branching. [Definition deployment](0022-zero-cost-branching.md#from-a-sandbox-to-a-deployment) is a separate proposal. |
 | [0023](0023-embedded-preview.md) | Embedded SQLite for continuous local CDC | Historical, superseded by 0024 |
-| [0024](0024-object-native-commit.md) | One object-backed database commit | MS-105 development only, WF-15 |
+| [0024](0024-object-native-commit.md) | One object-backed database commit | MS-105 development, WF-15. Bounded MS-110 and MS-120 extensions |
 
 
 ## Maintaining the decision record
