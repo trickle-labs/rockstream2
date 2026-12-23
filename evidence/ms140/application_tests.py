@@ -67,12 +67,15 @@ class Controls(unittest.TestCase):
         refusal = dict(event='ms140_limits_rejected', parent=[1, 3, 0], case='mutations',
                        changes=33, attempted=9, confirmed=3, bytes=1444, guard='transaction mutation limit')
         inspection = dict(event='ms140_limits_inspection', sequence=1, cut=3, elapsed_ns=1)
-        rows[-6:-6] = [refusal, inspection]
+        inspection['protection'] = dict(pin_cut=3, cuts=[3], acknowledged=[3, None, None])
+        drain = dict(event='drain_result', files=0, continuation='Low', ready_tail=709)
+        rows[-6:-6] = [refusal, drain, inspection]
         def status():
             return report.reduce_case(rows, 'limits', 'mutations', PINS)['status']
         self.assertEqual(status(), 'observed')
         for record, field, bad in ((refusal, 'changes', 32), (refusal, 'guard', 'postgres frame length'),
-                                   (refusal, 'confirmed', 9), (inspection, 'cut', 9)):
+                                   (refusal, 'confirmed', 9), (inspection, 'cut', 9),
+                                   (inspection, 'protection', {}), (drain, 'ready_tail', 896)):
             old = record[field]
             record[field] = bad
             self.assertEqual(status(), 'incomplete')

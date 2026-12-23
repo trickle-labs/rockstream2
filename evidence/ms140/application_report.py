@@ -189,6 +189,13 @@ def reduce_case(rows, campaign, expected, pins):
             elif expected == 'accepted-32':
                 r = one('ms140_limits_accepted')
                 parent, end = r.get('parent'), r.get('committed')
+                receipt = one('ms140_ordered_receipt').get('receipt')
+                changes = receipt[2] if type(receipt) is list and len(receipt) == 3 else None
+                need(at(end) and type(changes) is list and len(changes) == 32
+                     and receipt[:2] == end[1:] and r.get('receipt_changes') == 32
+                     and all(type(x) is dict and x.get('new') == {'O': [102 + i % 2, 1 + i % 2, 4000 + 100*i]}
+                             and x.get('old') == {'O': [102 + i % 2, 1 + i % 2, (2000, 700)[i] if i < 2 else 3800 + 100*i]}
+                             for i, x in enumerate(changes)), 'ordered CDC receipt mismatch')
                 need(at(parent) and at(end) and parent[0] + 1 == end[0] and parent[1] < end[1]
                      and r.get('changes') == 32 and type(r.get('bytes')) is int and 0 < r['bytes'] <= 16384
                      and [v.get('boundary') for v in all_of('ms140_applied')] == [parent, end],
@@ -206,6 +213,13 @@ def reduce_case(rows, campaign, expected, pins):
                 else:
                     need(r.get('changes') == 1 and r.get('guard') == 'postgres frame length'
                          and type(r.get('max_frame_bytes')) is int and r['max_frame_bytes'] > 16384, 'wrong frame guard')
+            if expected != 'handoff':
+                prior = parent if expected == 'accepted-32' else end
+                drain = one('drain_result')
+                need(at(prior) and at(end) and inspection.get('protection') == dict(
+                        pin_cut=prior[1], cuts=[end[1]], acknowledged=[end[1], None, None])
+                     and (drain.get('files'), drain.get('continuation'), drain.get('ready_tail')) == (0, 'Low', 709),
+                     'missing protected parent or offline drain')
             need(at(end) and end[:2] == [inspection.get('sequence'), inspection.get('cut')]
                  and type(inspection.get('elapsed_ns')) is int and 0 <= inspection['elapsed_ns'] <= 20_000_000_000,
                  'missing or mismatched cold inspection')
