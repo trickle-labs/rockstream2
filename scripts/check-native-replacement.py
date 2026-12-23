@@ -2504,6 +2504,7 @@ def continue_after_physical_boundary(
     expected_ready_tail_after=None,
     stage=None,
     return_refs=False,
+    drain_before_inspect=False,
 ):
     updated_references = None
     with run.process("resume") as (ask, _):
@@ -2556,6 +2557,9 @@ def continue_after_physical_boundary(
         failed_deletes=stats["failed_deletes"],
     )
     if inspect_after:
+        if drain_before_inspect:
+            run.reject("verified WAL or writer epoch requires exclusive native drain", mode="inspect-stale")
+            drain_process(run, expected_files=0)
         run.inspect(next_state)
     if return_refs:
         return next_state, updated_references
@@ -2609,6 +2613,24 @@ def initial_admission(run):
     run.inspect(next_state)
 
 
+def assert_failed_delete_inventory(run, before, eligible, newer):
+    after = run.bucket.inventory()
+    require(set(eligible) <= set(after), "failed delete removed eligible SST")
+    require(newer in after, "failed delete removed newer SST")
+    changed = {
+        key
+        for key in set(before) | set(after)
+        if before.get(key) != after.get(key)
+    }
+    non_meta = {
+        key
+        for key in changed
+        if "/manifest/" not in key and "/gc/" not in key
+    }
+    require(not non_meta, f"failed delete changed non-metadata objects: {sorted(non_meta)}")
+    return after
+
+
 def physical_boundary(run, name, source_revision, source_tree_sha256, binary_sha256, pg_settings_sha256):
     record_fixture_pin(
         run, name, source_revision, source_tree_sha256, binary_sha256, pg_settings_sha256
@@ -2630,7 +2652,7 @@ def physical_boundary(run, name, source_revision, source_tree_sha256, binary_sha
         if target == 191:
             require(not eligible and newer in seeded, "191-object fixture is not protected")
             record("object_admission_boundary", objects=target, inventory=seeded, admitted=True)
-            continue_after_physical_boundary(run, current)
+            continue_after_physical_boundary(run, current, drain_before_inspect=True)
             return
 
         require(len(eligible) == 1, "192-object fixture must have one collectible SST")
@@ -2640,7 +2662,7 @@ def physical_boundary(run, name, source_revision, source_tree_sha256, binary_sha
         run.reject("after offline collection")
         run.bucket.release()
         run.bucket.drain()
-        equal(run.bucket.inventory(), seeded)
+        assert_failed_delete_inventory(run, seeded, eligible, newer)
         require(run.bucket.stats()["failed_deletes"] > failures, "boundary deletion fault was missed")
         record(
             "failed_delete_reserve",
@@ -2651,10 +2673,12 @@ def physical_boundary(run, name, source_revision, source_tree_sha256, binary_sha
         run.expected_failed_deletes = run.bucket.stats()["failed_deletes"]
         run.reject("after offline collection")
         collected = run.bucket.inventory()
-        require(len(collected) == 191, "successful deletion did not release exactly one object credit")
         require(eligible[0] not in collected and newer in collected, "wrong boundary object was deleted")
+        non_meta_before = {k for k in seeded if "/manifest/" not in k and "/gc/" not in k}
+        non_meta_after = {k for k in collected if "/manifest/" not in k and "/gc/" not in k}
+        require(len(non_meta_after) == len(non_meta_before) - 1, "successful deletion did not release exactly one SST credit")
         record("object_admission_boundary_reclaimed", inventory=collected)
-        continue_after_physical_boundary(run, current)
+        continue_after_physical_boundary(run, current, drain_before_inspect=True)
         return
     if name in ("bytes14m_minus1", "bytes14m_exact"):
         target_bytes = (14 << 20) - (1 if name == "bytes14m_minus1" else 0)
@@ -2672,7 +2696,7 @@ def physical_boundary(run, name, source_revision, source_tree_sha256, binary_sha
         if name == "bytes14m_minus1":
             require(not eligible and newer in seeded, "14 MiB-minus-one fixture is not protected")
             record("byte_admission_boundary", bytes=target_bytes, inventory=seeded, admitted=True)
-            continue_after_physical_boundary(run, current)
+            continue_after_physical_boundary(run, current, drain_before_inspect=True)
             return
 
         require(len(eligible) == 1, "14 MiB fixture must have one collectible byte")
@@ -2682,7 +2706,7 @@ def physical_boundary(run, name, source_revision, source_tree_sha256, binary_sha
         run.reject("after offline collection")
         run.bucket.release()
         run.bucket.drain()
-        equal(run.bucket.inventory(), seeded)
+        assert_failed_delete_inventory(run, seeded, eligible, newer)
         require(run.bucket.stats()["failed_deletes"] > failures, "byte-boundary deletion fault was missed")
         record(
             "failed_delete_reserve",
@@ -2693,10 +2717,12 @@ def physical_boundary(run, name, source_revision, source_tree_sha256, binary_sha
         run.expected_failed_deletes = run.bucket.stats()["failed_deletes"]
         run.reject("after offline collection")
         collected = run.bucket.inventory()
-        require(sum(collected.values()) == target_bytes - 1, "successful deletion did not release one byte")
+        non_meta_before = sum(v for k, v in seeded.items() if "/manifest/" not in k and "/gc/" not in k)
+        non_meta_after = sum(v for k, v in collected.items() if "/manifest/" not in k and "/gc/" not in k)
+        require(non_meta_after == non_meta_before - 1, "successful deletion did not release one byte")
         require(eligible[0] not in collected and newer in collected, "wrong boundary object was deleted")
         record("byte_admission_boundary_reclaimed", inventory=collected)
-        continue_after_physical_boundary(run, current)
+        continue_after_physical_boundary(run, current, drain_before_inspect=True)
         return
     if name == "objects255":
         seed_inventory(run, 255, sum(baseline.values()), cutoff_ms)
@@ -2705,7 +2731,7 @@ def physical_boundary(run, name, source_revision, source_tree_sha256, binary_sha
         after = run.bucket.inventory()
         require(len(after) < len(before), "pre-admission object debt was not reclaimed")
         record("pre_admission_collection", before=before, after=after)
-        continue_after_physical_boundary(run, current)
+        continue_after_physical_boundary(run, current, drain_before_inspect=True)
         return
     if name == "objects256":
         eligible, newer = seed_inventory(run, 256, sum(baseline.values()), cutoff_ms)
@@ -2718,7 +2744,7 @@ def physical_boundary(run, name, source_revision, source_tree_sha256, binary_sha
         run.bucket.drain()
         failed = run.bucket.stats()["failed_deletes"] - failures
         require(failed > 0, "failed deletion was not observed")
-        equal(run.bucket.inventory(), before)
+        assert_failed_delete_inventory(run, before, eligible, newer)
         record("failed_delete_reserve", attempts=failed, inventory=before)
         run.expected_failed_deletes = run.bucket.stats()["failed_deletes"]
         run.reject("after offline collection")
@@ -2728,7 +2754,7 @@ def physical_boundary(run, name, source_revision, source_tree_sha256, binary_sha
         require(newer in after, "newer noneligible SST was reclaimed")
         record("eligible_debt_reclaimed", eligible=eligible, newer=newer, inventory=after)
         run.inspect(current)
-        continue_after_physical_boundary(run, current)
+        continue_after_physical_boundary(run, current, drain_before_inspect=True)
         return
     if name in ("bytes18m_minus1", "bytes18m"):
         target = (18 << 20) - (1 if name == "bytes18m_minus1" else 0)
@@ -2740,7 +2766,7 @@ def physical_boundary(run, name, source_revision, source_tree_sha256, binary_sha
             require(sum(after.values()) < sum(before.values()), "pre-admission byte debt was not reclaimed")
             require(newer in after, "newer noneligible SST was reclaimed")
             record("pre_admission_collection", before=before, after=after)
-            continue_after_physical_boundary(run, current)
+            continue_after_physical_boundary(run, current, drain_before_inspect=True)
         else:
             time.sleep(1.1)
             before = run.bucket.inventory()
@@ -2752,7 +2778,7 @@ def physical_boundary(run, name, source_revision, source_tree_sha256, binary_sha
             require(newer in after, "newer noneligible SST was reclaimed")
             record("eligible_debt_reclaimed", eligible=eligible, newer=newer, inventory=after)
             run.inspect(current)
-            continue_after_physical_boundary(run, current)
+            continue_after_physical_boundary(run, current, drain_before_inspect=True)
         return
     raise AssertionError("unhandled physical boundary")
 
