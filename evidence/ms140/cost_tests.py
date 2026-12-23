@@ -45,7 +45,9 @@ def fixture(point, identity):
         mutations.extend({'method': 'PUT', 'keys': [key], 'outcome': 'response',
                           'status': 200, 'request_bytes': 1, 'started_ns': window * 100 + i} for i, key in enumerate(written))
         result += [event('ms140_economics_measure', window=window, phase='window_start', monotonic_ns=window * 100 - 1, process_roles={}),
+                   *[event('lifecycle_maintenance', cycle=window, stage='age-collect', attempt=i) for i in range(6)],
                    event('ms140_drain_read', window=window, cut=window * 10 + 3, inventory=settled, frontier=[]),
+                   *[event('lifecycle_maintenance', cycle=window, stage='age-collect', attempt=i) for i in range(6, 9)],
                    event('ms140_economics_reclamation', window=window, ns=window * 100 + 90, retired_frontier=[], written_wal=written,
                          reclaimed_wal=written[:2], previous_wal=previous, inventory_start=start_inventory),
                    event('ms140_economics_references', window=window, inventory=settled,
@@ -154,6 +156,38 @@ class Tests(unittest.TestCase):
             ref['compacted'] = []
         self.assertIn('compaction and physical prior L0 removal not established', report.reduce_case(rows, 'absent-0')['issues'])
 
+    def test_watermark_proof_and_poll_order(self):
+        rows = fixture('absent-0', 'one')
+        drain = next(r for r in rows if r['event'] == 'ms140_drain_read' and r['window'] == 2)
+        key = 'ns/compacted/frontier.sst'
+        drain['inventory'] = {**drain['inventory'], key: 10}
+        drain['frontier'] = [key]
+        claim = next(r for r in rows if r['event'] == 'ms140_economics_reclamation' and r['window'] == 2)
+        claim['retired_frontier'] = [key]
+        close = next(r for r in rows if r['event'] == 'ms140_store_close')
+        close['mutations'].append({'method': 'DELETE', 'keys': [key], 'outcome': 'response',
+                                   'delivery': 'delivered', 'status': 200, 'request_bytes': 0,
+                                   'started_ns': 220, 'before': {key: 10}, 'after': {key: None}})
+        watermark = {'event': 'ms140_watermark_check', 'window': 2, 'marker': 'frontier',
+                     'inventory': dict(drain['inventory']),
+                     'checks': {k: True for k in ('completed', 'marker_cut', 'job_cut', 'sole_unused', 'stored')}}
+        rows.insert(rows.index(drain), watermark)
+        self.assertEqual(report.reduce_case(rows, 'absent-0')['status'], 'observed')
+        for mutation in ('delete', 'delete_poll', 'shift', 'completed', 'marker_cut', 'job_cut', 'sole_unused', 'stored'):
+            broken = copy.deepcopy(rows)
+            proof = next(r for r in broken if r['event'] == 'ms140_watermark_check')
+            if mutation == 'delete':
+                broken.remove(proof)
+            elif mutation == 'delete_poll':
+                broken.remove(next(r for r in broken if r.get('cycle') == 2 and r.get('attempt') == 3))
+            elif mutation == 'shift':
+                poll = next(r for r in broken if r.get('cycle') == 2 and r.get('attempt') == 6)
+                broken.remove(poll)
+                broken.insert(broken.index(proof), poll)
+            else:
+                proof['checks'][mutation] = False
+            self.assertNotEqual(report.reduce_case(broken, 'absent-0')['status'], 'observed', mutation)
+
     def test_removed_wal_and_metadata_debt(self):
         rows = fixture('absent-0', 'one')
         close = next(r for r in rows if r['event'] == 'ms140_store_close')
@@ -233,7 +267,7 @@ class Tests(unittest.TestCase):
         result = report.reduce_case(rows, 'absent-0')
         self.assertEqual(result['worker_command_wire_bytes'], {'sent': 1, 'received': 1})
         self.assertEqual(result['sampled_cdc_peak_queued'], 2)
-        self.assertEqual(result['measured_drain_poll_wait_lower_bound_ns'], 500_000_000)
+        self.assertEqual(result['measured_drain_poll_wait_lower_bound_ns'], 13_500_000_000)
 
     def test_phase_rates_transfer_and_cpu(self):
         rows = [

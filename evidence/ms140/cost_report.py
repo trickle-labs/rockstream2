@@ -140,6 +140,22 @@ def reclamation_evidence(rows, mutations, need):
              and set(frontier) <= drains[0]['inventory'].keys() and set(frontier) <= removed
              and not (set(frontier) & end.keys()) and rows.index(drains[0]) < rows.index(claim),
              'terminal drain pin or retired L0 evidence missing')
+        polls = [r for r in rows if r['event'] == 'lifecycle_maintenance'
+                 and r.get('cycle') == index and r.get('stage') == 'age-collect']
+        watermark = [r for r in rows if r['event'] == 'ms140_watermark_check' and r.get('window') == index]
+        checks = ('completed', 'marker_cut', 'job_cut', 'sole_unused', 'stored')
+        valid_polls = ([r.get('attempt') for r in polls] == list(range(9))
+                       and len(drains) == 1 and rows.index(polls[5]) < rows.index(drains[0]) < rows.index(polls[6]))
+        need(valid_polls, 'collection observations missing or drain misplaced')
+        valid_watermark = (valid_frontier and len(watermark) == 1 and len(drains) == 1
+                           and type(watermark[0].get('checks')) is dict
+                           and all(watermark[0]['checks'].get(k) is True for k in checks)
+                           and type(watermark[0].get('marker')) is str
+                           and len(frontier) == 1
+                           and frontier[0].endswith('/compacted/' + watermark[0]['marker'] + '.sst')
+                           and watermark[0].get('inventory') == drains[0].get('inventory')
+                           and valid_polls and rows.index(polls[5]) < rows.index(watermark[0]) < rows.index(drains[0]))
+        need((not frontier and not watermark) or valid_watermark, 'watermark proof missing or invalid')
         l0 = views(ref.get('l0'))
         runs = ref.get('compacted')
         compacted = []
@@ -155,7 +171,7 @@ def reclamation_evidence(rows, mutations, need):
         if l0 is not None and compacted is not None:
             need(all(any(k.endswith('/compacted/' + v + '.sst') for k in end) for v in l0 + compacted),
                  'referenced SST missing from inventory')
-            compactions.append((l0, compacted, end, bool(valid_frontier and frontier and set(frontier) <= removed and not (set(frontier) & end.keys()))))
+            compactions.append((l0, compacted, end, bool(valid_frontier and valid_watermark and frontier and set(frontier) <= removed and not (set(frontier) & end.keys()))))
         result.append({'window': index, 'pre_drain_written_wal': len(written), 'pre_drain_reclaimed_wal': len(reclaimed),
                        'prior_wal': len(prior), 'remaining_objects': len(end), 'remaining_bytes': sum(end.values()),
                        'unreferenced_objects': len(unref) if valid_refs else None,
@@ -565,7 +581,7 @@ def reduce_campaign(rows):
         if case != expected:
             report['status'] = 'incomplete'
         reports.append(report)
-    return {'scope': 'bounded observations; zero subscribers is a maintenance baseline, not equivalent delivery service; no lifecycle savings or qualification inferred',
+    return {'scope': 'bounded observations under the current reducer; historical prior runs require separate review; zero subscribers is a maintenance baseline, not equivalent delivery service; no lifecycle savings or qualification inferred',
             'campaign_complete': len(reports) == len(EXPECTED) and all(r['status'] == 'observed' for r in reports),
             'missing_points': EXPECTED[len(reports):], 'unexpected_fixtures': max(0, len(reports)-len(EXPECTED)), 'repetitions': reports}
 
