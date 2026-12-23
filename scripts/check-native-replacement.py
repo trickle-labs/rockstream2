@@ -2512,11 +2512,6 @@ def continue_after_physical_boundary(
                     updated_references["recovery"],
                     {"continuation": "Low", "ready_tail": expected_ready_tail_after},
                 )
-            if expected_refs is not None:
-                assert_checkpoint_state(
-                    expected_refs,
-                    expected_checkpoint_state(updated_references),
-                )
             record(
                 "reopen_update_observation",
                 stage=stage,
@@ -2524,6 +2519,21 @@ def continue_after_physical_boundary(
                 references=updated_references,
                 inventory=run.bucket.inventory(),
             )
+            if expected_refs is not None:
+                prior = expected_checkpoint_state(expected_refs)
+                actual = expected_checkpoint_state(updated_references)
+                now_ms = int(time.time() * 1000)
+                for identity, expiry in prior.items():
+                    if expiry is None or expiry > now_ms:
+                        require(identity in actual, "still-live checkpoint reference was removed")
+                        equal(actual[identity], expiry)
+                for identity, expiry in actual.items():
+                    if identity not in prior:
+                        # A writable owner's compactor may create a short-lived expiring checkpoint.
+                        require(
+                            expiry is not None,
+                            "unexpected non-expiring checkpoint reference appeared during update",
+                        )
     stats = run.bucket.stats()
     record(
         "continuation_update_storage",
