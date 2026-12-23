@@ -100,6 +100,8 @@ impl Intent {
 pub(super) struct Lifecycle {
     revision: u64,
     source_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delivery_revision: Option<u64>,
     before: Parent,
     #[serde(deserialize_with = "bounded_sequence::<_, _, ROWS>")]
     coverage: Vec<Row>,
@@ -124,6 +126,8 @@ pub(super) struct Lifecycle {
 #[serde(deny_unknown_fields)]
 struct Parent {
     revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delivery_revision: Option<u64>,
     operation: Operation,
     active: Option<Selected>,
     pending: bool,
@@ -143,6 +147,7 @@ impl Lifecycle {
     fn parent(&self) -> Parent {
         Parent {
             revision: self.revision,
+            delivery_revision: self.delivery_revision,
             operation: self.id(),
             active: self.active(),
             pending: self.pending().is_some(),
@@ -180,6 +185,27 @@ impl Lifecycle {
             || self.source_revision > self.revision
         {
             return false;
+        }
+        if self.delivery_revision != p.delivery_revision {
+            let Some(slots) = self.revision.checked_sub(point.sequence) else {
+                return false;
+            };
+            let delivery_count = self.delivery_revision.unwrap_or(0);
+            let Some(controls) = delivery_count
+                .checked_add(self.id().0)
+                .and_then(|n| n.checked_add(u64::from(self.separate_finish(0))))
+            else {
+                return false;
+            };
+            return p.delivery_revision.unwrap_or(0).checked_add(1) == self.delivery_revision
+                && self.source_revision <= p.revision
+                && self.source_revision >= point.sequence
+                && (point.sequence == 1) == (self.source_revision == 1)
+                && controls <= slots
+                && self.id() == p.operation
+                && self.active() == p.active
+                && !p.pending
+                && self.pending().is_none();
         }
         if self.revision == 1 {
             return p == Parent::default() && self.last.is_none() && point.sequence == 1;
@@ -339,11 +365,15 @@ impl State {
         let valid = if l.before.revision == prev.revision {
             if l.source_revision == l.revision {
                 self.matches_parent(prior, installation, epoch)
+            } else if self.delivery_revision() != prior.delivery_revision() {
+                self.matches_delivery_control(prior)
             } else {
                 self.matches_control(prior)
             }
         } else {
-            self.follows_source(prior, prev, l) && l.follows(prev, prior.boundary())
+            self.delivery_follows(prior, "gap")
+                && self.follows_source(prior, prev, l)
+                && l.follows(prev, prior.boundary())
         };
         if !valid {
             return Err("discontinuous selected head".into());
@@ -500,7 +530,9 @@ impl State {
         self.lifecycle.is_some()
     }
     pub(in crate::native) fn pristine(&self) -> bool {
-        self.lifecycle.as_ref().is_none_or(|l| l.last.is_none())
+        self.lifecycle
+            .as_ref()
+            .is_none_or(|l| l.last.is_none() && l.delivery_revision.unwrap_or(0) == 0)
     }
     pub(in crate::native) fn remember_sizes(&mut self, sizes: [usize; 3]) {
         self.wal_sizes = sizes;
@@ -691,6 +723,11 @@ impl State {
             xid: 0,
         };
         if !l.legal(self.boundary())
+            || l.delivery_revision
+                != (self
+                    .delivering()
+                    .then_some(self.delivery_revision())
+                    .filter(|r| *r > 0))
             || self.failed.is_none() && self.orders_cut != self.cut
             || self
                 .overlap
@@ -844,7 +881,11 @@ impl State {
         let (Some(a), Some(b)) = (&prior.lifecycle, &self.lifecycle) else {
             return false;
         };
-        if b.before != a.parent() || !self.same_source(prior, a, b) {
+        if b.before != a.parent()
+            || b.delivery_revision != a.delivery_revision
+            || !self.same_source(prior, a, b)
+            || !self.delivery_follows(prior, "lifecycle")
+        {
             return false;
         }
         let Some(new) = &b.last else { return false };
@@ -876,6 +917,24 @@ impl State {
             }
     }
 
+    pub(in crate::native) fn matches_delivery_control(&self, prior: &Self) -> bool {
+        let (Some(a), Some(b)) = (&prior.lifecycle, &self.lifecycle) else {
+            return false;
+        };
+        b.before == a.parent()
+            && b.revision > a.revision
+            && b.source_revision == a.source_revision
+            && b.delivery_revision == Some(self.delivery_revision())
+            && prior.delivery_revision().checked_add(1) == Some(self.delivery_revision())
+            && a.pending().is_none()
+            && b.pending().is_none()
+            && a.last == b.last
+            && a.coverage == b.coverage
+            && a.same_result(b)
+            && self.same_source(prior, a, b)
+            && self.delivery_follows(prior, "delivery")
+    }
+
     pub(super) fn matches_extension(&self, prior: &Self) -> bool {
         let (Some(a), Some(b)) = (&prior.lifecycle, &self.lifecycle) else {
             return self.online() == prior.online();
@@ -883,6 +942,8 @@ impl State {
         if a.query() != b.query()
             || b.before != a.parent()
             || b.source_revision != b.revision
+            || b.delivery_revision != a.delivery_revision
+            || !self.delivery_follows(prior, "data")
             || !replay(
                 &a.coverage,
                 std::iter::once(self.receipt.2.as_slice()),
@@ -1104,6 +1165,20 @@ impl State {
         l.cancel(at, why)
     }
 
+    pub(in crate::native) fn begin_delivery(&mut self) -> Outcome<()> {
+        if !self.delivering() || self.pending() {
+            return Err("delivery control during pending build".into());
+        }
+        let revision = self.delivery_revision();
+        let l = self.lifecycle.as_mut().ok_or("missing online head")?;
+        if l.delivery_revision.unwrap_or(0).checked_add(1) != Some(revision) {
+            return Err("wrong delivery revision".into());
+        }
+        l.begin(false)?;
+        l.delivery_revision = Some(revision);
+        Ok(())
+    }
+
     pub(in crate::native) fn select(&mut self, cmd: Control, epoch: u64) -> Outcome<()> {
         if !matches!(self.decide(cmd, epoch), Decision::Start | Decision::Finish) {
             return Err("stale lifecycle control".into());
@@ -1166,7 +1241,7 @@ impl State {
     pub(in crate::native) fn control_batch(&self) -> Outcome<WriteBatch> {
         self.validate_lifecycle(self.counts())?;
         let mut batch = WriteBatch::new();
-        let bytes = to_vec(&(self, self.counts()))?;
+        let bytes = self.encode_head()?;
         if bytes.len() > self.head_limit() {
             return Err("control head capacity".into());
         }

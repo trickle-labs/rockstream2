@@ -725,3 +725,137 @@ fn full_width_receipt_and_snapshot_leave_room_for_terminal_control() -> Outcome<
     s.control_batch()?;
     Ok(())
 }
+
+#[test]
+fn delivery_only_revisions_can_precede_and_repeat_before_first_build() {
+    let point = Boundary {
+        sequence: 1,
+        end: SourceEnd(1),
+        xid: 0,
+    };
+    let seed = Lifecycle {
+        revision: 1,
+        source_revision: 1,
+        ..Default::default()
+    };
+    let mut first = Lifecycle {
+        revision: 2,
+        source_revision: 1,
+        delivery_revision: Some(1),
+        before: seed.parent(),
+        ..Default::default()
+    };
+    assert!(first.legal(point));
+    let second = Lifecycle {
+        revision: 3,
+        source_revision: 1,
+        delivery_revision: Some(2),
+        before: first.parent(),
+        ..Default::default()
+    };
+    assert!(second.legal(point));
+    first.delivery_revision = Some(3);
+    assert!(!first.legal(point));
+}
+
+#[test]
+fn delivery_revision_survives_source_advances() {
+    let seed = Lifecycle {
+        revision: 1,
+        source_revision: 1,
+        ..Default::default()
+    };
+    let registered = Lifecycle {
+        revision: 2,
+        source_revision: 1,
+        delivery_revision: Some(1),
+        before: seed.parent(),
+        ..Default::default()
+    };
+    let after_input = Lifecycle {
+        revision: 3,
+        source_revision: 3,
+        delivery_revision: Some(1),
+        before: registered.parent(),
+        ..Default::default()
+    };
+    assert!(after_input.legal(Boundary {
+        sequence: 2,
+        end: SourceEnd(2),
+        xid: 1,
+    }));
+    let acknowledged = Lifecycle {
+        revision: 4,
+        source_revision: 3,
+        delivery_revision: Some(2),
+        before: after_input.parent(),
+        ..Default::default()
+    };
+    assert!(acknowledged.legal(Boundary {
+        sequence: 2,
+        end: SourceEnd(2),
+        xid: 1,
+    }));
+}
+
+#[test]
+fn delivery_controls_reserve_lifetime_operations_and_separate_finish() {
+    let point = Boundary {
+        sequence: 3,
+        end: SourceEnd(3),
+        xid: 2,
+    };
+    let intent = || Intent {
+        id: Operation(2),
+        parent: Some(Selected {
+            generation: Generation(1),
+            plan: Plan::Scan,
+        }),
+        start: Boundary {
+            sequence: 2,
+            end: SourceEnd(2),
+            xid: 1,
+        },
+        phase: Phase::Active(point),
+    };
+    let before = Parent {
+        revision: 6,
+        delivery_revision: Some(1),
+        operation: Operation(2),
+        active: Some(Selected {
+            generation: Generation(2),
+            plan: Plan::Indexed,
+        }),
+        pending: false,
+    };
+    let at_limit = Lifecycle {
+        revision: 8,
+        source_revision: 3,
+        delivery_revision: Some(2),
+        before,
+        last: Some(intent()),
+        ..Default::default()
+    };
+    assert!(at_limit.legal(point));
+
+    let over_limit = Lifecycle {
+        revision: 7,
+        source_revision: 3,
+        delivery_revision: Some(2),
+        before,
+        last: Some(intent()),
+        ..Default::default()
+    };
+    assert!(!over_limit.legal(point));
+}
+
+#[test]
+fn legacy_lifecycle_serialization_omits_delivery_revision() -> Outcome<()> {
+    let bytes = serde_json::to_vec(&Lifecycle::default())?;
+    assert!(
+        !bytes
+            .windows(b"delivery_revision".len())
+            .any(|window| window == b"delivery_revision")
+    );
+    Ok(())
+}
