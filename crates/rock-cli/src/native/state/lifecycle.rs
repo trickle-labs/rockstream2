@@ -739,3 +739,6 @@ pub(in crate::native) fn activation_work(fresh: bool) -> Outcome<usize> {
         .checked_add(head_restore_work(MAX_OVERLAP_HEAD)?)
         .ok_or_else(|| "view work overflow".into())
 }
+
+#[cfg(test)]
+mod tests;
