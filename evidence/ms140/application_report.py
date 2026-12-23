@@ -18,7 +18,7 @@ SCHEDULES = {
     'combined': [f'{h}-{v}' for h in ('A', 'B') for v in ('drop', 'lose')],
     'sql': [f'{mode}-{q}' for q in range(1, 11) for mode in ('cdc', 'direct')],
     'faults': ['register-lost', 'register-dropped', 'ack-snapshot-lost', 'ack-live-lost', 'expiry-renew-replay', 'cancel-live-lost'],
-    'transitions': ['replacement-drop', 'cancel-cold'],
+    'transitions': ['replacement-drop', 'cancel-cold', 'auto-progress', 'lag-grace'],
     'lineage': [case for reason in ('idle_timeout', 'wal_removed') for case in (reason, reason + '-new-source')],
     'direct': ['direct-pin-cold'],
     'reclaim': ['failed-aged-delete-recovery'],
@@ -30,7 +30,9 @@ OBSERVATIONS = ('ms140_limits_handoff', 'ms140_limits_accepted', 'ms140_limits_r
     'ms140_sql_view', 'ms140_sql_continued', 'ms140_direct_replay', 'ms140_combined_applied', 'ms140_combined_fault_hit',
     'ms140_combined_recovered', 'ms140_combined_complete', 'ms140_fault_hit', 'ms140_fault_resolved',
     'ms140_fault_cold_worker', 'ms140_fault_retry', 'ms140_expiry_renewal_won', 'ms140_expiry_renewal_lost',
-    'ms140_transition_drop', 'ms140_transition_recreated', 'ms140_transition_backfill_interrupted',
+    'ms140_transition_auto_started', 'ms140_transition_auto_verified', 'ms140_transition_auto_active',
+    'ms140_transition_auto_update', 'ms140_transition_lag_pending', 'ms140_transition_lag_cancelled',
+    'ms140_transition_lag_result', 'ms140_transition_drop', 'ms140_transition_recreated', 'ms140_transition_backfill_interrupted',
     'ms140_transition_cold_cancelled', 'ms140_lineage_fault_hit', 'ms140_lineage_old_head',
     'ms140_lineage_rebootstrap', 'ms140_direct_receipt', 'ms140_direct_results',
     'ms140_direct_missing_required_object', 'ms140_direct_recovered', 'ms140_reclaim_delete_failed',
@@ -371,6 +373,36 @@ def reduce_case(rows, campaign, expected, pins):
             else:
                 need(retry.get('cancelled') is True and retry.get('healthy_slot') == 1
                      and retry.get('distinct_update') is True, 'fault retry mismatch')
+    elif expected == 'auto-progress':
+        required = ('ms140_transition_auto_started', 'ms140_transition_auto_verified',
+                    'ms140_transition_auto_active', 'ms140_transition_auto_update')
+        start_auto, verified, active, update = (one(e) for e in required)
+        applied = all_of('ms140_combined_applied')
+        copies = [[r.get('boundary') for r in applied if r.get('slot') == slot] for slot in (0, 1)]
+        need(len(copies[0]) == 4 and copies[0] == copies[1]
+             and start_auto.get('boundary') == copies[0][0] and start_auto.get('fault_unset') is True
+             and verified.get('status') == 'verified' and verified.get('manual_progress_commands') == 0
+             and verified.get('boundary') == active.get('boundary') == copies[0][2]
+             and active.get('plan') == 'indexed' and active.get('generation') == 2
+             and update.get('boundary') == copies[0][-1] and update.get('protected_pin') is True
+             and update.get('indexed_view_verified') is True
+             and start_auto.get('active_slots') == update.get('slots') == [0, 1]
+             and type(verified.get('automatic_polls')) is int and verified['automatic_polls'] >= 1
+             and [r.get('fault', 'missing') for r in all_of('start')] == [None], 'automatic progress mismatch')
+    elif expected == 'lag-grace':
+        required = ('ms140_transition_lag_pending', 'ms140_transition_lag_cancelled', 'ms140_transition_lag_result')
+        queued, cancelled, outcome = (one(e) for e in required)
+        cuts = [r.get('boundary') for r in all_of('ms140_combined_applied') if r.get('slot') == 0]
+        need(len(cuts) == 5 and all(type(c) is list and len(c) == 3 and c[0] == i for i, c in enumerate(cuts, 1))
+             and queued.get('boundary') == cancelled.get('head_before_d') == cuts[3]
+             and queued.get('ack_status') == 'pending' and cancelled.get('source_cut_held') == cuts[3][1]
+             and cancelled.get('reason') == 'capacity' and cancelled.get('status') == 'cancelled'
+             and cancelled.get('d_queued') == outcome.get('slot0_boundary') == cuts[4]
+             and outcome.get('slot0_status') == 'Tail' and outcome.get('only_disconnected_expired') is True
+             and outcome.get('slot1_error') == outcome.get('slot1_pull_error') == 'RS_CURSOR_EXPIRED'
+             and cancelled.get('response_elapsed_ms') == outcome.get('response_elapsed_ms')
+             and type(outcome.get('response_elapsed_ms')) is int and 0 <= outcome['response_elapsed_ms'] <= 2000,
+             'responsive or disconnected delivery mismatch')
     else:
         required = (('ms140_transition_drop', 'ms140_transition_recreated', 'ms140_transition_pin_observation')
                     if expected == 'replacement-drop' else ('ms140_transition_backfill_interrupted', 'ms140_transition_cold_cancelled'))
@@ -390,7 +422,7 @@ def reduce_case(rows, campaign, expected, pins):
              and all(type(b.get('bags')) is dict and b.get('boundary') == a.get('boundary')
                      and b.get('slot') == a.get('slot') and rows.index(b) < rows.index(a)
                      for b, a in zip(bags, applied)), 'client transcript missing or mismatched')
-    if campaign == 'transitions':
+    if campaign == 'transitions' and expected in ('replacement-drop', 'cancel-cold'):
         inspection = one('ms140_transition_inspection')
         if expected == 'replacement-drop':
             recreated, retirement = one('ms140_transition_recreated'), one('ms140_retirement_control')
@@ -414,6 +446,8 @@ def reduce_case(rows, campaign, expected, pins):
                    'complete_child_selected', 'old_pin_released', 'source_disabled', 'predecessor_excluded',
                    'drain_verified', 'local_state_shared', 'elapsed_ns', 'old_generation_denied', 'pending_ack',
                    'stale_cursor_rejected', 'healthy_subscriber_after_cancel', 'pin_released',
+                   'manual_progress_commands', 'automatic_polls', 'active_slots', 'fault_unset',
+                   'source_cut_held', 'response_elapsed_ms', 'responsive_continued', 'only_disconnected_expired',
                    'changes', 'bytes', 'max_frame_bytes', 'confirmed', 'attempted', 'parent', 'seed', 'a', 'b',
                    'pinned', 'lag', 'duplicate', 'slot', 'frames_before_revocation', 'last', 'earliest', 'mapping')
     def safe(value):

@@ -144,6 +144,42 @@ class Controls(unittest.TestCase):
             with self.subTest(event=event):
                 self.assertEqual(check([r for r in rows if r['event'] != event]), 'incomplete')
 
+    def test_progress_requires_two_clients_or_distinguished_expiry(self):
+        cuts = [[i, 100*i, i] for i in range(1, 6)]
+        auto = [dict(event='start', fault=None),
+                dict(event='ms140_transition_auto_started', boundary=cuts[0], fault_unset=True, active_slots=[0, 1]),
+                dict(event='ms140_transition_auto_verified', status='verified', boundary=cuts[2],
+                     manual_progress_commands=0, automatic_polls=1),
+                dict(event='ms140_transition_auto_active', boundary=cuts[2], plan='indexed', generation=2),
+                dict(event='ms140_transition_auto_update', boundary=cuts[3], protected_pin=True,
+                     indexed_view_verified=True, slots=[0, 1])]
+        lag = [dict(event='ms140_transition_lag_pending', ack_status='pending', boundary=cuts[3]),
+               dict(event='ms140_transition_lag_cancelled', head_before_d=cuts[3], source_cut_held=400,
+                    reason='capacity', status='cancelled', d_queued=cuts[4], response_elapsed_ms=2000),
+               dict(event='ms140_transition_lag_result', slot0_status='Tail', slot0_boundary=cuts[4],
+                    slot1_error='RS_CURSOR_EXPIRED', slot1_pull_error='RS_CURSOR_EXPIRED',
+                    only_disconnected_expired=True, response_elapsed_ms=2000)]
+        for case, markers, slots, length in [('auto-progress', auto, (0, 1), 4), ('lag-grace', lag, (0,), 5)]:
+            rows = fixture()
+            for row in rows:
+                if row['event'] in ('ms140_case', 'ms140_case_complete'):
+                    row.update(campaign='transitions', case=case)
+            for cut in cuts[:length]:
+                for slot in slots:
+                    rows[-1:-1] = [dict(event='ms140_client_frame', kind=k) for k in ('begin', 'rows', 'end')]
+                    rows[-1:-1] = [dict(event='ms140_client_bags', slot=slot, boundary=cut, bags={}),
+                                   dict(event='ms140_combined_applied', slot=slot, boundary=cut)]
+            rows[-1:-1] = markers
+            status = lambda r: report.reduce_case(r, 'transitions', case, PINS)['status']
+            self.assertEqual(status(rows), 'observed')
+            for marker in markers:
+                self.assertEqual(status([r for r in rows if r is not marker]), 'incomplete')
+            if case == 'auto-progress':
+                auto[2]['manual_progress_commands'] = 1
+            else:
+                lag[1]['response_elapsed_ms'] = lag[2]['response_elapsed_ms'] = 2001
+            self.assertEqual(status(rows), 'incomplete')
+
     def test_missing_cleanup_pin_and_observation(self):
         for event in ('cleanup_verified', 'fixture_pin', 'ms140_cold'):
             rows = [r for r in fixture() if r['event'] != event]

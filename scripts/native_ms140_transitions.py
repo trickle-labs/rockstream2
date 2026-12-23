@@ -341,7 +341,7 @@ def lag_grace(run, base, proof):
                 responsive.ack(ask)
                 responsive.unit(ask, states[0], sales(states[0]))
                 responsive.ack(ask)
-                response_ms = (time.monotonic_ns() - response_started) // 1_000_000
+                response_ms = (time.monotonic_ns() - response_started + 999_999) // 1_000_000
                 require(response_ms <= 2000,
                         f'responsive subscriber exceeded the two-second window: {response_ms} ms')
                 slot0_before_d = _slot_status(ask, responsive)
