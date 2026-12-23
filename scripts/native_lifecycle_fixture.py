@@ -133,6 +133,44 @@ def healthy(port):
     return result.returncode == 0 and result.stdout == "200"
 
 
+def remove_key_material(key_dir, expected_files):
+    """Remove only the private fixture key files whose custody was recorded."""
+    directory = key_dir.lstat()
+    if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.getuid()
+            or stat.S_IMODE(directory.st_mode) != 0o700):
+        raise RuntimeError("key custody lost")
+    expected_files = [(Path(path), identity) for path, identity in expected_files]
+    expected_paths = [path for path, _ in expected_files]
+    if (len(set(expected_paths)) != len(expected_paths)
+            or any(path.parent != key_dir for path in expected_paths)
+            or set(key_dir.iterdir()) != set(expected_paths)):
+        raise RuntimeError("key custody lost")
+    for path, identity in expected_files:
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_size != 32 or (info.st_dev, info.st_ino) != identity):
+            raise RuntimeError("key custody lost")
+    for path in expected_paths:
+        path.unlink()
+    key_dir.rmdir()
+
+
+def record_pending_ms140(run):
+    """Retain diagnostics from every store that has not completed shutdown."""
+    stores = [("predecessor", run.bucket)]
+    successor = getattr(run, "ms140_successor_bucket", None)
+    if successor is not None and not getattr(run, "ms140_successor_closed", False):
+        stores.append(("successor", successor))
+    for installation, bucket in stores:
+        replacement.record(
+            "ms140_pending_mutations", installation=installation, store=bucket.name,
+            inventory=bucket.inventory_snapshot(), stats=bucket.stats(allow_error=True),
+            marker_puts=list(bucket.marker_puts), mutations=list(bucket.mutation_events),
+            truncated=bucket.mutation_truncated,
+        )
+
+
 def interrupted(error):
     while error is not None:
         if isinstance(error, (InterruptedError, KeyboardInterrupt, SystemExit)):
@@ -188,13 +226,16 @@ def cleanup(fixture_id, container_name, network_name):
 
 
 @contextmanager
-def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case):
+def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case, *, predecessor=False):
     if (not re.fullmatch(r"[0-9a-f]{40}", revision or "")
             or not re.fullmatch(r"[0-9a-f]{64}", tree_sha256 or "")
             or not re.fullmatch(r"[0-9a-f]{64}", binary_sha256 or "")
             or type(count) is not int or count not in (0, 5)
             or type(case) is not str or not re.fullmatch(r"[a-z0-9_-]{1,32}", case)):
         raise ValueError("invalid fixture parameters")
+    if predecessor and case != "lifecycle":
+        raise ValueError("invalid predecessor fixture")
+    guarded = predecessor or case == "ms140"
     binary = binary.resolve(strict=True)
     if not binary.is_file() or hashlib.sha256(binary.read_bytes()).hexdigest() != binary_sha256:
         raise ValueError("binary pin mismatch")
@@ -241,7 +282,7 @@ def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case):
                 raise RuntimeError("Silo endpoint is not loopback-only")
             port = int(bindings[0]["HostPort"])
             with replacement.backend(port, cid, fixture_id, require_internal=False,
-                                     preserve_on_failure=case == "ms140") as store:
+                                     preserve_on_failure=guarded) as store:
                 stage = "health"
                 deadline = time.monotonic() + 30
                 for attempt in range(1, 31):
@@ -260,6 +301,10 @@ def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case):
                 with base.scenario(binary, store, case, bounded=True) as (raw, _):
                     run = replacement.Run(raw, count, case)
                     if case == "ms140":
+                        run.silo_id = cid
+                        run.ms140_origin = (time.time_ns() - time.clock_gettime_ns(time.CLOCK_MONOTONIC)) // 1_000_000
+                        replacement.record("ms140_clock", origin_ms=run.ms140_origin, uncertainty_ms=100)
+                    if guarded:
                         run.bucket.trace_mutations = True
                         initial = run.bucket.inventory()
                         replacement.require(not initial, "MS-140 fixture bucket is not empty")
@@ -271,27 +316,46 @@ def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case):
                                                mutations=run.bucket.mutation_events[recorded[0]:],
                                                truncated=run.bucket.mutation_truncated)
                             recorded[0] = len(run.bucket.mutation_events)
+                            if predecessor:
+                                replacement.require(not run.bucket.mutation_truncated
+                                                    and stats["transport_failure_total"] == 0,
+                                                    "incomplete predecessor trace or failed transport")
                         run.bucket.stop_observer = record_close
                     replacement.record_fixture_pin(run, case, revision, tree_sha256, binary_sha256, PG_SETTINGS)
                     if case == "ms140":
                         key_dir = Path(tempfile.mkdtemp(dir="/private/tmp", prefix="ms140-key-"))
                         run.ms140_key = key_dir / "key"
+                        run.ms140_additional_key_files = []
                         fd = os.open(run.ms140_key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                         with os.fdopen(fd, "wb") as key:
                             key.write(os.urandom(32))
                         info = run.ms140_key.lstat()
                         run.ms140_key_identity = (info.st_dev, info.st_ino)
+                        run.ms140_principal_files = [key_dir / f"principal-{i}" for i in range(3)]
+                        run.ms140_principal_identities = []
+                        run.ms140_credentials = []
+                        for path in run.ms140_principal_files:
+                            credential = os.urandom(16).hex()
+                            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                            with os.fdopen(fd, "w", encoding="ascii") as principal:
+                                principal.write(credential)
+                            info = path.lstat()
+                            run.ms140_principal_identities.append((info.st_dev, info.st_ino))
+                            run.ms140_credentials.append(credential)
+                        from native_ms130_oracle import SQL
+                        run.ms140_sql = SQL[0]
+                        run.ms140_target = "sales"
+                        run.ms140_direct = False
                         yield run, base, replacement
                     else:
                         yield run, base, replacement
         except BaseException as error:
-            reconcile = launch_pending or interrupted(error) or case == "ms140"
+            reconcile = launch_pending or interrupted(error) or guarded
             frames = traceback.extract_tb(error.__traceback__, limit=-12)
             replacement.record("failure", kind=type(error).__name__,
                                locations=[(Path(f.filename).name, f.lineno, f.name) for f in frames])
-            if case == "ms140" and run is not None:
-                replacement.record("ms140_pending_mutations", mutations=run.bucket.mutation_events,
-                                   truncated=run.bucket.mutation_truncated)
+            if guarded and run is not None:
+                record_pending_ms140(run)
             if launch_pending or interrupted(error):
                 raise
             raise RuntimeError("fixture or case failed; raw diagnostics suppressed") from None
@@ -307,6 +371,12 @@ def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case):
                     check_daemon()
                     cleanup(fixture_id, container_name, network_name)
                     check_daemon()
+                    if key_dir is not None:
+                        expected_keys = [(run.ms140_key, run.ms140_key_identity)]
+                        expected_keys.extend(zip(run.ms140_principal_files,
+                                                 run.ms140_principal_identities))
+                        expected_keys.extend(run.ms140_additional_key_files)
+                        remove_key_material(key_dir, expected_keys)
                 except BaseException:
                     replacement.record("reconciliation_required", fixture_id=fixture_id, stage="cleanup",
                                        network_name=network_name, container_name=container_name,
@@ -315,6 +385,3 @@ def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case):
                         replacement.record("key_custody", directory=str(key_dir))
                     raise
                 replacement.record("cleanup_verified", fixture_id=fixture_id)
-                if key_dir is not None:
-                    (key_dir / "key").unlink()
-                    key_dir.rmdir()

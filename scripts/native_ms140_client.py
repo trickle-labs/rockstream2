@@ -2,7 +2,10 @@
 
 
 class Client:
-    def __init__(self):
+    def __init__(self, binding):
+        if type(binding) is not str or not binding:
+            raise ValueError("invalid binding")
+        self.binding = binding
         self.bag = {}
         self.cursor = None
         self.boundary = None
@@ -13,10 +16,11 @@ class Client:
         self.pending = None
 
     def frame(self, frame, expected, snapshot):
-        keys = {'kind', 'snapshot', 'sequence', 'cut', 'xid', 'ordinal', 'rows', 'token'}
+        keys = {'kind', 'snapshot', 'sequence', 'cut', 'xid', 'ordinal', 'rows', 'token', 'binding', 'member', 'last'}
         if (type(frame) is not dict or set(frame) != keys or frame['snapshot'] is not snapshot
                 or any(type(frame[k]) is not int or frame[k] < 0
                        for k in ('sequence', 'cut', 'xid', 'ordinal'))
+                or frame['binding'] != self.binding or type(frame['last']) is not bool
                 or type(frame['rows']) is not list
                 or type(frame['token']) is not str or not frame['token']):
             raise AssertionError('invalid delivery frame')
@@ -24,7 +28,7 @@ class Client:
         if identity != expected or frame['kind'] not in ('begin', 'rows', 'end'):
             raise AssertionError('wrong delivery identity or kind')
         if frame['kind'] == 'begin':
-            if self.pending is not None or frame['ordinal'] != 0 or frame['rows']:
+            if self.pending is not None or frame['ordinal'] != 0 or frame['rows'] or frame['member'] is not None or frame['last']:
                 raise AssertionError('invalid begin')
             replay = identity == self.boundary
             if self.boundary is not None and not replay and identity[0] != self.boundary[0] + 1:
@@ -37,7 +41,8 @@ class Client:
             raise AssertionError('missing or reordered frame')
         self.pending[1] += 1
         if frame['kind'] == 'rows':
-            if len(frame['rows']) > 8:
+            if (len(frame['rows']) > 8 or frame['member'] != 'sales'
+                    or self.pending[5] or not frame['last']):
                 raise AssertionError('invalid rows frame')
             self.pending[5] = True
             for row in frame['rows']:
@@ -55,7 +60,7 @@ class Client:
                 else:
                     self.pending[2].pop(key, None)
             return None
-        if frame['rows'] or not self.pending[5]:
+        if frame['rows'] or not self.pending[5] or frame['member'] is not None or frame['last']:
             raise AssertionError('end contains rows')
         self.pending[3] = frame['token']
         return frame['token']

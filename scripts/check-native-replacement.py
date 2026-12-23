@@ -146,10 +146,13 @@ def verify_inspection(value, expected, count):
     return epoch
 
 
-def stop_at_idle(child, bucket):
-    # Freeze only manual crash cases. Intentional in-flight faults must keep their timing.
+def stop_at_idle(child, bucket, *, sql_gate=False, held_wal=False):
+    # One intentionally stalled WAL stays in flight across the crash. Require
+    # two quiet samples on both sides of the stop for all other traffic.
+    target = int(held_wal)
     deadline = time.monotonic() + 1
     signalled = stopped = False
+    waiting = resumed = False
     idle_at = None
     handlers = operations = None
     while time.monotonic() < deadline:
@@ -165,10 +168,27 @@ def stop_at_idle(child, bucket):
             stats = bucket.stats()
             require(not stats["transport_failure_total"], "transport failure before manual crash")
             handlers, operations = stats["wire_handler_iterations"], stats["operations_inflight"]
+            # A manual SQL crash can catch a maintenance connection before
+            # send. Let that worker finish once, still inside the same second.
+            if (sql_gate or held_wal) and stopped and not resumed and handlers == target + 1 and operations == target:
+                if waiting and stats["requests"] == before:
+                    record("manual_resume", requests=before, handlers=handlers)
+                    child.send_signal(signal.SIGCONT)
+                    resumed = True
+                    signalled = stopped = False
+                waiting = True
+            else:
+                waiting = False
             # A stopped client cannot finish sending a partially written request.
-            quiet = None if handlers or operations else stats["requests"]
+            quiet = stats["requests"] if handlers == operations == target else None
             if quiet is not None and idle_at == quiet:
                 if stopped:
+                    if held_wal:
+                        require(before == quiet and bucket.fault == "stall" and bucket.hit.is_set()
+                                and not bucket.discard.is_set(), "stalled WAL changed during freeze")
+                        record("ms140_held_stop", requests=quiet, before=before, handlers=handlers,
+                               operations=operations)
+                        return
                     record("manual_stop", requests=quiet, before=before)
                     return
                 before = quiet
@@ -230,14 +250,31 @@ class Run(base.Run):
                     from native_ms130_oracle import SQL
                     env["ROCKSTREAM_NATIVE_SQL"] = SQL[int(self.case[-1]) - 1]
                 elif self.case == "ms140":
-                    from native_ms130_oracle import SQL
                     info = self.ms140_key.lstat()
                     require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
                             and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600
                             and info.st_size == 32
                             and (info.st_dev, info.st_ino) == self.ms140_key_identity,
                             "MS-140 key custody lost")
-                    env["ROCKSTREAM_NATIVE_SQL"] = SQL[0]
+                    require(type(self.ms140_sql) is str and self.ms140_target in ("sales", "group", "view")
+                            and type(self.ms140_direct) is bool, "invalid MS-140 settings")
+                    require(len(self.ms140_principal_files) == len(self.ms140_principal_identities) == 3,
+                            "MS-140 principal custody lost")
+                    for i, (path, identity) in enumerate(zip(self.ms140_principal_files, self.ms140_principal_identities)):
+                        info = path.lstat()
+                        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                                and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600
+                                and info.st_size == 32 and (info.st_dev, info.st_ino) == identity,
+                                "MS-140 principal custody lost")
+                        env[f"ROCKSTREAM_NATIVE_PRINCIPAL_{i}"] = f"file:{path}"
+                    env["ROCKSTREAM_NATIVE_SQL"] = self.ms140_sql
+                    elapsed = time.clock_gettime_ns(time.CLOCK_MONOTONIC) // 1_000_000
+                    require(abs(time.time_ns() // 1_000_000 - elapsed - self.ms140_origin) <= 100,
+                            "delivery clock custody lost")
+                    env["ROCKSTREAM_NATIVE_CLOCK_ORIGIN_MS"] = str(self.ms140_origin)
+                    env["ROCKSTREAM_NATIVE_TARGET"] = self.ms140_target
+                    if self.ms140_direct:
+                        env["ROCKSTREAM_NATIVE_MS140_DIRECT"] = "1"
                     env["ROCKSTREAM_NATIVE_MS140"] = str(self.ms140_key)
                 del env["ROCKSTREAM_NATIVE_MS110"]
             elif self.case in ("ms105-twin0", "ms105-twin1", "ms105-unavailable",
@@ -264,6 +301,8 @@ class Run(base.Run):
                 stderr=diagnostics,
                 start_new_session=True,
             ) as child:
+                if self.case == "ms140":
+                    self.worker_pid = child.pid
                 deadline_hit = threading.Event()
 
                 def kill_group():
@@ -290,10 +329,22 @@ class Run(base.Run):
                     yield child
                 finally:
                     timer.cancel()
+                    if self.case == "ms140":
+                        self.worker_pid = None
                     if child.poll() is None:
                         kill_group()
                     child.wait(timeout=5)
-                    if child.returncode and child.stderr and not child.stderr.closed:
+                    if self.case == "ms140" and child.returncode and child.stderr and not child.stderr.closed:
+                        diagnostic = child.stderr.read(4096)
+                        guard = next((name for name in (
+                            "verified WAL or writer epoch requires exclusive native drain",
+                            "invalid online compaction", "invalid online binding",
+                            "delivery clock uncertain", "publication coverage",
+                            "activation deadline", "delivery image capacity",
+                            "wrong store identity", "discontinuous selected head",
+                        ) if name in diagnostic), None)
+                        record("ms140_exit", mode=mode, worker=self.workers, code=child.returncode, guard=guard)
+                    if self.case != "ms140" and child.returncode and child.stderr and not child.stderr.closed:
                         try:
                             text = child.stderr.read(4096)
                             if text:
@@ -321,13 +372,19 @@ class Run(base.Run):
             def bounded_ask(command=None):
                 self.check_budget(20)
                 result = ask(command)
+                if self.case=="ms140":
+                    sent, received=self.wire_bytes
+                    record("ms140_wire",sent=sent,received=received,worker=self.workers)
                 self.check_budget()
                 return result
 
             yield bounded_ask, child
             if ((self.case in ("lifecycle", "ms140") or self.case.startswith("ms130-")) and kwargs.get("kill") and kwargs.get("fault") == "manual"
                     and not kwargs.get("delayed")):
-                stop_at_idle(child, self.bucket)
+                if self.case == "ms140" and getattr(self, "ms140_sql_gate", False):
+                    stop_at_idle(child, self.bucket, sql_gate=True)
+                else:
+                    stop_at_idle(child, self.bucket)
         self.check_budget()
 
     def reject(self, reason, mode="resume", exclusive=True):
@@ -1652,7 +1709,7 @@ def drain_process(
         )
         equal(operation_class_delta["manifest"]["PUT"]["requests"], 1)
         new_objects = {key: size for key, size in interrupted_inventory.items() if key not in before}
-        namespace = "ms130-v1" if run.case.startswith("ms130-") else "ms120-v1" if run.case == "lifecycle" else "ms110-v3"
+        namespace = "ms140-v2" if run.case == "ms140" else "ms130-v1" if run.case.startswith("ms130-") else "ms120-v1" if run.case == "lifecycle" else "ms110-v3"
         manifest_prefix = f"{namespace}/{run.bucket.name}/manifest/"
         before_manifest_ids = [
             int(Path(key).stem) for key in before if key.startswith(manifest_prefix)
@@ -1756,6 +1813,9 @@ def record_fixture_pin(run, case, source_revision, source_tree_sha256, binary_sh
     ).hexdigest()
     require(binary_hash == binary_sha256, "binary hash mismatch")
     require(settings_hash == pg_settings_sha256, "PostgreSQL settings hash mismatch")
+    if case=="ms140":
+        equal(run.sql("SHOW track_commit_timestamp"),"on")
+        record("ms140_commit_clock",enabled=True)
     require(source_revision == source, "source revision mismatch")
     require(source_tree_sha256 == tree, "source tree hash mismatch")
     starting_inventory = run.bucket.inventory()
@@ -2369,9 +2429,10 @@ def low577_recovery(run, source_revision, source_tree_sha256, binary_sha256, pg_
 
 
 def reference_keys(run, refs):
-    namespace = ("ms140-v1" if run.case == "ms140" else "ms130-v1" if run.case.startswith("ms130-")
+    namespace = ("ms140-v2" if run.case == "ms140" else "ms130-v1" if run.case.startswith("ms130-")
                  else "ms120-v1" if run.case == "lifecycle" else "ms110-v3")
-    prefix = f"{namespace}/{run.bucket.name}/"
+    marker = "direct-" if run.case == "ms140" and getattr(run, "ms140_direct", False) else ""
+    prefix = f"{namespace}/{marker}{run.bucket.name}/"
     required = set()
     for manifest in [refs["head"], *refs["protected"]]:
         require(not manifest["segments"] and not manifest["external_dbs"], "unexpected reference")
@@ -2611,7 +2672,7 @@ def seed_inventory(run, objects, byte_count, cutoff_ms, eligible_objects=None, e
         require(remaining - eligible_bytes <= newer_count * (2 << 20), "newer fixture payload capacity")
     else:
         require(remaining <= additions * (2 << 20), "physical fixture object payload capacity")
-    namespace = "ms130-v1" if run.case.startswith("ms130-") else "ms120-v1" if run.case == "lifecycle" else "ms110-v3"
+    namespace = "ms140-v2" if run.case == "ms140" else "ms130-v1" if run.case.startswith("ms130-") else "ms120-v1" if run.case == "lifecycle" else "ms110-v3"
     prefix = f"{namespace}/{run.bucket.name}/compacted/"
     ids = {Path(key).stem for key in before if key.startswith(prefix)}
     eligible, newer = [], None

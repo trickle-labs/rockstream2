@@ -1,5 +1,5 @@
 use rock_core::{Field, FieldId, LogicalType, RelationId, Schema, decimal::DecimalType};
-use rock_sql::{ApplicationQuery, BindError, Relation, bind_application};
+use rock_sql::{ApplicationQuery, BindError, Relation, bind_application, bind_ms140_application};
 
 fn field(id: u64, name: &str, data_type: LogicalType, nullable: bool) -> Field {
     Field {
@@ -93,12 +93,18 @@ fn admits_only_the_seven_fixed_application_queries() {
     for (index, (query, sql, types)) in cases.into_iter().enumerate() {
         assert_eq!(query.id(), index as u8 + 1);
         assert_eq!(ApplicationQuery::from_id(query.id()), Some(query));
+        assert_eq!(ApplicationQuery::from_ms140_id(query.id()), Some(query));
         assert_eq!(query.sql(), sql);
         assert_eq!(query.output_types(), types);
         assert_eq!(bind_application(sql, &relations), Ok(query));
+        assert_eq!(bind_ms140_application(sql, &relations), Ok(query));
     }
     assert_eq!(ApplicationQuery::from_id(0), None);
     assert_eq!(ApplicationQuery::from_id(8), None);
+    assert_eq!(ApplicationQuery::from_id(9), None);
+    assert_eq!(ApplicationQuery::from_id(10), None);
+    assert_eq!(ApplicationQuery::from_ms140_id(0), None);
+    assert_eq!(ApplicationQuery::from_ms140_id(11), None);
 
     // Whitespace and a trailing terminator do not change the parsed fixed AST.
     assert_eq!(
@@ -237,4 +243,63 @@ fn rejects_a_catalog_that_is_not_the_ordered_w1g_schema() {
     ];
     assert!(bind_application(sql, &same_id).is_err());
     assert!(bind_application(sql, &valid[..1]).is_err());
+}
+
+#[test]
+fn admits_the_three_additional_ms140_application_queries() {
+    let customers = customer_schema();
+    let orders = order_schema();
+    let relations = relations(&customers, &orders);
+    let cases = [
+        (
+            ApplicationQuery::RegionalSales,
+            include_str!("../../../fixtures/w1g/query.sql"),
+            &["text", "bigint", "numeric"][..],
+        ),
+        (
+            ApplicationQuery::RegionalAvg,
+            "SELECT c.region, AVG(o.amount) FROM customers c JOIN orders o ON c.customer_id = o.customer_id GROUP BY c.region;",
+            &["text", "numeric"][..],
+        ),
+        (
+            ApplicationQuery::NotIn,
+            "SELECT c.region FROM customers c WHERE NULLIF(c.customer_id,0) NOT IN (SELECT NULLIF(o.customer_id,0) FROM orders o)",
+            &["text"][..],
+        ),
+    ];
+
+    for (index, (query, sql, types)) in cases.into_iter().enumerate() {
+        assert_eq!(query.id(), index as u8 + 8);
+        assert_eq!(ApplicationQuery::from_ms140_id(query.id()), Some(query));
+        assert_eq!(query.sql(), sql);
+        assert_eq!(query.output_types(), types);
+        assert_eq!(bind_ms140_application(sql, &relations), Ok(query));
+        assert_eq!(
+            bind_application(sql, &relations),
+            Err(BindError::Unsupported)
+        );
+    }
+}
+
+#[test]
+fn rejects_ms140_sql_changes_and_catalog_mismatches() {
+    let customers = customer_schema();
+    let orders = order_schema();
+    let relations = relations(&customers, &orders);
+    for sql in [
+        "SELECT c.region, COUNT(*) AS order_count, MAX(o.amount) AS revenue FROM customers c JOIN orders o ON c.customer_id = o.customer_id GROUP BY c.region;",
+        "SELECT c.region, AVG(o.amount) FROM customers c LEFT JOIN orders o ON c.customer_id = o.customer_id GROUP BY c.region;",
+        "SELECT c.region FROM customers c WHERE NULLIF(c.customer_id,1) NOT IN (SELECT NULLIF(o.customer_id,0) FROM orders o)",
+        "SELECT c.region FROM customers c WHERE NULLIF(c.customer_id,0) NOT IN (SELECT o.customer_id FROM orders o)",
+    ] {
+        assert_eq!(
+            bind_ms140_application(sql, &relations),
+            Err(BindError::Unsupported),
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        bind_ms140_application(ApplicationQuery::RegionalAvg.sql(), &relations[..1]),
+        Err(BindError::Unsupported)
+    );
 }

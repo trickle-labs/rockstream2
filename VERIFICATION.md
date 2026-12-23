@@ -89,6 +89,24 @@ at an authenticated application boundary.
 | INV-05/06/08/09 | [Frame selection](crates/rock-cli/src/native/state/delivery/protocol.rs) checks scope, position, tag and expiry. Only a valid end acknowledges a unit. Fail on altered [head identity](crates/rock-cli/src/native/state/seal.rs). | [Control cases](crates/rock-cli/src/native/state/delivery/tests.rs) cover idle registration, compaction gaps, expiry, old generation, partial and duplicate acknowledgement. The process case exercises revocation, wrong slot, lag three and four, collection and a cold survivor. Restore into another incarnation (INV-10) is excluded. |
 | INV-07 | [Admission](crates/rock-cli/src/native/subscription.rs) reserves work and checks the unflushed distance before the next ordinary append. Preserve the pending terminal grant. Refuse excess rows, work or storage. | [Cold test](crates/rock-cli/src/native/online/tests/delivery.rs) exercises 32 images, the 33rd refusal, large two-sided work rejection, four retained versions, expiration and shared hydration work. [Silo tracing](scripts/native_silo.py) observes mutation attempts through shutdown. Long-run settlement remains open. |
 
+**MS-140 application profile, development evidence map.** The newer
+[application reference](docs/reference/native.md#experimental-ms-140-application-profile)
+and [contract](docs/planning/ms140.md) extend the historical sales experiment
+above. These links identify code and checks, not a claim that the integrated
+candidate or G3a is qualified. Preserve the earlier experiment and its evidence.
+
+| Boundary | Enforcement and distinguishing checks |
+| --- | --- |
+| Direct identity and publication | [Direct commands](crates/rock-cli/src/native/direct.rs) validate generation, sequence and transaction bounds; [state](crates/rock-cli/src/native/state/direct.rs) validates keyed images and receipts. [Proof driver](scripts/native_ms140_direct_proof.py) and [driver controls](scripts/native_ms140_direct_proof_tests.py) cover retries and faults. Remote commit ambiguity still requires the specified real-process evidence. |
+| Authentication and grant revision | [Identity](crates/rock-cli/src/native/identity.rs) authenticates configured principals; [grant transitions](crates/rock-cli/src/native/state/delivery/access.rs) check member rights and terminate affected slots. [W19 driver](scripts/native_ms140_w19.py) and [controls](scripts/native_ms140_w19_tests.py) exercise group and revocation scenarios. |
+| Complete delivery and client application | [Protocol](crates/rock-cli/src/native/state/delivery/protocol.rs) validates positions and tokens; [output](crates/rock-cli/src/native/state/delivery/output.rs) constructs member changes. [Client](scripts/native_ms140_app.py) and [client tests](scripts/native_ms140_app_tests.py) stage complete units. [Delivery model](models/g2/delivery.qnt) and its [mapping](models/g2/README.md) include negative controls; model coverage does not substitute for backend tests. |
+| Recovery and limits | [Delivery admission and clock](crates/rock-cli/src/native/subscription.rs), [recovery](crates/rock-cli/src/native/recovery_tail.rs) and [physical budget](crates/rock-cli/src/native/recovery_budget.rs) enforce bounded operation and fail closed. [Fault driver](scripts/native_ms140_faults.py), [SQL driver](scripts/native_ms140_sql.py) and [combined driver](scripts/native_ms140_combined.py) identify candidate process evidence. Exact-boundary, negative-control and cold-recovery results must be recorded for the actual candidate. |
+
+The [requirement-to-evidence matrix](docs/planning/ms140.md#g3a-requirement-to-evidence-matrix)
+retains open Kubernetes, CDC, lifecycle, delivery, authorization and combined
+failure obligations. Process scripts, unit tests and prior v11 evidence do not
+alone establish those obligations or long-run reclamation.
+
 ## 3. Production architecture for deterministic verification
 
 - Keep semantic kernels and metadata transition functions pure where practical. Separate state transition decisions from side effects; keep one implementation of production semantics and one independently implemented oracle.

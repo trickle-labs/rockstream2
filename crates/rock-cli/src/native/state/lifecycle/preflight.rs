@@ -46,7 +46,7 @@ struct StateHead {
     delivery: Option<super::super::delivery::Delivery>,
 }
 
-const MAX_DELIVERY_BYTES: usize = 36 * 1024 - 160;
+const MAX_DELIVERY_BYTES: usize = super::super::seal::DELIVERY;
 
 #[derive(Deserialize)]
 struct Overlap {
@@ -192,6 +192,50 @@ mod tests {
 
     fn accepted(head: &Value) -> bool {
         preflight(&serde_json::to_vec(head).unwrap()).is_ok()
+    }
+
+    fn delivery_with_view(rows: usize, totals: usize) -> Value {
+        let mut state = super::super::State::new("source".into());
+        state.init_application(rock_sql::ApplicationQuery::RegionalSales);
+        state.init_delivery("test").unwrap();
+        let mut delivery = serde_json::to_value(state.delivery.as_ref().unwrap()).unwrap();
+        delivery["target"] = json!("view");
+        delivery["history"] = json!(
+            (0..4)
+                .map(|sequence| {
+                    let rows = (0..rows)
+                        .map(|i| json!([{"RegionalSales": [format!("r{i:02}"), 1, 1, 0]}, 1]))
+                        .collect::<Vec<_>>();
+                    let mut application = json!({"query": 136, "rows": rows});
+                    if totals != 0 {
+                        application["totals"] = (0..totals)
+                            .map(|i| (format!("t{i:02}"), json!([1, 1])))
+                            .collect::<serde_json::Map<_, _>>()
+                            .into();
+                    }
+                    json!({
+                        "delivery_sequence": sequence,
+                        "parent": sequence,
+                        "cut": sequence,
+                        "xid": 0,
+                        "logical": 1,
+                        "physical": 1,
+                        "mapping": 0,
+                        "rows": {"rows": {"view": application}}
+                    })
+                })
+                .collect::<Vec<_>>()
+        );
+        delivery
+    }
+
+    #[test]
+    fn cold_preflight_rejects_totals_in_each_view_delivery_position() {
+        let mut head = base();
+        head[0]["delivery"] = delivery_with_view(32, 0);
+        preflight(&serde_json::to_vec(&head).unwrap()).unwrap();
+        head[0]["delivery"] = delivery_with_view(32, 32);
+        assert!(!accepted(&head));
     }
 
     #[test]

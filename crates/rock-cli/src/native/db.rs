@@ -319,7 +319,7 @@ async fn prepare(
 ) -> Outcome<Prepared> {
     let online = super::online_profile()?;
     let version = if super::subscription::enabled() {
-        "ms140-v1"
+        "ms140-v2"
     } else if online {
         if query.is_some() {
             "ms130-v1"
@@ -337,7 +337,13 @@ async fn prepare(
     if drain && !online && version != "ms110-v3" {
         return Err("drain requires MS-110".into());
     }
-    let path = format!("{version}/{bucket}");
+    // Keep the caller's Silo bucket. Only the internal installation prefix differs.
+    let name = super::direct::store_prefix(
+        bucket,
+        super::direct::enabled(),
+        super::subscription::enabled(),
+    )?;
+    let path = format!("{version}/{name}");
     let budget = (online || version == "ms110-v3").then(|| Budget::new(&path));
     let store = match &budget {
         Some(b) => recovery_dispatch::store(port, bucket, Arc::new(b.clone()))?,

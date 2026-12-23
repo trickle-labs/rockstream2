@@ -870,6 +870,17 @@ fn delivery_after_inline_capacity_cancellation_keeps_the_fifth_input() -> Outcom
     s.init_application(ApplicationQuery::Left);
     s.init_delivery("test")?;
     s.apply(&mut e, &tx(1, vec![insert(Row::C(1, "North".into()))]))?;
+    for slot in 0..2 {
+        assert!(
+            s.delivery_request(
+                &format!("grant {slot} 1 1"),
+                crate::native::subscription::now()?
+            )?
+            .1
+        );
+        s.begin_delivery()?;
+        s.control_batch()?;
+    }
     build(&mut s, 1)?;
     for lsn in 2..=6 {
         s.apply_bound(
@@ -911,4 +922,14 @@ fn delivery_after_inline_capacity_cancellation_keeps_the_fifth_input() -> Outcom
         assert!(cold.validate_recovered_head(sizes).is_err());
     }
     Ok(())
+}
+
+#[test]
+fn response_window_blocks_even_noncanonical_catalog_commands() {
+    for command in [" build 2 1 3", "drop\t2 1 3", "activate 1 3"] {
+        assert!(Control::parse(command).unwrap().needs_idle_delivery());
+    }
+    for command in ["cancel 2", "status"] {
+        assert!(!Control::parse(command).unwrap().needs_idle_delivery());
+    }
 }

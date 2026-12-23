@@ -134,6 +134,9 @@ def exercise(run, base, proof, site, ms130_query=None):
             equal(run.slot_status()["confirmed"], current["cut"])
         else:
             equal(base.line(child.stderr), f"HIT {site}")
+            if site == "cancel-durable" and getattr(run, "case", None) == "ms140":
+                proof.stop_at_idle(child, run.bucket)
+                require(not select.select([child.stdout], [], [], 0)[0], "premature cancellation reply")
         if replay:
             equal(run.slot_status()["confirmed"], initial["cut"])
         record("fault_hit", site=site, command=blocked.split()[0], cut=current["cut"])

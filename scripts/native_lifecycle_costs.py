@@ -11,7 +11,7 @@ SETTLED_OBJECT_LIMIT = 18  # Leave space for both cycles before the next collect
 SETTLED_BYTE_LIMIT = 13 * (1 << 20) // 4
 
 
-def settle(run, ask, proof, cycle, previous):
+def settle(run, ask, proof, cycle, previous, *, midpoint=None):
     record, require = proof.record, proof.require
     prior_wal = {key for key,size in previous.items() if "/wal/" in key and size}
     started = time.monotonic_ns()
@@ -30,7 +30,12 @@ def settle(run, ask, proof, cycle, previous):
                latency_ns=time.monotonic_ns() - collect_start,
                live_objects=len(last), live_bytes=sum(last.values()),
                wal_count=stats["wal"])
-        if len(last) < SETTLED_OBJECT_LIMIT and prior_wal - {key for key in last if "/wal/" in key}:
+        # The MS-140 checkpoint can be created after flush. Allow a full
+        # two-second lifetime plus one second for asynchronous selection.
+        # Keep nine polls, with three left for the new L0 and deletion proof.
+        if midpoint is not None and attempt == 5:
+            midpoint(last)
+        if midpoint is None and len(last) < SETTLED_OBJECT_LIMIT and prior_wal - {key for key in last if "/wal/" in key}:
             break
     reclaimed = sorted(prior_wal - {key for key in last if "/wal/" in key})
     require(reclaimed, "no previous WAL keys reclaimed after flush and age")

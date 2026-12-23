@@ -1,4 +1,4 @@
-"""First bounded sales-only MS-140 replay on the exclusive MS-120 fixture."""
+"""Bounded MS-140 application exercises on the exclusive MS-120 fixture."""
 import argparse
 import hashlib
 import json
@@ -13,38 +13,42 @@ from native_ms140_oracle import boundary, sales
 
 
 class Subscription:
-    def __init__(self, principal, record):
+    def __init__(self, principal, credential, record):
         self.record = record
+        self.credential = credential
         self.principal = principal
         self.generation = 0
         self.request = 0
-        self.client = Client()
+        self.client = None
         self.token = None
 
     def mutate(self, ask, operation, token=None):
-        self.request += 1
-        command = f'sub {self.principal} {self.generation} {self.request} {operation}'
+        request = self.request + 1
+        command = f'app {self.principal} {self.credential} {self.generation} {request} {operation}'
         start = time.monotonic_ns()
         result = ask(command + (f' {token}' if token is not None else ''))
         self.record('ms140_control', slot=self.principal, operation=operation,
-                    request=self.request, latency_ns=time.monotonic_ns() - start,
-                    success=result.get('status') in ('registered', 'acked', 'cancelled', 'revoked'))
+                    request=request, latency_ns=time.monotonic_ns() - start,
+                    success=result.get('status') in ('registered', 'acked', 'cancelled', 'renewed'))
+        if 'error' not in result and result.get('status') != 'pending':
+            self.request = request
         return result
 
     def register(self, ask):
         result = self.mutate(ask, 'register')
-        if (type(result) is not dict or set(result) != {'status', 'generation', 'token'}
-                or result['status'] != 'registered' or result['generation'] != 1
-                or type(result['token']) is not str or not result['token']):
+        if (type(result) is not dict or set(result) != {'status', 'generation', 'token', 'binding'}
+                or result['status'] != 'registered' or result['generation'] != self.generation + 1
+                or any(type(result[k]) is not str or not result[k] for k in ('token', 'binding'))):
             raise AssertionError('registration failed')
         self.generation = result['generation']
         self.token = result['token']
+        self.client = Client(result['binding'])
 
     def pull(self, ask, token):
         start = time.monotonic_ns()
-        frame = ask(f'sub {self.principal} {self.generation} 0 pull {token}')
+        frame = ask(f'app {self.principal} {self.credential} {self.generation} 0 pull {token}')
         self.record('ms140_pull', slot=self.principal, latency_ns=time.monotonic_ns()-start,
-                    bytes=len(json.dumps(frame, separators=(',', ':')).encode()))
+                    encoded_json_bytes=len(json.dumps(frame, separators=(',', ':')).encode()))
         return frame
 
     def apply(self, token, state):
@@ -56,8 +60,11 @@ class Subscription:
 
     def unit(self, ask, state, snapshot=False, stop_after=None):
         token = self.token
+        encoded_bytes = 0
+        duplicate = self.client.boundary == boundary(state)
         for index in range(10):
             value = self.pull(ask, token)
+            encoded_bytes += len(json.dumps(value, separators=(',', ':')).encode())
             end = self.client.frame(value, boundary(state), snapshot)
             if value['kind'] == 'rows':
                 # The W5 workload fits one page. Check even the page discarded on loss.
@@ -75,6 +82,8 @@ class Subscription:
                 return token
             if end is not None:
                 self.apply(end, state)
+                self.record('ms140_unit_bytes', slot=self.principal, boundary=boundary(state),
+                            encoded_json_bytes=encoded_bytes, duplicate=duplicate, snapshot=snapshot)
                 return end
         raise AssertionError('frame limit exceeded')
 
@@ -84,7 +93,9 @@ class Subscription:
 
 
 def error(value, code=None):
-    if (type(value) is not dict or set(value) != {'error'}
+    if (type(value) is not dict or (set(value) != {'error'} and not
+            (value.get('error') == 'RS_CURSOR_EXPIRED' and set(value) ==
+             {'error', 'sqlstate', 'last', 'earliest', 'resnapshot'}))
             or type(value['error']) is not str or not value['error']
             or (code is not None and value['error'] != code)):
         raise AssertionError('expected explicit delivery error')
@@ -92,7 +103,7 @@ def error(value, code=None):
 
 def exercise(run, base, proof):
     equal, require, record = base.equal, proof.require, proof.record
-    slow, fast, revoked = (Subscription(i, record) for i in range(3))
+    slow, fast, revoked = (Subscription(i, run.ms140_credentials[i], record) for i in range(3))
     a = ("UPDATE customers SET region='South' WHERE customer_id=1;"
          "UPDATE orders SET amount=25 WHERE order_id=102;"
          "INSERT INTO orders VALUES (104,2,4); DELETE FROM orders WHERE order_id=103;")
@@ -118,13 +129,17 @@ def exercise(run, base, proof):
         registration_ms = time.time_ns() // 1_000_000
         started = time.monotonic_ns()
         for client in (slow, fast, revoked):
+            equal(ask(f'grant {client.principal} 1 1'), {'status': 'granted', 'revision': 1})
             client.register(ask)
-        equal(revoked.mutate(ask, 'revoke'), {'status': 'revoked'})
+        equal(ask('grant 2 2 0'), {'status': 'granted', 'revision': 2})
         error(revoked.pull(ask, revoked.token))
-        error(ask(f'sub 1 1 0 pull {slow.token}'))
-        error(ask(f'sub 0 2 0 pull {slow.token}'))
+        error(fast.pull(ask, slow.token))
+        error(ask(f'app 0 {slow.credential} 2 0 pull {slow.token}'))
         forged = slow.token[:-1] + ('A' if slow.token[-1] != 'A' else 'B')
         error(slow.pull(ask, forged))
+        wrong_tag = slow.token[:-1] + ('1' if slow.token[-1] == '0' else '0')
+        error(slow.pull(ask, wrong_tag))
+        record('ms140_invalid_tag_rejected')
         begin = slow.pull(ask, slow.token)
         slow.client.frame(begin, boundary(s), True)
         first = change(ask, s, a, keys)
@@ -142,7 +157,7 @@ def exercise(run, base, proof):
         fast.unit(ask, s, True)
         fast.ack(ask)
         partial = slow.unit(ask, first, stop_after=1)
-        error(ask(f'sub 0 1 3 ack {partial}'))
+        error(slow.mutate(ask, 'ack', partial))
         record('ms140_partial', boundary=boundary(first), previous=slow.client.boundary,
                partial_ack_rejected=True, revoked_denied=True, wrong_scope_denied=True, tamper_denied=True)
         fast.unit(ask, first)
@@ -255,12 +270,85 @@ def exercise(run, base, proof):
            inventory=inventory, objects=len(matching), remaining=0)
 
 
+def schedule(campaign):
+    """One reviewed schedule. Fresh installation per point."""
+    if campaign == 'predecessors':
+        import runpy
+        import native_lifecycle_faults as faults
+        import native_ms140_cdc as cdc
+        replay = runpy.run_path(str(Path(__file__).with_name('check-native-lifecycle.py')))['exercise']
+
+        def prior(run, base, proof):
+            replay(run, base, proof, verify_settlement=True)
+
+        return [('w5-0', prior, ()), ('w5-5', prior, ()),
+                ('publication', cdc.rejected_input, ('publication',)),
+                ('cancel-durable', faults.exercise, ('cancel-durable', 1))]
+    if campaign == 'application':
+        import native_ms140_w19 as group
+        import native_ms140_cdc as cdc
+        return [('sales', exercise, ()), ('w19', group.exercise, ())] + [
+            (case, cdc.exercise, (case,)) for case in cdc.CASES]
+    if campaign == 'limits':
+        import native_ms140_cdc as cdc
+        return [(case, cdc.exercise_limits, (case,)) for case in cdc.LIMIT_CASES]
+    if campaign == 'combined':
+        import native_ms140_combined as combined
+        return [(f'{history}-{"lose" if committed else "drop"}', combined.exercise, (history, committed))
+                for history in ('A', 'B') for committed in (False, True)]
+    if campaign == 'sql':
+        import native_ms140_sql as matrix
+        return [(f'{"direct" if direct else "cdc"}-{q}', matrix.exercise, (q, direct))
+                for q in range(1, 11) for direct in (False, True)]
+    if campaign == 'paired':
+        import runpy
+        from native_ms130_oracle import SQL
+        replay = runpy.run_path(str(Path(__file__).with_name('check-native-ms130.py')))['exercise']
+
+        def paired(run, base, proof, query, history):
+            run.ms140_sql = SQL[query - 1]
+            replay(run, base, proof, query, history)
+
+        return [(f'{q}-{history}', paired, (q, history))
+                for q in range(1, 8) for history in ('present', 'absent')]
+    if campaign == 'faults':
+        import native_ms140_faults as faults
+        return [(case, faults.exercise, (case,)) for case in faults.CASES]
+    if campaign == 'transitions':
+        import native_ms140_transitions as transitions
+        return [(case, transitions.exercise, (case,)) for case in transitions.CASES]
+    if campaign == 'lineage':
+        import native_ms140_lineage as lineage
+        return lineage.schedule(Subscription)
+    if campaign == 'direct':
+        import native_ms140_direct_proof as direct
+        return [(case, direct.exercise, (case,)) for case in direct.CASES]
+    if campaign == 'reclaim':
+        import native_ms140_reclaim as reclaim
+        return [(case, reclaim.exercise, (case,)) for case in reclaim.CASES]
+    if campaign == 'economics':
+        import native_ms140_costs as costs
+        return [(f'{arm}-{rep}', costs.exercise, (arm,)) for arm, rep in costs.schedule()]
+    raise ValueError('unrecognized campaign')
+
+
+def check_exclusion():
+    import socket
+    from native_lifecycle_fixture import lock_fixture, local_endpoint, check_daemon, ids
+    with lock_fixture(), local_endpoint(), socket.socket() as owner:
+        check_daemon()
+        if ids('container') or ids('network'):
+            raise RuntimeError('unreconciled fixture')
+        owner.bind(('127.0.0.1', 45483))
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, required=True)
     parser.add_argument('--binary-sha256', required=True)
     parser.add_argument('--source-revision', required=True)
     parser.add_argument('--source-tree-sha256', required=True)
+    parser.add_argument('--campaign', choices=('predecessors', 'application', 'limits', 'sql', 'economics', 'combined', 'faults', 'transitions', 'paired', 'direct', 'reclaim', 'lineage'), required=True)
     args = parser.parse_args()
     campaign_deadline = time.monotonic() + 45 * 60
     if time.monotonic() + 675 >= campaign_deadline:
@@ -269,12 +357,22 @@ if __name__ == '__main__':
         raise InterruptedError('campaign interrupted')
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(sig, interrupted)
-    with fixture(args.source_revision, args.source_tree_sha256, args.binary,
-                 args.binary_sha256, 5, 'ms140') as resources:
-        signal.signal(signal.SIGALRM, resources[1].timeout)
-        exercise(*resources)
-        proof = resources[2]
-        if (proof.source_pin(proof.ROOT) != (args.source_revision, args.source_tree_sha256)
-                or hashlib.sha256(args.binary.read_bytes()).hexdigest() != args.binary_sha256
-                or time.monotonic() >= campaign_deadline):
-            raise RuntimeError('campaign identity or deadline changed')
+    check_exclusion()
+    for case, execute, params in schedule(args.campaign):
+        if time.monotonic() + 675 >= campaign_deadline:
+            raise RuntimeError('campaign admission deadline')
+        predecessor = args.campaign == 'predecessors' and case in ('w5-0', 'w5-5')
+        with fixture(args.source_revision, args.source_tree_sha256, args.binary,
+                     args.binary_sha256, 0 if predecessor and case == 'w5-0' else 5,
+                     'lifecycle' if predecessor else 'ms140', predecessor=predecessor) as resources:
+            run, base, proof = resources
+            signal.signal(signal.SIGALRM, base.timeout)
+            proof.record('ms140_case', case=case, campaign=args.campaign, deadline=campaign_deadline)
+            execute(run, base, proof, *params)
+            if (proof.source_pin(proof.ROOT) != (args.source_revision, args.source_tree_sha256)
+                    or hashlib.sha256(args.binary.read_bytes()).hexdigest() != args.binary_sha256
+                    or run.bucket.mutation_truncated or time.monotonic() >= campaign_deadline):
+                raise RuntimeError('campaign identity, trace coverage or deadline changed')
+        check_exclusion()
+        proof.require(time.monotonic() < campaign_deadline, 'cleanup exceeded deadline')
+        proof.record('ms140_case_complete', case=case, campaign=args.campaign)

@@ -371,7 +371,11 @@ fn read_catalog(sql: &mut Connection, native: bool) -> Result<(String, [u32; 2],
           AND (a.atttypid<>25 OR a.attcollation='"C"'::regcollation)
         ORDER BY c.relname,a.attnum LIMIT 6"#,
     )?;
-    let mapping = catalog_mapping(native, super::online_profile().map_err(msg)?, rows.len())?;
+    let mapping = catalog_mapping(
+        native,
+        super::online_profile().map_err(msg)? && !super::subscription::enabled(),
+        rows.len(),
+    )?;
     let mut rel = [0; 2];
     let mut actual = rows.iter();
     for i in 0..2 {
@@ -1312,6 +1316,17 @@ mod tests {
         );
         assert_eq!(mixed.latest, 10);
 
+        // An UPDATE without the old tuple may never advance the certified end.
+        for tag in *b"NK" {
+            let mut missing = decoder();
+            missing.event(BEGIN, 0).unwrap();
+            let mut update = insert.to_vec();
+            update[0] = b'U';
+            update[5] = tag;
+            assert_eq!(missing.event(&update, 0), Err("full image required".into()));
+            assert_eq!(missing.latest, 10);
+        }
+
         let mut update = b"U\0\0\0\x02O".to_vec();
         update.extend_from_slice(&insert[6..]);
         update.extend_from_slice(b"t\0\0\0\x03old");
@@ -1428,6 +1443,37 @@ mod tests {
         assert_eq!(d.event(BEGIN, 0), Ok(None));
         assert_eq!(d.event(&[0; 16384], 0), Err("transaction bytes".into()));
         assert_eq!(d.latest, 10);
+    }
+
+    #[test]
+    fn transaction_byte_limit_includes_commit_without_advancing_on_excess() {
+        // Repeated valid Relation frames isolate aggregate decoder admission
+        // from the independent per-image and per-message limits.
+        let relation = b"R\0\0\0\x01public\0customers\0f\0\x02\x01customer_id\0\0\0\0\x14\xff\xff\xff\xff\x01region\0\0\0\0\x19\xff\xff\xff\xff";
+        assert_eq!(relation.len(), 62);
+        for extra in [0u8, 1] {
+            let mut d = decoder();
+            assert_eq!(d.event(BEGIN, 0), Ok(None));
+            for _ in 0..263 {
+                assert_eq!(d.event(relation, 0), Ok(None));
+            }
+            let mut insert = INSERT[..INSERT.len() - 6].to_owned();
+            insert.push(12 + extra);
+            insert.extend_from_slice(&b"ABCDEFGHIJKLM"[..usize::from(12 + extra)]);
+            assert_eq!(d.event(&insert, 0), Ok(None));
+            assert_eq!(
+                d.tx.as_ref().unwrap().0.bytes + COMMIT.len(),
+                16_384 + usize::from(extra)
+            );
+            let committed = d.event(COMMIT, 12);
+            if extra == 0 {
+                assert_eq!(committed.unwrap().unwrap().bytes, 16_384);
+                assert_eq!(d.latest, 12);
+            } else {
+                assert_eq!(committed, Err("transaction bytes".into()));
+                assert_eq!(d.latest, 10);
+            }
+        }
     }
 
     #[test]

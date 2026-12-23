@@ -102,6 +102,9 @@ impl Intent {
 pub(super) struct Lifecycle {
     revision: u64,
     source_revision: u64,
+    // A replacement can change the active plan without publishing a new envelope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replaced_plan: Option<(u64, Generation)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delivery_revision: Option<u64>,
     before: Parent,
@@ -414,6 +417,9 @@ struct Scratch {
 }
 
 fn clock() -> Option<u64> {
+    if crate::native::subscription::enabled() {
+        return crate::native::subscription::now().ok();
+    }
     u64::try_from(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -481,6 +487,7 @@ impl Build {
             row.validate()?;
         }
         let mut remaining = ROWS;
+        let mut mapped = false;
         for d in &self.tail {
             remaining = remaining
                 .checked_sub(d.changes.len())
@@ -496,7 +503,12 @@ impl Build {
             if !state.group_cuts_fit(point, d.next) {
                 return Err("frozen group contradicts retained input".into());
             }
-            State::validate_mutations(&d.changes, false, false)?;
+            // A retained build may straddle the first pgoutput relation with an unused note.
+            if state.delivering() && state.mapping_version() == 2 {
+                mapped |= d.changes.iter().any(|change| change.note.is_some());
+                State::check_delivery_notes(&d.changes)?;
+            }
+            State::validate_mutations(&d.changes, false, mapped)?;
             point = d.next;
         }
         if point != state.boundary()
@@ -526,6 +538,43 @@ impl State {
             app: Some(Application::absent(query)),
             ..Default::default()
         });
+    }
+    pub(super) fn active_application(&self) -> Option<&Application> {
+        let l = self.lifecycle.as_ref()?;
+        l.active()?;
+        l.app.as_ref()
+    }
+    pub(super) fn publication_matches_plan(&self, sequence: u64, physical: u64) -> bool {
+        let Some(l) = &self.lifecycle else {
+            return false;
+        };
+        let (Some(active), Some(intent)) = (l.active(), &l.last) else {
+            return false;
+        };
+        let current = active.generation.0;
+        let Some((switch, old)) = l.replaced_plan else {
+            return physical == current
+                && !(matches!(intent.phase, Phase::Active(_)) && intent.parent.is_some());
+        };
+        let valid = match intent.phase {
+            Phase::Active(at) => {
+                switch == at.sequence && intent.parent.is_some_and(|p| old.0 <= p.generation.0)
+            }
+            Phase::Pending(_) | Phase::Cancelled(..) => switch <= intent.start.sequence,
+            Phase::Dropped => false,
+        };
+        valid
+            && switch != 0
+            && old.0 > 0
+            && old.0 < current
+            && match sequence.cmp(&switch) {
+                std::cmp::Ordering::Less => physical <= old.0,
+                std::cmp::Ordering::Equal => physical == old.0,
+                std::cmp::Ordering::Greater => physical == current,
+            }
+    }
+    pub(super) fn physical_generation(&self) -> Option<u64> {
+        self.lifecycle.as_ref()?.active().map(|a| a.generation.0)
     }
     pub(in crate::native) fn application_query(&self) -> Option<ApplicationQuery> {
         self.lifecycle.as_ref().and_then(Lifecycle::query)
@@ -728,6 +777,13 @@ impl State {
     }
 
     pub(in crate::native) fn validate_lifecycle(&self, sizes: [usize; 3]) -> Outcome<()> {
+        if !self.delivering()
+            && self
+                .application_query()
+                .is_some_and(|q| ApplicationQuery::from_id(q.id()).is_none())
+        {
+            return Err("query requires MS-140 delivery profile".into());
+        }
         let Some(l) = &self.lifecycle else {
             return Ok(());
         };
@@ -736,7 +792,8 @@ impl State {
             end: self.online_seed()?,
             xid: 0,
         };
-        if !l.legal(self.boundary())
+        if l.replaced_plan.is_some() && (!self.delivers_view() || l.active().is_none())
+            || !l.legal(self.boundary())
             || l.delivery_revision
                 != (self
                     .delivering()
@@ -845,6 +902,7 @@ impl State {
             && self.orders_cut == prior.orders_cut
             && self.failed == prior.failed
             && self.binding == prior.binding
+            && self.direct == prior.direct
             && self.overlap == prior.overlap
             && self.wal_sizes == prior.wal_sizes
     }
@@ -890,6 +948,10 @@ impl State {
         if advance == 0
             || self.cut <= prior.cut
             || self.binding != prior.binding
+                && !(self.delivering()
+                    && self.binding_source() == prior.binding_source()
+                    && prior.mapping_version() == 1
+                    && self.mapping_version() == 2)
             || b.source_revision
                 .checked_sub(a.revision)
                 .is_none_or(|n| n < advance)
@@ -914,6 +976,7 @@ impl State {
         };
         if b.before != a.parent()
             || b.delivery_revision != a.delivery_revision
+            || a.active() == b.active() && a.replaced_plan != b.replaced_plan
             || !self.same_source(prior, a, b)
             || !self.delivery_follows(prior, "lifecycle")
         {
@@ -962,6 +1025,7 @@ impl State {
             && a.pending().is_none()
             && b.pending().is_none()
             && a.last == b.last
+            && a.replaced_plan == b.replaced_plan
             && a.coverage == b.coverage
             && a.same_result(b)
             && self.same_source(prior, a, b)
@@ -973,6 +1037,7 @@ impl State {
             return self.online() == prior.online();
         };
         if a.query() != b.query()
+            || a.replaced_plan != b.replaced_plan
             || b.before != a.parent()
             || b.source_revision != b.revision
             || b.delivery_revision != a.delivery_revision
@@ -1027,6 +1092,10 @@ pub(in crate::native) enum Control {
 }
 
 impl Control {
+    pub(in crate::native) fn needs_idle_delivery(&self) -> bool {
+        matches!(self, Self::Build(..) | Self::Drop(..) | Self::Activate(..))
+    }
+
     pub(in crate::native) fn parse(cmd: &str) -> Option<Self> {
         let args: Vec<_> = cmd.split_ascii_whitespace().collect();
         let num = |s: &str| s.parse::<u64>().ok();
@@ -1205,7 +1274,8 @@ impl State {
         let at = self.boundary();
         let l = self.lifecycle.as_mut().ok_or("no lifecycle")?;
         l.begin(false)?;
-        l.cancel(at, why)
+        l.cancel(at, why)?;
+        self.trim_delivery()
     }
 
     pub(in crate::native) fn begin_delivery(&mut self) -> Outcome<()> {
@@ -1223,13 +1293,11 @@ impl State {
     }
 
     pub(in crate::native) fn select(&mut self, cmd: Control, epoch: u64) -> Outcome<()> {
-        if self.delivering()
-            && matches!(cmd, Control::Build(..))
-            && self.delivery_active(crate::native::subscription::now()?)
-            || !matches!(self.decide(cmd, epoch), Decision::Start | Decision::Finish)
-        {
+        if !matches!(self.decide(cmd, epoch), Decision::Start | Decision::Finish) {
             return Err("stale lifecycle control".into());
         }
+        let view_delivery = self.delivers_view();
+        let creating = self.target_sealed() && matches!(cmd, Control::Activate(..));
         let at = self.boundary();
         let l = self.lifecycle.as_mut().ok_or("no lifecycle")?;
         l.begin(false)?;
@@ -1237,6 +1305,7 @@ impl State {
             Control::Build(id, ..) | Control::Drop(id, ..) => {
                 let parent = l.active();
                 let phase = if matches!(cmd, Control::Drop(..)) {
+                    l.replaced_plan = None;
                     l.live = None;
                     l.rows.clear();
                     if let Some(app) = &mut l.app {
@@ -1277,10 +1346,22 @@ impl State {
                 l.rows.clone_from(candidate.counts());
                 l.app.clone_from(&candidate.app);
                 l.live = Some(candidate);
+                // Multiple switches at one cut keep the original envelope's plan.
+                if view_delivery
+                    && let Some(old) = r.parent
+                    && l.replaced_plan.is_none_or(|(cut, _)| cut != at.sequence)
+                {
+                    l.replaced_plan = Some((at.sequence, old.generation));
+                }
                 r.phase = Phase::Active(at);
             }
             Control::Cancel(_) => l.cancel(at, Reason::Operator)?,
             _ => return Err("not a selection".into()),
+        }
+        if creating {
+            self.activate_delivery(crate::native::subscription::now()?)?;
+        } else {
+            self.trim_delivery()?;
         }
         Ok(())
     }

@@ -35,7 +35,7 @@ async fn commit(a: &Authority, s: &State, kind: BatchKind) -> Outcome<()> {
     a.check()
 }
 
-async fn cancel(a: &Authority, s: &mut State, reason: Reason) -> Outcome<()> {
+pub(super) async fn cancel(a: &Authority, s: &mut State, reason: Reason) -> Outcome<()> {
     a.terminal_wal()?;
     s.abort_view(reason)?;
     commit(a, s, BatchKind::Cancel).await
@@ -90,6 +90,9 @@ pub(super) async fn command(a: &Authority, s: &mut State, c: Control) -> Outcome
         Decision::Report => {}
         Decision::Progress(drain) => step(a, s, drain).await?,
         Decision::Start => {
+            if s.delivering() && s.awaiting_retirement(super::subscription::now()?) {
+                return Ok(refused);
+            }
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
             super::hit("before-build")?;
             if s.delivering() {

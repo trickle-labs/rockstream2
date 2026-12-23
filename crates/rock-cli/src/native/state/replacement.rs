@@ -69,6 +69,26 @@ impl Binding {
         })
     }
 
+    pub(super) fn direct(source: &str, installation: &str) -> Outcome<Self> {
+        if source != format!("direct-ms140:{installation}:1")
+            || !(3..=56).contains(&installation.len())
+            || installation.starts_with('-')
+            || installation.ends_with('-')
+            || !installation
+                .bytes()
+                .all(|v| v.is_ascii_lowercase() || v.is_ascii_digit() || v == b'-')
+        {
+            return Err("invalid direct binding".into());
+        }
+        Ok(Self {
+            source: source.into(),
+            mapping: 1,
+            gaps: vec![],
+            orders: None,
+            r3: None,
+        })
+    }
+
     fn source_at(&self, index: usize) -> &str {
         self.gaps
             .get(index)
@@ -76,6 +96,19 @@ impl Binding {
     }
 
     fn validate(&self, anchor: &str, installation: &str, owner: u64) -> Outcome<()> {
+        if anchor.starts_with("direct-ms140:") {
+            if self.source != anchor
+                || anchor != format!("direct-ms140:{installation}:1")
+                || self.mapping != 1
+                || !self.gaps.is_empty()
+                || self.orders.is_some()
+                || self.r3.is_some()
+                || owner == 0
+            {
+                return Err("invalid direct binding".into());
+            }
+            return Ok(());
+        }
         let (mut mapping, origin, slot, _) = binding(anchor)?;
         if self.source_at(0) != anchor
             || slot != "wfslot"
@@ -310,7 +343,7 @@ impl State {
     ) -> Outcome<WriteBatch> {
         // Check identity before consulting even an equal-end receipt.
         let b = self.binding.as_mut().ok_or("missing binding")?;
-        if self.lifecycle.is_some() && mapping != 1
+        if self.lifecycle.is_some() && self.delivery.is_none() && mapping != 1
             || b.source != source
             || mapping < b.mapping
             || (tx.lsn == self.cut && mapping != b.mapping)
@@ -524,10 +557,20 @@ impl State {
 
     pub(super) fn online_seed(&self) -> Outcome<SourceEnd> {
         let b = self.binding.as_ref().ok_or("missing online binding")?;
+        if self.direct.is_some() {
+            if b.mapping != 1 || !b.gaps.is_empty() || b.orders.is_some() || b.r3.is_some() {
+                return Err("invalid direct online binding".into());
+            }
+            return Ok(SourceEnd(1));
+        }
         let (1, _, "wfslot", end) = binding(&b.source)? else {
             return Err("invalid online binding".into());
         };
-        if b.mapping != 1 || !b.gaps.is_empty() || b.orders.is_some() || b.r3.is_some() {
+        if !(b.mapping == 1 || (self.delivering() && b.mapping == 2))
+            || !b.gaps.is_empty()
+            || b.orders.is_some()
+            || b.r3.is_some()
+        {
             return Err("invalid online binding".into());
         }
         Ok(SourceEnd(end))
@@ -545,7 +588,7 @@ impl State {
             super::super::recovery_tail::decode_owner(owner.ok_or("missing owner")?)?;
         let bucket = installation
             .strip_prefix(if self.delivering() {
-                "ms140-v1/"
+                "ms140-v2/"
             } else if self.application_query().is_some() {
                 "ms130-v1/"
             } else if self.online() {
@@ -554,9 +597,18 @@ impl State {
                 "ms110-v3/"
             })
             .ok_or("invalid owner")?;
+        let direct = self.direct.is_some();
+        let bucket = if direct {
+            bucket
+                .strip_prefix("direct-")
+                .ok_or("invalid direct owner")?
+        } else {
+            bucket
+        };
+        let source_mapping = if direct { 1 } else { binding(&b.source)?.0 };
         if bucket.is_empty()
             || bucket.contains('/')
-            || self.sequence.0 == 1 && b.mapping != binding(&b.source)?.0
+            || self.sequence.0 == 1 && b.mapping != source_mapping
             || b.orders.is_some() && self.failed.is_none()
             || b.r3.is_some() && !self.r3_failed()
         {
@@ -565,10 +617,16 @@ impl State {
         self.check_maps()?;
         b.validate(&self.source, bucket, writer)?;
         self.source.clone_from(&b.source);
+        if direct {
+            self.validate_direct(bucket)?;
+        }
         Ok(())
     }
 
     pub(super) fn valid_failure(&self, r3: bool, cut: SourceEnd, failed: SourceEnd) -> bool {
+        if self.direct.is_some() {
+            return cut.0.checked_add(1) == Some(failed.0) && failed <= self.cut;
+        }
         let Some(b) = &self.binding else {
             return failed <= self.cut
                 && if cut.0 == 0 {

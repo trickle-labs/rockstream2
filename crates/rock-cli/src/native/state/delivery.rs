@@ -1,9 +1,14 @@
-//! The selected sales history is a suffix of complete bags. Slot state
+//! The selected delivery history is a suffix of complete bags. Slot state
 //! protects a position, never a physical SlateDB snapshot.
-use super::{Outcome, Sale, SourceEnd, State, bounded_sequence, to_vec};
+use super::{Outcome, SourceEnd, State, bounded_sequence, to_vec};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+mod access;
+mod output;
+use output::Output;
+pub(in crate::native) use output::Target;
+mod pin;
 mod protocol;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
@@ -13,15 +18,17 @@ struct Generation(u64);
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 struct RequestId(u64);
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Version {
     delivery_sequence: Position,
     parent: SourceEnd,
     cut: SourceEnd,
     xid: u32,
-    #[serde(deserialize_with = "bounded_sequence::<_, Sale, 16>")]
-    rows: Vec<Sale>,
+    logical: Generation,
+    physical: Generation,
+    mapping: u8,
+    rows: Output,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -43,7 +50,6 @@ enum Action {
     Ack,
     Renew,
     Cancel,
-    Revoke,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -54,6 +60,7 @@ struct Slot {
     action: Action,
     status: Status,
     selected: Position,
+    acknowledged: bool,
     cursor: Position,
     created: u64,
     renewed: u64,
@@ -77,7 +84,11 @@ pub(in crate::native) struct Delivery {
     installation: String,
     revision: u64,
     ms: u64,
+    target: Target,
+    query: u8,
+    grants: [access::Grant; 3],
     slots: [Slot; 3],
+    pin: pin::Pin,
     #[serde(deserialize_with = "bounded_sequence::<_, Version, 4>")]
     history: Vec<Version>,
 }
@@ -107,6 +118,7 @@ impl Delivery {
             return Err("delivery clock regression".into());
         }
         self.ms = ms;
+        self.pin.trim(ms);
         for slot in &mut self.slots {
             if slot.live()
                 && (slot.expired(ms)
@@ -135,9 +147,43 @@ impl State {
             installation: installation.to_owned(),
             revision: 0,
             ms: 0,
+            target: crate::native::subscription::target(),
+            query: self.application_query().ok_or("missing definition")?.id(),
+            grants: Default::default(),
             slots: Default::default(),
+            pin: Default::default(),
             history: Vec::with_capacity(4),
         });
+        Ok(())
+    }
+
+    pub(in crate::native) fn check_delivery_time(&self) -> Outcome<()> {
+        if let Some(d) = &self.delivery
+            && crate::native::subscription::now()? < d.ms
+        {
+            return Err("delivery clock regression".into());
+        }
+        Ok(())
+    }
+
+    pub(in crate::native) fn delivery_stats(&self, reply: &mut Value, ms: u64) -> Outcome<()> {
+        let d = self.delivery.as_ref().ok_or("missing delivery")?;
+        if ms < d.ms {
+            return Err("delivery clock regression".into());
+        }
+        let bytes = to_vec(d)?.len();
+        let history = to_vec(&d.history)?.len();
+        reply["delivery_record_bytes"] = json!(bytes);
+        reply["delivery_versions"] = json!(d.history.len());
+        reply["delivery_history_bytes"] = json!(history);
+        reply["delivery_metadata_bytes"] =
+            json!(bytes.checked_sub(history).ok_or("delivery accounting")?);
+        reply["delivery_live"] = json!(
+            d.slots
+                .iter()
+                .filter(|s| s.live() && !s.expired(ms))
+                .count()
+        );
         Ok(())
     }
 
@@ -158,98 +204,173 @@ impl State {
         Ok(s.live() && !s.expired(ms))
     }
 
-    pub(in crate::native) fn delivery_active(&self, ms: u64) -> bool {
+    pub(in crate::native) fn lag_three(&self, index: usize, ms: u64) -> Outcome<bool> {
+        let d = self.delivery.as_ref().ok_or("missing delivery")?;
+        if ms < d.ms {
+            return Err("delivery clock regression".into());
+        }
+        let slot = d.slots.get(index).ok_or("missing slot")?;
+        Ok(slot.live()
+            && !slot.expired(ms)
+            && d.head()?.delivery_sequence.0.checked_sub(slot.cursor.0) == Some(3))
+    }
+
+    pub(in crate::native) fn target_sealed(&self) -> bool {
         self.delivery
             .as_ref()
-            .is_some_and(|d| ms < d.ms || d.slots.iter().any(|s| s.live() && !s.expired(ms)))
+            .is_some_and(|d| d.target == Target::View && self.active_application().is_none())
+    }
+    pub(in crate::native) fn awaiting_retirement(&self, ms: u64) -> bool {
+        self.target_sealed()
+            && self
+                .delivery
+                .as_ref()
+                .is_some_and(|d| ms < d.ms || d.slots.iter().any(|s| s.live() && !s.expired(ms)))
+    }
+
+    pub(super) fn trim_delivery(&mut self) -> Outcome<()> {
+        if let Some(d) = self.delivery.as_mut() {
+            let upper = d
+                .history
+                .last()
+                .map_or(Position(0), |v| v.delivery_sequence);
+            d.trim(crate::native::subscription::now()?, upper)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn activate_delivery(&mut self, ms: u64) -> Outcome<()> {
+        if let Some(d) = self.delivery.as_mut()
+            && d.target == Target::View
+        {
+            if d.slots.iter().any(|s| s.live() && !s.expired(ms)) {
+                return Err("prior stream still protected".into());
+            }
+            d.history.clear();
+            self.advance_delivery(ms)?;
+        }
+        Ok(())
     }
 
     pub(in crate::native) fn advance_delivery(&mut self, ms: u64) -> Outcome<()> {
-        let d = self.delivery.as_mut().ok_or("missing delivery state")?;
-        // At most 16 groups. Each needs a distinct customer and order in 32 images.
-        if self.sales.len() > 16 || self.images.len() > 32 {
-            return Err("sales history capacity".into());
+        let d = self.delivery.as_ref().ok_or("missing delivery state")?;
+        if self.images.len() > 32 {
+            return Err("delivery image capacity".into());
+        }
+        if self.target_sealed() {
+            let upper = d
+                .history
+                .last()
+                .map_or(Position(0), |v| v.delivery_sequence);
+            return self
+                .delivery
+                .as_mut()
+                .ok_or("missing delivery")?
+                .trim(ms, upper);
         }
         let pos = Position(self.sequence.0);
-        let parent = d.history.last().map_or(SourceEnd(0), |v| v.cut);
+        let physical = Generation(if d.target == Target::View {
+            self.physical_generation()
+                .ok_or("missing live generation")?
+        } else {
+            1
+        });
+        let v = Version {
+            delivery_sequence: pos,
+            parent: d.history.last().map_or(SourceEnd(0), |v| v.cut),
+            cut: self.cut,
+            xid: self.receipt.1,
+            logical: d.history.last().map_or(physical, |v| v.logical),
+            physical,
+            mapping: self.mapping_version(),
+            rows: Output::select(self, d.target)?,
+        };
+        v.validate(d.target)?;
+        let d = self.delivery.as_mut().ok_or("missing delivery")?;
         d.trim(ms, pos)?;
         if d.history.len() >= 4 {
             return Err("retained too many versions".into());
         }
-        let v = Version {
-            delivery_sequence: pos,
-            parent,
-            cut: self.cut,
-            xid: self.receipt.1,
-            rows: self
-                .sales
-                .iter()
-                .map(|(k, (n, c))| (k.clone(), *n, c.clone()))
-                .collect(),
-        };
-        if to_vec(&v)?.len() > 8192 {
-            return Err("version capacity".into());
-        }
         d.history.push(v);
         let installation = d.installation.clone();
-        self.validate_delivery(&installation)
+        let target = d.target;
+        self.validate_delivery(&installation, target)
     }
 
-    pub(in crate::native) fn verify_delivery_sales(&self) -> Outcome<()> {
-        let d = self.delivery.as_ref().ok_or("missing delivery state")?;
+    pub(in crate::native) fn verify_delivery_output(&self) -> Outcome<()> {
+        let d = self.delivery.as_ref().ok_or("missing delivery")?;
         if self.images.len() > 32
-            || !d
-                .head()?
-                .rows
-                .iter()
-                .map(|(k, n, c)| (k, *n, c))
-                .eq(self.sales.iter().map(|(k, (n, c))| (k, *n, c)))
+            || !self.target_sealed() && d.head()?.rows != Output::select(self, d.target)?
         {
-            return Err("sales history mismatch".into());
+            return Err("delivery result mismatch".into());
         }
         Ok(())
     }
-}
+    pub(super) fn delivers_view(&self) -> bool {
+        self.delivery
+            .as_ref()
+            .is_some_and(|d| d.target == Target::View)
+    }
 
-impl State {
-    pub(in crate::native) fn validate_delivery(&self, installation: &str) -> Outcome<()> {
+    pub(in crate::native) fn validate_delivery(
+        &self,
+        installation: &str,
+        target: Target,
+    ) -> Outcome<()> {
         let Some(d) = &self.delivery else {
             return Ok(());
         };
-        let h = d.head()?;
-        if d.installation != installation
+        let upper = d
+            .history
+            .last()
+            .map_or(Position(0), |h| h.delivery_sequence);
+        let sealed = self.target_sealed();
+        if !sealed
+            && !d.head().is_ok_and(|h| {
+                h.delivery_sequence.0 == self.sequence.0
+                    && (h.cut, h.xid, h.mapping)
+                        == (self.cut, self.receipt.1, self.mapping_version())
+            })
+        {
+            return Err("incomplete delivery head".into());
+        }
+        if d.target != target
+            || Some(d.query) != self.application_query().map(|q| q.id())
+            || d.installation != installation
             || installation.is_empty()
             || installation.len() > 63
-            || h.delivery_sequence.0 != self.sequence.0
-            || (h.cut, h.xid) != (self.cut, self.receipt.1)
+            || upper.0 > self.sequence.0
             || d.history.len() > 4
-            || d.history[0].delivery_sequence != d.minimum(h.delivery_sequence)
+            || d.history
+                .first()
+                .is_some_and(|v| v.delivery_sequence != d.minimum(upper))
             || d.history.windows(2).any(|p| {
                 p[0].cut != p[1].parent
+                    || p[0].logical != p[1].logical
+                    || p[0].physical > p[1].physical
+                    || p[0].mapping > p[1].mapping
                     || p[0].delivery_sequence.0.checked_add(1) != Some(p[1].delivery_sequence.0)
             })
         {
             return Err("invalid delivery chain".into());
         }
         for v in &d.history {
-            if v.delivery_sequence.0 == 0
-                || v.cut <= v.parent
-                || (v.parent.0 == 0) != (v.delivery_sequence.0 == 1)
-                || v.rows.len() > 16
-                || v.rows.windows(2).any(|p| p[0].0 >= p[1].0)
-                || v.rows.iter().any(|(k, n, c)| {
-                    k.len() > 32
-                        || k.contains('\0')
-                        || !(1..=31).contains(n)
-                        || c.len() > 40
-                        || !c.parse::<i128>().is_ok_and(|x| x.to_string() == *c)
-                })
+            v.validate(d.target)?;
+            if d.target == Target::View
+                && !sealed
+                && !self.publication_matches_plan(v.delivery_sequence.0, v.physical.0)
             {
-                return Err("invalid delivery rows".into());
+                return Err("stale envelope plan".into());
             }
         }
-        let mut requests = 0_u64;
-        for s in d.slots {
+        let mut requests = d.pin.validate(d)?;
+        for (s, g) in d.slots.into_iter().zip(d.grants) {
+            if !g.validate(d.target, s.live()) {
+                return Err("invalid subscription grants".into());
+            }
+            requests = requests
+                .checked_add(g.revision)
+                .ok_or("grant revision overflow")?;
             requests = requests
                 .checked_add(s.request.0)
                 .ok_or("delivery revision overflow")?;
@@ -266,8 +387,9 @@ impl State {
                 || s.renewed > d.ms
                 || s.selected.0 == 0
                 || s.selected > s.cursor
-                || s.cursor > h.delivery_sequence
-                || s.status == Status::Snapshot && s.selected != s.cursor
+                || s.cursor > upper
+                || s.status == Status::Snapshot && (s.selected != s.cursor || s.acknowledged)
+                || s.status == Status::Tail && !s.acknowledged
                 || s.live() && (s.expired(d.ms) || d.find(s.cursor).is_err())
             {
                 return Err("invalid protected position".into());
@@ -283,32 +405,85 @@ impl State {
         let (Some(a), Some(b)) = (&prior.delivery, &self.delivery) else {
             return !self.delivering() && !prior.delivering();
         };
-        if a.installation != b.installation
+        if a.target != b.target
+            || a.query != b.query
+            || b.target == Target::View
+                && prior.physical_generation().is_some_and(|active| {
+                    b.history
+                        .iter()
+                        .any(|v| v.delivery_sequence.0 > prior.sequence.0 && v.physical.0 < active)
+                })
+            || !b.pin.follows(a, b, kind == "gap")
+            || a.installation != b.installation
             || a.ms > b.ms
             || self.binding_source() != prior.binding_source()
-            || a.history
-                .iter()
-                .any(|v| b.find(v.delivery_sequence).is_ok_and(|w| w != v))
+            || a.history.iter().any(|v| {
+                b.find(v.delivery_sequence)
+                    .is_ok_and(|w| w.logical == v.logical && w != v)
+            })
         {
             return false;
         }
         let Some(growth) = b.revision.checked_sub(a.revision) else {
             return false;
         };
+        let activated = prior.target_sealed() && !self.target_sealed();
         if kind == "lifecycle" {
-            return a == b;
+            if growth != 0 || a.grants != b.grants {
+                return false;
+            }
+            if activated {
+                if b.history.len() != 1
+                    || prior.awaiting_retirement(b.ms)
+                    || !b.head().is_ok_and(|h| {
+                        h.logical == h.physical
+                            && h.parent.0 == 0
+                            && Some(h.physical.0) == self.physical_generation()
+                            && Output::select(self, b.target).is_ok_and(|q| q == h.rows)
+                    })
+                {
+                    return false;
+                }
+            } else if a.history.last() != b.history.last() || !a.history.ends_with(&b.history) {
+                return false;
+            }
         }
-        let upper = Position(self.sequence.0);
-        if kind == "data" && (growth != 0 || !b.head().is_ok_and(|h| h.parent == prior.cut)) {
+        let upper = b
+            .history
+            .last()
+            .map_or(Position(0), |h| h.delivery_sequence);
+        if kind == "data"
+            && (growth != 0
+                || if self.target_sealed() {
+                    a.history.last() != b.history.last()
+                } else {
+                    !b.head().is_ok_and(|h| {
+                        h.parent == prior.cut
+                            && (b.target != Target::View
+                                || self.physical_generation() == Some(h.physical.0))
+                            && a.head().is_ok_and(|old| old.logical == h.logical)
+                    })
+                })
+        {
             return false;
         }
-        if kind == "delivery" && (growth != 1 || self.sequence.0 != prior.sequence.0) {
+        if kind == "delivery"
+            && (growth != 1
+                || self.sequence.0 != prior.sequence.0
+                || a.history.last() != b.history.last())
+        {
             return false;
         }
-        for (old, new) in a.slots.into_iter().zip(b.slots) {
+        for (i, (old, new)) in a.slots.into_iter().zip(b.slots).enumerate() {
+            if !b.grants[i].follows(a.grants[i]) {
+                return false;
+            }
+            let revoked = b.grants[i] != a.grants[i] && old.generation.0 != 0;
             if old.request == new.request {
                 let mut expected = old;
-                if old.live()
+                if revoked {
+                    expected.status = Status::Revoked;
+                } else if old.live()
                     && (old.expired(b.ms)
                         || upper.0.checked_sub(old.cursor.0).is_none_or(|x| x > 3))
                 {
@@ -320,7 +495,6 @@ impl State {
             } else if new.request < old.request
                 || new.generation < old.generation
                 || new.cursor < old.cursor
-                || old.status == Status::Revoked
                 || new.created < old.created
                 || new.renewed < old.renewed
                 || kind == "delivery" && old.transition(new.action, upper, b.ms) != Some(new)
@@ -337,14 +511,13 @@ impl Slot {
         let active = self.live() && !self.expired(ms);
         match action {
             Action::Register
-                if !active
-                    && self.status != Status::Revoked
-                    && (self.generation.0 == 0 || ms.checked_sub(self.created)? >= 5000) =>
+                if !active && (self.generation.0 == 0 || ms.checked_sub(self.created)? >= 5000) =>
             {
                 self.generation.0 = self.generation.0.checked_add(1)?;
                 self.created = ms;
                 self.cursor = upper;
                 self.selected = upper;
+                self.acknowledged = false;
                 self.status = Status::Snapshot;
             }
             Action::Ack if active => {
@@ -354,6 +527,7 @@ impl Slot {
                         return None;
                     }
                 }
+                self.acknowledged = true;
                 self.status = Status::Tail;
             }
             Action::Renew
@@ -362,7 +536,6 @@ impl Slot {
                 self.renewed = ms
             }
             Action::Cancel if active => self.status = Status::Cancelled,
-            Action::Revoke if self.live() => self.status = Status::Revoked,
             _ => return None,
         }
         self.request.0 = self.request.0.checked_add(1)?;
@@ -373,3 +546,20 @@ impl Slot {
 
 #[cfg(test)]
 mod tests;
+
+impl Version {
+    fn validate(&self, target: Target) -> Outcome<()> {
+        if self.delivery_sequence.0 == 0
+            || self.cut <= self.parent
+            || self.logical.0 == 0
+            || self.physical < self.logical
+            || !(1..=2).contains(&self.mapping)
+            || target != Target::View
+                && (self.physical.0 != 1 || (self.parent.0 == 0) != (self.delivery_sequence.0 == 1))
+            || to_vec(self)?.len() > 8192
+        {
+            return Err("invalid delivery version".into());
+        }
+        self.rows.validate(target)
+    }
+}

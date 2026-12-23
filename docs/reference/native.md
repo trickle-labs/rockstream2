@@ -232,7 +232,96 @@ of index changes, encoding and physical I/O. Lifecycle and recovery also
 pay for copying and validating complete state. These measurements carry
 no general locality or production performance guarantee.
 
+## Experimental MS-140 application profile
+
+The [MS-140 contract](../planning/ms140.md) selects a fresh `ms140-v2`
+development installation. It is not a qualified deployment or a migration of
+an earlier installation. Use the existing exclusive supervisor, endpoint,
+MS-120 settings and five-result configuration with one fixed MS-140 SQL
+binding. Set `ROCKSTREAM_NATIVE_MS140` to a private 32-byte key file, mode
+`0600`, `ROCKSTREAM_NATIVE_TARGET` to `sales`, `view` or `group`, and
+`ROCKSTREAM_NATIVE_PRINCIPAL_0` through `_2` to distinct `file:/...` credential
+references. The debug binary requires `test-publication-gate`. Keep the same
+configuration, key and supervised `ROCKSTREAM_NATIVE_CLOCK_ORIGIN_MS` through
+activation, inspection, drain and recovery. The [fixture](../../scripts/check-native-ms140.py)
+and [supervisor](../../scripts/native_ms140_supervisor.py) show the local
+setup and command exchange; the administrative pipe is private to the owner.
+The supervised clock combines the origin with monotonic elapsed time and stops
+on regression, overflow or disagreement with wall time over 100 ms. Expiry
+wins at equality. See [configuration and clock](../../crates/rock-cli/src/native/subscription.rs).
+
+The owner grants SELECT by `grant SLOT REVISION MASK`: mask 1 grants a
+single-member target; the two-member group requires mask 3. Revisions increase
+by one. Changing a grant terminates that principal's existing subscription;
+regrant does not revive it. Applications authenticate each request using the
+configured credential. The private supervisor forwards typed commands as
+`app SLOT CREDENTIAL GENERATION REQUEST OPERATION [TOKEN]`, where operations
+are `register`, `pull`, `ack`, `renew`, `cancel` and `status`; pull and status
+use request 0, and pull and ack require a token. Never expose the owner pipe or
+credentials in logs. See [authentication](../../crates/rock-cli/src/native/identity.rs),
+[grants](../../crates/rock-cli/src/native/state/delivery/access.rs) and
+[protocol](../../crates/rock-cli/src/native/state/delivery/protocol.rs).
+
+Register protects a complete snapshot and its following history. Pull the
+snapshot from its beginning through its end, acknowledge its end, then pull and
+acknowledge each complete successor. Interrupted units replay from their last
+acknowledged boundary; unchanged results still advance and group delivery
+includes an empty member frame. A client must stage and validate the complete
+unit and atomically persist its bags and cursor before acknowledgement; replay
+is at least once, not exactly once for external effects. The [example client](../../scripts/native_ms140_app.py)
+uses local durable state. Tokens use domain-separated HMAC-SHA-256 with the
+installation key and are bound to identity and position; tokens are not
+authentication. Wrong scope, revocation, expiry and missing protected history
+fail explicitly. A durable read pin is separate from subscription retention.
+
+Start a fresh slot at generation 0 and mutation request 1. Registration returns
+its new generation, a snapshot handle and a binding. Each begin, rows and end
+frame repeats the binding, snapshot flag, source sequence, cut and xid. The
+binding identifies the schema with `v1.sales.`, `v1.orders-balances.` or
+`v1.view.N.` for query N, followed by the tag. The last cell of each row
+is its signed multiplicity. Pass the most recent token to each pull within a
+unit. Only an end token can acknowledge that unit. An interrupted client
+discards uncommitted frames and starts again from its snapshot handle or
+previous acknowledged end. A lost acknowledgement can be retried with the
+same request number and token. A pending acknowledgement makes no durable
+promise. Resolve it before consuming the next unit. On `RS_CURSOR_EXPIRED`
+(SQLSTATE `55000`) register a new snapshot. At the upper, `current` means
+no successor yet and `end` means the stream has been sealed by drop.
+
+The owner uses `protect N`, `protected N` and `release N` with increasing pin
+IDs beginning at 1. For a view the response identifies the logical generation,
+physical plan at publication, sequence, xid and mapping revision. The old cut
+stays readable across same-semantics replacement and drop until release or
+expiry. A pin is independent of grants on application slots. An expired read
+returns `RS_SNAPSHOT_EXPIRED`.
+
+For a separate direct-source installation set `ROCKSTREAM_NATIVE_MS140_DIRECT=1`.
+The trusted owner uses `direct status GENERATION_TOKEN` and
+`direct write GENERATION_TOKEN SEQUENCE JSON` with the registered generation
+token. JSON is a nonempty array of keyed customer or order insert, update and
+delete mutations; updates provide the complete new image and the engine derives
+the old image. The [direct proof driver](../../scripts/native_ms140_direct_proof.py)
+shows the initial generation token and runnable transaction examples. Exact
+retries resolve the durable receipt; conflicting or skipped identities fail.
+The response token follows the selected remote commit. Direct and CDC sources
+use separate installations and cannot be mixed. See [direct commands](../../crates/rock-cli/src/native/direct.rs)
+and [mutation validation](../../crates/rock-cli/src/native/state/direct.rs).
+
+The group target publishes orders and customer balances together; last-order
+removal removes the balance. There are three subscription slots, one separate
+pin, up to three unacknowledged successors per slot and four retained positions.
+Each position is bounded to 32 weighted rows and 8 KiB; pages contain at most
+eight rows. Leases last 60 seconds with a 120-second hard lifetime; pins last
+120 seconds. Direct transactions allow at most 32 mutations and 16 KiB. These
+limits coexist with the inherited 32-image, 32 MiB, 100-million-work and
+physical recovery limits; capacity can reject earlier. Pending builds defer
+some controls and preserve their terminal reservation. Consult the
+[full admission and recovery contract](../planning/ms140.md#admission-and-cold-recovery)
+for the complete bounds and failure actions.
+
 ## Experimental MS-140 sales retention
+
+This earlier sales-only experiment is historical; the application profile above supersedes its scope.
 
 The first [retention experiment](../../evidence/ms140/README.md) uses the
 five-result configuration above with query 1, a fresh `ms140-v1` installation,

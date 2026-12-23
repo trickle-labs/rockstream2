@@ -13,7 +13,7 @@ fn change(old: Option<Row>, new: Option<Row>) -> Change {
     }
 }
 
-fn queries() -> [ApplicationQuery; 7] {
+fn queries() -> [ApplicationQuery; 10] {
     [
         ApplicationQuery::Left,
         ApplicationQuery::NullableLeft,
@@ -22,6 +22,9 @@ fn queries() -> [ApplicationQuery; 7] {
         ApplicationQuery::Anti,
         ApplicationQuery::Grouped,
         ApplicationQuery::Scalar,
+        ApplicationQuery::RegionalSales,
+        ApplicationQuery::RegionalAvg,
+        ApplicationQuery::NotIn,
     ]
 }
 
@@ -46,6 +49,54 @@ fn contains(bag: &Bag, row: Vec<Value>) -> bool {
 
 fn count(bag: &Bag, row: Vec<Value>) -> Option<&i64> {
     bag.get(&Value::Array(row).to_string())
+}
+
+// Independent bounded reference for PostgreSQL AVG(NUMERIC(18,2)): select
+// PostgreSQL's base-10000 division scale from decimal digits, then round ties
+// away from zero and render every selected fractional digit.
+fn reference_avg(sum_cents: i128, count: i64) -> String {
+    assert!(count > 0);
+    let magnitude = sum_cents.unsigned_abs();
+    let (sum_weight, sum_leading) = if magnitude == 0 {
+        (0, 0)
+    } else {
+        let digits = magnitude.to_string().len() as i32;
+        let exponent = digits - 1 - 2;
+        let leading = (exponent.rem_euclid(4) + 1) as u32;
+        let first = if digits >= leading as i32 {
+            magnitude / 10u128.pow(digits as u32 - leading)
+        } else {
+            magnitude * 10u128.pow(leading - digits as u32)
+        };
+        (exponent.div_euclid(4), first)
+    };
+    let mut count_leading = u128::try_from(count).unwrap();
+    let mut count_weight = 0;
+    while count_leading >= 10_000 {
+        count_leading /= 10_000;
+        count_weight += 1;
+    }
+    let weight = sum_weight - count_weight - i32::from(sum_leading <= count_leading);
+    let scale = (16 - 4 * weight).max(2) as u32;
+    let scaled = magnitude * 10u128.pow(scale - 2);
+    let divisor = u128::try_from(count).unwrap();
+    let mut coefficient = scaled / divisor;
+    if scaled % divisor >= divisor.div_ceil(2) {
+        coefficient += 1;
+    }
+    let digits = coefficient.to_string();
+    let scale = scale as usize;
+    let body = if digits.len() <= scale {
+        format!("0.{}{}", "0".repeat(scale - digits.len()), digits)
+    } else {
+        let split = digits.len() - scale;
+        format!("{}.{}", &digits[..split], &digits[split..])
+    };
+    if sum_cents < 0 && coefficient != 0 {
+        format!("-{body}")
+    } else {
+        body
+    }
 }
 
 pub(in crate::native) fn observed(rows: Vec<(Vec<Value>, i64)>) -> Bag {
@@ -179,6 +230,46 @@ pub(in crate::native) fn raw_bag(query: ApplicationQuery, images: &BTreeMap<[u8;
                     ],
                     1,
                 );
+            }
+        }
+        ApplicationQuery::RegionalSales | ApplicationQuery::RegionalAvg => {
+            let mut groups: BTreeMap<&str, (i64, i128)> = BTreeMap::new();
+            for &(customer, region) in &customers {
+                for &(_, order_customer, cents) in &orders {
+                    if customer == order_customer {
+                        let (count, sum) = groups.entry(region).or_default();
+                        *count += 1;
+                        *sum += i128::from(cents);
+                    }
+                }
+            }
+            for (region, (count, sum)) in groups {
+                if query == ApplicationQuery::RegionalSales {
+                    add(
+                        &mut result,
+                        vec![json!(region), json!(count), json!(sum.to_string())],
+                        1,
+                    );
+                } else {
+                    add(
+                        &mut result,
+                        vec![json!(region), json!(reference_avg(sum, count))],
+                        1,
+                    );
+                }
+            }
+        }
+        ApplicationQuery::NotIn => {
+            let right = orders
+                .iter()
+                .map(|(_, customer, _)| nullable_key(*customer))
+                .collect::<BTreeSet<_>>();
+            let has_null = right.contains(&None);
+            for &(customer, region) in &customers {
+                let left = nullable_key(customer);
+                if right.is_empty() || (left.is_some() && !has_null && !right.contains(&left)) {
+                    add(&mut result, vec![json!(region)], 1);
+                }
             }
         }
         ApplicationQuery::Scalar => {
@@ -525,6 +616,222 @@ fn semantic_negative_controls_distinguish_null_moves_support_and_successors() ->
 }
 
 #[test]
+fn ms140_regional_aggregates_match_exact_sales_and_numeric_average() -> Outcome<()> {
+    let sales = ApplicationQuery::RegionalSales;
+    let avg = ApplicationQuery::RegionalAvg;
+    let initial = [
+        change(None, Some(Row::C(1, "North".into()))),
+        change(None, Some(Row::C(2, "South".into()))),
+        change(None, Some(Row::O(10, 1, 1_000))),
+        change(None, Some(Row::O(11, 1, 2_000))),
+        change(None, Some(Row::O(12, 2, 700))),
+    ];
+    for plan in [Plan::Scan, Plan::Indexed] {
+        let mut view = View::application(plan, sales);
+        let mut images = BTreeMap::new();
+        check_cut(&view, sales, &images)?;
+        view.apply(&initial)?;
+        apply_raw(&mut images, &initial);
+        check_cut(&view, sales, &images)?;
+        assert_eq!(
+            observed(view.application_rows()),
+            observed(vec![
+                (vec![json!("North"), json!(2), json!("3000")], 1),
+                (vec![json!("South"), json!(1), json!("700")], 1),
+            ])
+        );
+
+        let mut average = View::application(plan, avg);
+        let mut avg_images = BTreeMap::new();
+        average.apply(&initial)?;
+        apply_raw(&mut avg_images, &initial);
+        check_cut(&average, avg, &avg_images)?;
+        assert_eq!(
+            observed(average.application_rows()),
+            observed(vec![
+                (vec![json!("North"), json!("15.0000000000000000")], 1),
+                (vec![json!("South"), json!("7.0000000000000000")], 1),
+            ])
+        );
+
+        let replace = [
+            change(
+                Some(Row::C(1, "North".into())),
+                Some(Row::C(1, "West".into())),
+            ),
+            change(Some(Row::O(10, 1, 1_000)), Some(Row::O(10, 2, 1_001))),
+        ];
+        view.apply(&replace)?;
+        apply_raw(&mut images, &replace);
+        check_cut(&view, sales, &images)?;
+        average.apply(&replace)?;
+        apply_raw(&mut avg_images, &replace);
+        check_cut(&average, avg, &avg_images)?;
+
+        let remove = [
+            change(Some(Row::O(10, 2, 1_001)), None),
+            change(Some(Row::O(11, 1, 2_000)), None),
+            change(Some(Row::O(12, 2, 700)), None),
+        ];
+        view.apply(&remove)?;
+        apply_raw(&mut images, &remove);
+        check_cut(&view, sales, &images)?;
+        average.apply(&remove)?;
+        apply_raw(&mut avg_images, &remove);
+        check_cut(&average, avg, &avg_images)?;
+        assert!(view.application_rows().is_empty());
+        assert!(average.application_rows().is_empty());
+    }
+
+    let tie = [
+        change(None, Some(Row::C(1, "N".into()))),
+        change(None, Some(Row::O(1, 1, 100))),
+        change(None, Some(Row::O(2, 1, 101))),
+    ];
+    for plan in [Plan::Scan, Plan::Indexed] {
+        let mut view = View::application(plan, avg);
+        let mut images = BTreeMap::new();
+        view.apply(&tie)?;
+        apply_raw(&mut images, &tie);
+        check_cut(&view, avg, &images)?;
+        assert_eq!(
+            view.application_rows(),
+            vec![(vec![json!("N"), json!("1.00500000000000000000")], 1)]
+        );
+    }
+
+    // At this magnitude PostgreSQL selects scale four. Eight rows leave an
+    // exact half at the fifth fractional digit, which rounds away from zero.
+    let maximum_cents = 999_999_999_999_999_999i64;
+    for sign in [1, -1] {
+        let mut rounding = vec![change(None, Some(Row::C(1, "N".into())))];
+        rounding.extend((0..8).map(|id| {
+            let cents = if id == 0 {
+                maximum_cents - 7
+            } else {
+                maximum_cents
+            };
+            change(None, Some(Row::O(100 + id, 1, cents * sign)))
+        }));
+        for plan in [Plan::Scan, Plan::Indexed] {
+            let mut view = View::application(plan, avg);
+            let mut images = BTreeMap::new();
+            view.apply(&rounding)?;
+            apply_raw(&mut images, &rounding);
+            check_cut(&view, avg, &images)?;
+            let expected = if sign > 0 {
+                "9999999999999999.9813"
+            } else {
+                "-9999999999999999.9813"
+            };
+            assert_eq!(
+                view.application_rows(),
+                vec![(vec![json!("N"), json!(expected)], 1)]
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ms140_not_in_observes_empty_input_matches_and_null_witnesses() -> Outcome<()> {
+    let query = ApplicationQuery::NotIn;
+    let history = [
+        vec![
+            change(None, Some(Row::C(0, "NullKey".into()))),
+            change(None, Some(Row::C(1, "Alpha".into()))),
+            change(None, Some(Row::C(2, "Beta".into()))),
+        ],
+        vec![change(None, Some(Row::O(10, 3, 100)))],
+        vec![change(None, Some(Row::O(11, 2, 200)))],
+        vec![change(Some(Row::O(11, 2, 200)), None)],
+        vec![change(None, Some(Row::O(12, 0, 300)))],
+        vec![change(Some(Row::O(12, 0, 300)), None)],
+        vec![change(Some(Row::O(10, 3, 100)), None)],
+    ];
+    exercise_history(query, &history)?;
+
+    let mut images = BTreeMap::new();
+    apply_raw(&mut images, &history[0]);
+    assert_eq!(
+        raw_bag(query, &images),
+        observed(vec![
+            (vec![json!("NullKey")], 1),
+            (vec![json!("Alpha")], 1),
+            (vec![json!("Beta")], 1),
+        ])
+    );
+    apply_raw(&mut images, &history[1]);
+    assert_eq!(
+        raw_bag(query, &images),
+        observed(vec![(vec![json!("Alpha")], 1), (vec![json!("Beta")], 1)])
+    );
+    apply_raw(&mut images, &history[2]);
+    assert_eq!(
+        raw_bag(query, &images),
+        observed(vec![(vec![json!("Alpha")], 1)])
+    );
+    apply_raw(&mut images, &history[3]);
+    assert_eq!(
+        raw_bag(query, &images),
+        observed(vec![(vec![json!("Alpha")], 1), (vec![json!("Beta")], 1)])
+    );
+    apply_raw(&mut images, &history[4]);
+    assert!(raw_bag(query, &images).is_empty());
+    apply_raw(&mut images, &history[5]);
+    assert_eq!(
+        raw_bag(query, &images),
+        observed(vec![(vec![json!("Alpha")], 1), (vec![json!("Beta")], 1)])
+    );
+    apply_raw(&mut images, &history[6]);
+    assert_eq!(
+        raw_bag(query, &images),
+        observed(vec![
+            (vec![json!("NullKey")], 1),
+            (vec![json!("Alpha")], 1),
+            (vec![json!("Beta")], 1),
+        ])
+    );
+    Ok(())
+}
+
+#[test]
+fn restored_regional_totals_reject_oversized_maps_and_keys() {
+    let totals = (0..=MAX_CURRENT_ROWS)
+        .map(|id| (format!("R{id}"), json!([i128::try_from(id).unwrap(), 1])))
+        .collect::<serde_json::Map<_, _>>();
+    let oversized = json!({"query": 8, "rows": [], "totals": totals});
+    assert!(serde_json::from_value::<Application>(oversized).is_err());
+
+    let long_key = "R".repeat(33);
+    let oversized_key = json!({
+        "query": 8,
+        "rows": [],
+        "totals": {long_key: [100, 1]}
+    });
+    assert!(serde_json::from_value::<Application>(oversized_key).is_err());
+}
+
+#[test]
+fn ms140_ids_remain_outside_the_ms130_decoder() {
+    assert_eq!(ApplicationQuery::from_id(8), None);
+    assert_eq!(ApplicationQuery::from_id(9), None);
+    assert_eq!(ApplicationQuery::from_id(10), None);
+    assert_eq!(
+        ApplicationQuery::from_ms140_id(8),
+        Some(ApplicationQuery::RegionalSales)
+    );
+    assert_eq!(
+        ApplicationQuery::from_ms140_id(9),
+        Some(ApplicationQuery::RegionalAvg)
+    );
+    assert_eq!(
+        ApplicationQuery::from_ms140_id(10),
+        Some(ApplicationQuery::NotIn)
+    );
+}
+
+#[test]
 fn fixed_update_separates_bucket_visits_from_whole_image_copies() -> Outcome<()> {
     for query in queries() {
         for plan in [Plan::Scan, Plan::Indexed] {
@@ -538,13 +845,24 @@ fn fixed_update_separates_bucket_visits_from_whole_image_copies() -> Outcome<()>
                 view.apply(&seed)?;
                 view.apply(&[change(Some(Row::O(1, 1, 200)), Some(Row::O(1, 1, 100)))])?;
                 let rows = usize::try_from(matches + unrelated + 1)?;
-                let expected = match plan {
-                    Plan::Scan => 2 * rows,
-                    Plan::Indexed if query == ApplicationQuery::Scalar => 0,
-                    Plan::Indexed => 2 * usize::try_from(matches)?,
+                let expected = match (plan, query) {
+                    (Plan::Scan, ApplicationQuery::NotIn) => 6 * rows,
+                    (Plan::Scan, _) => 2 * rows,
+                    (Plan::Indexed, ApplicationQuery::Scalar) => 0,
+                    (Plan::Indexed, ApplicationQuery::NotIn) => 0,
+                    (Plan::Indexed, _) => 2 * usize::try_from(matches)?,
                 };
                 assert_eq!(view.access.copied_images, rows);
                 assert_eq!(view.access.visits, expected);
+                if query == ApplicationQuery::NotIn {
+                    let probes = match plan {
+                        Plan::Scan => 4,
+                        Plan::Indexed => 8,
+                    };
+                    assert_eq!(view.access.probes, probes);
+                    assert!(view.access.visits <= 8 * 32);
+                    assert!(view.access.probes <= 8);
+                }
                 assert_eq!(view.access.affected_keys, 1);
                 eprintln!(
                     "access {}",

@@ -24,7 +24,7 @@ pub enum BindError {
     InvalidPlan(PlanError),
 }
 
-/// One of the seven fixed MS-130 application queries.
+/// One of the fixed MS-130 or MS-140 application queries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ApplicationQuery {
     Left,
@@ -34,6 +34,9 @@ pub enum ApplicationQuery {
     Anti,
     Grouped,
     Scalar,
+    RegionalSales,
+    RegionalAvg,
+    NotIn,
 }
 
 impl ApplicationQuery {
@@ -58,6 +61,15 @@ impl ApplicationQuery {
             Self::Scalar => {
                 "SELECT MIN(NULLIF(o.amount, 0)), MAX(NULLIF(o.amount, 0)) FROM orders o;"
             }
+            Self::RegionalSales => {
+                "SELECT c.region, COUNT(*) AS order_count, SUM(o.amount) AS revenue\nFROM customers c JOIN orders o ON c.customer_id = o.customer_id\nGROUP BY c.region;\n"
+            }
+            Self::RegionalAvg => {
+                "SELECT c.region, AVG(o.amount) FROM customers c JOIN orders o ON c.customer_id = o.customer_id GROUP BY c.region;"
+            }
+            Self::NotIn => {
+                "SELECT c.region FROM customers c WHERE NULLIF(c.customer_id,0) NOT IN (SELECT NULLIF(o.customer_id,0) FROM orders o)"
+            }
         }
     }
 
@@ -70,6 +82,9 @@ impl ApplicationQuery {
             Self::Anti => 5,
             Self::Grouped => 6,
             Self::Scalar => 7,
+            Self::RegionalSales => 8,
+            Self::RegionalAvg => 9,
+            Self::NotIn => 10,
         }
     }
 
@@ -86,13 +101,24 @@ impl ApplicationQuery {
         }
     }
 
+    pub const fn from_ms140_id(id: u8) -> Option<Self> {
+        match id {
+            8 => Some(Self::RegionalSales),
+            9 => Some(Self::RegionalAvg),
+            10 => Some(Self::NotIn),
+            _ => Self::from_id(id),
+        }
+    }
+
     pub const fn output_types(self) -> &'static [&'static str] {
         match self {
             Self::Left | Self::NullableLeft => &["bigint", "text", "numeric"],
             Self::Distinct => &["bigint"],
-            Self::Semi | Self::Anti => &["text"],
+            Self::Semi | Self::Anti | Self::NotIn => &["text"],
             Self::Grouped => &["bigint", "numeric", "numeric"],
             Self::Scalar => &["numeric", "numeric"],
+            Self::RegionalSales => &["text", "bigint", "numeric"],
+            Self::RegionalAvg => &["text", "numeric"],
         }
     }
 }
@@ -107,10 +133,39 @@ const APPLICATION_QUERIES: [ApplicationQuery; 7] = [
     ApplicationQuery::Scalar,
 ];
 
-/// Admit only the fixed MS-130 SQL forms against the ordered W1-G catalog.
+const MS140_APPLICATION_QUERIES: [ApplicationQuery; 10] = [
+    ApplicationQuery::Left,
+    ApplicationQuery::NullableLeft,
+    ApplicationQuery::Distinct,
+    ApplicationQuery::Semi,
+    ApplicationQuery::Anti,
+    ApplicationQuery::Grouped,
+    ApplicationQuery::Scalar,
+    ApplicationQuery::RegionalSales,
+    ApplicationQuery::RegionalAvg,
+    ApplicationQuery::NotIn,
+];
+
+/// Admit only the seven fixed MS-130 SQL forms against the ordered W1-G catalog.
 pub fn bind_application(
     sql: &str,
     relations: &[Relation<'_>],
+) -> Result<ApplicationQuery, BindError> {
+    bind_fixed_application(sql, relations, &APPLICATION_QUERIES)
+}
+
+/// Admit fixed MS-130 and MS-140 SQL forms against the ordered W1-G catalog.
+pub fn bind_ms140_application(
+    sql: &str,
+    relations: &[Relation<'_>],
+) -> Result<ApplicationQuery, BindError> {
+    bind_fixed_application(sql, relations, &MS140_APPLICATION_QUERIES)
+}
+
+fn bind_fixed_application(
+    sql: &str,
+    relations: &[Relation<'_>],
+    admitted: &[ApplicationQuery],
 ) -> Result<ApplicationQuery, BindError> {
     let tokens = query_tokens(sql)?;
     // sqlparser erases LIMIT ALL, including inside EXISTS, before AST comparison.
@@ -124,9 +179,9 @@ pub fn bind_application(
     if !application_catalog_matches(relations) {
         return Err(BindError::Unsupported);
     }
-    for query in APPLICATION_QUERIES {
+    for query in admitted {
         if body == parse_query(query.sql())? {
-            return Ok(query);
+            return Ok(*query);
         }
     }
     Err(BindError::Unsupported)

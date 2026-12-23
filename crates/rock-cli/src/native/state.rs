@@ -12,6 +12,8 @@ use slatedb::{Db, WriteBatch};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod delivery;
+pub(super) use delivery::Target;
+pub(super) mod direct;
 pub(super) mod lifecycle;
 mod replacement;
 mod seal;
@@ -180,8 +182,18 @@ where
     D: serde::Deserializer<'de>,
     V: serde::Deserialize<'de>,
 {
-    struct Visitor<V>(std::marker::PhantomData<V>);
-    impl<'de, V: serde::Deserialize<'de>> serde::de::Visitor<'de> for Visitor<V> {
+    bounded_region_map::<D, V, MAX_ROWS>(deserializer)
+}
+
+pub(super) fn bounded_region_map<'de, D, V, const N: usize>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, V>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    V: serde::Deserialize<'de>,
+{
+    struct Visitor<V, const N: usize>(std::marker::PhantomData<V>);
+    impl<'de, V: serde::Deserialize<'de>, const N: usize> serde::de::Visitor<'de> for Visitor<V, N> {
         type Value = BTreeMap<String, V>;
 
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -193,7 +205,7 @@ where
             mut map: A,
         ) -> std::result::Result<Self::Value, A::Error> {
             let mut result = BTreeMap::new();
-            while result.len() < MAX_ROWS {
+            while result.len() < N {
                 let Some(key) = map.next_key::<String>()? else {
                     return Ok(result);
                 };
@@ -213,7 +225,7 @@ where
             Ok(result)
         }
     }
-    deserializer.deserialize_map(Visitor(std::marker::PhantomData))
+    deserializer.deserialize_map(Visitor::<V, N>(std::marker::PhantomData))
 }
 
 pub(super) struct Engine<'a> {
@@ -369,6 +381,8 @@ pub(super) struct State {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delivery: Option<delivery::Delivery>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    direct: Option<direct::Direct>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     seal: Option<[u8; 32]>,
     #[serde(skip)]
     wal_sizes: [usize; 3],
@@ -429,7 +443,11 @@ impl Row {
 impl State {
     fn catalog_name(&self, name: &str) -> String {
         if self.delivering() {
-            format!("{name}/ms140-v1/left/sales")
+            format!(
+                "{name}/ms140-v2/{}/{:?}",
+                self.application_query().map_or(0, |q| q.id()),
+                crate::native::subscription::target()
+            )
         } else if let Some(q) = self.application_query() {
             format!("{name}/application-v1/{}", q.id())
         } else if self.online() {
@@ -520,7 +538,22 @@ impl State {
         {
             return Err("invalid boundary receipt".into());
         }
+        if self.delivering() {
+            Self::check_delivery_notes(changes)?;
+        }
         Self::validate_mutations(changes, initial, !initial && self.mapping_version() == 2)
+    }
+
+    fn check_delivery_notes(changes: &[Change]) -> Outcome<()> {
+        if changes.iter().any(|change| {
+            change
+                .note
+                .as_ref()
+                .is_some_and(|(old, new)| old.iter().chain(new.iter()).any(|s| s.len() > 32))
+        }) {
+            return Err("delivery note limit".into());
+        }
+        Ok(())
     }
 
     fn validate_mutations(changes: &[Change], initial: bool, mapped: bool) -> Outcome<()> {
@@ -576,15 +609,8 @@ impl State {
                 Err("conflicting replay".into())
             };
         }
-        if self.delivering()
-            && tx.changes.iter().any(|change| {
-                change
-                    .note
-                    .as_ref()
-                    .is_some_and(|(old, new)| old.iter().chain(new.iter()).any(|s| s.len() > 32))
-            })
-        {
-            return Err("delivery note limit".into());
+        if self.delivering() {
+            Self::check_delivery_notes(&tx.changes)?;
         }
         let parent = self.cut;
         self.cut = tx.lsn;
@@ -1012,12 +1038,15 @@ impl State {
         if state.counts() != counts {
             return Err("missing state".into());
         }
+        if state.direct_mode() {
+            engine.counters.charge_read_work(direct::RECEIPT_WORK)?;
+        }
         state.restore_binding(owner.as_deref())?;
         state.validate_boundary()?;
         state.verify(engine)?;
         state.restore_view()?;
         if state.delivering() {
-            state.verify_delivery_sales()?;
+            state.verify_delivery_output()?;
         }
         if selected_request {
             // Keep the work cap active through the complete selected-state

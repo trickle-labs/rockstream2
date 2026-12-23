@@ -11,7 +11,7 @@ from native_lifecycle_fixture import PG_SETTINGS, fixture
 from native_lifecycle_oracle import snapshot, verify_view
 
 
-def exercise(run, base, proof):
+def exercise(run, base, proof, *, verify_settlement=False):
     equal, record = base.equal, proof.record
     a = """
         UPDATE customers SET region='South' WHERE customer_id=1;
@@ -42,6 +42,15 @@ def exercise(run, base, proof):
         elapsed = time.monotonic_ns() - start
         equal(got["status"], outcome)
         record("control", command=command, latency_ns=elapsed, status=outcome)
+
+    def settle(cycle):
+        if verify_settlement:
+            from native_lifecycle_costs import settle as verify_debt
+            verify_debt(run, ask, proof, cycle, run.bucket.inventory())
+            return
+        ask("maintain")
+        time.sleep(2.3)
+        record("settled", objects=ask("collect")["objects"])
 
     def advance(prior, statement, order):
         start = time.monotonic_ns()
@@ -125,9 +134,7 @@ def exercise(run, base, proof):
         proof.require(counts != positive, "predicate control")
         before = view(next_cut, 2, "indexed")
         cut = next_cut["cut"]
-        ask("maintain")
-        time.sleep(2.3)
-        record("settled", objects=ask("collect")["objects"])
+        settle(1)
         control(f"build 3 2 {cut}", "pending")
         control("step 3", "pending")
         control("cancel 3", "cancelled")
@@ -138,9 +145,7 @@ def exercise(run, base, proof):
         control(f"activate 4 {cut}", "active")
         after = advance(next_cut, "DELETE FROM orders WHERE order_id=105;", [("O", 105)])
         prior = view(after, 4, "scan")
-        ask("maintain")
-        time.sleep(2.3)
-        record("settled", objects=ask("collect")["objects"])
+        settle(2)
         equal(ask("begin"), {"ok": True})
         control(f"drop 5 4 {after['cut']}", "dropped")
         equal(ask("view"), prior)
