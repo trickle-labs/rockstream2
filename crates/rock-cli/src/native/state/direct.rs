@@ -125,12 +125,19 @@ fn image(mutation: &Mutation) -> Result<([u8; 9], Option<Row>), &'static str> {
     }
 }
 
+// Four 16 KiB passes cover checking and copying 32 bounded images,
+// canonical encoding and hashing. Scratch fits the 1 MiB codec reservation.
+pub(in crate::native) const RECEIPT_WORK: usize = 4 * (16 << 10);
+
 fn receipt_digest(changes: &[Change]) -> Outcome<[u8; 32]> {
     let mutations = changes
         .iter()
         .map(|change| {
             if change.note.is_some() {
                 return Err("invalid direct receipt".into());
+            }
+            for row in change.old.iter().chain(&change.new) {
+                row.validate()?;
             }
             let mutation = match (&change.old, &change.new) {
                 (None, Some(Row::C(id, region))) => Mutation::Insert {
@@ -180,7 +187,14 @@ fn receipt_digest(changes: &[Change]) -> Outcome<[u8; 32]> {
             Ok(mutation)
         })
         .collect::<Outcome<Vec<_>>>()?;
-    let canonical = serde_json::to_vec(&mutations)?;
+    mutation_digest(&mutations)
+}
+
+pub(in crate::native) fn mutation_digest(mutations: &[Mutation]) -> Outcome<[u8; 32]> {
+    let canonical = serde_json::to_vec(mutations)?;
+    if canonical.len() > 16 * 1024 {
+        return Err("direct transaction capacity".into());
+    }
     Ok(digest::digest(&digest::SHA256, &canonical)
         .as_ref()
         .try_into()?)
@@ -385,6 +399,7 @@ impl State {
                     && last.parent.0.checked_add(1) == Some(last.cut.0)
                     && last.cut.0 == self.sequence.0
                     && last.cut == self.cut
+                    && last.xid == 1
                     && last.xid == self.receipt.1
                     && last.digest == receipt_digest(&self.receipt.2)?
                     && !self.receipt.2.is_empty() => {}
@@ -698,6 +713,11 @@ mod tests {
     fn direct_recovery_binds_generation_sequence_and_canonical_receipt() -> Outcome<()> {
         crate::native::subscription::test_key();
         validate_sealed_direct(direct_state_with_receipt()?)?;
+
+        let mut wrong = direct_state_with_receipt()?;
+        wrong.receipt.1 = 7;
+        wrong.direct.as_mut().unwrap().last.as_mut().unwrap().xid = 7;
+        assert!(validate_sealed_direct(wrong).is_err());
 
         let mut wrong = direct_state_with_receipt()?;
         let direct = wrong.direct.as_mut().ok_or("missing direct installation")?;

@@ -3,7 +3,7 @@ use super::{
     Authority, BatchKind, Engine, Outcome, State, bounded, online, state::direct as direct_state,
     subscription,
 };
-use ring::{digest, hmac};
+use ring::hmac;
 use serde::Deserialize;
 use serde_json::{Value, json};
 const GEN_DOMAIN: &[u8] = b"rockstream/ms140/direct-generation/v1\0";
@@ -176,13 +176,7 @@ fn check_input(
     if mutations.is_empty() || mutations.len() > MAX_MUTATIONS {
         return Err("invalid transaction".into());
     }
-    let canonical = serde_json::to_vec(&mutations)?;
-    if canonical.len() > MAX_BYTES {
-        return Err("direct transaction capacity".into());
-    }
-    let digest: [u8; 32] = digest::digest(&digest::SHA256, &canonical)
-        .as_ref()
-        .try_into()?;
+    let digest = direct_state::mutation_digest(&mutations)?;
     state.check_direct(generation, sequence, digest, payload.len(), &mutations)
 }
 

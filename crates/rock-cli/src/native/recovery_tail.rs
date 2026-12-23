@@ -250,7 +250,11 @@ fn head_recovery_work(bytes: usize, entries: usize) -> Outcome<usize> {
 const GROUP_WORK: usize = 3 * 5 * 8192;
 
 fn delivery_recovery_work(path: &str, bytes: usize) -> Outcome<usize> {
-    let work = GROUP_WORK;
+    let work = if path.starts_with("ms140-v2/direct-") {
+        GROUP_WORK + super::state::direct::RECEIPT_WORK
+    } else {
+        GROUP_WORK
+    };
     if installation_suffix(path, "ms140-v2/") {
         work.checked_add(
             bytes
@@ -1651,6 +1655,10 @@ pub(super) mod tests {
         assert_eq!(
             delivery_recovery_work("ms140-v2/test", bytes)?,
             GROUP_WORK + bytes * 5 + 16_384
+        );
+        assert_eq!(
+            delivery_recovery_work("ms140-v2/direct-test", bytes)?,
+            GROUP_WORK + bytes * 5 + 16_384 + 65_536
         );
         assert_eq!(delivery_recovery_work("ms130-v1/test", bytes)?, 0);
         assert!(online_path("ms140-v2/test")?);

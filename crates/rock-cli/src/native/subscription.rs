@@ -181,7 +181,13 @@ pub(super) async fn request(a: &Authority, s: &mut State, cmd: &str) -> Outcome<
 pub(super) const TURN_WORK: usize = 3_000_000;
 const _: () = {
     use super::{DELIVERY_LIMITS, LIMITS, state::lifecycle::ONLINE_HEAD};
-    assert!(20 * ONLINE_HEAD + 64 * (33 * 32 + 3 * 12 * 64 + 512) + (512 << 10) <= TURN_WORK);
+    assert!(
+        20 * ONLINE_HEAD
+            + 64 * (33 * 32 + 3 * 12 * 64 + 512)
+            + (512 << 10)
+            + super::state::direct::RECEIPT_WORK
+            <= TURN_WORK
+    );
     assert!(2 * DELIVERY_LIMITS.work + 8_000_000 + 7_929_856 + TURN_WORK <= LIMITS.work);
     assert!(2 * DELIVERY_LIMITS.bytes + (12 << 20) + (4 << 20) <= LIMITS.bytes);
     assert!(2 * DELIVERY_LIMITS.state_rows + 1024 + 512 <= LIMITS.state_rows);
