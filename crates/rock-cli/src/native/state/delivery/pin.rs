@@ -100,6 +100,27 @@ impl Pin {
 }
 
 impl State {
+    // Cold administrative inspection must distinguish a healthy view with
+    // missing subscriber or read protection from a complete recovered head.
+    pub(in crate::native) fn inspect_protection(&self, reply: &mut Value, ms: u64) -> Outcome<()> {
+        if !self.pin_release_valid(ms)? {
+            return Ok(());
+        }
+        let d = self.delivery.as_ref().ok_or("missing delivery")?;
+        let mut acknowledged = [None; 3];
+        for (cut, slot) in acknowledged.iter_mut().zip(d.slots) {
+            if slot.live() && slot.acknowledged && !slot.expired(ms) {
+                *cut = Some(d.find(slot.cursor)?.cut);
+            }
+        }
+        reply["protection"] = json!({
+            "pin_cut":d.pin.copy.as_ref().ok_or("missing protected result")?.cut,
+            "cuts":d.history.iter().map(|v| v.cut).collect::<Vec<_>>(),
+            "acknowledged":acknowledged,
+        });
+        Ok(())
+    }
+
     pub(in crate::native) fn pin_release_valid(&self, ms: u64) -> Outcome<bool> {
         let d = self.delivery.as_ref().ok_or("missing delivery")?;
         if ms < d.ms {

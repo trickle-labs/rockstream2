@@ -254,7 +254,12 @@ impl Turns {
         } else {
             cmd
         };
+        let revision = s.delivery_revision();
+        let started = Instant::now();
         let result = request(a, s, cmd).await?;
+        if s.delivery_revision() != revision {
+            self.exclude_blocking_turn(started, Instant::now())?;
+        }
         if result["status"] == "acked" {
             let (index, request_id) = ack_identity(cmd)?;
             self.acknowledged(s, index, request_id, Instant::now(), now()?)?;
@@ -299,6 +304,19 @@ impl Turns {
         self.start_grace(acknowledged, Instant::now())
     }
 
+    // Only serviceable time counts toward the response opportunity. Lease
+    // expiry and the hard lifetime still run during another slot's write.
+    pub(super) fn exclude_blocking_turn(&mut self, start: Instant, end: Instant) -> Outcome<()> {
+        for until in self.grace.iter_mut().flatten() {
+            if *until > start {
+                *until = end
+                    .checked_add(*until - start)
+                    .ok_or("delivery clock overflow")?;
+            }
+        }
+        Ok(())
+    }
+
     fn start_grace(&mut self, acknowledged: [bool; 3], settled: Instant) -> Outcome<()> {
         for (grant, done) in self.grace.iter_mut().zip(acknowledged) {
             if done {
@@ -338,6 +356,8 @@ impl Turns {
             let mut acknowledged = [false; 3];
             acknowledged[index] = true;
             self.start_grace(acknowledged, at)?;
+        } else if !s.lag_three(index, ms)? {
+            self.grace[index] = None;
         }
         Ok(())
     }
@@ -384,6 +404,18 @@ fn later_commit_does_not_consume_first_subscribers_response_window() -> Outcome<
     assert!(turns.responding(last));
     assert!(turns.responding(last + Duration::from_millis(1999)));
     assert!(!turns.responding(last + Duration::from_secs(2)));
+    // A second slot's 2.1s renewal starts with 100ms remaining.
+    turns.exclude_blocking_turn(
+        last + Duration::from_millis(1900),
+        last + Duration::from_secs(4),
+    )?;
+    assert!(turns.responding(last + Duration::from_millis(4099)));
+    assert!(!turns.responding(last + Duration::from_millis(4100)));
+    turns.exclude_blocking_turn(
+        last + Duration::from_millis(4100),
+        last + Duration::from_secs(7),
+    )?;
+    assert!(!turns.responding(last + Duration::from_secs(7)));
     Ok(())
 }
 

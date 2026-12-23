@@ -718,6 +718,9 @@ fn inspect(
         if state.online() {
             result["view"] = state.read("view");
             result["lifecycle"] = state.status();
+            if state.delivering() {
+                state.inspect_protection(&mut result["lifecycle"], subscription::now()?)?;
+            }
         }
         result["epoch"] = json!(authority.epoch);
         result["lineage"] = state.lineage();
@@ -931,6 +934,7 @@ async fn serve(
             Ok(ref cmd)
                 if turns.responding(Instant::now())
                     && (cmd.starts_with("build ")
+                        || cmd.starts_with("drop ")
                         || matches!(cmd.as_str(), "collect" | "maintain" | "references")) =>
             {
                 outbox.try_send(json!({"error":"acknowledgement grace"}))?;
@@ -969,8 +973,10 @@ async fn serve(
                         bounded("authority.collect", authority.collect()).await?;
                     }
                 }
+                let started = Instant::now();
                 let mut reply = bounded("authority.stats", authority.stats(state)).await?;
                 if state.delivering() {
+                    turns.exclude_blocking_turn(started, Instant::now())?;
                     state.delivery_stats(&mut reply, subscription::now()?)?;
                 }
                 reply["queued"] = json!(source.as_ref().map_or(0, Source::queued));

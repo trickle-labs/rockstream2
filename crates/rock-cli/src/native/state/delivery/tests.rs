@@ -323,6 +323,15 @@ fn pin_survives_suffix_collection_then_releases_or_expires() -> Outcome<()> {
     assert!(cold.delivery.as_ref().unwrap().find(Position(1)).is_err());
     let now = subscription::now()?;
     assert_eq!(command(&mut cold, "protected 1", now, false)?, first);
+    let mut report = json!({});
+    cold.inspect_protection(&mut report, now)?;
+    assert_eq!(
+        report["protection"],
+        json!({"pin_cut":1,"cuts":[2],"acknowledged":[null,null,null]})
+    );
+    let mut expired = json!({});
+    cold.inspect_protection(&mut expired, ms + 120_000)?;
+    assert_eq!(expired, json!({}));
     let released = command(&mut s, "release 1", now, true)?;
     assert_eq!(command(&mut s, "release 1", now, false)?, released);
     recover(&s)?.check_selected_parent(&cold, "test", 1)?;

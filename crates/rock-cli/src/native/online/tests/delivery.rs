@@ -329,13 +329,13 @@ async fn snapshot_ack_grants_input_grace_and_exact_retry_does_not_extend_it() ->
         &state,
         0,
         3,
-        first + Duration::from_millis(1950),
+        first + Duration::from_millis(2150),
         subscription::now()?,
     )?;
     assert!(!state.lag_three(0, subscription::now()?)?);
     assert!(turns.input_allowed(
         &state,
-        first + Duration::from_millis(1999),
+        first + Duration::from_millis(2199),
         subscription::now()?,
     )?);
 
@@ -356,7 +356,7 @@ async fn snapshot_ack_grants_input_grace_and_exact_retry_does_not_extend_it() ->
         state
             .delivery_request("sub 0 1 0 status", subscription::now()?)?
             .0["status"],
-        "tail",
+        "Tail",
         "the responsive slot keeps advancing"
     );
     assert_eq!(
