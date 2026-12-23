@@ -32,6 +32,7 @@ class Controls(unittest.TestCase):
         result = self.check_case(fixture())
         self.assertEqual(result['status'], 'observed')
         self.assertNotIn('private', str(result))
+        self.assertEqual(result['observed_highs'], dict(peak_count=1, peak_bytes=3, requests=1))
         self.assertFalse(report.reduce_campaign(fixture(), 'application', PINS)['campaign_complete'])
 
 

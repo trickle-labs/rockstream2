@@ -23,6 +23,8 @@ SCHEDULES = {
     'reclaim': ['failed-aged-delete-recovery'],
 }
 OBSERVATIONS = ('oracle', 'observed', 'feedback', 'ms140_applied', 'ms140_group_applied',
+    'ms140_client_frame', 'ms140_client_bags', 'ms140_group_replay_denied', 'ms140_group_additive',
+    'ms140_group_expiry', 'ms140_signed_page', 'ms140_protected', 'ms140_expired', 'ms140_snapshot_restarts',
     'ms140_sql_view', 'ms140_sql_continued', 'ms140_direct_replay', 'ms140_combined_applied', 'ms140_combined_fault_hit',
     'ms140_combined_recovered', 'ms140_combined_complete', 'ms140_fault_hit', 'ms140_fault_resolved',
     'ms140_fault_cold_worker', 'ms140_fault_retry', 'ms140_expiry_renewal_won', 'ms140_expiry_renewal_lost',
@@ -86,6 +88,7 @@ def reduce_case(rows, campaign, expected, pins):
     need(bool(closes), 'store close missing')
     mutations = []
     denied_count = 0
+    peaks = dict(peak_count=0, peak_bytes=0, requests=0)
     for close in closes:
         need(close.get('truncated') is False and type(close.get('mutations')) is list, 'mutation trace missing or truncated')
         for m in close.get('mutations', []):
@@ -130,6 +133,10 @@ def reduce_case(rows, campaign, expected, pins):
                  and stats.get('failed_deletes') == denied_count
                  and stats.get('containment_stops') == stats.get('transport_failure_total') == 0, 'close accounting mismatch')
             budget = stats.get('request_budget', {})
+            for k, v in (('peak_count', stats.get('peak_count')), ('peak_bytes', stats.get('peak_bytes')),
+                         ('requests', budget.get('total') if isinstance(budget, dict) else None)):
+                if type(v) is int:
+                    peaks[k] = max(peaks[k], v)
             need(type(budget) is dict and all(type(budget.get(k)) is int and 0 <= budget[k] <= bound
                  for k, bound in (('total', 8192), ('product', 8072), ('control', 120), ('cleanup', 32), ('refused', 0))), 'request budget mismatch')
         else:
@@ -347,19 +354,20 @@ def reduce_case(rows, campaign, expected, pins):
                    'sequence', 'cut', 'generation', 'query', 'direct', 'committed', 'prepublication_invisible',
                    'complete_child_selected', 'old_pin_released', 'source_disabled', 'predecessor_excluded',
                    'drain_verified', 'local_state_shared', 'elapsed_ns', 'old_generation_denied', 'pending_ack',
-                   'stale_cursor_rejected', 'healthy_subscriber_after_cancel', 'pin_released')
+                   'stale_cursor_rejected', 'healthy_subscriber_after_cancel', 'pin_released',
+                   'pinned', 'lag', 'duplicate', 'slot', 'frames_before_revocation', 'last', 'earliest', 'mapping')
     def safe(value):
         return (type(value) is bool or (type(value) is int and 0 <= value < 1 << 64)
                 or (type(value) is list and len(value) <= 3 and all(type(v) is int and 0 <= v < 1 << 64 for v in value)))
     for row in rows:
-        if row['event'] in OBSERVATIONS:
+        if row['event'] in OBSERVATIONS and row['event'] not in ('ms140_client_frame', 'ms140_client_bags'):
             selected = {k: row[k] for k in safe_fields if k in row and safe(row[k])}
             if selected:
                 details.append({'event': row['event'], **selected})
     return {'case': expected, 'status': 'incomplete' if issues else 'observed', 'issues': issues,
             'event_counts': observations, 'observations': details, 'cold_sequence': cold_sequence if type(cold_sequence) is int and cold_sequence >= 0 else None,
             'object_mutations': {k: outcomes[k] for k in ('success', 'conditional_412', 'lost', 'dropped', 'other')},
-            'close_inventories': len(closes), 'final_objects': len(inv), 'final_bytes': sum(inv.values()) if all(type(v) is int and v >= 0 for v in inv.values()) else None,
+            'observed_highs': peaks, 'close_inventories': len(closes), 'final_objects': len(inv), 'final_bytes': sum(inv.values()) if all(type(v) is int and v >= 0 for v in inv.values()) else None,
             'pending_coverage': bool(pending), 'failure_recorded': bool(all_of('failure')), 'cleanup_verified': bool(cleanup)}
 
 
