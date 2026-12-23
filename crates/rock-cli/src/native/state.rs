@@ -1038,7 +1038,7 @@ impl State {
         if state.counts() != counts {
             return Err("missing state".into());
         }
-        if selected_request && state.direct_mode() {
+        if state.direct_mode() {
             engine.counters.charge_read_work(direct::RECEIPT_WORK)?;
         }
         state.restore_binding(owner.as_deref())?;
