@@ -12,6 +12,7 @@ from native_ms130_compare import compare
 LIMIT = 256 << 20
 IMAGE = 'pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329'
 SCHEDULES = {
+    'limits': ['handoff', 'accepted-32', 'mutations', 'bytes', 'socket-auth'],
     'paired': [f'{i}-{h}' for i in range(1, 8) for h in ('present', 'absent')],
     'application': ['sales', 'w19', 'additive', 'frozen', 'renamed', 'identity', 'generated', 'note-over'],
     'combined': [f'{h}-{v}' for h in ('A', 'B') for v in ('drop', 'lose')],
@@ -22,7 +23,8 @@ SCHEDULES = {
     'direct': ['direct-pin-cold'],
     'reclaim': ['failed-aged-delete-recovery'],
 }
-OBSERVATIONS = ('oracle', 'observed', 'feedback', 'ms140_applied', 'ms140_group_applied',
+OBSERVATIONS = ('ms140_limits_handoff', 'ms140_limits_accepted', 'ms140_limits_rejected',
+    'ms140_local_socket_auth', 'ms140_limits_inspection', 'oracle', 'observed', 'feedback', 'ms140_applied', 'ms140_group_applied',
     'ms140_client_frame', 'ms140_client_bags', 'ms140_group_replay_denied', 'ms140_group_additive',
     'ms140_group_expiry', 'ms140_signed_page', 'ms140_protected', 'ms140_expired', 'ms140_snapshot_restarts',
     'ms140_sql_view', 'ms140_sql_continued', 'ms140_direct_replay', 'ms140_combined_applied', 'ms140_combined_fault_hit',
@@ -164,6 +166,49 @@ def reduce_case(rows, campaign, expected, pins):
                     'additive': ('ms140_applied', 'drain_result'), 'frozen': ('ms140_applied', 'drain_result'),
                     'renamed': ('ms140_rejection',), 'identity': ('ms140_rejection', 'ms140_before_image_absent'),
                     'generated': ('ms140_rejection',), 'note-over': ('ms140_rejection',)}.get(expected, ())
+    elif campaign == 'limits':
+        required = ('ms140_limits_inspection', 'ms140_applied', 'ms140_signed_page')
+        if expected == 'socket-auth':
+            required = ('ms140_local_socket_auth',)
+            auth = one(required[0])
+            need(auth.get('trust') == 'accepted' and auth.get('unsupported') == 'scram-sha-256',
+                 'socket authentication control missing')
+        else:
+            inspection = one('ms140_limits_inspection')
+            def at(value):
+                return (type(value) is list and len(value) == 3
+                        and all(type(x) is int and x >= 0 for x in value))
+            if expected == 'handoff':
+                h = one('ms140_limits_handoff')
+                seed, a, end = (h.get(k) for k in ('seed', 'a', 'b'))
+                need(h.get('gate') == 'HIT snapshot' and all(map(at, (seed, a, end)))
+                     and h.get('ready_cut') == seed[1] < a[1] < end[1] == h.get('confirmed')
+                     and seed[0] + 2 == a[0] + 1 == end[0]
+                     and [r.get('boundary') for r in all_of('ms140_applied')] == [a, end],
+                     'snapshot handoff mismatch')
+            elif expected == 'accepted-32':
+                r = one('ms140_limits_accepted')
+                parent, end = r.get('parent'), r.get('committed')
+                need(at(parent) and at(end) and parent[0] + 1 == end[0] and parent[1] < end[1]
+                     and r.get('changes') == 32 and type(r.get('bytes')) is int and 0 < r['bytes'] <= 16384
+                     and [v.get('boundary') for v in all_of('ms140_applied')] == [parent, end],
+                     '32-change acceptance mismatch')
+            else:
+                r = one('ms140_limits_rejected')
+                end = r.get('parent')
+                need(r.get('case') == expected and at(end) and type(r.get('attempted')) is int
+                     and r.get('confirmed') == end[1] < r['attempted']
+                     and [v.get('boundary') for v in all_of('ms140_applied')] == [end],
+                     'rejected transaction crossed parent')
+                if expected == 'mutations':
+                    need(r.get('changes') == 33 and r.get('guard') == 'transaction mutation limit'
+                         and type(r.get('bytes')) is int and 0 < r['bytes'] <= 16384, 'wrong mutation guard')
+                else:
+                    need(r.get('changes') == 1 and r.get('guard') == 'postgres frame length'
+                         and type(r.get('max_frame_bytes')) is int and r['max_frame_bytes'] > 16384, 'wrong frame guard')
+            need(at(end) and end[:2] == [inspection.get('sequence'), inspection.get('cut')]
+                 and type(inspection.get('elapsed_ns')) is int and 0 <= inspection['elapsed_ns'] <= 20_000_000_000,
+                 'missing or mismatched cold inspection')
     elif campaign == 'combined':
         required = ('ms140_combined_fault_hit', 'ms140_combined_recovered', 'ms140_combined_complete')
         hit, recovered, done = (one(e) for e in required)
@@ -355,6 +400,7 @@ def reduce_case(rows, campaign, expected, pins):
                    'complete_child_selected', 'old_pin_released', 'source_disabled', 'predecessor_excluded',
                    'drain_verified', 'local_state_shared', 'elapsed_ns', 'old_generation_denied', 'pending_ack',
                    'stale_cursor_rejected', 'healthy_subscriber_after_cancel', 'pin_released',
+                   'changes', 'bytes', 'max_frame_bytes', 'confirmed', 'attempted', 'parent', 'seed', 'a', 'b',
                    'pinned', 'lag', 'duplicate', 'slot', 'frames_before_revocation', 'last', 'earliest', 'mapping')
     def safe(value):
         return (type(value) is bool or (type(value) is int and 0 <= value < 1 << 64)

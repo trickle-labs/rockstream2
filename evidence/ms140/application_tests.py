@@ -57,6 +57,27 @@ class Controls(unittest.TestCase):
         rows.remove(events[-2])
         self.assertEqual(status(), 'incomplete')
 
+    def test_over_limit_cdc_requires_exact_guard_feedback_and_cold_parent(self):
+        rows = fixture()
+        for r in rows:
+            if r['event'] in ('ms140_case', 'ms140_case_complete'):
+                r.update(campaign='limits', case='mutations')
+            if r['event'] == 'ms140_applied':
+                r.update(boundary=[1, 3, 0])
+        refusal = dict(event='ms140_limits_rejected', parent=[1, 3, 0], case='mutations',
+                       changes=33, attempted=9, confirmed=3, bytes=1444, guard='transaction mutation limit')
+        inspection = dict(event='ms140_limits_inspection', sequence=1, cut=3, elapsed_ns=1)
+        rows[-6:-6] = [refusal, inspection]
+        def status():
+            return report.reduce_case(rows, 'limits', 'mutations', PINS)['status']
+        self.assertEqual(status(), 'observed')
+        for record, field, bad in ((refusal, 'changes', 32), (refusal, 'guard', 'postgres frame length'),
+                                   (refusal, 'confirmed', 9), (inspection, 'cut', 9)):
+            old = record[field]
+            record[field] = bad
+            self.assertEqual(status(), 'incomplete')
+            record[field] = old
+
     def test_client_evidence_is_required(self):
         for event in ('ms140_signed_page', 'ms140_applied'):
             rows = [r for r in fixture() if r['event'] != event]
