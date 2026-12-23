@@ -1446,6 +1446,37 @@ mod tests {
     }
 
     #[test]
+    fn transaction_byte_limit_includes_commit_without_advancing_on_excess() {
+        // Repeated valid Relation frames isolate aggregate decoder admission
+        // from the independent per-image and per-message limits.
+        let relation = b"R\0\0\0\x01public\0customers\0f\0\x02\x01customer_id\0\0\0\0\x14\xff\xff\xff\xff\x01region\0\0\0\0\x19\xff\xff\xff\xff";
+        assert_eq!(relation.len(), 62);
+        for extra in [0u8, 1] {
+            let mut d = decoder();
+            assert_eq!(d.event(BEGIN, 0), Ok(None));
+            for _ in 0..263 {
+                assert_eq!(d.event(relation, 0), Ok(None));
+            }
+            let mut insert = INSERT[..INSERT.len() - 6].to_owned();
+            insert.push(12 + extra);
+            insert.extend_from_slice(&b"ABCDEFGHIJKLM"[..usize::from(12 + extra)]);
+            assert_eq!(d.event(&insert, 0), Ok(None));
+            assert_eq!(
+                d.tx.as_ref().unwrap().0.bytes + COMMIT.len(),
+                16_384 + usize::from(extra)
+            );
+            let committed = d.event(COMMIT, 12);
+            if extra == 0 {
+                assert_eq!(committed.unwrap().unwrap().bytes, 16_384);
+                assert_eq!(d.latest, 12);
+            } else {
+                assert_eq!(committed, Err("transaction bytes".into()));
+                assert_eq!(d.latest, 10);
+            }
+        }
+    }
+
+    #[test]
     fn partial_keepalive_replies_only_at_the_last_durable_end() {
         let (socket, mut peer) = UnixStream::pair().unwrap();
         peer.set_read_timeout(Some(LIMIT)).unwrap();
