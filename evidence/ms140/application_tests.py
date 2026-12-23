@@ -41,7 +41,8 @@ class Controls(unittest.TestCase):
         for r in rows:
             if r['event'] in ('ms140_case', 'ms140_case_complete'):
                 r.update(campaign='sql', case='cdc-1')
-        events = [dict(event='ms140_sql_view', query=1, direct=False)]
+        events = [dict(event='ms140_inspection_time', elapsed_ns=20_000_000_000),
+                  dict(event='ms140_sql_view', query=1, direct=False)]
         for i in (1, 2):
             events.extend(dict(event='ms140_client_frame', kind=k) for k in ('begin', 'rows', 'end'))
             events.extend([dict(event='ms140_client_bags', slot=0, boundary=[i,i,1], bags={}),
@@ -51,6 +52,9 @@ class Controls(unittest.TestCase):
         def status():
             return report.reduce_case(rows, 'sql', 'cdc-1', PINS)['status']
         self.assertEqual(status(), 'observed')
+        events[0]['elapsed_ns'] += 1
+        self.assertEqual(status(), 'incomplete')
+        events[0]['elapsed_ns'] -= 1
         events[-1]['pinned'] = 2
         self.assertEqual(status(), 'incomplete')
         events[-1]['pinned'] = 1

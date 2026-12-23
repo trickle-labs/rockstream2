@@ -478,6 +478,14 @@ def reduce_case(rows, expected):
     need(bool(proxy_stats) and all(nonnegative_int(v.get('peak_count')) and v['peak_count'] < 768
              and nonnegative_int(v.get('peak_bytes')) and v['peak_bytes'] < 48 << 20 for v in proxy_stats),
          'proxy physical peak missing or out of bounds')
+    proxy_peak_objects = max((v['peak_count'] for v in proxy_stats if nonnegative_int(v.get('peak_count'))), default=None)
+    proxy_peak_bytes = max((v['peak_bytes'] for v in proxy_stats if nonnegative_int(v.get('peak_bytes'))), default=None)
+    observed_inventory_peak_objects = max((len(v) for v in inventories), default=None)
+    observed_inventory_peak_bytes = max((sum(v.values()) for v in inventories), default=None)
+    need(proxy_peak_objects is not None and observed_inventory_peak_objects is not None
+         and proxy_peak_bytes is not None and observed_inventory_peak_bytes is not None
+         and observed_inventory_peak_objects <= proxy_peak_objects
+         and observed_inventory_peak_bytes <= proxy_peak_bytes, 'inventory exceeds recorded peak')
     mutation_total = 0
     for close in closes:
         part = close.get('mutations')
@@ -497,7 +505,7 @@ def reduce_case(rows, expected):
                     for k, limit in (('total', 8192), ('product', 8072), ('control', 120), ('cleanup', 32), ('refused', 0)))
         need(valid and budget['total'] == budget['product'] + budget['control']
              and 0 <= budget['control'] - budget['cleanup'] <= 88, 'request budget mismatch')
-        need(all(nonnegative_int(stats.get(k)) for k in ('live_count', 'live_bytes'))
+        need(all(nonnegative_int(stats.get(k)) for k in ('live_count', 'live_bytes', 'peak_count', 'peak_bytes'))
              and stats['live_count'] <= stats['peak_count'] and stats['live_bytes'] <= stats['peak_bytes'],
              'proxy live inventory exceeds peak')
     snapshot_times = []
@@ -540,10 +548,10 @@ def reduce_case(rows, expected):
             'proxy_mutation_interval_storage_byte_time': mutation_byte_time(mutations, closes[-1].get('inventory')) if closes else None,
             'measurement_through_final_drain_ns': span,
             'published_transactions_per_second_through_drain': len(transactions) * 1e9 / span if span else None,
-            'proxy_peak_objects': max((v['peak_count'] for v in proxy_stats if nonnegative_int(v.get('peak_count'))), default=None),
-            'proxy_peak_bytes': max((v['peak_bytes'] for v in proxy_stats if nonnegative_int(v.get('peak_bytes'))), default=None),
-            'observed_inventory_peak_objects': max((len(v) for v in inventories), default=None),
-            'observed_inventory_peak_bytes': max((sum(v.values()) for v in inventories), default=None),
+            'proxy_peak_objects': proxy_peak_objects,
+            'proxy_peak_bytes': proxy_peak_bytes,
+            'observed_inventory_peak_objects': observed_inventory_peak_objects,
+            'observed_inventory_peak_bytes': observed_inventory_peak_bytes,
             'terminal_inventory_objects': len(closes[-1]['inventory']) if closes and inventory(closes[-1].get('inventory')) else None,
             'terminal_inventory_bytes': sum(closes[-1]['inventory'].values()) if closes and inventory(closes[-1].get('inventory')) else None,
             'worker_exit_peak_rss_bytes': max((r['peak_rss_bytes'] for r in exits), default=None),

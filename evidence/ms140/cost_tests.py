@@ -304,6 +304,15 @@ class Tests(unittest.TestCase):
         rows[-1]['monotonic_ns'] = rows[0]['monotonic_ns']
         self.assertEqual(report.phase_evidence(rows, mutations), [])
 
+    def test_peak_must_cover_intermediate_stock_even_after_settlement(self):
+        for peak in (dict(peak_count=1, peak_bytes=10), dict(peak_count=None), dict(peak_bytes='20')):
+            rows = fixture('one-0', 'one-0')
+            for row in rows:
+                for key in ('stats', 'object_counters'):
+                    if key in row and 'peak_count' in row[key]:
+                        row[key].update(peak)
+            self.assertEqual(report.reduce_case(rows, 'one-0')['status'], 'incomplete')
+
     def test_proxy_peaks_and_budget_reconcile(self):
         for field, value in [('peak_count', 0), ('peak_bytes', 1)]:
             rows = fixture('one-0', 'one-0')

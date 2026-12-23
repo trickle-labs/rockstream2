@@ -25,7 +25,7 @@ SCHEDULES = {
     'direct': ['direct-pin-cold'],
     'reclaim': ['failed-aged-delete-recovery'],
 }
-OBSERVATIONS = ('advanced', 'cold_next', 'fault_hit', 'fault_inspection', 'fault_continuation',
+OBSERVATIONS = ('ms140_inspection_time', 'advanced', 'cold_next', 'fault_hit', 'fault_inspection', 'fault_continuation',
     'ms140_publication_changed', 'ms140_limits_handoff', 'ms140_limits_accepted', 'ms140_limits_rejected',
     'ms140_local_socket_auth', 'ms140_limits_inspection', 'oracle', 'observed', 'feedback', 'ms140_applied', 'ms140_group_applied',
     'ms140_client_frame', 'ms140_client_bags', 'ms140_group_replay_denied', 'ms140_group_additive',
@@ -608,6 +608,11 @@ def reduce_case(rows, campaign, expected, pins):
             need((inspection.get('phase'), inspection.get('operation')) == ('pending', 2)
                  and interrupted.get('pending_ack') is True and cancelled.get('cancelled_operation') == 2
                  and cancelled.get('healthy_subscriber_after_cancel') is True, 'cancellation recovery evidence mismatch')
+    if (campaign == 'sql' or campaign == 'application' and expected not in ('sales', 'w19')
+            or campaign == 'predecessors' and expected == 'publication'):
+        elapsed = one('ms140_inspection_time').get('elapsed_ns')
+        need(len(all_of('ms140_inspection_time')) == 1 and type(elapsed) is int
+             and 0 <= elapsed <= 20_000_000_000, 'cold inspection deadline')
     counts = Counter(events)
     observations = {e: counts[e] for e in OBSERVATIONS if counts[e]}
     cold = one('ms140_cold')
