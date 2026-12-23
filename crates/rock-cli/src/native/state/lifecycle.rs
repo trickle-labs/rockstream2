@@ -545,20 +545,27 @@ impl State {
         l.active()?;
         l.app.as_ref()
     }
-    pub(super) fn publication_generation(&self) -> Option<u64> {
-        let l = self.lifecycle.as_ref()?;
-        let current = l.active()?.generation;
-        let Some(old) = l.replaced_plan else {
-            return Some(current.0);
+    pub(super) fn publication_matches_plan(&self, sequence: u64, physical: u64) -> bool {
+        let Some(l) = &self.lifecycle else {
+            return false;
         };
-        let intent = l.last.as_ref()?;
+        let (Some(active), Some(intent)) = (l.active(), &l.last) else {
+            return false;
+        };
         let at = match intent.phase {
             Phase::Active(at) => at,
             Phase::Pending(_) | Phase::Cancelled(..) => intent.start,
-            Phase::Dropped => return None,
+            Phase::Dropped => return false,
         };
-        (old.0 < current.0 && at == self.boundary() && l.source_revision < l.revision)
-            .then_some(old.0)
+        let current = active.generation.0;
+        if let Some(old) = l.replaced_plan {
+            if old.0 >= current || at != self.boundary() || l.source_revision >= l.revision {
+                return false;
+            }
+            return sequence != at.sequence || physical == old.0;
+        }
+        // Earlier activations may already have compacted out of the selected history.
+        sequence < self.sequence.0 && sequence <= at.sequence || physical == current
     }
     pub(super) fn physical_generation(&self) -> Option<u64> {
         self.lifecycle.as_ref()?.active().map(|a| a.generation.0)

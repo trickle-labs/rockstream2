@@ -400,12 +400,16 @@ fn replacement_changes_physical_identity_on_the_next_publication() -> Outcome<()
     use crate::native::state::lifecycle::Control::*;
     let (plan, _) = crate::w1g_profile()?;
     let (mut s, mut engine) = start_target(&plan, Target::View)?;
+    command(&mut s, "grant 0 1 1", subscription::now()?, true)?;
     for id in [1, 2] {
         s.select(Build(id, id - 1, SourceEnd(1)), 1)?;
         s.control_batch()?;
         assert!(s.run_step(1, true)?);
         s.select(Activate(id, SourceEnd(1)), 1)?;
         s.control_batch()?;
+        if id == 1 {
+            command(&mut s, "sub 0 0 1 register", subscription::now()?, true)?;
+        }
     }
     let parent = recover(&s)?;
     let old = parent.delivery.as_ref().unwrap().head()?.physical;
@@ -432,7 +436,7 @@ fn replacement_changes_physical_identity_on_the_next_publication() -> Outcome<()
     head.physical = old;
     assert!(next.check_selected_parent(&parent, "test", 1).is_err());
     assert!(next.validate_delivery("test", Target::View).is_err());
-    command(&mut s, "grant 0 1 1", subscription::now()?, true)?;
+    command(&mut s, "grant 1 1 1", subscription::now()?, true)?;
     let mut controlled = recover(&s)?;
     controlled
         .delivery
@@ -443,6 +447,27 @@ fn replacement_changes_physical_identity_on_the_next_publication() -> Outcome<()
         .unwrap()
         .physical = old;
     assert!(controlled.validate_delivery("test", Target::View).is_err());
+    s.apply_bound(
+        &mut engine,
+        &Tx {
+            xid: 2,
+            lsn: SourceEnd(3),
+            bytes: 0,
+            changes: vec![Change {
+                old: Some(Row::O(1, 1, 43)),
+                new: Some(Row::O(1, 1, 42)),
+                note: None,
+            }],
+        },
+        SOURCE,
+        1,
+    )?;
+    let mut collapsed = recover(&s)?;
+    collapsed.check_selected_parent(&parent, "test", 1)?;
+    let history = &mut collapsed.delivery.as_mut().unwrap().history;
+    assert_eq!(history.len(), 3);
+    history[1].physical = old;
+    assert!(collapsed.validate_delivery("test", Target::View).is_err());
     Ok(())
 }
 

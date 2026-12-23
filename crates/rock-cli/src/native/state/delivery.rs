@@ -319,8 +319,6 @@ impl State {
                 h.delivery_sequence.0 == self.sequence.0
                     && (h.cut, h.xid, h.mapping)
                         == (self.cut, self.receipt.1, self.mapping_version())
-                    && (d.target != Target::View
-                        || self.publication_generation() == Some(h.physical.0))
             })
         {
             return Err("incomplete delivery head".into());
@@ -347,6 +345,12 @@ impl State {
         }
         for v in &d.history {
             v.validate(d.target)?;
+            if d.target == Target::View
+                && !sealed
+                && !self.publication_matches_plan(v.delivery_sequence.0, v.physical.0)
+            {
+                return Err("stale envelope plan".into());
+            }
         }
         let mut requests = d.pin.validate(d)?;
         for (s, g) in d.slots.into_iter().zip(d.grants) {
