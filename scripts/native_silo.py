@@ -617,6 +617,8 @@ class Bucket:
 
     def exchange_observed(self, method, path, headers, body, charged=False):
         with self.lock:
+            if self.trace_mutations and self.error is not None:
+                raise self.error
             deadline = getattr(self, "deadline", None)
             if deadline is not None and time.monotonic() + 10 >= deadline:
                 self.error = AssertionError("fixture wall-clock deadline")
@@ -683,6 +685,8 @@ class Bucket:
             counts = self.transport_failures.setdefault(kind, {})
             counts[method] = counts.get(method, 0) + 1
             self.transport_failure_total += 1
+            if self.trace_mutations:
+                self.error = AssertionError("unexpected MS-140 transport failure")
             event = {
                 "sequence": self.transport_failure_total,
                 "ns": time.monotonic_ns(),

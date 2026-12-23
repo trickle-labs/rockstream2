@@ -40,12 +40,23 @@ class StoreTests(unittest.TestCase):
         bucket.marker = b'"delivery_sequence":2,'
         bucket.marker_puts = []
         bucket.compactions_capture = None
+        bucket.error = None
         bucket.trace_mutations = True
         bucket.mutation_events = []
         bucket.mutation_bytes = 0
         bucket.mutation_truncated = False
         bucket.mutation_context = threading.local()
         return bucket
+
+    def test_transport_failure_stops_new_requests(self):
+        bucket = self.traced_bucket()
+        bucket.transport_failure_events = []
+        bucket.transport_failures = {}
+        bucket.transport_failure_total = 0
+        bucket.transport_failure("delivery_failure", "PUT")
+        bucket._exchange = lambda *args: self.fail("request forwarded after transport failure")
+        with self.assertRaisesRegex(AssertionError, "transport failure"):
+            bucket.exchange("PUT", "/bucket/wal/one", {}, b"new", charged=True)
 
     def test_mutations_record_keys_sizes_status_and_ambiguity(self):
         bucket = self.traced_bucket()

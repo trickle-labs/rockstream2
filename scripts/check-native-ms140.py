@@ -59,6 +59,17 @@ class Subscription:
         for index in range(10):
             value = self.pull(ask, token)
             end = self.client.frame(value, boundary(state), snapshot)
+            if value['kind'] == 'rows':
+                # The W5 workload fits one page. Check even the page discarded on loss.
+                old = {} if snapshot else (self.client.previous if self.client.boundary == boundary(state)
+                                            else self.client.bag)
+                current = sales(state)
+                expected = [[*row, current.get(row, 0)-old.get(row, 0)]
+                            for row in sorted(current.keys() | old.keys()) if current.get(row) != old.get(row)]
+                if index != 1 or value['rows'] != expected:
+                    raise AssertionError('signed page differs from independent sales changes')
+                self.record('ms140_signed_page', slot=self.principal, boundary=boundary(state),
+                            rows=value['rows'], interrupted=index == stop_after)
             token = value['token']
             if index == stop_after:
                 return token
