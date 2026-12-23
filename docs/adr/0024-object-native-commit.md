@@ -25,3 +25,7 @@ The [storage specification](../design/consistency-and-storage.md#online-view-lif
 ## MS-130 development extension
 
 For [#741](https://github.com/trickle-labs/rockstream2/issues/741), use the existing complete current images as the continuation for the [bounded SQL definitions](../planning/implementation-plan.md#ms-130--broader-application-sql). A visible DISTINCT key or extremum alone loses deletion support. Persisting a second arrangement would duplicate state already recoverable from at most 32 rows. Keep the same authority, lifecycle, resource limits and failure model. Reconsider the representation if bounded hydration, next-update parity or settlement fails. This specification confers no qualification.
+
+## Proposed MS-140 development extension
+
+For [#745](https://github.com/trickle-labs/rockstream2/issues/745), keep the [bounded delivery record](../planning/ms140.md) inside the same selected head. Shared consecutive output images trade bounded copying for complete replay across worker loss. A process-local log loses disconnected consumers. Physical checkpoint pins couple their lag to recovery and compaction. A separately committed log introduces another authority. Retain native reclamation and the same remote linearization point, including for direct input and grant changes. Reconsider before expanding delivery if the integrated reservations, interrupted recovery or repeated settlement fail. This proposal has no live evidence yet.
