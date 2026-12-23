@@ -401,6 +401,17 @@ fn key(table: u8, id: i64) -> [u8; 9] {
 }
 
 impl Row {
+    pub(super) fn validate(&self) -> Outcome<()> {
+        match self {
+            Self::C(_, s) if s.len() <= 32 && !s.contains('\0') => {}
+            Self::O(_, _, n) => {
+                amount(*n)?;
+            }
+            _ => return Err("invalid source image".into()),
+        }
+        Ok(())
+    }
+
     pub(super) fn key(&self) -> [u8; 9] {
         match self {
             Self::C(id, _) => key(b'C', *id),
@@ -499,7 +510,11 @@ impl State {
         {
             return Err("invalid boundary receipt".into());
         }
-        Self::validate_notes(changes, !initial && self.mapping_version() == 2)?;
+        Self::validate_mutations(changes, initial, !initial && self.mapping_version() == 2)
+    }
+
+    fn validate_mutations(changes: &[Change], initial: bool, mapped: bool) -> Outcome<()> {
+        Self::validate_notes(changes, mapped)?;
         for change in changes {
             match (&change.old, &change.new) {
                 (None, None) => return Err("empty mutation".into()),
@@ -510,13 +525,7 @@ impl State {
                 _ => {}
             }
             for row in change.old.iter().chain(&change.new) {
-                match row {
-                    Row::C(_, s) if s.len() <= 32 && !s.contains('\0') => {}
-                    Row::O(_, _, n) => {
-                        amount(*n)?;
-                    }
-                    _ => return Err("invalid source image".into()),
-                }
+                row.validate()?;
             }
         }
         Ok(())

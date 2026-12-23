@@ -48,7 +48,6 @@ use std::collections::{BTreeMap, BTreeSet};
 const MAX_CURRENT_ROWS: usize = 32;
 const MAX_CHANGES: usize = 32;
 const MAX_TRANSIENT_ROWS: usize = MAX_CURRENT_ROWS + MAX_CHANGES;
-const MAX_REGION_BYTES: usize = 32;
 const MAX_NOTE_BYTES: usize = 16 * 1024;
 
 type Images = BTreeMap<[u8; 9], Row>;
@@ -125,7 +124,7 @@ impl View {
                 (old, new) => (old.as_ref(), new.as_ref()),
             };
             for row in old_row.into_iter().chain(new_row) {
-                validate_row(row)?;
+                row.validate()?;
                 match row {
                     Row::C(id, _) => {
                         changed_customers.insert(*id);
@@ -227,45 +226,53 @@ impl View {
             return Err("view verification image limit".into());
         }
 
-        let mut customers = Vec::new();
-        let mut orders = Vec::new();
         let mut expected_index = OrdersByCustomer::new();
         for (key, row) in images {
-            validate_row(row)?;
+            row.validate()?;
             if key != &row.key() {
                 return Err("view noncanonical image key".into());
             }
-            match row {
-                Row::C(id, region) => customers.push((*id, region.as_str())),
-                Row::O(id, customer_id, _) => {
-                    orders.push((*id, *customer_id));
-                    expected_index.entry(*customer_id).or_default().insert(*id);
-                }
+            if let Row::O(id, customer_id, _) = row {
+                expected_index.entry(*customer_id).or_default().insert(*id);
             }
         }
+        if &self.images != images {
+            return Err("view canonical images differ".into());
+        }
+        Self::verify_counts(images.values(), &self.counts)?;
+        match (&self.orders_by_customer, self.plan) {
+            (Some(index), Plan::Indexed) if *index == expected_index => {}
+            (None, Plan::Scan) => {}
+            _ => return Err("view order index differs from reconstruction".into()),
+        }
+        Ok(())
+    }
 
-        let mut expected_counts = BTreeMap::new();
-        for (_, customer_id) in &orders {
-            for (id, region) in &customers {
-                if id == customer_id {
-                    let count = expected_counts.entry((*region).to_owned()).or_insert(0i64);
+    pub(super) fn verify_counts<'a>(
+        images: impl ExactSizeIterator<Item = &'a Row> + Clone,
+        counts: &BTreeMap<String, i64>,
+    ) -> Outcome<()> {
+        if images.len() > MAX_CURRENT_ROWS {
+            return Err("view verification image limit".into());
+        }
+        let mut expected = BTreeMap::new();
+        for order in images.clone() {
+            let Row::O(_, customer, _) = order else {
+                continue;
+            };
+            for row in images.clone() {
+                if let Row::C(id, region) = row
+                    && id == customer
+                {
+                    let count = expected.entry(region.clone()).or_insert(0i64);
                     *count = count
                         .checked_add(1)
                         .ok_or("view verification count overflow")?;
                 }
             }
         }
-
-        if &self.images != images {
-            return Err("view canonical images differ".into());
-        }
-        if self.counts != expected_counts {
+        if counts != &expected {
             return Err("view counts differ from reconstruction".into());
-        }
-        match (&self.orders_by_customer, self.plan) {
-            (Some(index), Plan::Indexed) if *index == expected_index => {}
-            (None, Plan::Scan) => {}
-            _ => return Err("view order index differs from reconstruction".into()),
         }
         Ok(())
     }
@@ -289,14 +296,6 @@ fn order_key(id: i64) -> [u8; 9] {
     let mut key = [b'O'; 9];
     key[1..].copy_from_slice(&id.to_be_bytes());
     key
-}
-
-fn validate_row(row: &Row) -> Outcome<()> {
-    match row {
-        Row::C(_, region) if region.len() <= MAX_REGION_BYTES && !region.contains('\0') => Ok(()),
-        Row::C(..) => Err("invalid view customer region".into()),
-        Row::O(..) => Ok(()),
-    }
 }
 
 fn insert_index_entry(

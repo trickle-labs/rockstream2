@@ -135,8 +135,7 @@ async fn lifecycle_wal_and_selected_tables_agree_on_generation_and_continuation(
     Ok(())
 }
 
-#[tokio::test]
-async fn mismatched_pending_snapshot_is_rejected_even_if_activation_rows_match() -> Outcome<()> {
+async fn pending_build() -> Outcome<(Db, Arc<InMemory>, State)> {
     let store = Arc::new(InMemory::new());
     let db = Db::builder(PATH, store.clone())
         .with_settings(Settings {
@@ -176,6 +175,38 @@ async fn mismatched_pending_snapshot_is_rejected_even_if_activation_rows_match()
     );
     append(&db, batch).await?;
     state.select(Control::Build(1, 0, SourceEnd(1)), 1)?;
+    Ok((db, store, state))
+}
+
+#[tokio::test]
+async fn recovery_rejects_wrong_activation_even_after_drop() -> Outcome<()> {
+    let (db, store, mut state) = pending_build().await?;
+    append(&db, state.control_batch()?).await?;
+    assert!(state.run_step(1, true)?);
+    state.select(Control::Activate(1, SourceEnd(1)), 1)?;
+    let mut value = serde_json::to_value(&state)?;
+    value["lifecycle"]["rows"] = json!({"N":999});
+    let wrong: State = serde_json::from_value(value)?;
+    let mut batch = WriteBatch::new();
+    batch.put(b"0head", serde_json::to_vec(&(wrong, [3usize, 1, 2]))?);
+    append(&db, batch).await?;
+    state.select(Control::Drop(2, 1, SourceEnd(1)), 1)?;
+    append(&db, state.control_batch()?).await?;
+    let result = recovery_tail::verify(store, PATH, &db.manifest()).await;
+    db.close().await?;
+    assert_eq!(
+        result
+            .err()
+            .ok_or("accepted incorrect activation")?
+            .to_string(),
+        "view counts differ from reconstruction"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn mismatched_pending_snapshot_is_rejected_even_if_activation_rows_match() -> Outcome<()> {
+    let (db, store, mut state) = pending_build().await?;
     let mut value = serde_json::to_value(&state)?;
     let snapshot = value["lifecycle"]["last"]["phase"]["pending"]["snapshot"]
         .as_array_mut()

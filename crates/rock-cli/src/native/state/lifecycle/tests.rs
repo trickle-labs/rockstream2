@@ -106,6 +106,50 @@ fn equal_output_new_cut_invalidates_verified_candidate_until_caught_up() -> Outc
 }
 
 #[test]
+fn recovery_rejects_empty_mutation_before_final_receipt() -> Outcome<()> {
+    let (plan, schemas) = w1g_profile()?;
+    let mut hot = engine(&plan, &schemas);
+    let mut state = seed(&mut hot)?;
+    build(&mut state, 3)?;
+    let row = Row::C(1, "North".into());
+    state.apply_bound(
+        &mut hot,
+        &tx(
+            2,
+            vec![Change {
+                old: Some(row.clone()),
+                new: Some(row),
+                note: None,
+            }],
+        ),
+        BOOT,
+        1,
+    )?;
+    state.apply_bound(&mut hot, &tx(3, vec![insert(Row::O(8, 99, 25))]), BOOT, 1)?;
+    let mut cold = copied_head(&state)?;
+    cold.validate_lifecycle(cold.counts())?;
+    let Some(Intent {
+        phase: Phase::Pending(b),
+        ..
+    }) = cold.lifecycle.as_mut().and_then(|l| l.last.as_mut())
+    else {
+        panic!("expected build")
+    };
+    b.tail[0].changes[0] = Change {
+        old: None,
+        new: None,
+        note: None,
+    };
+    assert_eq!(
+        cold.validate_lifecycle(cold.counts())
+            .unwrap_err()
+            .to_string(),
+        "empty mutation"
+    );
+    Ok(())
+}
+
+#[test]
 fn copied_head_replays_pending_tail_and_rejects_missing_or_duplicate_input() -> Outcome<()> {
     let (plan, schemas) = w1g_profile()?;
     let mut hot = engine(&plan, &schemas);

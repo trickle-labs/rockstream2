@@ -518,6 +518,10 @@ fn charge_record(
                         counters.charge_read_work(head_preflight_work(value.len())?)?;
                     }
                     super::state::lifecycle::preflight::preflight(value)?;
+                    if let Some(counters) = work.as_deref_mut() {
+                        // Even superseded active heads reconstruct at most 32 regional counts.
+                        counters.charge_read_work(32 * MAX_HEAD_ENTRY_WORK + 32 * 32 * 32)?;
+                    }
                 }
                 let entries = count_head_maps(value)?;
                 check_head_map_count(path, entries)?;
@@ -761,7 +765,7 @@ fn decode_head(path: &str, row: &RowEntry) -> Outcome<([usize; 3], Box<State>)> 
     let (version, _, _, _) = super::cdc::binding(source)?;
     state.validate_boundary()?;
     state.check_revision(row.seq)?;
-    state.validate_lifecycle(sizes)?;
+    state.validate_recovered_head(sizes)?;
     if state.sequence.0 == 1 && state.receipt_changes().len() != sizes[0] {
         return Err("WAL snapshot count".into());
     }

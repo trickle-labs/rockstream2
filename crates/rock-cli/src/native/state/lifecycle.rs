@@ -345,6 +345,9 @@ impl Build {
         {
             return Err("invalid build snapshot".into());
         }
+        for row in &self.snapshot {
+            row.validate()?;
+        }
         let mut remaining = ROWS;
         for d in &self.tail {
             remaining = remaining
@@ -358,7 +361,7 @@ impl Build {
             {
                 return Err("discontinuous build".into());
             }
-            State::validate_notes(&d.changes, false)?;
+            State::validate_mutations(&d.changes, false, false)?;
             point = d.next;
         }
         if point != state.boundary()
@@ -498,6 +501,17 @@ impl State {
         self.check_live()
     }
 
+    // An obsolete active head can be followed by a drop and never hydrated.
+    pub(in crate::native) fn validate_recovered_head(&self, sizes: [usize; 3]) -> Outcome<()> {
+        self.validate_lifecycle(sizes)?;
+        if let Some(l) = &self.lifecycle
+            && l.active().is_some()
+        {
+            View::verify_counts(l.coverage.iter(), &l.rows)?;
+        }
+        Ok(())
+    }
+
     pub(in crate::native) fn validate_lifecycle(&self, sizes: [usize; 3]) -> Outcome<()> {
         let Some(l) = &self.lifecycle else {
             return Ok(());
@@ -517,6 +531,9 @@ impl State {
             })
         {
             return Err("invalid online binding".into());
+        }
+        for row in &l.coverage {
+            row.validate()?;
         }
         if let Some(r) = &l.last {
             let at = match &r.phase {
