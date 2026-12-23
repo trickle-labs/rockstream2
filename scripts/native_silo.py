@@ -18,7 +18,7 @@ from silo_smoke import IMAGE, PASSWORD, USER, expect, request
 
 REQUEST_LIMIT = 8192
 CONTROL_LIMIT = 120
-CLEANUP_RESERVE = 48
+CLEANUP_RESERVE = 32
 PRODUCT_LIMIT = REQUEST_LIMIT - CONTROL_LIMIT
 OBJECT_STOP = 768
 BYTE_STOP = 48 << 20
@@ -53,8 +53,17 @@ def gc_cutoff_ms(gc, now_ms):
 class RequestBudget:
     """Charge fixture requests before they reach the Silo endpoint."""
 
-    def __init__(self):
+    def __init__(
+        self,
+        request_limit=REQUEST_LIMIT,
+        control_limit=CONTROL_LIMIT,
+        cleanup_reserve=CLEANUP_RESERVE,
+    ):
         self.lock = threading.Lock()
+        self.request_limit = request_limit
+        self.control_limit = control_limit
+        self.cleanup_reserve = cleanup_reserve
+        self.product_limit = request_limit - control_limit
         self.total = 0
         self.product = 0
         self.control = 0
@@ -65,7 +74,11 @@ class RequestBudget:
 
     def product_request(self):
         with self.lock:
-            if self.product_stopped or self.product >= PRODUCT_LIMIT or self.total >= REQUEST_LIMIT:
+            if (
+                self.product_stopped
+                or self.product >= self.product_limit
+                or self.total >= self.request_limit
+            ):
                 self.product_stopped = True
                 self.refused += 1
                 return False
@@ -75,8 +88,8 @@ class RequestBudget:
 
     def control_request(self, cleanup=False):
         with self.lock:
-            ordinary_limit = CONTROL_LIMIT - CLEANUP_RESERVE
-            if self.total >= REQUEST_LIMIT or (cleanup and self.cleanup >= CLEANUP_RESERVE):
+            ordinary_limit = self.control_limit - self.cleanup_reserve
+            if self.total >= self.request_limit or (cleanup and self.cleanup >= self.cleanup_reserve):
                 self.refused += 1
                 return False
             if not cleanup and (self.control - self.cleanup >= ordinary_limit or self.control_stopped):
@@ -167,8 +180,13 @@ class Store:
         self.attestation = attestation
 
     @contextmanager
-    def bucket(self):
-        b = Bucket(self.port, self.attestation)
+    def bucket(self, request_limit=REQUEST_LIMIT, cleanup_reserve=CLEANUP_RESERVE):
+        b = Bucket(
+            self.port,
+            self.attestation,
+            request_limit=request_limit,
+            cleanup_reserve=cleanup_reserve,
+        )
         try:
             yield b
         finally:
@@ -338,13 +356,22 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class Bucket:
-    def __init__(self, port, attestation=None):
+    def __init__(
+        self,
+        port,
+        attestation=None,
+        request_limit=REQUEST_LIMIT,
+        cleanup_reserve=CLEANUP_RESERVE,
+    ):
         self.upstream = port
         self.attestation = attestation
         self.name = "native-" + uuid4().hex
         self.base = f"http://127.0.0.1:{port}/{self.name}"
         self.deadline = None
-        self.request_budget = RequestBudget()
+        self.request_budget = RequestBudget(
+            request_limit=request_limit,
+            cleanup_reserve=cleanup_reserve,
+        )
         self.lock = threading.Lock()
         expect(self.control_request("PUT")[0], 200, "create Silo bucket")
         self.objects = {}

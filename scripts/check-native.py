@@ -994,7 +994,12 @@ def idle(run, cut):
 @contextmanager
 def scenario(binary, store, label, separate_admin=False, bounded=False):
     print("scenario", label)
-    with (store.bucket() as bucket, tempfile.TemporaryDirectory(dir="/private/tmp") as name,
+    bucket_ctx = (
+        store.bucket(request_limit=16384, cleanup_reserve=64)
+        if label == "live"
+        else store.bucket()
+    )
+    with (bucket_ctx as bucket, tempfile.TemporaryDirectory(dir="/private/tmp") as name,
           postgres(Path(name), separate_admin, bounded) as (sql, restart)):
         yield Run(binary, Path(name), sql, bucket), restart
         peak = bucket.stats()
