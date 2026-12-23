@@ -171,7 +171,8 @@ def reduce_case(rows, campaign, expected, pins):
         if expected != 'expiry-renew-replay':
             action = 'drop' if expected == 'register-dropped' else 'lose'
             resolved = one('ms140_fault_resolved')
-            need(one('ms140_fault_hit').get('action') == action and resolved.get('action') == action
+            need(one('ms140_fault_hit').get('operation') == resolved.get('operation')
+                 and one('ms140_fault_hit').get('withheld_reply') is True and resolved.get('action') == action
                  and resolved.get('outcome') == ('not_sent' if action == 'drop' else 'ambiguous')
                  and resolved.get('upstream_status') == (None if action == 'drop' else 200), 'fault resolution mismatch')
     else:

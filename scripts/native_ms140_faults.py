@@ -397,6 +397,7 @@ def exercise(run, base, proof, case):
                     _grant(ask, sub.slot)
                     registered_floor_ms = max(0, _supervised_ms(run) - CLOCK_UNCERTAINTY_MS)
                     sub.register(ask)
+                    registered_upper_ms = _supervised_ms(run) + CLOCK_UNCERTAINTY_MS
                     sub.unit(ask, initial, snapshot=True)
                     _check_bad_ack(ask, proof, sub)
                     sub.ack(ask)
@@ -513,6 +514,13 @@ def exercise(run, base, proof, case):
                     sub.unit(ask, live)
                     sub.close()
                     sub.reopen()
+                    _wait_until_ms(run, registered_upper_ms + LEASE_MS + CLOCK_UNCERTAINTY_MS)
+                    replay_ms = _supervised_ms(run)
+                    _require(proof, registered_upper_ms + LEASE_MS < replay_ms <
+                             registered_floor_ms + RENEW_AFTER_MS + LEASE_MS - CLOCK_UNCERTAINTY_MS,
+                             'missed the distinguishing renewed lease interval')
+                    base.equal(sub.status(ask), {'status': 'Tail', 'generation': 1,
+                                                'request': 3, 'last': boundary(initial)[0]})
                     previous_cursor = sub.client.cursor
                     replay_end = sub.unit(ask, live, start_token=sub.ack_token)
                     if previous_cursor != replay_end:
@@ -522,7 +530,8 @@ def exercise(run, base, proof, case):
                     sub.unit(ask, follow)
                     sub.ack(ask)
                     _record(proof, 'ms140_expiry_renewal_won', renewed_at_upper_ms=selected_ms_upper,
-                            registration_floor_ms=registered_floor_ms, replay=boundary(live), replay_idempotent=True)
+                            registration_floor_ms=registered_floor_ms, registration_upper_ms=registered_upper_ms,
+                            replay_ms=replay_ms, replay=boundary(live), replay_idempotent=True)
                     expiry_ms = selected_ms_upper + LEASE_MS
                     expiry_wait_ms = expiry_ms + CLOCK_UNCERTAINTY_MS
                     _wait_until_ms(run, expiry_wait_ms)

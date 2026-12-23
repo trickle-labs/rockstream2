@@ -474,6 +474,17 @@ class FaultScheduleTests(unittest.TestCase):
                          {('North', 2, '3600'): 1, ('South', 1, '700'): 1})
         self.assertTrue(events(proof, 'ms140_fault_retry')[0]['distinct_update'])
 
+    def test_ineffective_renewal_cannot_pass(self):
+        original = FakeRun.app
+        def forget(run, words):
+            result = original(run, words)
+            if words[5] == 'renew':
+                run.slots[int(words[1])]['renewed'] = 0
+            return result
+        with patch.object(FakeRun, 'app', forget):
+            with self.assertRaises(AssertionError):
+                self.run_case('expiry-renew-replay')
+
     def test_renewal_replay_expiry_and_resnapshot(self):
         run, proof = self.run_case('expiry-renew-replay')
         self.assertEqual((run.slots[0]['generation'], run.slots[0]['status']), (2, 'Tail'))
