@@ -161,6 +161,132 @@ fn snapshot_ack_requires_end_and_resolves_lost_reply() -> Outcome<()> {
 }
 
 #[test]
+fn capacity_cancel_then_ack_keeps_the_responsive_slot_at_lag_three() -> Outcome<()> {
+    use crate::native::state::lifecycle::{Control, Reason};
+
+    let (plan, _) = crate::w1g_profile()?;
+    let (mut s, mut engine) = start(&plan)?;
+    let registered = command(&mut s, "sub 0 0 1 register", subscription::now()?, true)?;
+    let mut snapshot_end = registered["token"]
+        .as_str()
+        .ok_or("missing snapshot token")?
+        .to_owned();
+    for kind in ["begin", "rows", "end"] {
+        let frame = command(
+            &mut s,
+            &format!("sub 0 1 0 pull {snapshot_end}"),
+            subscription::now()?,
+            false,
+        )?;
+        assert_eq!(frame["kind"], kind);
+        snapshot_end = frame["token"]
+            .as_str()
+            .ok_or("missing snapshot frame token")?
+            .to_owned();
+    }
+    command(
+        &mut s,
+        &format!("sub 0 1 2 ack {snapshot_end}"),
+        subscription::now()?,
+        true,
+    )?;
+    command(&mut s, "sub 1 0 1 register", subscription::now()?, true)?;
+
+    s.select(Control::Build(1, 0, SourceEnd(1)), 1)?;
+    s.control_batch()?;
+    let apply_order = |s: &mut State, engine: &mut Engine<'_>, sequence, old, new| {
+        s.apply_bound(
+            engine,
+            &Tx {
+                xid: u32::try_from(sequence - 1)?,
+                lsn: SourceEnd(sequence),
+                bytes: 0,
+                changes: vec![Change {
+                    old: Some(Row::O(1, 1, old)),
+                    new: Some(Row::O(1, 1, new)),
+                    note: None,
+                }],
+            },
+            SOURCE,
+            1,
+        )
+    };
+    let mut ready_ack = String::new();
+    for sequence in 2..=4 {
+        apply_order(
+            &mut s,
+            &mut engine,
+            sequence,
+            40 + sequence as i64,
+            41 + sequence as i64,
+        )?;
+        if sequence == 2 {
+            let mut token = snapshot_end.clone();
+            for kind in ["begin", "rows", "end"] {
+                let frame = command(
+                    &mut s,
+                    &format!("sub 0 1 0 pull {token}"),
+                    subscription::now()?,
+                    false,
+                )?;
+                assert_eq!(frame["kind"], kind);
+                token = frame["token"]
+                    .as_str()
+                    .ok_or("missing transaction frame token")?
+                    .to_owned();
+            }
+            ready_ack = token;
+            let before = s.encode_head()?;
+            assert_eq!(
+                command(
+                    &mut s,
+                    &format!("sub 0 1 3 ack {ready_ack}"),
+                    subscription::now()?,
+                    false,
+                )?["status"],
+                "pending"
+            );
+            assert_eq!(
+                s.encode_head()?,
+                before,
+                "a pending acknowledgement is only a hint"
+            );
+        }
+    }
+    assert!(s.lag_three(0, subscription::now()?)?);
+    assert!(s.lag_three(1, subscription::now()?)?);
+    let last_good = s.read("sales")["rows"].clone();
+
+    // This is the state transition Turns::before_input must order before D.
+    s.abort_view(Reason::Capacity)?;
+    s.control_batch()?;
+    assert_eq!(s.read("sales")["rows"], last_good);
+    assert_eq!(
+        command(
+            &mut s,
+            &format!("sub 0 1 3 ack {ready_ack}"),
+            subscription::now()?,
+            true,
+        )?["status"],
+        "acked"
+    );
+    assert!(!s.lag_three(0, subscription::now()?)?);
+
+    apply_order(&mut s, &mut engine, 5, 45, 46)?;
+    assert!(s.lag_three(0, subscription::now()?)?);
+    assert!(
+        s.check_release(&format!("sub 0 1 0 pull {ready_ack}"), subscription::now()?,)?,
+        "the acknowledged consumer retains its next pull"
+    );
+    assert_eq!(
+        command(&mut s, "sub 1 1 0 status", subscription::now()?, false,)?["error"],
+        "RS_CURSOR_EXPIRED",
+        "the disconnected consumer alone exceeds lag three"
+    );
+    Ok(())
+}
+
+#[test]
 fn pin_survives_suffix_collection_then_releases_or_expires() -> Outcome<()> {
     let (plan, _) = crate::w1g_profile()?;
     let (mut s, mut engine) = start(&plan)?;

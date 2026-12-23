@@ -120,6 +120,17 @@ async fn checkpoint(db: &Db) -> Outcome<()> {
     Ok(())
 }
 
+async fn flush_fixture(db: &Db) -> Outcome<()> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(12),
+        db.flush_with_options(slatedb::config::FlushOptions {
+            flush_type: slatedb::config::FlushType::MemTable,
+        }),
+    )
+    .await??;
+    Ok(())
+}
+
 async fn delivery_control(db: &Db, state: &mut State, cmd: &str) -> Outcome<(Value, bool)> {
     let result = state.delivery_request(cmd, subscription::now()?)?;
     if result.1 {
@@ -130,12 +141,43 @@ async fn delivery_control(db: &Db, state: &mut State, cmd: &str) -> Outcome<(Val
     Ok(result)
 }
 
+async fn unflushed_delivery_control(db: &Db, state: &mut State, cmd: &str) -> Outcome<Value> {
+    let (result, changed) = state.delivery_request(cmd, subscription::now()?)?;
+    if changed {
+        state.begin_delivery()?;
+        super::append(db, state.control_batch()?).await?;
+    }
+    Ok(result)
+}
+
+async fn retained_wal_files(db: &Db, store: Arc<dyn object_store::ObjectStore>) -> Outcome<usize> {
+    Ok(recovery_tail::verify(store, DELIVERY_PATH, &db.manifest())
+        .await?
+        .files)
+}
+
 async fn lifecycle_control(db: &Db, state: &mut State, cmd: Control) -> Outcome<()> {
     if !state.pending() {
         checkpoint(db).await?;
     }
     state.select(cmd, 1)?;
     super::append(db, state.control_batch()?).await
+}
+
+#[test]
+fn simultaneous_delivery_reservations_fit_the_existing_caps() {
+    const MIB: usize = 1 << 20;
+    let work = 2 * DELIVERY_LIMITS.work + 8_000_000 + 7_929_856 + subscription::TURN_WORK;
+    let bytes = 2 * DELIVERY_LIMITS.bytes + (12 << 20) + (4 << 20);
+    let state_rows = 2 * DELIVERY_LIMITS.state_rows + 1024 + 512;
+    let output_rows = 2 * DELIVERY_LIMITS.output_rows + 512 + 384;
+
+    assert_eq!(work, 98_929_856);
+    assert!(work <= LIMITS.work);
+    assert_eq!(bytes, 32 * MIB);
+    assert_eq!(bytes, LIMITS.bytes);
+    assert_eq!(state_rows, LIMITS.state_rows);
+    assert_eq!(output_rows, LIMITS.output_rows);
 }
 
 #[tokio::test]
@@ -289,17 +331,27 @@ async fn delivery_bounds_survive_controls_versions_expiry_and_cold_hydration() -
     let mut engine = make_engine();
     state = State::restore_mode(&db, &mut engine, Some(5)).await?;
     assert_eq!(state.sequence.0, 4);
-    // A valid build can now overlap all slots and an independent durable copy.
+    // A valid build overlaps all slots and a protected copy. Three admitted
+    // control batches remain unflushed before build admission.
     let (pin, changed) = delivery_control(&db, &mut state, "protect 1").await?;
     assert!(changed);
     assert_eq!(pin["rows"], baseline);
+    flush_fixture(&db).await?;
+    assert_eq!(retained_wal_files(&db, store.clone()).await?, 0);
+    for slot in 0..=2 {
+        let renewed =
+            unflushed_delivery_control(&db, &mut state, &format!("sub {slot} 1 2 renew")).await?;
+        assert_eq!(renewed["status"], "renewed");
+    }
+    assert_eq!(retained_wal_files(&db, store.clone()).await?, 3);
     let a = tx(5, excess.changes[..2].to_vec());
     lifecycle_control(&db, &mut state, Control::Build(3, 2, SourceEnd(4))).await?;
+    assert_eq!(retained_wal_files(&db, store.clone()).await?, 4);
     let b = tx(6, move_all(2, 1, 200, 100)[..2].to_vec());
     let c = tx(7, a.changes.clone());
     let d = tx(8, move_all(2, 1, 200, 100)[..2].to_vec());
     let mut positions = vec![baseline.clone()];
-    for transaction in [&a, &b, &c] {
+    for (index, transaction) in [&a, &b, &c].into_iter().enumerate() {
         super::append(
             &db,
             state
@@ -308,6 +360,7 @@ async fn delivery_bounds_survive_controls_versions_expiry_and_cold_hydration() -
         )
         .await?;
         assert!(state.pending());
+        assert_eq!(retained_wal_files(&db, store.clone()).await?, 5 + index);
         positions.push(state.read("sales")["rows"].clone());
     }
     let a_from_s = row_delta(&positions[0], &positions[1])?;
@@ -331,10 +384,12 @@ async fn delivery_bounds_survive_controls_versions_expiry_and_cold_hydration() -
     // The fourth successor expires all three lagging slots. Settlement and a
     // single selected-table/WAL/hydration ledger still leave a buildable state.
     super::append(&db, state.apply_bound(&mut engine, &d, SOURCE, 1)?).await?;
+    assert_eq!(retained_wal_files(&db, store.clone()).await?, 8);
     assert_eq!(state.read("sales")["rows"], baseline);
     assert!(state.run_step(1, true)?);
     lifecycle_control(&db, &mut state, Control::Activate(3, SourceEnd(8))).await?;
-    // Recover at the terminal write, before the next ordinary checkpoint.
+    assert_eq!(retained_wal_files(&db, store.clone()).await?, 9);
+    // Recover at the ninth unflushed batch, before the next ordinary checkpoint.
     let mut hydrated_engine = make_engine();
     hydrated_engine.counters.begin_work();
     let init_work = hydrated_engine.init_work()?;
@@ -352,10 +407,9 @@ async fn delivery_bounds_survive_controls_versions_expiry_and_cold_hydration() -
     )
     .await?;
     verified.check_definition(Some(rock_sql::ApplicationQuery::Left))?;
-    assert!(
-        (6..=9).contains(&verified.files),
-        "unflushed count {}",
-        verified.files
+    assert_eq!(
+        verified.files, 9,
+        "the crash must retain the exact nine-batch suffix"
     );
     let spent = hydrated_engine.counters.work_spent();
     let restored = State::restore_mode(&db, &mut hydrated_engine, Some(5)).await?;
