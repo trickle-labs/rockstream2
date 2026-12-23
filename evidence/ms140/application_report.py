@@ -190,6 +190,10 @@ def reduce_case(rows, campaign, expected, pins):
             status = m.get('status'); outcome = m.get('outcome')
             label = 'lost' if outcome == 'ambiguous' else 'dropped' if outcome == 'not_sent' else 'conditional_412' if status == 412 else 'success' if outcome == 'response' and type(status) is int and 200 <= status < 300 else 'other'
             outcomes[label] += 1
+    fault = campaign in ('combined', 'faults')
+    drop = fault and (expected.endswith('-drop') or expected == 'register-dropped')
+    need((outcomes['lost'], outcomes['dropped']) == (int(fault and not drop), int(drop)),
+         'unexpected lost or dropped mutation count')
     if campaign == 'application':
         required = {'sales': ('ms140_cold', 'ms140_partial', 'ms140_expired', 'ms140_obsolete'),
                     'w19': ('ms140_group_applied', 'ms140_snapshot_restarts', 'ms140_group_expiry'),
@@ -415,6 +419,9 @@ def reduce_case(rows, campaign, expected, pins):
              and (drained.get('files'), drained.get('continuation'), drained.get('ready_tail')) == (0, 'Low', 709),
              'offline drain mismatch')
         markers = [m for m in mutations if type(m) is dict and m.get('marker') is True and m.get('keys') == [hit.get('key')]]
+        need(resolved.get('action') == ('drop' if drop else 'lose')
+             and resolved.get('outcome') == ('not_sent' if drop else 'ambiguous')
+             and resolved.get('upstream_status') == (None if drop else 200), 'fault resolution mismatch')
         need(len(markers) == 1 and hit.get('in_flight') == 1 and hit.get('withheld_reply') is True
              and resolved.get('marker') is True and hit.get('key') == resolved.get('key')
              and all(hit.get(k) == resolved.get(k) for k in ('operation', 'slot', 'request'))
@@ -440,15 +447,9 @@ def reduce_case(rows, campaign, expected, pins):
                  and type(lost.get('expired_at_upper_ms')) is int and lost['expiry_wait_ms'] >= lost['expired_at_upper_ms'],
                  'expiry recovery mismatch')
         else:
-            action = 'drop' if expected == 'register-dropped' else 'lose'
-            resolved = one('ms140_fault_resolved')
-            need(one('ms140_fault_hit').get('operation') == resolved.get('operation')
-                 and one('ms140_fault_hit').get('withheld_reply') is True and resolved.get('action') == action
-                 and resolved.get('outcome') == ('not_sent' if action == 'drop' else 'ambiguous')
-                 and resolved.get('upstream_status') == (None if action == 'drop' else 200), 'fault resolution mismatch')
             retry = one('ms140_fault_retry')
             if expected != 'cancel-live-lost':
-                need(retry.get('selected_before_retry') is (action == 'lose'), 'fault retry mismatch')
+                need(retry.get('selected_before_retry') is (not drop), 'fault retry mismatch')
             else:
                 need(retry.get('cancelled') is True and retry.get('healthy_slot') == 1
                      and retry.get('distinct_update') is True, 'fault retry mismatch')

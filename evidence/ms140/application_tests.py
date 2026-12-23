@@ -126,6 +126,13 @@ class Controls(unittest.TestCase):
         rows[-1:-1] = events
         check = lambda r: report.reduce_case(r, 'faults', 'register-lost', PINS)['status']
         self.assertEqual(check(rows), 'observed')
+        for outcome, status in (('not_sent', None), ('ambiguous', 200)):
+            broken = copy.deepcopy(rows)
+            changes = next(r for r in broken if r['event'] == 'ms140_store_close')['mutations']
+            changes.append(dict(changes[0], before={'private': 3}, marker=False,
+                                outcome=outcome, delivery='unobserved', status=status))
+            with self.subTest(outcome=outcome):
+                self.assertEqual(check(broken), 'incomplete')
         for event in ('ms140_held_stop', 'ms140_fault_remote_held', 'ms140_fault_negative', 'ms140_fault_cold_worker', 'drain_result',
                       'ms140_fault_offline_drain', 'ms140_fault_resume', 'ms140_fault_applied'):
             with self.subTest(event=event):
