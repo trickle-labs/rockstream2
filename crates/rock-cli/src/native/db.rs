@@ -20,6 +20,16 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+#[derive(Clone, Copy)]
+pub(super) enum BatchKind {
+    Owner,
+    Data,
+    Build,
+    Activate,
+    Cancel,
+    Drop,
+}
+
 const CHECKPOINT_LIFETIME: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
@@ -880,9 +890,10 @@ impl Authority {
     pub async fn commit(
         &self,
         mut batch: WriteBatch,
-        activation: bool,
+        kind: BatchKind,
         batch_rows: usize,
     ) -> Outcome<()> {
+        let activation = matches!(kind, BatchKind::Owner);
         self.check()?;
         let commit_rows = bounded_commit_rows(batch_rows, activation)?;
         if activation {
@@ -902,6 +913,12 @@ impl Authority {
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
             if !activation {
                 super::hit("before")?;
+                match kind {
+                    BatchKind::Activate => super::hit("activate-submitted")?,
+                    BatchKind::Cancel => super::hit("cancel-submitted")?,
+                    BatchKind::Drop => super::hit("drop-submitted")?,
+                    _ => {}
+                }
             }
             self.db.flush().await?;
             handle.await_durable().await?;

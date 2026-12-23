@@ -16,7 +16,7 @@ mod state;
 mod view;
 
 use cdc::Source;
-use db::Authority;
+use db::{Authority, BatchKind};
 use rock_engine::{JoinCountEngine, Limits};
 use serde_json::{Value, json};
 use state::{Engine, Request, State};
@@ -509,7 +509,11 @@ async fn start(
         engine.counters.finish_activation();
     }
     let seed_rows = state.batch_rows();
-    bounded("authority.commit", authority.commit(seed, true, seed_rows)).await?;
+    bounded(
+        "authority.commit",
+        authority.commit(seed, BatchKind::Owner, seed_rows),
+    )
+    .await?;
     bounded("authority.activate", authority.activate()).await?;
     online::recover(&authority, &mut state).await?;
     bounded("authority.collect", authority.collect()).await?;
@@ -545,7 +549,7 @@ async fn start(
         let replacement_rows = next.batch_rows();
         bounded(
             "selection",
-            authority.commit(batch, false, replacement_rows),
+            authority.commit(batch, BatchKind::Data, replacement_rows),
         )
         .await?;
         #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
@@ -821,7 +825,7 @@ async fn serve(
                     state.abort_view(state::lifecycle::Reason::Capacity)?;
                     bounded(
                         "cancel under pressure",
-                        authority.commit(state.control_batch()?, false, 1),
+                        authority.commit(state.control_batch()?, BatchKind::Cancel, 1),
                     )
                     .await?;
                     bounded("authority.admit", authority.admit()).await?;
@@ -848,7 +852,7 @@ async fn serve(
             let batch_rows = state.batch_rows();
             bounded(
                 "authority.commit",
-                authority.commit(batch, false, batch_rows),
+                authority.commit(batch, BatchKind::Data, batch_rows),
             )
             .await?;
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]

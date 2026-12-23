@@ -598,9 +598,13 @@ impl State {
                 s.view
                     .apply(&inserts(b.snapshot[s.copied..to].iter().cloned()))?;
                 s.copied = to;
+                #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+                crate::native::hit("backfill")?;
             } else if let Some(d) = b.tail.get(s.applied) {
                 s.view.apply(&d.changes)?;
                 s.applied = s.applied.checked_add(1).ok_or("catchup offset")?;
+                #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+                crate::native::hit("catchup")?;
             } else {
                 s.view.verify(&self.images)?;
                 if let Some(live) = &l.live {
