@@ -19,7 +19,7 @@ REPLACE = "replace-remote-lost"
 
 def outcomes(site):
     return {
-        "activate-remote-drop": {"pending"}, "activate-remote-lost": {"active"}, REPLACE: {"active"},
+        "activate-remote-drop": {"pending"}, "activate-remote-lost": {"active"}, REPLACE: {"active"}, "after": {"active"},
         "before-build": {"absent"},
         "build-durable": {"pending"}, "backfill": {"pending"}, "catchup": {"pending"},
         "before-activate": {"pending"}, "activate-submitted": {"pending", "active"},
@@ -46,7 +46,7 @@ def check_status(status, site, initial, current, equal, require):
     active = {"generation": 2, "plan": "indexed"} if site == REPLACE else {"generation": 1, "plan": "scan"}
     equal(status["active"], active if phase == "active" else None)
     equal(status["start"], boundary(current if drop else initial))
-    equal(status["at"], boundary(current))
+    equal(status["at"], boundary(initial if site == "after" else current))
     equal(status["reason"], "operator" if phase == "cancelled" else None)
     equal([status["copied"], status["applied"]], [0, 0])
     equal(status["retained"], int(site == "catchup") if phase == "pending" else 0)
@@ -59,7 +59,8 @@ def check_status(status, site, initial, current, equal, require):
 
 def exercise(run, base, proof, site, ms130_query=None):
     replace = site == REPLACE and ms130_query in (6, 7)
-    if site not in SITES and not replace:
+    replay = site == "after" and ms130_query in (1, 3)
+    if site not in SITES and not replace and not replay:
         raise ValueError("unknown lifecycle fault site")
     equal, require, record = base.equal, proof.require, proof.record
 
@@ -101,7 +102,10 @@ def exercise(run, base, proof, site, ms130_query=None):
             blocked = "cancel 1"
         else:
             control(ask, "verify 1", "verified")
-            if replace:
+            if replay:
+                control(ask, f"activate 1 {current['cut']}", "active")
+                blocked = "source"
+            elif replace:
                 control(ask, f"activate 1 {current['cut']}", "active")
                 control(ask, f"build 2 1 {current['cut']}", "pending")
                 control(ask, "verify 2", "verified")
@@ -111,7 +115,7 @@ def exercise(run, base, proof, site, ms130_query=None):
                 blocked = f"drop 2 1 {current['cut']}"
             else:
                 blocked = f"activate 1 {current['cut']}"
-        expected_generation = 1 if replace or site.startswith("drop-") else None
+        expected_generation = 1 if replay or replace or site.startswith("drop-") else None
         counts, positive = snapshot(run.sql)
         check_view(ask("view"), generation=expected_generation,
                     plan="scan" if expected_generation else None, cut=current["cut"],
@@ -120,13 +124,18 @@ def exercise(run, base, proof, site, ms130_query=None):
             equal(ask("r4")["rows"], [list(pair) for pair in sorted(positive.items())])
         if remote:
             run.bucket.arm("stall")
-        print(blocked, file=child.stdin, flush=True)
+        if replay:
+            current = run.change(initial, "INSERT INTO orders VALUES (105,9,-1);", [("O", 105)])
+        else:
+            print(blocked, file=child.stdin, flush=True)
         if remote:
             run.bucket.wait()
             require(not select.select([child.stdout], [], [], 0.15)[0], "reply during WAL upload")
             equal(run.slot_status()["confirmed"], current["cut"])
         else:
             equal(base.line(child.stderr), f"HIT {site}")
+        if replay:
+            equal(run.slot_status()["confirmed"], initial["cut"])
         record("fault_hit", site=site, command=blocked.split()[0], cut=current["cut"])
 
     if remote:
@@ -153,7 +162,7 @@ def exercise(run, base, proof, site, ms130_query=None):
     check_view(observed, generation=generation, plan=plan if generation else None,
                 cut=current["cut"], sequence=current["sequence"], counts=counts)
     slot = run.slot_status()
-    equal([slot["active"], slot["confirmed"]], [False, current["cut"]])
+    equal([slot["active"], slot["confirmed"]], [False, initial["cut"] if replay else current["cut"]])
     record("fault_inspection", site=site, phase=phase, cut=current["cut"],
            sequence=current["sequence"], elapsed_ns=time.monotonic_ns() - cold)
     _, drained = proof.drain_process(run, expected_files=0, expected_continuation="Low",
@@ -163,8 +172,11 @@ def exercise(run, base, proof, site, ms130_query=None):
     time.sleep(1.2)
     record("recovery_gc_age", seconds=1.2)
 
-    with run.process(fault="manual") as (ask, _):
+    with run.process(fault="redeliver" if replay else "manual") as (ask, child):
         equal(ask(), {"ready": current["cut"]})
+        if replay:
+            equal(base.line(child.stderr), f"HIT duplicate {current['cut']} {current['sequence']}")
+            record("ms130_duplicate", cut=current["cut"], sequence=current["sequence"])
         run.observe(ask, current)
         if replace:
             control(ask, f"activate 2 {current['cut']}", "active")
@@ -196,14 +208,15 @@ def exercise(run, base, proof, site, ms130_query=None):
             control(ask, "step 1", "rejected")
             operation = 3
         else:
-            control(ask, f"activate 1 {current['cut']}", "active")
+            activation = initial if replay else current
+            control(ask, f"activate 1 {activation['cut']}", "active")
             control(ask, "step 1", "rejected")
             operation = 1
         if operation != 1:
             control(ask, f"build {operation} 0 {current['cut']}", "pending")
             control(ask, f"verify {operation}", "verified")
             control(ask, f"activate {operation} {current['cut']}", "active")
-        if site != "catchup":
+        if site != "catchup" and not replay:
             current = run.change(current, "INSERT INTO orders VALUES (105,9,-1);", [("O", 105)])
             run.observe(ask, current)
         current = run.change(current, "INSERT INTO customers VALUES (9,'North');", [("C", 9)])

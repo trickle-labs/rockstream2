@@ -35,6 +35,7 @@ workspace_python() {
     run cargo fetch --locked
     run python3 -B scripts/native_replacement_tests.py
     run python3 -B -m unittest discover -s scripts -p 'native_lifecycle*_tests.py'
+    run python3 -B -m unittest discover -s scripts -p 'native_ms130*_tests.py'
     run python3 -B -m unittest discover -s evidence/ms120 -p '*_tests.py'
     run python3 -B -m unittest discover -s tests -p 'test_*.py'
 }

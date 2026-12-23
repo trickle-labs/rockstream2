@@ -936,6 +936,7 @@ mod tests {
             };
             for n in [69, 70] {
                 let wrong = recovery_tail::Verified {
+                    query: None,
                     files: n,
                     seq: verified.seq,
                     epoch: verified.epoch,
@@ -947,6 +948,7 @@ mod tests {
                 assert_eq!(error.to_string(), "invalid drain range");
             }
             let wrong = recovery_tail::Verified {
+                query: None,
                 files: if count == 67 { 68 } else { 67 },
                 seq: verified.seq,
                 epoch: verified.epoch,

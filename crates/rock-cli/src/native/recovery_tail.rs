@@ -1054,12 +1054,25 @@ pub(super) async fn verify_drain_with_work(
 // Evidence only. Above 66, only maintenance may consume the verified suffix.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Verified {
+    pub query: Option<rock_sql::ApplicationQuery>,
     pub files: usize,
     pub seq: u64,
     pub epoch: u64,
     pub ownerless_fences: u64,
     pub continuation: Continuation,
     pub ready_tail: u64,
+}
+
+impl Verified {
+    pub(super) fn check_definition(
+        &self,
+        requested: Option<rock_sql::ApplicationQuery>,
+    ) -> Outcome<()> {
+        if self.query != requested {
+            return Err("incompatible application definition".into());
+        }
+        Ok(())
+    }
 }
 
 pub(super) async fn verify(
@@ -1280,6 +1293,7 @@ async fn verify_inner(
     }
     seq.checked_add(1).ok_or("WAL sequence exhausted")?;
     Ok(Verified {
+        query: previous.as_ref().and_then(|head| head.application_query()),
         files: files.len(),
         seq,
         epoch: epoch.0,
@@ -2090,6 +2104,7 @@ pub(super) mod tests {
                     assert_eq!(
                         result?,
                         Verified {
+                            query: None,
                             files: 1,
                             seq: physical,
                             epoch: if owner { 2 } else { 1 },
@@ -2231,6 +2246,7 @@ pub(super) mod tests {
             assert_eq!(
                 verify(store.clone(), PATH, &bumped).await?,
                 Verified {
+                    query: None,
                     files: n + 3,
                     seq: ordinary + 2,
                     epoch: bumped.writer_epoch(),
@@ -2248,6 +2264,7 @@ pub(super) mod tests {
             assert_eq!(
                 verify(store.clone(), PATH, &bumped).await?,
                 Verified {
+                    query: None,
                     files: n + 4,
                     seq: ordinary + 3,
                     epoch: bumped.writer_epoch(),
@@ -2315,6 +2332,7 @@ pub(super) mod tests {
         assert_eq!(
             verify(store.clone(), PATH, &manifest).await?,
             Verified {
+                query: None,
                 files: 1,
                 seq: 3,
                 epoch: manifest.writer_epoch(),

@@ -506,3 +506,20 @@ fn fixed_update_separates_bucket_visits_from_whole_image_copies() -> Outcome<()>
     }
     Ok(())
 }
+
+#[test]
+fn signed_extrema_and_negative_successor() -> Outcome<()> {
+    let edge = 999_999_999_999_999_999;
+    let mut rows = vec![change(None, Some(Row::C(1, "North".into())))];
+    for (id, amount) in [(1, -edge), (2, -edge), (3, -1), (4, 0), (5, edge)] {
+        rows.push(change(None, Some(Row::O(id, 1, amount))));
+    }
+    let mut history = vec![rows];
+    for (id, amount) in [(1, -edge), (2, -edge), (5, edge), (3, -1)] {
+        history.push(vec![change(Some(Row::O(id, 1, amount)), None)]);
+    }
+    for query in queries() {
+        exercise_history(query, &history)?;
+    }
+    Ok(())
+}

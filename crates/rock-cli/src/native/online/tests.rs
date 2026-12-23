@@ -394,6 +394,14 @@ async fn control_burst(path: &str, query: Option<rock_sql::ApplicationQuery>) ->
         verification.as_ref().err(),
         recovered_engine.counters.work_spent()
     );
+    if let Ok(verified) = &verification {
+        verified.check_definition(query)?;
+        assert!(
+            verified
+                .check_definition(Some(rock_sql::ApplicationQuery::Anti))
+                .is_err()
+        );
+    }
     let hydration = if verification.is_ok() {
         Some(State::restore_mode(&db, &mut recovered_engine, Some(5)).await)
     } else {

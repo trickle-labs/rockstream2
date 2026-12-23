@@ -313,11 +313,12 @@ async fn prepare(
     fresh: bool,
     overlap: bool,
     drain: bool,
+    query: Option<rock_sql::ApplicationQuery>,
     evaluation: Option<&mut super::counters::Counters>,
 ) -> Outcome<Prepared> {
     let online = super::online_profile()?;
     let version = if online {
-        if std::env::var_os("ROCKSTREAM_NATIVE_SQL").is_some() {
+        if query.is_some() {
             "ms130-v1"
         } else {
             "ms120-v1"
@@ -399,6 +400,8 @@ async fn prepare(
             } else {
                 recovery_tail::verify(store.clone(), &path, &manifest).await?
             };
+            // A valid but different SQL definition must not spend a writer fence.
+            verified.check_definition(query)?;
             files = verified.files;
             continuation = verified.continuation;
             let normalized_tail =
@@ -811,6 +814,7 @@ pub(super) async fn drain(
     bucket: &str,
     engine: &mut super::Engine<'_>,
     mode: Option<u8>,
+    query: Option<rock_sql::ApplicationQuery>,
 ) -> Outcome<()> {
     let evaluation = if super::online_profile()? {
         let work = engine.init_work()?;
@@ -819,7 +823,7 @@ pub(super) async fn drain(
     } else {
         None
     };
-    let prepared = prepare(port, bucket, false, mode.is_some(), true, evaluation).await?;
+    let prepared = prepare(port, bucket, false, mode.is_some(), true, query, evaluation).await?;
     let (manifest, verified) = prepared.maintenance.ok_or("missing replay evidence")?;
     let ready_tail = prepared
         .budget
@@ -961,12 +965,12 @@ impl Authority {
         bucket: &str,
         fresh: bool,
         overlap: bool,
-        replacement: bool,
-        init_work: usize,
+        query: Option<rock_sql::ApplicationQuery>,
+        init_work: Option<usize>,
         counters: &mut super::counters::Counters,
     ) -> Outcome<Self> {
-        precharge_initial_engine(counters, init_work, replacement)?;
-        let evaluation = replacement.then_some(counters);
+        precharge_initial_engine(counters, init_work.unwrap_or(0), init_work.is_some())?;
+        let evaluation = init_work.map(|_| counters);
         let Prepared {
             path,
             store,
@@ -976,7 +980,7 @@ impl Authority {
             through,
             continuation,
             ..
-        } = prepare(port, bucket, fresh, overlap, false, evaluation).await?;
+        } = prepare(port, bucket, fresh, overlap, false, query, evaluation).await?;
         let epoch = expected.checked_add(1).ok_or("writer epoch exhausted")?;
         if let Some(budget) = &budget {
             budget.reserve_builder()?;
@@ -1621,6 +1625,7 @@ mod tests {
         for k in 0..=3 {
             for g in 0..=3 {
                 let v = recovery_tail::Verified {
+                    query: None,
                     files: 1 + k as usize,
                     seq: 3,
                     epoch: 1 + k,

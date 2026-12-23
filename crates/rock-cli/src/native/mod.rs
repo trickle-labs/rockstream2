@@ -446,14 +446,18 @@ async fn start(
             .charge_work(state::lifecycle::activation_work(fresh)?)?;
     }
     if drain {
-        bounded("drain", db::drain(port, bucket, &mut engine, overlap)).await?;
+        bounded(
+            "drain",
+            db::drain(port, bucket, &mut engine, overlap, query),
+        )
+        .await?;
         writeln!(io::stdout(), "{}", json!({"drained":true}))?;
         return Ok(());
     }
     let initial_engine_work = if replacement.is_some() || online {
-        engine.init_work()?
+        Some(engine.init_work()?)
     } else {
-        0
+        None
     };
     let authority = bounded(
         "Authority::open",
@@ -462,7 +466,7 @@ async fn start(
             bucket,
             fresh,
             overlap.is_some(),
-            replacement.is_some() || online,
+            query,
             initial_engine_work,
             &mut engine.counters,
         ),

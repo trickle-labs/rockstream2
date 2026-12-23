@@ -5,6 +5,7 @@ import signal
 import time
 
 import native_lifecycle_faults
+import native_lifecycle_costs
 from pathlib import Path
 
 from native_lifecycle_fixture import fixture
@@ -22,20 +23,13 @@ def exercise(run, base, proof, query, history):
       UPDATE customers SET region='South' WHERE customer_id=1;
       UPDATE orders SET amount=25 WHERE order_id=102;
       INSERT INTO orders VALUES (104,2,4);
-      INSERT INTO customers VALUES (0,'South');
-      INSERT INTO orders VALUES (105,0,0);
-      INSERT INTO orders VALUES (106,0,4);
+      DELETE FROM orders WHERE order_id=103;
     """
-    b = """
-      UPDATE customers SET region='North' WHERE customer_id=1;
-      UPDATE orders SET amount=20 WHERE order_id=102;
-      DELETE FROM orders WHERE order_id=104;
-      DELETE FROM orders WHERE order_id=105;
-      DELETE FROM orders WHERE order_id=106;
-      DELETE FROM customers WHERE customer_id=0;
-    """
-    keys_a = [('C', 1), ('O', 102), ('O', 104), ('C', 0), ('O', 105), ('O', 106)]
-    keys_b = [('C', 1), ('O', 102), ('O', 104), ('O', 105), ('O', 106), ('C', 0)]
+    b = base.B + "INSERT INTO orders VALUES (103,2,7);"
+    keys_a = keys_b = [('C', 1), ('O', 102), ('O', 104), ('O', 103)]
+
+    def bag(value):
+        return {tuple(row): weight for row, weight in value['rows']}
 
     def view(ask, state, generation, plan):
         bag = snapshot(run.sql, query)
@@ -81,16 +75,22 @@ def exercise(run, base, proof, query, history):
         control(ask, 'verify 2', 'verified')
         middle = advance(ask, first, b, keys_b)
         view(ask, middle, 1, 'scan')
-        equal(snapshot(run.sql, query), seed_bag)
+        control(ask, f"activate 2 {first['cut']}", 'rejected')
+        proof.require(snapshot(run.sql, query) == seed_bag, 'B must restore seed bag')
         latest = advance(ask, middle, a, keys_a)
         latest_view = view(ask, latest, 1, 'scan')
-        equal({tuple(row): weight for row, weight in first_view['rows']},
-              {tuple(row): weight for row, weight in latest_view['rows']})
+        proof.require(bag(first_view) == bag(latest_view), 'A and C differ')
         proof.require(first['cut'] != latest['cut'], 'distinct W5 identities')
         control(ask, f"activate 2 {first['cut']}", 'rejected')
         control(ask, f"activate 2 {latest['cut']}", 'rejected')
         control(ask, 'verify 2', 'verified')
         control(ask, f"activate 2 {latest['cut']}", 'active')
+        view(ask, latest, 2, 'indexed')
+        latest = advance(ask, latest, """
+            INSERT INTO customers VALUES (0,'South');
+            INSERT INTO orders VALUES (105,0,0);
+            INSERT INTO orders VALUES (106,0,-4);
+        """, [('C', 0), ('O', 105), ('O', 106)])
         current_view = view(ask, latest, 2, 'indexed')
         if query in (3, 4, 5):
             latest = advance(ask, latest, 'DELETE FROM orders WHERE order_id=101;', [('O', 101)])
@@ -99,8 +99,7 @@ def exercise(run, base, proof, query, history):
         if history == 'present':
             hidden = advance(ask, latest, f'INSERT INTO orders VALUES (107,{hidden_key},20);', [('O', 107)])
             hidden_view = view(ask, hidden, 2, 'indexed')
-            equal({tuple(row): weight for row, weight in current_view['rows']},
-                  {tuple(row): weight for row, weight in hidden_view['rows']})
+            proof.require(bag(current_view) == bag(hidden_view), 'visible hidden change')
             latest = hidden
         record('ms130_equal_endpoint', query=query, history=history, cut=latest['cut'],
                sequence=latest['sequence'], rows=current_view['rows'])
@@ -162,7 +161,7 @@ def exercise(run, base, proof, query, history):
                 "DELETE FROM customers WHERE customer_id=3; UPDATE orders SET customer_id=1 WHERE order_id=104;",
                 [('C', 3), ('O', 104)])
         if query in (6, 7):
-            ids = [103, 104, 106] + ([107] if history == 'present' else [])
+            ids = [104, 106] + ([107] if history == 'present' else [])
             next_state = exercise_cut(next_state, ''.join(f'DELETE FROM orders WHERE order_id={i};' for i in ids),
                                       [('O', i) for i in ids])
             next_state = exercise_cut(next_state, 'DELETE FROM orders WHERE order_id=105;', [('O', 105)])
@@ -185,6 +184,8 @@ def exercise(run, base, proof, query, history):
         equal(ask('view'), before)
         equal(ask('end'), {'ok': True})
         view(ask, after_failure, None, None)
+        native_lifecycle_costs.settle(run, ask, proof, 1, run.bucket.inventory())
+        view(ask, after_failure, None, None)
 
 
 if __name__ == '__main__':
@@ -195,7 +196,7 @@ if __name__ == '__main__':
     parser.add_argument('--source-tree-sha256', required=True)
     parser.add_argument('--query', type=int, choices=range(1, 8), required=True)
     parser.add_argument('--history', choices=('present', 'absent'), default='present')
-    parser.add_argument('--site', choices=('w5', native_lifecycle_faults.REPLACE, *sorted(native_lifecycle_faults.SITES)), default='w5')
+    parser.add_argument('--site', choices=('w5', 'after', native_lifecycle_faults.REPLACE, *sorted(native_lifecycle_faults.SITES)), default='w5')
     args = parser.parse_args()
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(sig, lifecycle.interrupted)

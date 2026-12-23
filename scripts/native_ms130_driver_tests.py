@@ -2,17 +2,14 @@
 import importlib.util
 import io
 import json
-import os
 import re
-import sys
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-SCRIPTS = Path(os.environ.get('MS130_DRIVER_DIR', Path(__file__).resolve().parent)).resolve()
-sys.path.insert(0, str(SCRIPTS))
+SCRIPTS = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location('ms130_driver', SCRIPTS / 'check-native-ms130.py')
 driver = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(driver)

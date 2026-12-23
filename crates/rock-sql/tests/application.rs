@@ -196,6 +196,10 @@ fn rejects_a_catalog_that_is_not_the_ordered_w1g_schema() {
     ];
     assert!(bind_application(sql, &reversed).is_err());
 
+    let mut swapped = relations(&customers, &orders);
+    swapped[0].id = RelationId(2);
+    swapped[1].id = RelationId(1);
+    assert!(bind_application(sql, &swapped).is_err());
     let same_id = [
         Relation {
             name: "customers",

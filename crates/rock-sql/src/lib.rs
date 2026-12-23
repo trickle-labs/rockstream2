@@ -127,7 +127,8 @@ fn application_catalog_matches(relations: &[Relation<'_>]) -> bool {
     if relations.len() != 2
         || relations[0].name != "customers"
         || relations[1].name != "orders"
-        || relations[0].id == relations[1].id
+        || relations[0].id != RelationId(1)
+        || relations[1].id != RelationId(2)
     {
         return false;
     }
