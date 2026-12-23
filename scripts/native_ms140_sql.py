@@ -1,6 +1,11 @@
 """Offline-reviewed MS-140 SQL matrix exercise for the supervised fixture."""
 import json
 import time
+from contextlib import closing
+from tempfile import TemporaryDirectory
+
+from native_ms140_combined import ViewSubscription
+from native_ms140_oracle import boundary
 from collections import Counter
 from pathlib import Path
 
@@ -114,20 +119,52 @@ def verify_view(value, query, state, bag, generation=1, plan='scan'):
         raise AssertionError(f'view bag {result!r}, expected {bag!r}')
 
 
+def subscribe(ask, client, state, query, bag):
+    sequence, cut, xid = boundary(state)
+    pin = ask('protect 1')
+    expected = dict(status='protected', id=1, cut=cut, logical=1, physical=2,
+                    sequence=sequence, xid=xid, mapping=1)
+    if (not isinstance(pin, dict) or set(pin) != set(expected) | {'rows'}
+            or any(type(pin[k]) is not type(v) or pin[k] != v for k, v in expected.items())
+            or sorted(map(json.dumps, pin['rows'])) != sorted(json.dumps([*row, n]) for row, n in bag.items())):
+        raise AssertionError('protected SQL cut mismatch')
+    if ask('grant 0 1 1') != {'status': 'granted', 'revision': 1}:
+        raise AssertionError('missing view grant')
+    client.register(ask)
+    if not client.binding.startswith(f'v1.view.{query}.'):
+        raise AssertionError('subscription schema mismatch')
+    client.unit(ask, state, bag, snapshot=True)
+    client.ack(ask)
+    return pin
+
+
+def continue_subscription(ask, client, state, bag, pin):
+    client.unit(ask, state, bag)
+    client.ack(ask)
+    if (ask('protected 1') != pin or ask('release 1') != {'status': 'released', 'id': 1}
+            or client.call(ask, 'cancel', mutation=True) != {'status': 'cancelled'}):
+        raise AssertionError('SQL pin or subscription lifecycle mismatch')
+    client.record('ms140_sql_continued', pinned=pin['cut'], boundary=boundary(state))
+
+
 def exercise(run, base, proof, query_id, direct):
     if type(query_id) is not int or query_id not in range(1, 11) or type(direct) is not bool:
         raise ValueError('invalid matrix selection')
     run.ms140_sql_gate = True
     run.ms140_target, run.ms140_sql, run.ms140_direct = 'view', SQL[query_id - 1], direct
-    if direct:
-        return exercise_direct(run, base, proof, query_id)
+    with TemporaryDirectory(prefix='ms140-sql-') as directory:
+        with closing(ViewSubscription(0, run.ms140_credentials[0], directory, proof.record)) as client:
+            return (exercise_direct if direct else exercise_cdc)(run, base, proof, query_id, client)
+
+
+def exercise_cdc(run, base, proof, query_id, client):
     equal, record = base.equal, proof.record
 
     def view(ask, state, plan='scan', generation=1):
         bag = snapshot(run.sql, query_id, state['lineage']['images'])
         value = ask('view')
         verify_view(value, query_id, state, bag, generation, plan)
-        record('ms140_sql_view', query=query_id, direct=direct, cut=state['cut'],
+        record('ms140_sql_view', query=query_id, direct=False, cut=state['cut'],
                sequence=state['sequence'], plan=plan, rows=value['rows'])
         return bag
 
@@ -156,6 +193,7 @@ def exercise(run, base, proof, query_id, direct):
         state = change(ask, state, "UPDATE customers SET region='South' WHERE customer_id=1; UPDATE orders SET amount=25 WHERE order_id=102; INSERT INTO orders VALUES (104,2,4); DELETE FROM orders WHERE order_id=103;", [('C', 1), ('O', 102), ('O', 104), ('O', 103)])
         state = change(ask, state, base.B + 'INSERT INTO orders VALUES (103,2,7);', [('C', 1), ('O', 102), ('O', 104), ('O', 103)])
         state = change(ask, state, "INSERT INTO customers VALUES (0,'Zero'); INSERT INTO orders VALUES (105,0,0); INSERT INTO orders VALUES (106,1,10);", [('C', 0), ('O', 105), ('O', 106)])
+        pin = subscribe(ask, client, state, query_id, snapshot(run.sql, query_id, state['lineage']['images']))
     start = time.monotonic_ns()
     with run.worker('inspect-stale') as child:
         observed = json.loads(base.line(child.stdout))
@@ -177,6 +215,7 @@ def exercise(run, base, proof, query_id, direct):
         state = change(ask, state, "UPDATE customers SET region='West' WHERE customer_id=1; UPDATE orders SET customer_id=9, amount=11 WHERE order_id=106; DELETE FROM orders WHERE order_id=102; DELETE FROM orders WHERE order_id=105; INSERT INTO customers VALUES (3,'Green');", [('C', 1), ('O', 106), ('O', 102), ('O', 105), ('C', 3)])
         after = snapshot(run.sql, query_id, state['lineage']['images'])
         proof.require(before != after, 'continuation did not distinguish recovery')
+        continue_subscription(ask, client, state, after, pin)
         if query_id == 10:
             state = change(ask, state, 'DELETE FROM orders WHERE order_id=101; DELETE FROM orders WHERE order_id=103; DELETE FROM orders WHERE order_id=106;', [('O', 101), ('O', 103), ('O', 106)])
             empty = snapshot(run.sql, query_id, state['lineage']['images'])
@@ -190,7 +229,7 @@ def exercise(run, base, proof, query_id, direct):
             state = change(ask, state, 'DELETE FROM orders WHERE order_id=107;', [('O', 107)])
 
 
-def exercise_direct(run, base, proof, query):
+def exercise_direct(run, base, proof, query, client):
     """Apply the same transactions to direct input and an independent SQL side oracle."""
     equal = base.equal
     sequence = 0
@@ -200,7 +239,7 @@ def exercise_direct(run, base, proof, query):
         customers, orders = json.loads(run.sql('''SELECT json_build_array(
           (SELECT coalesce(json_agg(json_build_array(customer_id,region)), '[]'::json) FROM customers),
           (SELECT coalesce(json_agg(json_build_array(order_id,customer_id,(amount*100)::bigint)), '[]'::json) FROM orders))'''))
-        return {'cut': cut, 'sequence': cut, 'lineage': {'images':
+        return {'cut': cut, 'sequence': cut, 'lineage': {'receipt': [cut, 1, []], 'images':
                 [{'C': row} for row in customers] + [{'O': row} for row in orders]}}
 
     def check(ask, current, generation=2, plan='indexed'):
@@ -259,7 +298,7 @@ def exercise_direct(run, base, proof, query):
         current = write(ask, [row('insert','customers',0,region='Zero'), row('insert','orders',105,customer_id=0,amount=0),
                               row('insert','orders',106,customer_id=1,amount=1000)],
                         "INSERT INTO customers VALUES (0,'Zero'); INSERT INTO orders VALUES (105,0,0); INSERT INTO orders VALUES (106,1,10);")
-        check(ask, current)
+        pin = subscribe(ask, client, current, query, check(ask, current))
     with run.worker('inspect-stale') as child:
         observed = json.loads(base.line(child.stdout))
         equal(child.wait(timeout=20), 0)
@@ -289,6 +328,7 @@ def exercise_direct(run, base, proof, query):
                         "UPDATE customers SET region='West' WHERE customer_id=1; UPDATE orders SET customer_id=9, amount=11 WHERE order_id=106; DELETE FROM orders WHERE order_id=102; DELETE FROM orders WHERE order_id=105; INSERT INTO customers VALUES (3,'Green');")
         after = check(ask, current)
         proof.require(before != after, 'continuation did not distinguish recovery')
+        continue_subscription(ask, client, current, after, pin)
         if query == 10:
             steps = [
                 ([row('delete','orders',i) for i in (101,103,106)], 'DELETE FROM orders WHERE order_id IN (101,103,106);'),

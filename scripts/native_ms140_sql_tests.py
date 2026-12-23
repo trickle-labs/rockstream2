@@ -46,6 +46,26 @@ class OracleTests(unittest.TestCase):
 
 
 class MatrixRun(PriorRun):
+    ms140_credentials = ['fixture']
+
+    def state(self):
+        state = super().state()
+        state['lineage']['receipt'] = [self.cut, 1, []]
+        return state
+
+    def ask(self, command=None):
+        if command == 'protect 1':
+            self.pin = dict(status='protected', id=1, cut=self.cut, sequence=self.sequence, xid=1,
+                            logical=1, physical=2, mapping=1, rows=[[*r, n] for r, n in self.bag().items()])
+            return self.pin
+        if command == 'protected 1':
+            return self.pin
+        if command == 'release 1':
+            return dict(status='released', id=1)
+        if command == 'grant 0 1 1':
+            return dict(status='granted', revision=1)
+        return super().ask(command)
+
     def bag(self):
         return matrix.raw_bag(self.query, [[k, v] for k, v in self.customers.items()],
                               [[k, *v] for k, v in self.orders.items()])
@@ -87,12 +107,19 @@ class MatrixDriverTests(unittest.TestCase):
                 proof = SimpleNamespace(record=lambda *a, **k: None, require=require,
                                         verify_inspection=lambda value, state, count: base.equal(value, state),
                                         drain_process=lambda *a, **k: None)
-                with patch.object(matrix.time, 'sleep'):
+                with patch.object(matrix, 'ViewSubscription') as subscription, patch.object(matrix.time, 'sleep'):
+                    client = subscription.return_value
+                    client.binding = f'v1.view.{query}.fixture'
+                    client.call.return_value = {'status': 'cancelled'}
                     matrix.exercise(run, base, proof, query, False)
                 self.assertEqual(run.ms140_target, 'view')
                 self.assertEqual(run.ms140_sql, matrix.SQL[query - 1])
                 self.assertEqual(run.processes, [('init', 'manual', True), ('resume', 'manual', False)])
                 self.assertEqual(run.generation, 2)
+                self.assertEqual([c[0] for c in client.method_calls],
+                                 ['register', 'unit', 'ack', 'unit', 'ack', 'call', 'record', 'close'])
+                self.assertEqual(client.unit.call_args_list[0].kwargs, {'snapshot': True})
+                self.assertNotEqual(*[c.args[2] for c in client.unit.call_args_list])
 
 
 class DirectRun(MatrixRun):
@@ -171,10 +198,17 @@ class DirectMatrixTests(unittest.TestCase):
                         raise AssertionError(message)
                 proof = SimpleNamespace(record=lambda *a, **k: None, require=require,
                                         drain_process=lambda *a, **k: None)
-                with patch.object(matrix.time, 'sleep'), patch.object(base, 'commit', run.sql_commit):
+                with patch.object(matrix, 'ViewSubscription') as subscription, patch.object(matrix.time, 'sleep'), patch.object(base, 'commit', run.sql_commit):
+                    client = subscription.return_value
+                    client.binding = f'v1.view.{query}.fixture'
+                    client.call.return_value = {'status': 'cancelled'}
                     matrix.exercise(run, base, proof, query, True)
                 self.assertTrue(run.ms140_direct)
                 self.assertEqual(run.generation, 2)
+                self.assertEqual([c[0] for c in client.method_calls],
+                                 ['register', 'unit', 'ack', 'unit', 'ack', 'call', 'record', 'close'])
+                self.assertEqual(client.unit.call_args_list[0].kwargs, {'snapshot': True})
+                self.assertNotEqual(*[c.args[2] for c in client.unit.call_args_list])
 
 
 if __name__ == '__main__':
