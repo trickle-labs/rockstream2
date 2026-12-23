@@ -5,7 +5,9 @@ import signal
 import time
 from pathlib import Path
 
-from native_lifecycle_fixture import fixture
+import native_lifecycle_faults
+import native_lifecycle_predecessors
+from native_lifecycle_fixture import PG_SETTINGS, fixture
 from native_lifecycle_oracle import snapshot, verify_view
 
 
@@ -157,10 +159,8 @@ if __name__ == "__main__":
     parser.add_argument("--source-tree-sha256", required=True)
     parser.add_argument("--count", type=int, choices=(0, 5), required=True)
     parser.add_argument("--site", default="w5", choices=(
-        "w5", "automatic", "pressure", "expiry", "retention", "reclaim",
-        "before-build", "build-durable", "backfill", "catchup", "before-activate",
-        "activate-submitted", "activate-durable", "cancel-submitted", "cancel-durable",
-        "drop-submitted", "drop-durable"))
+        "w5", "automatic", "exhaustion", "pressure", "expiry", "retention", "reclaim",
+        *sorted(native_lifecycle_faults.SITES), *native_lifecycle_predecessors.COUNTS))
     args = parser.parse_args()
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(sig, interrupted)
@@ -173,9 +173,11 @@ if __name__ == "__main__":
         elif args.site == "automatic":
             import native_lifecycle_costs
             native_lifecycle_costs.exercise(*resources)
-        elif args.site in ("pressure", "expiry", "retention", "reclaim"):
+        elif args.site in ("exhaustion", "pressure", "expiry", "retention", "reclaim"):
             import native_lifecycle_pressure
             native_lifecycle_pressure.exercise(*resources, args.site)
+        elif args.site in native_lifecycle_predecessors.COUNTS:
+            pins = (args.source_revision, args.source_tree_sha256, args.binary_sha256, PG_SETTINGS)
+            native_lifecycle_predecessors.exercise(*resources, args.site, pins)
         else:
-            import native_lifecycle_faults
             native_lifecycle_faults.exercise(*resources, args.site)

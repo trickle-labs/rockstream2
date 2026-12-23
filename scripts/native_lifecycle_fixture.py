@@ -93,6 +93,9 @@ def quiet_diagnostics():
         text = values.pop("stderr", None)
         if "diagnostics" in values:
             text = values.pop("diagnostics")
+        for key in ("lines", "stderr_lines"):
+            if key in values:
+                text = "\n".join(values.pop(key))
         if text is not None:
             values["bytes"] = len(text.encode())
             values["digest"] = hashlib.sha256(text.encode()).hexdigest()

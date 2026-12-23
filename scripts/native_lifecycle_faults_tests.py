@@ -4,7 +4,7 @@ import json
 import unittest
 from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import native_lifecycle_faults as faults
 
@@ -18,6 +18,7 @@ class FakeRun:
         self.initial = self.current = self.point(10, 1)
         self.generation = None
         self.drains = 0
+        self.bucket = Mock()
         self.commands = []
         self.matched = False
         self.gate = "HIT " + site
@@ -88,7 +89,7 @@ class FakeRun:
         return {"status": self.phase}
 
     @contextmanager
-    def process(self, mode="resume", fault=None, kill=False):
+    def process(self, mode="resume", fault=None, kill=False, delayed=False):
         run = self
 
         class Input:
@@ -100,11 +101,12 @@ class FakeRun:
             def flush(self):
                 run.commands.append("blocked:" + self.text.strip())
 
-        yield self.ask, SimpleNamespace(stdin=Input(), stderr=io.StringIO(self.gate + "\n"))
+        yield self.ask, SimpleNamespace(stdin=Input(), stdout=None, stderr=io.StringIO(self.gate + "\n"))
         if kill:
             self.phase = self.outcome
             self.generation = 1 if self.phase == "active" else None
-        self.drain()
+        if not delayed:
+            self.drain()
 
     @contextmanager
     def worker(self, mode):
@@ -153,11 +155,16 @@ class FaultTests(unittest.TestCase):
                     proof = SimpleNamespace(require=require, record=lambda *a, **k: None,
                                             verify_inspection=lambda value, expected, count: equal(value, expected),
                                             drain_process=drain_process)
-                    with patch.object(faults, "snapshot", side_effect=lambda sql: run.counts()):
+                    with (patch.object(faults, "snapshot", side_effect=lambda sql: run.counts()),
+                          patch.object(faults.select, "select", return_value=([], [], []))):
                         run.sql = object()
                         faults.exercise(run, base, proof, site)
                     self.assertGreaterEqual(run.drains, 4)
                     self.assertTrue(run.matched)
+                    if site in faults.REMOTE:
+                        run.bucket.arm.assert_called_once_with("stall")
+                        run.bucket.wait.assert_called_once_with()
+                        run.bucket.release.assert_called_once_with("drop" if outcome == "pending" else "lose")
                     self.assertEqual(sum(c.startswith("blocked:") for c in run.commands), 1)
 
     def test_status_rejects_stale_identity_and_unreset_scratch(self):

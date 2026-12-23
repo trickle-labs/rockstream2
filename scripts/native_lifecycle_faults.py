@@ -1,10 +1,13 @@
 """One supervised MS-120 fault/recovery case, using the native process fixture."""
 import json
+import select
 import time
 
 from native_lifecycle_oracle import snapshot, verify_view
 
+REMOTE = {"activate-remote-drop": "drop", "activate-remote-lost": "lose"}
 SITES = {
+    *REMOTE,
     "before-build", "build-durable", "backfill", "catchup", "before-activate",
     "activate-submitted", "activate-durable", "cancel-submitted", "cancel-durable",
     "drop-submitted", "drop-durable",
@@ -13,6 +16,7 @@ SITES = {
 
 def outcomes(site):
     return {
+        "activate-remote-drop": {"pending"}, "activate-remote-lost": {"active"},
         "before-build": {"absent"},
         "build-durable": {"pending"}, "backfill": {"pending"}, "catchup": {"pending"},
         "before-activate": {"pending"}, "activate-submitted": {"pending", "active"},
@@ -60,7 +64,8 @@ def exercise(run, base, proof, site):
         record("fault_control", site=site, command=command.split()[0], status=status)
         return got
 
-    with run.process("init", fault=site, kill=True) as (ask, child):
+    remote = site in REMOTE
+    with run.process("init", fault="manual" if remote else site, kill=True, delayed=remote) as (ask, child):
         ready = ask()
         initial = run.snapshot()
         equal(ready, {"ready": initial["cut"]})
@@ -95,9 +100,22 @@ def exercise(run, base, proof, site):
                     sequence=current["sequence"], counts=counts)
         if run.count == 5:
             equal(ask("r4")["rows"], [list(pair) for pair in sorted(positive.items())])
+        if remote:
+            run.bucket.arm("stall")
         print(blocked, file=child.stdin, flush=True)
-        equal(base.line(child.stderr), f"HIT {site}")
+        if remote:
+            run.bucket.wait()
+            require(not select.select([child.stdout], [], [], 0.15)[0], "reply during WAL upload")
+            equal(run.slot_status()["confirmed"], current["cut"])
+        else:
+            equal(base.line(child.stderr), f"HIT {site}")
         record("fault_hit", site=site, command=blocked.split()[0], cut=current["cut"])
+
+    if remote:
+        require(run.bucket.active(), "missing predecessor PUT")
+        run.bucket.release(REMOTE[site])
+        run.drain()
+        record("upload_resolved", site=site, action=REMOTE[site])
 
     # No PostgreSQL connection is supplied to this worker. It must recover from Silo.
     cold = time.monotonic_ns()

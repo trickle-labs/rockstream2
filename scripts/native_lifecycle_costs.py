@@ -7,7 +7,7 @@ import time
 from native_lifecycle_oracle import snapshot, verify_view
 
 
-SETTLED_OBJECT_LIMIT = 62
+SETTLED_OBJECT_LIMIT = 50
 SETTLED_BYTE_LIMIT = 13 * (1 << 20) // 4
 
 

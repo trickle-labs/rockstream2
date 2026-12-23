@@ -190,6 +190,9 @@ class Run(base.Run):
             if self.case == "lifecycle":
                 env["ROCKSTREAM_NATIVE_MS120"] = "1"
                 del env["ROCKSTREAM_NATIVE_MS110"]
+            elif self.case in ("ms105-twin0", "ms105-twin1", "ms105-unavailable",
+                                "ms106-group-positive", "ms106-group-negative"):
+                del env["ROCKSTREAM_NATIVE_MS110"]
             if exclusive:
                 env["ROCKSTREAM_NATIVE_EXCLUSIVE"] = "confirmed"
             if self.count:
@@ -1592,7 +1595,8 @@ def drain_process(
         )
         equal(operation_class_delta["manifest"]["PUT"]["requests"], 1)
         new_objects = {key: size for key, size in interrupted_inventory.items() if key not in before}
-        manifest_prefix = f"ms110-v3/{run.bucket.name}/manifest/"
+        namespace = "ms120-v1" if run.case == "lifecycle" else "ms110-v3"
+        manifest_prefix = f"{namespace}/{run.bucket.name}/manifest/"
         before_manifest_ids = [
             int(Path(key).stem) for key in before if key.startswith(manifest_prefix)
         ]
@@ -2308,7 +2312,8 @@ def low577_recovery(run, source_revision, source_tree_sha256, binary_sha256, pg_
 
 
 def reference_keys(run, refs):
-    prefix = f"ms110-v3/{run.bucket.name}/"
+    namespace = "ms120-v1" if run.case == "lifecycle" else "ms110-v3"
+    prefix = f"{namespace}/{run.bucket.name}/"
     required = set()
     for manifest in [refs["head"], *refs["protected"]]:
         require(not manifest["segments"] and not manifest["external_dbs"], "unexpected reference")

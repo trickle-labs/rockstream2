@@ -7,7 +7,7 @@ from native_lifecycle_oracle import snapshot, verify_view
 
 def exercise(run, base, proof, site):
     equal, require, record = base.equal, proof.require, proof.record
-    reason = {"expiry": "timeout", "pressure": "capacity", "retention": "capacity", "reclaim": None}[site]
+    reason = {"exhaustion": "capacity", "expiry": "timeout", "pressure": "capacity", "retention": "capacity", "reclaim": None}[site]
 
     def active(value):
         counts, _ = snapshot(run.sql)
@@ -43,6 +43,14 @@ def exercise(run, base, proof, site):
             equal(base.line(child.stderr), "HIT reclaim")
             record("fault_hit", site=site)
         else:
+            if site == "exhaustion":
+                current, cutoff = proof.gc_boundary(run, current, ask)
+                cut = current["cut"]
+                active(ask("view"))
+                refs = ask("references")
+                equal(refs["inventory"]["verified_suffix_files"], 0)
+                equal(refs["recovery"], {"continuation": "Normal", "ready_tail": 1080})
+                watermark = refs["head"]["replay_after_wal_id"]
             status = ask(f"build 2 1 {cut}")
             equal(status["status"], "pending")
             equal(ask("step 2")["copied"], 4)
@@ -67,7 +75,45 @@ def exercise(run, base, proof, site):
                           (0, "cancelled", "capacity"))
                     equal(ask(f"activate 2 {current['cut']}")["status"], "rejected")
 
-    if site == "pressure":
+    if site == "exhaustion":
+        # Start at ordinary pressure. Reclaim exactly the old synthetic SSTs,
+        # keeping enough ineligible debt to require terminal cancellation.
+        before = run.bucket.inventory()
+        eligible, sentinel = proof.seed_inventory(run, 256, sum(before.values()), cutoff,
+                                                   eligible_objects=256 - len(before) - 80)
+        time.sleep(1.1)
+        before = run.bucket.inventory()
+        equal(len(before), 256)
+        run.bucket.arm("deletes")
+        run.reject("after offline collection", mode="inspect-stale")
+        run.bucket.release()
+        run.expected_failed_deletes = run.bucket.stats()["failed_deletes"]
+        require(run.expected_failed_deletes > 0, "missing deletion failure")
+        run.drain()
+        proof.assert_failed_delete_inventory(run, before, eligible, sentinel)
+        record("failed_deletes", attempts=run.expected_failed_deletes, objects=len(before))
+        run.reject("after offline collection", mode="inspect-stale")
+        run.drain()
+        after = run.bucket.inventory()
+        require(80 <= len(after) < 192 and sentinel in after and set(eligible).isdisjoint(after),
+                "unconfirmed pressure relief")
+        record("pressure_relief", objects=len(after), released=len(eligible))
+        # Interrupt the durable owner before its flush, then interrupt mandatory maintenance.
+        with run.worker("inspect-stale", fault="owner-durable") as child:
+            require(base.line(child.stderr).startswith("OWNER_EPOCH "), "missing owner")
+            equal(base.line(child.stderr), "HIT owner-durable")
+            child.kill()
+            equal(child.wait(timeout=5), -9)
+        run.drain()
+        record("fault_hit", site="owner-durable")
+        # Build, input, fence and the unflushed owner.
+        bounds = dict(expected_files=4, expected_replay_after=watermark, expected_continuation="Low",
+                      expected_ready_tail=896, allow_prior_expiring=True)
+        for _ in range(2):
+            proof.drain_process(run, fault="drain-owner-before-flush", **bounds)
+        _, drained = proof.drain_process(run, **bounds)
+        equal((drained["ready_tail"], drained["continuation"]), (709, "Low"))
+    elif site == "pressure":
         # No live worker. These unreachable future SSTs cannot earn deletion credit.
         before = run.bucket.inventory()
         _, sentinel = proof.seed_inventory(run, 80, sum(before.values()), int(time.time()*1000),
@@ -93,13 +139,14 @@ def exercise(run, base, proof, site):
         equal(status["status"], "cancelled")
         equal(status["active"], {"generation": 1, "plan": "scan"})
     record("pressure_recovered", site=site, status=status, elapsed_ns=time.monotonic_ns()-cold)
-    proof.drain_process(run, expected_files=0, expected_continuation="Low",
-                        expected_ready_tail=896, allow_prior_expiring=True)
+    if site != "exhaustion":
+        proof.drain_process(run, expected_files=0, expected_continuation="Low",
+                            expected_ready_tail=896, allow_prior_expiring=True)
     with run.process(fault="manual") as (ask, _):
         equal(ask(), {"ready": current["cut"]})
         run.observe(ask, current)
         equal(ask(f"activate 2 {current['cut']}")["status"], "rejected")
-        if site == "pressure":
+        if site in ("exhaustion", "pressure"):
             require(sentinel in run.bucket.inventory(), "premature reclamation")
             equal(ask(f"build 3 1 {current['cut']}")["status"], "rejected")
         current = run.change(current, "INSERT INTO orders VALUES (106,1,2);", [("O", 106)])
