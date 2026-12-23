@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import resource
 import select
 import signal
 import subprocess
@@ -43,19 +44,25 @@ D = "UPDATE orders SET amount=9 WHERE order_id=104;"
 SLOT = " FROM pg_replication_slots WHERE slot_name='wfslot' AND invalidation_reason IS NULL"
 
 
+def bound_pg_file_size():
+    cap = 64 << 20
+    resource.setrlimit(resource.RLIMIT_FSIZE, (cap, cap))
+
+
 def equal(actual, expected):
     if json.dumps(actual, sort_keys=True) != json.dumps(expected, sort_keys=True):
         raise AssertionError(f"got {actual!r}, expected {expected!r}")
 
 
 @contextmanager
-def postgres(root, separate_admin=False):
+def postgres(root, separate_admin=False, bounded=False):
     data = root / "pg"
     env = {"PATH": os.environ["PATH"], "LC_ALL": "C", "TZ": "UTC"}
     ctl = ["pg_ctl", "-D", data, "-w", "-t", "20", "-s"]
     bootstrap = "fixture_admin" if separate_admin else "postgres"
     subprocess.run(["initdb", "-D", data, "-U", bootstrap, "-A", "trust", "--locale=C", "-E", "UTF8"],
-                   env=env, timeout=30, stdout=subprocess.DEVNULL, check=True)
+                   env=env, timeout=30, stdout=subprocess.DEVNULL, check=True,
+                   preexec_fn=bound_pg_file_size if bounded else None)
     with (data / "postgresql.conf").open("a") as config:
         config.write(f"""
 listen_addresses = ''
@@ -66,6 +73,18 @@ max_slot_wal_keep_size = '64MB'
 wal_sender_timeout = '4s'
 autovacuum = off
 """)
+        if bounded:
+            config.write("""
+max_connections = 16
+max_replication_slots = 4
+max_wal_senders = 4
+max_worker_processes = 4
+max_parallel_workers = 2
+shared_buffers = '32MB'
+temp_file_limit = '64MB'
+max_wal_size = '128MB'
+log_temp_files = -1
+""")
 
     def sql(script):
         result = subprocess.run(
@@ -75,7 +94,8 @@ autovacuum = off
         return result.stdout.strip()
 
     try:
-        subprocess.run([*ctl, "-l", root / "postgres.log", "start"], env=env, timeout=25, check=True)
+        subprocess.run([*ctl, "-l", root / "postgres.log", "start"], env=env, timeout=25, check=True,
+                       preexec_fn=bound_pg_file_size if bounded else None)
         if separate_admin:
             subprocess.run(["psql", "-XqAtw", "-v", "ON_ERROR_STOP=1", "-h", root, "-p", "5432",
                             "-U", bootstrap, "-d", "postgres", "-c", "CREATE ROLE postgres SUPERUSER LOGIN"],
@@ -85,12 +105,14 @@ autovacuum = off
 
         def restart():
             subprocess.run([*ctl, "-m", "fast", "-l", root / "postgres.log", "restart"],
-                           env=env, timeout=45, check=True)
+                           env=env, timeout=45, check=True,
+                           preexec_fn=bound_pg_file_size if bounded else None)
 
         yield sql, restart
     finally:
         if (data / "postmaster.pid").exists():
-            subprocess.run([*ctl, "-m", "fast", "stop"], env=env, timeout=25, check=True)
+            subprocess.run([*ctl, "-m", "fast", "stop"], env=env, timeout=25, check=True,
+                           preexec_fn=bound_pg_file_size if bounded else None)
 
 
 def commit(sql, dml):
@@ -970,10 +992,15 @@ def idle(run, cut):
 
 
 @contextmanager
-def scenario(binary, store, label, separate_admin=False):
+def scenario(binary, store, label, separate_admin=False, bounded=False):
     print("scenario", label)
-    with (store.bucket() as bucket, tempfile.TemporaryDirectory(dir="/private/tmp") as name,
-          postgres(Path(name), separate_admin) as (sql, restart)):
+    bucket_ctx = (
+        store.bucket(request_limit=16384, cleanup_reserve=64)
+        if label == "live"
+        else store.bucket()
+    )
+    with (bucket_ctx as bucket, tempfile.TemporaryDirectory(dir="/private/tmp") as name,
+          postgres(Path(name), separate_admin, bounded) as (sql, restart)):
         yield Run(binary, Path(name), sql, bucket), restart
         peak = bucket.stats()
         print("inventory", label, peak)

@@ -16,6 +16,106 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "probes/g0-2"))
 from silo_smoke import IMAGE, PASSWORD, USER, expect, request
 
 
+REQUEST_LIMIT = 8192
+CONTROL_LIMIT = 120
+CLEANUP_RESERVE = 32
+PRODUCT_LIMIT = REQUEST_LIMIT - CONTROL_LIMIT
+OBJECT_STOP = 768
+BYTE_STOP = 48 << 20
+ULID_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+
+def fixture_ulid(value=None):
+    value = uuid4().int & ((1 << 80) - 1) if value is None else value
+    if not 0 <= value < 1 << 128:
+        raise ValueError("fixture ULID out of range")
+    return "".join(ULID_ALPHABET[(value >> (5 * shift)) & 31] for shift in range(25, -1, -1))
+
+
+def ulid_timestamp_ms(object_id):
+    value = 0
+    for char in object_id[:10]:
+        value = value * 32 + ULID_ALPHABET.index(char)
+    return value
+
+
+def gc_cutoff_ms(gc, now_ms):
+    if not any(job["status"] == "Completed" for job in gc["compactions"]):
+        return None
+    cutoff = min(
+        gc["compaction_low_watermark_ms"],
+        gc["newest_l0_ms"],
+        now_ms - gc["min_age_ms"],
+    )
+    return cutoff if cutoff > 0 else None
+
+
+class RequestBudget:
+    """Charge fixture requests before they reach the Silo endpoint."""
+
+    def __init__(
+        self,
+        request_limit=REQUEST_LIMIT,
+        control_limit=CONTROL_LIMIT,
+        cleanup_reserve=CLEANUP_RESERVE,
+    ):
+        if not 0 <= cleanup_reserve <= control_limit <= request_limit:
+            raise ValueError("invalid RequestBudget bounds")
+        self.lock = threading.Lock()
+        self.request_limit = request_limit
+        self.control_limit = control_limit
+        self.cleanup_reserve = cleanup_reserve
+        self.product_limit = request_limit - control_limit
+        self.total = 0
+        self.product = 0
+        self.control = 0
+        self.cleanup = 0
+        self.refused = 0
+        self.product_stopped = False
+        self.control_stopped = False
+
+    def product_request(self):
+        with self.lock:
+            if (
+                self.product_stopped
+                or self.product >= self.product_limit
+                or self.total >= self.request_limit
+            ):
+                self.product_stopped = True
+                self.refused += 1
+                return False
+            self.product += 1
+            self.total += 1
+            return True
+
+    def control_request(self, cleanup=False):
+        with self.lock:
+            ordinary_limit = self.control_limit - self.cleanup_reserve
+            if self.total >= self.request_limit or (cleanup and self.cleanup >= self.cleanup_reserve):
+                self.refused += 1
+                return False
+            if not cleanup and (self.control - self.cleanup >= ordinary_limit or self.control_stopped):
+                self.control_stopped = True
+                self.refused += 1
+                return False
+            self.control += 1
+            self.cleanup += int(cleanup)
+            self.total += 1
+            return True
+
+    def stats(self):
+        with self.lock:
+            return {
+                "total": self.total,
+                "product": self.product,
+                "control": self.control,
+                "cleanup": self.cleanup,
+                "refused": self.refused,
+                "product_stopped": self.product_stopped,
+                "control_stopped": self.control_stopped,
+            }
+
+
 def object_class(method, key, body):
     """Classify object paths, retaining lists and mixed deletes as shared."""
     if not key and method != "POST":
@@ -77,12 +177,18 @@ def silo():
 
 
 class Store:
-    def __init__(self, port):
+    def __init__(self, port, attestation=None):
         self.port = port
+        self.attestation = attestation
 
     @contextmanager
-    def bucket(self):
-        b = Bucket(self.port)
+    def bucket(self, request_limit=REQUEST_LIMIT, cleanup_reserve=CLEANUP_RESERVE):
+        b = Bucket(
+            self.port,
+            self.attestation,
+            request_limit=request_limit,
+            cleanup_reserve=cleanup_reserve,
+        )
         try:
             yield b
         finally:
@@ -93,8 +199,10 @@ class Store:
         with self.bucket() as b:
             original = source.inventory()
             for key in original:
-                status, _, data, _ = request("PUT", "/" + key, base=b.base,
-                                             condition=f"x-amz-copy-source: /{source.name}/{key}")
+                status, _, data, _ = b.control_request(
+                    "PUT", "/" + key,
+                    condition=f"x-amz-copy-source: /{source.name}/{key}",
+                )
                 expect(status, 200, "Silo COPY")
                 expect(ET.fromstring(data).tag.split("}")[-1], "CopyObjectResult", "COPY response")
             expect(b.inventory(), original, "copied bucket")
@@ -106,7 +214,7 @@ class Store:
 class Proxy(ThreadingHTTPServer):
     # server_close joins every accepted request, including requests from a dead client.
     daemon_threads = False
-    request_queue_size = 64
+    request_queue_size = 128
 
     def __init__(self, bucket):
         super().__init__(("127.0.0.1", 0), Handler)
@@ -181,9 +289,15 @@ class Handler(BaseHTTPRequestHandler):
         self.rfile, self.wfile = incoming, outgoing
         self.command = None
         self.wire_finished = False
+        self._product_charged = self.server.bucket.request_budget.product_request()
         with self.server.bucket.lock:
             self.server.bucket.wire_handler_iterations += 1
+            if not self._product_charged:
+                self.server.bucket.error = AssertionError("Silo product request budget")
         try:
+            if not self._product_charged:
+                self.close_connection = True
+                return
             super().handle_one_request()
         finally:
             self.rfile, self.wfile = original_read, original_write
@@ -207,18 +321,20 @@ class Handler(BaseHTTPRequestHandler):
     def forward(self):
         b = self.server.bucket
         try:
+            if not getattr(self, "_product_charged", False) and not b.request_budget.product_request():
+                raise AssertionError("Silo product request budget")
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 <= length <= 2**21 or "Transfer-Encoding" in self.headers:
                 raise AssertionError("unexpected request size or encoding")
             try:
                 body = self.rfile.read(length)
             except OSError:
-                b.transport_failure("incomplete_request", self.command)
+                b.transport_failure("incomplete_request", self.command, self.path)
                 return
             if len(body) != length:  # death during upload, nothing forwarded
-                b.transport_failure("incomplete_request", self.command)
+                b.transport_failure("incomplete_request", self.command, self.path)
                 return
-            response = b.exchange(self.command, self.path, dict(self.headers), body)
+            response = b.exchange(self.command, self.path, dict(self.headers), body, True)
         except Exception as error:  # noqa: BLE001 - relay handler failures to the test thread
             b.error = error
             return
@@ -230,33 +346,53 @@ class Handler(BaseHTTPRequestHandler):
             for name, value in headers:
                 if name.lower() not in ("connection", "transfer-encoding"):
                     self.send_header(name, value)
+            if self.protocol_version == "HTTP/1.0":
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(data)
             self.wire_finished = True
         except OSError:
-            b.transport_failure("delivery_failure", self.command)
+            b.transport_failure("delivery_failure", self.command, self.path, status)
 
     do_GET = do_HEAD = do_DELETE = do_POST = do_PUT = forward
 
 
 class Bucket:
-    def __init__(self, port):
+    def __init__(
+        self,
+        port,
+        attestation=None,
+        request_limit=REQUEST_LIMIT,
+        cleanup_reserve=CLEANUP_RESERVE,
+    ):
         self.upstream = port
+        self.attestation = attestation
         self.name = "native-" + uuid4().hex
         self.base = f"http://127.0.0.1:{port}/{self.name}"
-        expect(request("PUT", base=self.base)[0], 200, "create Silo bucket")
+        self.deadline = None
+        self.request_budget = RequestBudget(
+            request_limit=request_limit,
+            cleanup_reserve=cleanup_reserve,
+        )
         self.lock = threading.Lock()
+        expect(self.control_request("PUT")[0], 200, "create Silo bucket")
         self.objects = {}
+        self.pending_puts = {}
+        self.unresolved_puts = set()
+        self.next_reservation = 0
         self.replayed = set()
         self.counts = dict.fromkeys((
             "requests", "peak_count", "peak_bytes", "peak_inflight", "fences_created",
-            "fences_deleted", "sst_created", "sst_deleted", "compaction_records",
+            "fences_deleted", "fences_failed", "sst_created", "sst_deleted", "compaction_records",
             "wal_reads", "wal_bytes_read", "deletions", "failed_deletes", "failed_reads",
+            "containment_stops",
         ), 0)
         self.inflight = 0
         self.operations = {}
         self.operations_by_class = {}
         self.transport_failures = {}
+        self.transport_failure_events = []
+        self.transport_failure_total = 0
         self.wire_operations = {}
         self.wire_handler_iterations = 0
         self.compactions_capture = None
@@ -264,6 +400,10 @@ class Bucket:
         self.operations_inflight = 0
         self.error = None
         self.start()
+
+    def set_deadline(self, deadline):
+        with self.lock:
+            self.deadline = deadline
 
     def start(self):
         self.fault = self.action = None
@@ -282,10 +422,12 @@ class Bucket:
         self.proxy.shutdown()
         self.thread.join()
         self.proxy.server_close()
+        expect(self.active(), 0, "outstanding Silo requests")
+        observed = self.inventory(cleanup=True)
+        self.reconcile_unresolved(observed)
+        expect(observed, self.inventory_snapshot(), "Silo LIST vs successful mutations")
         if self.error:
             raise self.error
-        expect(self.active(), 0, "outstanding Silo requests")
-        expect(self.inventory(), self.objects, "Silo LIST vs successful mutations")
 
     def drain(self):
         """Only after worker death. Close the old listener before permitting takeover."""
@@ -296,8 +438,22 @@ class Bucket:
                 expect(self.action in ("lose", "drop"), True, "unresolved stalled PUT")
         self.start()
 
-    def inventory(self):
-        status, _, data, _ = request("GET", "?list-type=2", base=self.base)
+    def control_request(self, method, path="", condition=None, cleanup=False):
+        if not cleanup:
+            with self.lock:
+                deadline = getattr(self, "deadline", None)
+                if deadline is not None and time.monotonic() + 10 >= deadline:
+                    self.error = AssertionError("fixture wall-clock deadline")
+                    raise self.error
+        if not self.request_budget.control_request(cleanup):
+            error = AssertionError("Silo control request budget")
+            with self.lock:
+                self.error = error
+            raise error
+        return request(method, path, base=self.base, condition=condition)
+
+    def inventory(self, cleanup=False):
+        status, _, data, _ = self.control_request("GET", "?list-type=2", cleanup=cleanup)
         expect(status, 200, "Silo inventory")
         root = ET.fromstring(data)
         expect(root.findtext("{*}IsTruncated"), "false", "one-page Silo inventory")
@@ -310,10 +466,31 @@ class Bucket:
         with self.lock:
             return self.inflight
 
+    def reconcile_unresolved(self, observed):
+        """Replace ambiguous PUT accounting only after workers stop and a full LIST."""
+        with self.lock:
+            for key in self.unresolved_puts:
+                if key in observed:
+                    self.objects[key] = observed[key]
+                else:
+                    self.objects.pop(key, None)
+            self.pending_puts = {
+                reservation: value
+                for reservation, value in self.pending_puts.items()
+                if value[0] not in self.unresolved_puts
+            }
+            self.counts["peak_count"] = max(self.counts["peak_count"], len(observed))
+            self.counts["peak_bytes"] = max(self.counts["peak_bytes"], sum(observed.values()))
+            self.unresolved_puts.clear()
+
+    def inventory_snapshot(self):
+        with self.lock:
+            return dict(self.objects)
+
     def arm(self, fault):
         with self.lock:
             expect(self.fault, None, "fault already armed")
-            if fault not in ("deny", "stall", "deletes", "compact", "list503"):
+            if fault not in ("deny", "stall", "deletes", "compact", "list503", "fence"):
                 raise ValueError(fault)
             self.hit.clear()
             self.done.clear()
@@ -336,7 +513,21 @@ class Bucket:
             self.resume.set()
         expect(self.done.wait(15), True, f"stalled PUT did not complete ({self.error})")
 
-    def exchange(self, method, path, headers, body):
+    def exchange(self, method, path, headers, body, charged=False):
+        with self.lock:
+            deadline = getattr(self, "deadline", None)
+            if deadline is not None and time.monotonic() + 10 >= deadline:
+                self.error = AssertionError("fixture wall-clock deadline")
+                raise self.error
+            if getattr(self, "unresolved_puts", ()):
+                self.counts["containment_stops"] += 1
+                self.error = AssertionError("ambiguous PUT requires worker stop and full LIST reconciliation")
+                raise self.error
+        if not charged and not self.request_budget.product_request():
+            error = AssertionError("Silo product request budget")
+            with self.lock:
+                self.error = error
+            raise error
         url = urlsplit(path)
         key = unquote(url.path).lstrip("/").partition("/")[2]
         operation = ("LIST" if method == "GET" and not key else
@@ -380,10 +571,23 @@ class Bucket:
                     by_class["response_bytes"] += len(data)
                     by_class["success" if 200 <= status < 300 else "failed"] += 1
 
-    def transport_failure(self, kind, method):
+    def transport_failure(self, kind, method, path=None, status=None):
         with self.lock:
             counts = self.transport_failures.setdefault(kind, {})
             counts[method] = counts.get(method, 0) + 1
+            self.transport_failure_total += 1
+            event = {
+                "sequence": self.transport_failure_total,
+                "ns": time.monotonic_ns(),
+                "kind": kind,
+                "method": method,
+            }
+            if path is not None:
+                event["path"] = urlsplit(path).path.lstrip("/").partition("/")[2][:512]
+            if status is not None:
+                event["status"] = status
+            self.transport_failure_events.append(event)
+            del self.transport_failure_events[:-64]
 
     def _exchange(self, method, path, headers, body):
         url = urlsplit(path)
@@ -392,7 +596,31 @@ class Bucket:
         if method == "POST":
             expect(url.query.split("=")[0], "delete", "unknown S3 POST")
         wal = method == "PUT" and "/wal/" in key and bool(body)
+        reservation = None
+        upstream_started = False
+        known_outcome = False
         with self.lock:
+            self.unresolved_puts = getattr(self, "unresolved_puts", set())
+            if self.unresolved_puts:
+                self.counts["containment_stops"] += 1
+                self.error = AssertionError("ambiguous PUT requires worker stop and full LIST reconciliation")
+                raise self.error
+            if method == "PUT":
+                projected = dict(self.objects)
+                for pending_key, pending_size in self.pending_puts.values():
+                    projected[pending_key] = max(projected.get(pending_key, 0), pending_size)
+                projected[key] = max(projected.get(key, 0), len(body))
+                projected_bytes = sum(projected.values())
+                if len(projected) >= OBJECT_STOP or projected_bytes >= BYTE_STOP:
+                    # A hit fails the experiment; this guard is not product-enforcement evidence.
+                    self.counts["containment_stops"] += 1
+                    self.error = AssertionError(
+                        f"fixture containment stop at {len(projected)} objects/{projected_bytes} bytes"
+                    )
+                    raise self.error
+                reservation = self.next_reservation
+                self.next_reservation += 1
+                self.pending_puts[reservation] = (key, len(body))
             self.inflight += 1
             self.counts["requests"] += 1
             self.counts["peak_inflight"] = max(self.counts["peak_inflight"], self.inflight)
@@ -403,17 +631,22 @@ class Bucket:
                 self.hit.set()
             stalled = fault == "stall" and wal
             retry = stalled and self.hit.is_set()
+            fence_denied = fault == "fence" and method == "PUT" and "/wal/" in key and not body
             denied = fault == "deny" and method == "GET" and key.endswith(".sst") and self.objects.get(key)
             if fault == "compact" and method == "GET" and "/compacted/" in key:
                 denied = True
                 self.counts["failed_reads"] += 1
             failed = fault in ("deletes", "compact") and method in ("DELETE", "POST")
-            if stalled or denied or failed:
+            if stalled or denied or failed or fence_denied:
                 self.hit.set()
             if failed:
                 self.counts["failed_deletes"] += 1
+            if fence_denied:
+                self.counts["fences_failed"] += 1
         try:
             if list503:
+                return 503, [], b""
+            if fence_denied:
                 return 503, [], b""
             if denied or failed:
                 return 403, [], b""
@@ -424,15 +657,23 @@ class Bucket:
                 if self.action in (None, "drop"):
                     self.done.set()
                     return None
-            with closing(HTTPConnection("127.0.0.1", self.upstream, timeout=10)) as conn:
-                conn.request(method, path, body, headers)
-                response = conn.getresponse()
-                data = response.read(2**21 + 1)
-                if len(data) > 2**21:
-                    raise AssertionError("oversized Silo response")
-                if response.length:
-                    raise AssertionError("incomplete Silo response")
-                status = response.status
+            if method == "PUT" and not headers:
+                upstream_started = True
+                status, etag, data, _ = request(method, "/" + key, body, base=self.base)
+                known_outcome = True
+                response_headers = [("ETag", etag)] if etag else []
+            else:
+                upstream_started = True
+                with closing(HTTPConnection("127.0.0.1", self.upstream, timeout=10)) as conn:
+                    conn.request(method, path, body, headers)
+                    response = conn.getresponse()
+                    data = response.read(2**21 + 1)
+                    if len(data) > 2**21:
+                        raise AssertionError("oversized Silo response")
+                    if response.length:
+                        raise AssertionError("incomplete Silo response")
+                    status, response_headers = response.status, response.getheaders()
+                    known_outcome = status < 500
             if 200 <= status < 300:
                 with self.lock:
                     self.observe(method, key, body, data)
@@ -447,9 +688,13 @@ class Bucket:
                 self.done.set()
                 expect(self.discard.wait(45), True, "worker did not stop after lost response")
                 return None
-            return status, response.getheaders(), data
+            return status, response_headers, data
         finally:
             with self.lock:
+                if reservation is not None and upstream_started and not known_outcome:
+                    self.unresolved_puts.add(key)
+                elif reservation is not None:
+                    self.pending_puts.pop(reservation, None)
                 self.inflight -= 1
 
     def observe(self, method, key, body, data):
@@ -483,12 +728,16 @@ class Bucket:
             raise self.error
         with self.lock:
             wal = [n for key, n in self.objects.items() if "/wal/" in key]
-            return dict(self.counts, live_bytes=sum(self.objects.values()),
-                        live_count=len(self.objects), wal_count=len(wal), wal_bytes=sum(wal),
-                        fences=wal.count(0), sst_count=sum("/compacted/" in k for k in self.objects),
-                        operations=deepcopy(self.operations),
-                        operations_by_class=deepcopy(self.operations_by_class),
-                        transport_failures=deepcopy(self.transport_failures),
-                        wire_operations=deepcopy(self.wire_operations), wire_handler_iterations=self.wire_handler_iterations,
-                        compactions_capture_incomplete=self.compactions_capture_incomplete,
-                        operations_inflight=self.operations_inflight)
+            result = dict(self.counts, live_bytes=sum(self.objects.values()),
+                          live_count=len(self.objects), wal_count=len(wal), wal_bytes=sum(wal),
+                          fences=wal.count(0), sst_count=sum("/compacted/" in k for k in self.objects),
+                          operations=deepcopy(self.operations),
+                          operations_by_class=deepcopy(self.operations_by_class),
+                          transport_failures=deepcopy(self.transport_failures),
+                          transport_failure_events=deepcopy(self.transport_failure_events),
+                          transport_failure_total=self.transport_failure_total,
+                          wire_operations=deepcopy(self.wire_operations), wire_handler_iterations=self.wire_handler_iterations,
+                          compactions_capture_incomplete=self.compactions_capture_incomplete,
+                          operations_inflight=self.operations_inflight)
+        result["request_budget"] = self.request_budget.stats()
+        return result

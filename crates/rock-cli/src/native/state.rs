@@ -11,7 +11,24 @@ use serde_json::{from_slice, json, to_vec};
 use slatedb::{Db, WriteBatch};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod replacement;
+use replacement::Binding;
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Request {
+    pub installation: String,
+    pub parent: String,
+    pub cut: SourceEnd,
+    pub epoch: u64,
+    pub operation: String,
+}
+
 pub(super) const MAX_ROWS: usize = 256;
+pub(super) const MAX_TX_CHANGES: usize = 32;
+// A valid transaction can add each changed key before removing its old rows.
+const MAX_TRANSIENT_ROWS: usize = MAX_ROWS + MAX_TX_CHANGES;
+const HYDRATION_BATCH: usize = 8;
 const CATALOG: &str = "ms105-1/w1g-1/sales-1/orders-1:amount,cast(amount as numeric(4,2))";
 const OVERLAP_CATALOG: &str =
     "ms106-1/w1g-1/count-1/cast-sum-1/positive-count-1/positive-sum-1/orders-1";
@@ -23,8 +40,178 @@ const OVERLAP_SQL: &str = concat!(
     "SELECT c.region, SUM(o.amount) FROM customers c JOIN orders o ON c.customer_id=o.customer_id WHERE o.amount > 0 GROUP BY c.region;"
 );
 const MAX_HEAD: usize = 32 * 1024;
-const MAX_OVERLAP_HEAD: usize = 512 * 1024;
+pub(super) const MAX_OVERLAP_HEAD: usize = 512 * 1024;
 const MAX_RECORD: usize = 1024;
+const MAX_COMMIT_ROWS: usize = super::recovery_tail::MAX_BATCH_ROWS;
+
+pub(super) fn count_batch_row(rows: &mut usize) -> Outcome<()> {
+    let next = rows.checked_add(1).ok_or("batch row count")?;
+    if next > MAX_COMMIT_ROWS {
+        return Err("batch row bound".into());
+    }
+    *rows = next;
+    Ok(())
+}
+// 288 transient map entries admit at most 9 binary-tree levels with 11 keys per node.
+const MAX_BTREE_COMPARE_STEPS: usize =
+    11 * (usize::BITS - MAX_TRANSIENT_ROWS.leading_zeros()) as usize;
+// Four duplicate checks, four map inserts, and eight restore comparisons per row.
+const MAX_RESTORE_MAP_LOOKUPS_PER_ROW: usize = 16;
+const MAX_RESTORE_KEY_BYTES: usize = 32;
+const MAX_HEAD_VALIDATE_WORK: usize = MAX_TRANSIENT_ROWS
+    * MAX_RESTORE_MAP_LOOKUPS_PER_ROW
+    * MAX_BTREE_COMPARE_STEPS
+    * MAX_RESTORE_KEY_BYTES
+    + MAX_TRANSIENT_ROWS * MAX_BTREE_COMPARE_STEPS * 48
+    + 64 * MAX_BTREE_COMPARE_STEPS * 9;
+
+struct RejectExtra(&'static str);
+
+impl<'de> serde::de::DeserializeSeed<'de> for RejectExtra {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, _: D) -> std::result::Result<(), D::Error> {
+        Err(serde::de::Error::custom(self.0))
+    }
+}
+
+pub(super) fn head_restore_work(bytes: usize) -> Outcome<usize> {
+    bytes
+        .checked_mul(3)
+        .and_then(|n| n.checked_add(MAX_HEAD_VALIDATE_WORK))
+        .ok_or_else(|| "head work overflow".into())
+}
+
+pub(super) fn record_restore_work(key_bytes: usize, value_bytes: usize) -> Outcome<usize> {
+    key_bytes
+        .checked_add(value_bytes)
+        .and_then(|n| n.checked_mul(5))
+        .and_then(|n| {
+            key_bytes
+                .checked_add(32)
+                .and_then(|k| k.checked_mul(MAX_BTREE_COMPARE_STEPS))
+                .and_then(|m| n.checked_add(m))
+        })
+        .ok_or_else(|| "record work overflow".into())
+}
+
+pub(super) fn bounded_sequence<'de, D, T, const N: usize>(
+    deserializer: D,
+) -> std::result::Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    struct Visitor<T, const N: usize>(std::marker::PhantomData<T>);
+    impl<'de, T: serde::Deserialize<'de>, const N: usize> serde::de::Visitor<'de> for Visitor<T, N> {
+        type Value = Vec<T>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("bounded sequence")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut result = Vec::new();
+            loop {
+                if result.len() == N {
+                    seq.next_element_seed(RejectExtra("sequence capacity"))?;
+                    return Ok(result);
+                }
+                let Some(value) = seq.next_element()? else {
+                    return Ok(result);
+                };
+                result.push(value);
+            }
+        }
+    }
+    deserializer.deserialize_seq(Visitor::<T, N>(std::marker::PhantomData))
+}
+
+fn restore_receipt_preimage(prior: &mut BTreeMap<[u8; 9], Row>, row: &Row) -> Outcome<()> {
+    let len = prior.len();
+    match prior.entry(row.key()) {
+        std::collections::btree_map::Entry::Occupied(_) => Err("receipt preimage".into()),
+        std::collections::btree_map::Entry::Vacant(_) if len >= MAX_TRANSIENT_ROWS => {
+            Err("receipt parent".into())
+        }
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            entry.insert(row.clone());
+            Ok(())
+        }
+    }
+}
+
+fn insert_source_image(images: &mut BTreeMap<[u8; 9], Row>, row: Row) -> Outcome<()> {
+    let len = images.len();
+    match images.entry(row.key()) {
+        std::collections::btree_map::Entry::Occupied(_) => Err("duplicate key".into()),
+        std::collections::btree_map::Entry::Vacant(_) if len >= MAX_TRANSIENT_ROWS => {
+            Err("source capacity".into())
+        }
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            entry.insert(row);
+            Ok(())
+        }
+    }
+}
+
+fn bounded_receipt<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<(SourceEnd, u32, Vec<Change>), D::Error> {
+    #[derive(serde::Deserialize)]
+    struct Changes(
+        #[serde(deserialize_with = "bounded_sequence::<_, _, MAX_TX_CHANGES>")] Vec<Change>,
+    );
+    let (end, xid, changes) =
+        <(SourceEnd, u32, Changes) as serde::Deserialize>::deserialize(deserializer)?;
+    Ok((end, xid, changes.0))
+}
+
+fn bounded_result_map<'de, D, V>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, V>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    V: serde::Deserialize<'de>,
+{
+    struct Visitor<V>(std::marker::PhantomData<V>);
+    impl<'de, V: serde::Deserialize<'de>> serde::de::Visitor<'de> for Visitor<V> {
+        type Value = BTreeMap<String, V>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("bounded result map")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut result = BTreeMap::new();
+            while result.len() < MAX_ROWS {
+                let Some(key) = map.next_key::<String>()? else {
+                    return Ok(result);
+                };
+                if key.len() > 32 || key.contains('\0') {
+                    return Err(serde::de::Error::custom("invalid result map"));
+                }
+                match result.entry(key) {
+                    std::collections::btree_map::Entry::Occupied(_) => {
+                        return Err(serde::de::Error::custom("invalid result map"));
+                    }
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(map.next_value()?);
+                    }
+                }
+            }
+            map.next_key_seed(RejectExtra("invalid result map"))?;
+            Ok(result)
+        }
+    }
+    deserializer.deserialize_map(Visitor(std::marker::PhantomData))
+}
 
 pub(super) struct Engine<'a> {
     pub sales: JoinCountEngine<'a>,
@@ -54,6 +241,27 @@ fn sale(row: &rock_core::Row) -> Outcome<Sale> {
 }
 
 impl Engine<'_> {
+    pub(super) fn init_work(&self) -> Outcome<usize> {
+        self.filtered
+            .as_ref()
+            .map_or(Ok(self.sales.init_work()), |other| {
+                self.sales
+                    .init_work()
+                    .checked_add(other.init_work())
+                    .ok_or_else(|| "engine init work overflow".into())
+            })
+    }
+
+    pub(super) fn take_init_work(&mut self) -> Outcome<usize> {
+        let sales = self.sales.take_init_work();
+        match &mut self.filtered {
+            Some(other) => sales
+                .checked_add(other.take_init_work())
+                .ok_or_else(|| "engine init work overflow".into()),
+            None => Ok(sales),
+        }
+    }
+
     fn advance(&mut self, changes: &[Change]) -> Outcome<&[(rock_core::Row, i64)]> {
         self.advance_kind(changes, false)
     }
@@ -93,12 +301,20 @@ impl Engine<'_> {
             }
         }
         super::counters::Counters::start();
-        let rows = self
+        let result = self
             .sales
-            .apply(self.sales.epoch(), &customers, &orders)
-            .map_err(|e| format!("W1-G admission: {e:?}"))?;
+            .apply_bounded_work(
+                self.sales.epoch(),
+                &customers,
+                &orders,
+                self.counters.work_limit(),
+            )
+            .map(|_| ());
+        self.counters.charge_work(self.sales.last_work())?;
+        result.map_err(|e| format!("W1-G admission: {e:?}"))?;
         self.counters.finish(filtered)?;
-        Ok(rows)
+        self.counters.kernel(&self.sales, filtered)?;
+        Ok(self.sales.output())
     }
 
     fn advance_filtered(&mut self, changes: &[Change]) -> Outcome<Vec<(rock_core::Row, i64)>> {
@@ -111,7 +327,11 @@ impl Engine<'_> {
                 };
                 let old = c.old.clone().filter(keep);
                 let new = c.new.clone().filter(keep);
-                (old.is_some() || new.is_some()).then_some(Change { old, new })
+                (old.is_some() || new.is_some()).then_some(Change {
+                    old,
+                    new,
+                    note: None,
+                })
             })
             .collect();
         let mut other = self.filtered.take().ok_or("missing filtered engine")?;
@@ -132,16 +352,21 @@ pub(super) struct Sequence(pub u64);
 pub(super) struct State {
     pub cut: SourceEnd,
     pub sequence: Sequence,
+    #[serde(deserialize_with = "bounded_receipt")]
     receipt: (SourceEnd, u32, Vec<Change>),
     orders_cut: SourceEnd,
     // The only deterministic failure in this definition is 22003. Rebuild required.
     pub failed: Option<SourceEnd>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     overlap: Option<Overlap>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binding: Option<Binding>,
     #[serde(skip)]
     pub source: String,
     #[serde(skip)]
     images: BTreeMap<[u8; 9], Row>,
+    #[serde(skip)]
+    batch_rows: usize,
     #[serde(skip)]
     sales: BTreeMap<String, (i64, String)>,
     #[serde(skip)]
@@ -154,9 +379,13 @@ struct Overlap {
     mode: u8,
     r3_cut: SourceEnd,
     r3_failed: Option<SourceEnd>,
+    #[serde(deserialize_with = "bounded_result_map")]
     r2: BTreeMap<String, i64>,
+    #[serde(deserialize_with = "bounded_result_map")]
     r3: BTreeMap<String, String>,
+    #[serde(deserialize_with = "bounded_result_map")]
     r4: BTreeMap<String, i64>,
+    #[serde(deserialize_with = "bounded_result_map")]
     r5: BTreeMap<String, String>,
 }
 
@@ -196,33 +425,69 @@ impl State {
         self.overlap.as_ref().is_some_and(|o| o.r3_failed.is_some())
     }
 
+    pub(super) fn batch_rows(&self) -> usize {
+        self.batch_rows
+    }
+
     fn counts(&self) -> [usize; 3] {
         [self.images.len(), self.sales.len(), self.paired.len()]
     }
 
-    fn validate_boundary(&self) -> Outcome<()> {
+    fn validate_notes(changes: &[Change], mapped: bool) -> Outcome<()> {
+        let mut remaining = 16 * 1024usize;
+        for change in changes {
+            let order = matches!(
+                change.old.as_ref().or(change.new.as_ref()),
+                Some(Row::O(..))
+            );
+            if change.note.is_some() != (mapped && order) {
+                return Err("invalid note mapping".into());
+            }
+            if let Some((old, new)) = &change.note {
+                for (note, image) in [(old, &change.old), (new, &change.new)] {
+                    if let Some(text) = note {
+                        remaining = remaining
+                            .checked_sub(text.len())
+                            .ok_or("note receipt limit")?;
+                        if !matches!(image, Some(Row::O(..))) || text.contains('\0') {
+                            return Err("invalid note image".into());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn receipt_changes(&self) -> &[Change] {
+        &self.receipt.2
+    }
+
+    pub(super) fn validate_boundary(&self) -> Outcome<()> {
         let (lsn, xid, changes) = &self.receipt;
-        let snapshot: u64 = self
-            .source
+        // Before hydration only the binding inside a native head is available.
+        let source = self.binding_source().unwrap_or(&self.source);
+        let snapshot: u64 = source
             .rsplit_once(':')
             .ok_or("source identity")?
             .1
             .parse()?;
         let initial = self.sequence.0 == 1;
-        if self.source.len() > 300
-            || !self.source.is_ascii()
+        if source.len() > 300
+            || !source.is_ascii()
             || snapshot == 0
             || snapshot > self.cut.0
-            || self.failed.is_some() && self.orders_cut.0 < snapshot
+            || self.binding.is_none() && self.failed.is_some() && self.orders_cut.0 < snapshot
             || self.sequence.0 == 0
             || self.cut != *lsn
             || (self.cut.0 == snapshot) != initial
             || (*xid == 0) != initial
             || (!initial && changes.is_empty())
-            || changes.len() > 32
+            || changes.len() > MAX_TX_CHANGES
         {
             return Err("invalid boundary receipt".into());
         }
+        Self::validate_notes(changes, !initial && self.mapping_version() == 2)?;
         for change in changes {
             match (&change.old, &change.new) {
                 (None, None) => return Err("empty mutation".into()),
@@ -248,10 +513,31 @@ impl State {
     // Any error here or while writing the batch is terminal. The owner
     // discards both maps and engine before selecting another read or input.
     pub fn apply(&mut self, engine: &mut Engine<'_>, tx: &Tx) -> Outcome<WriteBatch> {
+        if self.source.starts_with("ms110:") {
+            if self.sequence.0 != 0 || tx.bytes > 16 * 1024 || tx.changes.len() > MAX_TX_CHANGES {
+                return Err("invalid initial binding or snapshot".into());
+            }
+            self.binding = Some(Binding::initial(&self.source)?);
+        }
+        self.apply_inner(engine, tx, None)
+    }
+
+    fn apply_inner(
+        &mut self,
+        engine: &mut Engine<'_>,
+        tx: &Tx,
+        prior: Option<&Self>,
+    ) -> Outcome<WriteBatch> {
         let mut batch = WriteBatch::new();
+        let mut batch_rows = 0;
+        self.batch_rows = 0;
         if tx.lsn < self.cut {
             return Err("expired receipt".into());
         }
+        Self::validate_notes(
+            &tx.changes,
+            self.sequence.0 != 0 && self.mapping_version() == 2,
+        )?;
         if self.sequence.0 != 0 && tx.lsn == self.cut {
             return if tx.xid == self.receipt.1 && tx.changes == self.receipt.2 {
                 Ok(batch)
@@ -264,7 +550,7 @@ impl State {
         self.sequence.0 = self.sequence.0.checked_add(1).ok_or("sequence overflow")?;
         self.receipt = (tx.lsn, tx.xid, tx.changes.clone());
         self.validate_boundary()?;
-        if parent.0 == 0 {
+        if parent.0 == 0 && prior.is_none() {
             let (catalog, sql) = if self.overlap.is_some() {
                 (OVERLAP_CATALOG, OVERLAP_SQL)
             } else {
@@ -274,6 +560,7 @@ impl State {
             if catalog.len() > MAX_RECORD {
                 return Err("catalog capacity".into());
             }
+            count_batch_row(&mut batch_rows)?;
             batch.put(b"catalog", catalog);
         }
         let mut touched = BTreeSet::new();
@@ -283,13 +570,13 @@ impl State {
                 if self.images.remove(&old.key()).as_ref() != Some(old) {
                     return Err("wrong old image".into());
                 }
+                count_batch_row(&mut batch_rows)?;
                 batch.delete(old.key());
             }
             if let Some(new) = &change.new {
                 engine.counters.source(1)?;
-                if self.images.insert(new.key(), new.clone()).is_some() {
-                    return Err("duplicate key".into());
-                }
+                insert_source_image(&mut self.images, new.clone())?;
+                count_batch_row(&mut batch_rows)?;
                 batch.put(new.key(), to_vec(new)?);
             }
             if let Some(Row::O(id, _, _)) = change.old.as_ref().or(change.new.as_ref()) {
@@ -315,8 +602,10 @@ impl State {
                     if self.sales.remove(&region) != Some((n, cents)) {
                         return Err("wrong previous result".into());
                     }
+                    count_batch_row(&mut batch_rows)?;
                     batch.delete(k);
                 } else {
+                    count_batch_row(&mut batch_rows)?;
                     batch.put(k, to_vec(&(n, &cents))?);
                     if self.sales.insert(region, (n, cents)).is_some() {
                         return Err("duplicate sales result".into());
@@ -328,7 +617,10 @@ impl State {
             self.update_overlap(engine, tx, &delta)?;
         }
         if self.failed.is_none() {
-            self.project(&mut batch, touched, &mut engine.counters)?;
+            self.project(&mut batch, &mut batch_rows, touched, &mut engine.counters)?;
+        }
+        if let Some(prior) = prior {
+            self.finish_replacement(prior, &mut batch, &mut engine.counters, &mut batch_rows)?;
         }
         if let Some(o) = &self.overlap {
             let visited =
@@ -338,6 +630,9 @@ impl State {
                     .and_then(|n| n.checked_add(o.r5.len()))
                     .ok_or("counter overflow")?;
             engine.counters.result(6, visited)?;
+        }
+        if self.binding.is_some() {
+            self.check_maps()?;
         }
         let head = to_vec(&(&*self, self.counts()))?;
         engine.counters.head_bytes(head.len())?;
@@ -349,7 +644,9 @@ impl State {
         if head.len() > head_limit {
             return Err("head capacity".into());
         }
+        count_batch_row(&mut batch_rows)?;
         batch.put(b"0head", head);
+        self.batch_rows = batch_rows;
         Ok(batch)
     }
 
@@ -441,6 +738,7 @@ impl State {
     fn project(
         &mut self,
         batch: &mut WriteBatch,
+        batch_rows: &mut usize,
         ids: BTreeSet<i64>,
         counters: &mut super::counters::Counters,
     ) -> Outcome<()> {
@@ -450,7 +748,7 @@ impl State {
             counters.source(1)?;
             let value = if let Some(Row::O(_, _, n)) = self.images.get(&key(b'O', id)) {
                 let Ok(v) = amount(*n)?.cast(ty) else {
-                    if self.orders_cut.0 == 0 {
+                    if self.orders_cut.0 == 0 && !self.replacement_seed() {
                         return Err("invalid initial order projection".into());
                     }
                     self.failed = Some(self.cut);
@@ -467,9 +765,11 @@ impl State {
             let k = key(b'P', id);
             if let Some(pair) = value {
                 self.paired.insert(id, pair);
+                count_batch_row(batch_rows)?;
                 batch.put(k, to_vec(&pair)?);
             } else {
                 self.paired.remove(&id);
+                count_batch_row(batch_rows)?;
                 batch.delete(k);
             }
         }
@@ -477,7 +777,7 @@ impl State {
         Ok(())
     }
 
-    pub fn read(&self, cmd: &str) -> serde_json::Value {
+    fn result(&self, cmd: &str) -> serde_json::Value {
         if let Some(o) = &self.overlap {
             let active = |rows: serde_json::Value| json!({"cut":self.cut,"definition":1,"status":"active","rows":rows});
             match cmd {
@@ -518,10 +818,50 @@ impl State {
     }
 
     pub async fn restore(db: &Db, engine: &mut Engine<'_>) -> Outcome<Self> {
-        Self::restore_mode(db, engine, None).await
+        Self::restore_mode_for_request(db, engine, None, None).await
     }
 
     pub async fn restore_mode(db: &Db, engine: &mut Engine<'_>, mode: Option<u8>) -> Outcome<Self> {
+        Self::restore_mode_for_request(db, engine, mode, None).await
+    }
+
+    pub async fn restore_mode_for_request(
+        db: &Db,
+        engine: &mut Engine<'_>,
+        mode: Option<u8>,
+        request: Option<&Request>,
+    ) -> Outcome<Self> {
+        Self::restore_mode_for_request_inner(db, engine, mode, request, false).await
+    }
+
+    pub(super) async fn restore_mode_for_request_precharged(
+        db: &Db,
+        engine: &mut Engine<'_>,
+        mode: Option<u8>,
+        request: &Request,
+    ) -> Outcome<Self> {
+        Self::restore_mode_for_request_inner(db, engine, mode, Some(request), true).await
+    }
+
+    async fn restore_mode_for_request_inner(
+        db: &Db,
+        engine: &mut Engine<'_>,
+        mode: Option<u8>,
+        request: Option<&Request>,
+        init_precharged: bool,
+    ) -> Outcome<Self> {
+        let precharged_work = if request.is_some() {
+            if !init_precharged {
+                engine.counters.begin_work();
+                let init_work = engine.init_work()?;
+                engine.counters.charge_read_work(init_work)?;
+            }
+            let head_work = head_restore_work(MAX_OVERLAP_HEAD)?;
+            engine.counters.charge_read_work(head_work)?;
+            Some(engine.counters.work_spent())
+        } else {
+            None
+        };
         // The head sorts first. Admit only a complete bounded image of this format.
         let mut scan = db.scan(..).await?;
         let head = scan.next().await?.ok_or("missing head")?;
@@ -552,10 +892,32 @@ impl State {
         {
             return Err("invalid head encoding or counts".into());
         }
+        let selected_request = request
+            .map(|request| state.selected(request))
+            .transpose()?
+            .unwrap_or(false);
+        if request.is_some() && !selected_request {
+            engine.counters.begin_hydration();
+            engine
+                .counters
+                .hydration_work(precharged_work.ok_or("missing restore precharge")?)?;
+        }
+        let mut owner = None;
         while let Some(entry) = scan.next().await? {
             let k = entry.key.as_ref();
             let v = entry.value.as_ref();
+            if request.is_some() {
+                engine
+                    .counters
+                    .charge_read_work(record_restore_work(k.len(), v.len())?)?;
+            }
             if k == b"owner" {
+                if state.binding.is_some() {
+                    if v.len() > MAX_RECORD {
+                        return Err("invalid owner capacity".into());
+                    }
+                    owner = Some(entry.value);
+                }
                 continue;
             }
             if v.len() > MAX_RECORD {
@@ -600,8 +962,14 @@ impl State {
         if state.counts() != counts {
             return Err("missing state".into());
         }
+        state.restore_binding(owner.as_deref())?;
         state.validate_boundary()?;
         state.verify(engine)?;
+        if selected_request {
+            // Keep the work cap active through the complete selected-state
+            // scan and verification; subsequent ordinary work starts after it.
+            engine.counters.finish_activation();
+        }
         Ok(state)
     }
 
@@ -609,44 +977,56 @@ impl State {
         Self::restore_mode(db, engine, Some(mode)).await
     }
 
+    #[cfg(test)]
+    pub async fn restore_overlap_for_request(
+        db: &Db,
+        engine: &mut Engine<'_>,
+        mode: u8,
+        request: &Request,
+    ) -> Outcome<Self> {
+        Self::restore_mode_for_request(db, engine, Some(mode), Some(request)).await
+    }
+
     fn verify(&self, engine: &mut Engine<'_>) -> Outcome<()> {
         // Check the receipt against the final image, including repeated updates.
         engine.counters.recovery(self.images.len(), 0)?;
         let mut prior = self.images.clone();
         for change in self.receipt.2.iter().rev() {
-            if let Some(row) = &change.new
-                && {
-                    engine.counters.recovery(1, 0)?;
-                    prior.remove(&row.key()).as_ref() != Some(row)
+            if let Some(row) = &change.new {
+                engine.counters.recovery(1, 0)?;
+                if prior.remove(&row.key()).as_ref() != Some(row) {
+                    return Err("receipt postimage".into());
                 }
-            {
-                return Err("receipt postimage".into());
             }
-            if let Some(row) = &change.old
-                && {
-                    engine.counters.recovery(1, 0)?;
-                    prior.insert(row.key(), row.clone()).is_some()
-                }
-            {
-                return Err("receipt preimage".into());
+            if let Some(row) = &change.old {
+                engine.counters.recovery(1, 0)?;
+                restore_receipt_preimage(&mut prior, row)?;
             }
         }
         if prior.len() > MAX_ROWS || (self.sequence.0 == 1 && !prior.is_empty()) {
             return Err("receipt parent".into());
         }
-        // Customers sort before orders. Each hydration step has at most
-        // one match and one group so the full live ceiling can reopen.
-        let mut orders = 0;
-        for row in self.images.values() {
-            engine.counters.recovery(1, 0)?;
-            let change = Change {
+        // Rebuild in bounded chunks. Replaying one row at a time repeatedly
+        // probes a growing arrangement, while one full batch has quadratic
+        // cross-input work and can exceed the per-kernel reserve.
+        let changes: Vec<_> = self
+            .images
+            .values()
+            .map(|row| Change {
+                note: None,
                 old: None,
                 new: Some(row.clone()),
-            };
-            engine.advance(std::slice::from_ref(&change))?;
+            })
+            .collect();
+        engine.counters.recovery(changes.len(), 0)?;
+        for batch in changes.chunks(HYDRATION_BATCH) {
+            engine.advance(batch)?;
             if self.overlap.as_ref().is_some_and(|o| o.mode == 5) {
-                engine.advance_filtered(std::slice::from_ref(&change))?;
+                engine.advance_filtered(batch)?;
             }
+        }
+        let mut orders = 0;
+        for row in self.images.values() {
             if let Row::O(id, _, n) = row {
                 orders += 1;
                 if self.failed.is_none() {
@@ -659,7 +1039,7 @@ impl State {
         }
         let valid = match self.failed {
             None => self.orders_cut == self.cut && orders == self.paired.len(),
-            Some(lsn) => self.orders_cut.0 > 0 && self.orders_cut < lsn && lsn <= self.cut,
+            Some(lsn) => self.orders_cut.0 > 0 && self.valid_failure(false, self.orders_cut, lsn),
         };
         if !valid {
             return Err("inconsistent order group".into());
@@ -671,10 +1051,11 @@ impl State {
             }
         }
         super::counters::Counters::start();
-        let actual = engine
+        let (actual, work) = engine
             .sales
-            .current_results()
-            .map_err(|_| "restoring sales")?;
+            .current_results_bounded(engine.counters.work_limit());
+        engine.counters.charge_read_work(work)?;
+        let actual = actual.map_err(|_| "restoring sales")?;
         engine.counters.finish(false)?;
         if actual.len() != self.sales.len() {
             return Err("sales count".into());
@@ -718,16 +1099,10 @@ impl State {
                             same
                         }
                     }
-                    Some(failed) if o.r3_cut.0 == 0 => {
-                        o.r3.is_empty()
-                            && self
-                                .source
-                                .rsplit_once(':')
-                                .and_then(|(_, s)| s.parse::<u64>().ok())
-                                == Some(failed.0)
-                            && failed <= self.cut
+                    Some(failed) => {
+                        (o.r3_cut.0 != 0 || o.r3.is_empty())
+                            && self.valid_failure(true, o.r3_cut, failed)
                     }
-                    Some(failed) => o.r3_cut < failed && failed <= self.cut,
                 };
                 if !valid {
                     return Err("inconsistent r3".into());
@@ -741,12 +1116,13 @@ impl State {
                     }
                 }
                 super::counters::Counters::start();
-                let rows = engine
+                let (rows, work) = engine
                     .filtered
                     .as_ref()
                     .ok_or("missing filtered engine")?
-                    .current_results()
-                    .map_err(|_| "restoring filtered")?;
+                    .current_results_bounded(engine.counters.work_limit());
+                engine.counters.charge_read_work(work)?;
+                let rows = rows.map_err(|_| "restoring filtered")?;
                 engine.counters.finish(true)?;
                 let mut r4 = BTreeMap::new();
                 let mut r5 = BTreeMap::new();
@@ -795,6 +1171,131 @@ mod tests {
     use slatedb::object_store::memory::InMemory;
     use std::sync::Arc;
 
+    mod replacement_tests;
+
+    static SEQUENCE_ITEMS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    struct Counted;
+
+    impl<'de> serde::Deserialize<'de> for Counted {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            SEQUENCE_ITEMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let _: serde::de::IgnoredAny = serde::Deserialize::deserialize(deserializer)?;
+            Ok(Self)
+        }
+    }
+
+    #[derive(serde::Deserialize)]
+    struct BoundedSequence(#[serde(deserialize_with = "bounded_sequence::<_, _, 1>")] Vec<Counted>);
+
+    #[test]
+    fn bounded_sequence_rejects_an_excess_item_before_deserializing_it() -> Outcome<()> {
+        use std::sync::atomic::Ordering;
+
+        SEQUENCE_ITEMS.store(0, Ordering::Relaxed);
+        let accepted: BoundedSequence = serde_json::from_str("[null]")?;
+        assert_eq!(accepted.0.len(), 1);
+        assert_eq!(SEQUENCE_ITEMS.load(Ordering::Relaxed), 1);
+
+        SEQUENCE_ITEMS.store(0, Ordering::Relaxed);
+        let excess = format!(
+            "[null,{{\"payload\":\"{}\"}}]",
+            "x".repeat(MAX_OVERLAP_HEAD)
+        );
+        assert!(serde_json::from_str::<BoundedSequence>(&excess).is_err());
+        assert_eq!(SEQUENCE_ITEMS.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn durable_head_sequences_and_result_maps_are_bounded_while_decoding() -> Outcome<()> {
+        let mut head = serde_json::to_value(State::default())?;
+        let change = json!({"old": null, "new": null});
+        head["receipt"] = json!([1, 2, vec![change.clone(); 32]]);
+        assert!(serde_json::from_value::<State>(head.clone()).is_ok());
+        head["receipt"] = json!([1, 2, vec![change; 33]]);
+        assert!(serde_json::from_value::<State>(head.clone()).is_err());
+
+        let gap = json!({"request":{"installation":"x","parent":"x","cut":1,
+            "epoch":1,"operation":"x"},"sequence":1,"mapping":1,
+            "reason":"missing","seed":1});
+        head["receipt"] = json!([0, 0, []]);
+        head["binding"] = json!({"source":"x","mapping":1,
+            "gaps":vec![gap.clone(); MAX_HEAD / 128],"orders":null,"r3":null});
+        assert!(serde_json::from_value::<State>(head.clone()).is_ok());
+        head["binding"]["gaps"] = json!(vec![gap; MAX_HEAD / 128 + 1]);
+        assert!(serde_json::from_value::<State>(head).is_err());
+
+        let map = |n| {
+            (0..n)
+                .map(|i| format!("\"r{i}\":1"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let overlap = |value: &str| {
+            format!(
+                r#"{{"mode":2,"r3_cut":0,"r3_failed":null,"r2":{{{value}}},"r3":{{}},"r4":{{}},"r5":{{}}}}"#
+            )
+        };
+        assert!(serde_json::from_str::<Overlap>(&overlap(&map(MAX_ROWS))).is_ok());
+        assert!(serde_json::from_str::<Overlap>(&overlap(&map(MAX_ROWS + 1))).is_err());
+        assert!(serde_json::from_str::<Overlap>(&overlap("\"same\":1,\"same\":2")).is_err());
+        assert!(
+            serde_json::from_str::<Overlap>(&overlap(&format!("\"{}\":1", "x".repeat(33))))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn transaction_and_receipt_rewind_allow_only_bounded_transient_growth() -> Outcome<()> {
+        let mut images = BTreeMap::new();
+        for id in 0..MAX_ROWS {
+            let row = Row::C(id as i64, "North".into());
+            insert_source_image(&mut images, row)?;
+        }
+        let old = images.values().next().unwrap().clone();
+        let new = Row::C(MAX_ROWS as i64, "South".into());
+        let mut current = images.clone();
+        insert_source_image(&mut current, new.clone())?;
+        assert_eq!(current.len(), MAX_ROWS + 1);
+        current.remove(&old.key());
+        assert_eq!(current.len(), MAX_ROWS);
+
+        let mut parent = current.clone();
+        restore_receipt_preimage(&mut parent, &old)?;
+        assert_eq!(parent.len(), MAX_ROWS + 1);
+        parent.remove(&new.key());
+        assert_eq!(parent, images);
+
+        let existing = images.values().next().unwrap().clone();
+        let mut transient = images;
+        for id in MAX_ROWS..MAX_TRANSIENT_ROWS {
+            insert_source_image(&mut transient, Row::C(id as i64, "South".into()))?;
+        }
+        assert_eq!(transient.len(), MAX_TRANSIENT_ROWS);
+        let extra = Row::C(MAX_TRANSIENT_ROWS as i64, "South".into());
+        assert_eq!(
+            insert_source_image(&mut transient, extra.clone())
+                .unwrap_err()
+                .to_string(),
+            "source capacity"
+        );
+        assert_eq!(
+            insert_source_image(&mut transient, existing.clone())
+                .unwrap_err()
+                .to_string(),
+            "duplicate key"
+        );
+        assert_eq!(
+            restore_receipt_preimage(&mut transient, &extra)
+                .unwrap_err()
+                .to_string(),
+            "receipt parent"
+        );
+        Ok(())
+    }
+
     fn transaction(lsn: u64, changes: Vec<Change>) -> Tx {
         Tx {
             xid: (lsn - 1).try_into().unwrap(),
@@ -806,6 +1307,7 @@ mod tests {
 
     fn insert(row: Row) -> Change {
         Change {
+            note: None,
             old: None,
             new: Some(row),
         }
@@ -813,9 +1315,98 @@ mod tests {
 
     fn update(old: Row, new: Row) -> Change {
         Change {
+            note: None,
             old: Some(old),
             new: Some(new),
         }
+    }
+
+    #[test]
+    fn replacement_counters_separate_hydration_seed_and_live_input() -> Outcome<()> {
+        use crate::native::MS110_LIMITS;
+        let (plan, schemas) = w1g_profile()?;
+        let pair = || Engine {
+            sales: JoinCountEngine::new(&plan, MS110_LIMITS).unwrap(),
+            filtered: Some(JoinCountEngine::new(&plan, MS110_LIMITS).unwrap()),
+            schemas: schemas.clone(),
+            counters: Default::default(),
+        };
+        let mut engine = pair();
+        let mut prior =
+            State::new_overlap("ms110:1:13:1:postgres:2:wfpub:3:4:5:wfslot:1".into(), 5);
+        let old = transaction(
+            1,
+            vec![insert(Row::C(1, "N".into())), insert(Row::O(7, 1, 25))],
+        );
+        prior.apply(&mut engine, &old)?;
+        assert!(engine.counters.json().get("replacement").is_none());
+        drop(engine);
+        let mut engine = pair();
+        engine.counters.begin_hydration();
+        prior.verify(&mut engine)?;
+        let kernels = |e: &Engine<'_>| {
+            let filtered = e.filtered.as_ref().unwrap();
+            let a = e.sales.accounted_state().unwrap();
+            let b = filtered.accounted_state().unwrap();
+            (
+                e.sales.last_work() + filtered.last_work(),
+                a.0 + b.0,
+                a.1 + b.1,
+            )
+        };
+        let recovered = kernels(&engine);
+        let counters = std::mem::take(&mut engine.counters);
+        drop(engine);
+        let mut engine = pair();
+        engine.counters = counters;
+        let request = Request {
+            installation: "fixture".into(),
+            parent: prior.source.clone(),
+            cut: prior.cut,
+            epoch: 1,
+            operation: format!("{:016x}{:032x}", 1, 5),
+        };
+        let id = format!(
+            "ms110:1:13:1:postgres:2:wfpub:3:4:5:wfslot_{}:2",
+            request.operation
+        );
+        let seed = Tx {
+            xid: 0,
+            ..transaction(2, vec![insert(Row::O(8, 2, -25))])
+        };
+        let (mut next, _) =
+            prior.replacement(&mut engine, request, "missing", id.clone(), &seed)?;
+        assert!(engine.counters.json().get("replacement").is_none());
+        engine.counters.finish_activation();
+        let report = engine.counters.json();
+        // The two images are copied, rewound against the receipt and hydrated.
+        assert_eq!(report["recovery_source_rows"], 6);
+        let usage = &report["replacement"];
+        let hydration = &usage["hydration"];
+        assert_eq!(hydration["applies"], 2);
+        assert!(hydration["work"].as_u64().unwrap() > recovered.0 as u64);
+        assert_eq!(hydration["state_rows"], recovered.1);
+        assert_eq!(hydration["state_bytes"], recovered.2);
+        let selected = kernels(&engine);
+        let seed_work = selected
+            .0
+            .checked_add(engine.init_work()?)
+            .ok_or("seed work overflow")?;
+        assert_eq!(
+            usage["seed"],
+            json!({"applies":2,"work":seed_work,
+            "state_rows":selected.1,"state_bytes":selected.2,"output_rows":0})
+        );
+        // 2 old images, 6 old outputs, 1 new image and 1 projected order.
+        assert_eq!(
+            usage["maps"],
+            json!({"state_rows":10,"output_rows":7,
+            "bytes":2_138_112,"work":2_158_672})
+        );
+        let live = transaction(3, vec![insert(Row::C(2, "S".into()))]);
+        next.apply_bound(&mut engine, &live, &id, 1)?;
+        assert_eq!(&engine.counters.json()["replacement"], usage);
+        Ok(())
     }
 
     #[tokio::test]
@@ -1133,9 +1724,15 @@ mod tests {
 
     #[tokio::test]
     async fn work_exhaustion_leaves_the_empty_snapshot_durable() -> Outcome<()> {
+        use crate::native::MS110_LIMITS;
         let db = Db::open("test", Arc::new(InMemory::new())).await?;
         let (plan, schemas) = w1g_profile()?;
-        let mut engine = fresh(&plan, &schemas);
+        let mut engine = Engine {
+            sales: JoinCountEngine::new(&plan, MS110_LIMITS).map_err(|_| "W1-G plan")?,
+            filtered: None,
+            schemas: schemas.clone(),
+            counters: Default::default(),
+        };
         let mut state = State::new("a:1".into());
         db.write(state.apply(&mut engine, &transaction(1, vec![]))?)
             .await?
@@ -1190,6 +1787,7 @@ mod tests {
             }
         }
         let delete = Change {
+            note: None,
             old: Some(Row::O(128, 128, -9999)),
             new: None,
         };

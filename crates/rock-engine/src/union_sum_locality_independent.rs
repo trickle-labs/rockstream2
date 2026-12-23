@@ -150,15 +150,17 @@ fn public_delta_locality_and_synthetic_controls() {
         let base = run(1, repeated, Control::Indexed);
         // Fixed after the exploratory run: the identical threshold is used for
         // the indexed epochs and each deliberately scanning/copying control.
-        let within = |actual: &[(usize, usize, u64); 3]| {
-            base.iter()
-                .zip(actual)
-                .all(|(b, a)| a.0 == b.0 && a.1 <= b.1 + 50 && a.2 <= b.2 + 4096)
+        let within = |actual: &[(usize, usize, u64); 3], max_rows| {
+            base.iter().zip(actual).all(|(b, a)| {
+                a.0 <= crate::join::probe_work_ceiling(b.0, max_rows)
+                    && a.1 <= b.1 + 50
+                    && a.2 <= b.2 + 4096
+            })
         };
         for n in [10, 100] {
             let actual = run(n, repeated, Control::Indexed);
             assert!(
-                within(&actual),
+                within(&actual, n),
                 "indexed {repeated} {n}: {actual:?} base={base:?}"
             );
         }
@@ -170,7 +172,7 @@ fn public_delta_locality_and_synthetic_controls() {
         ] {
             let mutant = run(100, repeated, control);
             assert!(
-                !within(&mutant),
+                !within(&mutant, 100),
                 "undetected {repeated} {control:?}: {mutant:?} base={base:?}"
             );
         }
@@ -552,16 +554,20 @@ fn ordered_run(
 fn ordered_count_sum_fixed_delta_and_full_state_controls() {
     for (compact, filtered) in [(false, false), (true, false), (false, true), (true, true)] {
         let base = ordered_run(1, Control::Indexed, compact, filtered);
-        let within = |actual: &[(usize, usize, usize, usize, u64); 3]| {
+        let within = |actual: &[(usize, usize, usize, usize, u64); 3], max_rows| {
             base.iter().zip(actual).all(|(b, a)| {
-                a.0 == b.0 && a.1 <= b.1 + 50 && a.2 <= b.2 + 50 && a.3 == b.3 && a.4 <= b.4 + 4096
+                a.0 <= crate::join::probe_work_ceiling(b.0, max_rows)
+                    && a.1 <= b.1 + 50
+                    && a.2 <= b.2 + 50
+                    && a.3 == b.3
+                    && a.4 <= b.4 + 4096
             })
         };
         for n in [10, 100] {
             let actual = ordered_run(n, Control::Indexed, compact, filtered);
             eprintln!("ordered compact={compact} filtered={filtered} indexed {n}: {actual:?}");
             assert!(
-                within(&actual),
+                within(&actual, n),
                 "indexed {compact} {n}: {actual:?} base={base:?}"
             );
         }
@@ -574,7 +580,7 @@ fn ordered_count_sum_fixed_delta_and_full_state_controls() {
             let mutant = ordered_run(100, control, compact, filtered);
             eprintln!("ordered compact={compact} filtered={filtered} {control:?}: {mutant:?}");
             assert!(
-                !within(&mutant),
+                !within(&mutant, 100),
                 "undetected {compact} {control:?}: {mutant:?} base={base:?}"
             );
         }

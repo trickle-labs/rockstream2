@@ -346,7 +346,26 @@ fn appended_work_and_bytes_are_bounded_and_retryable() {
             if bytes {
                 bound.bytes = 10_000;
             } else {
-                bound.work = 3_938_000;
+                // Find the exact base-plan admission boundary, so this
+                // contrast remains meaningful when real probe work is removed.
+                let mut lo = 0;
+                let mut hi = bound.work;
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let mut probe = bound;
+                    probe.work = mid;
+                    let admitted = JoinEngine::new(&base, probe).is_ok_and(|mut engine| {
+                        engine
+                            .apply(Epoch(0), &vec![(a.clone(), 1)], &vec![(b.clone(), 1)])
+                            .is_ok()
+                    });
+                    if admitted {
+                        hi = mid;
+                    } else {
+                        lo = mid + 1;
+                    }
+                }
+                bound.work = lo;
             }
             let mut direct = JoinEngine::new(&base, bound).unwrap();
             assert_eq!(

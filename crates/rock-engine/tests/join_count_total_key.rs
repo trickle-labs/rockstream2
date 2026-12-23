@@ -261,7 +261,22 @@ fn shared_work_and_bytes_reject_atomically() {
             if byte_limit {
                 bound.bytes = 9_000;
             } else {
-                bound.work = 3_000_000;
+                let mut lo = 0;
+                let mut hi = bound.work;
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let mut probe = bound;
+                    probe.work = mid;
+                    let admitted = JoinCountEngine::new(&p, probe).is_ok_and(|mut e| {
+                        e.apply(Epoch(0), &vec![(l.clone(), 1)], &vec![]).is_ok()
+                    });
+                    if admitted {
+                        hi = mid;
+                    } else {
+                        lo = mid + 1;
+                    }
+                }
+                bound.work = lo;
             }
             let mut engine = JoinCountEngine::new(&p, bound).unwrap();
             let error = if byte_limit {

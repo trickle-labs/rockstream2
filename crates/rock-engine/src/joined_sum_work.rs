@@ -128,7 +128,7 @@ fn fixed_delta_ignores_unrelated_state_and_detects_scans() {
         let base = run(1, Control::Indexed, ty);
         for n in [10, 100] {
             for (a, observed) in base.iter().zip(run(n, Control::Indexed, ty)) {
-                assert_eq!(a.0, observed.0);
+                assert!(observed.0 <= crate::join::probe_work_ceiling(a.0, n));
                 assert_eq!(a.1, observed.1);
                 assert!(observed.2 <= a.2 + 8192);
             }

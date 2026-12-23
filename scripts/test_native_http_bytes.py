@@ -1,11 +1,12 @@
 """Raw plaintext HTTP accounting controls using local socket pairs."""
+import errno
 import socket
 import threading
 import time
 import unittest
 from types import SimpleNamespace
 
-from native_silo import CountedStream, Handler
+from native_silo import CountedStream, Handler, RequestBudget
 
 
 class KeepAliveHandler(Handler):
@@ -15,15 +16,25 @@ class KeepAliveHandler(Handler):
 class FakeBucket:
     def __init__(self):
         self.lock = threading.Lock()
+        self.request_budget = RequestBudget()
         self.wire_handler_iterations = 0
         self.wire_operations = {}
         self.transport_failures = {}
+        self.transport_failure_events = []
+        self.transport_failure_total = 0
 
-    def exchange(self, method, path, headers, body):
+    def exchange(self, method, path, headers, body, charged=False):
         return 200, [("Content-Length", "3")], b"abc"
 
-    def transport_failure(self, kind, method):
+    def transport_failure(self, kind, method, path=None, status=None):
         self.transport_failures.setdefault(kind, {})[method] = 1
+        self.transport_failure_total += 1
+        event = {"sequence": self.transport_failure_total, "kind": kind, "method": method}
+        if path is not None:
+            event["path"] = path.rsplit("/", 1)[-1]
+        if status is not None:
+            event["status"] = status
+        self.transport_failure_events.append(event)
 
 
 def exchange_wire(requests):
@@ -39,7 +50,11 @@ def exchange_wire(requests):
     thread.start()
     with client:
         client.sendall(requests)
-        client.shutdown(socket.SHUT_WR)
+        try:
+            client.shutdown(socket.SHUT_WR)
+        except OSError as error:
+            if error.errno != errno.ENOTCONN:
+                raise
         data = b""
         while chunk := client.recv(65536):
             data += chunk

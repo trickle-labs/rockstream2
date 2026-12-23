@@ -1,11 +1,13 @@
 //! MS-110 pre-open evidence under exclusive, drained custody. A zero-byte
 //! fence has no embedded identity. Only that custody establishes provenance.
 use super::{
-    Outcome, Row, SourceEnd, State,
-    state::{MAX_ROWS, amount},
+    Outcome, Row, State,
+    counters::Counters,
+    state::{MAX_OVERLAP_HEAD, MAX_ROWS, MAX_TX_CHANGES, amount},
 };
 use futures_util::TryStreamExt;
 use object_store::{ObjectStore, ObjectStoreExt, memory::InMemory, path::Path};
+use serde::Deserialize;
 use slatedb::{PathResolver, RowEntry, SstReader, ValueDeletable, VersionedManifest, WalReader};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -18,12 +20,266 @@ const MAX_OBJECTS: usize = 768;
 const MAX_BYTES: u64 = 48 << 20;
 const MAX_WAL_BYTES: u64 = 1 << 20;
 // Three indexed maps, the head, catalog and owner.
-const MAX_BATCH_ROWS: usize = 3 * MAX_ROWS + 3;
+pub(super) const MAX_BATCH_ROWS: usize = 3 * MAX_ROWS + 3;
+// Rust 1.100.1 B-trees have at most three levels and eleven comparisons per level here.
+const MAX_HEAD_COMPARE_STEPS: usize = 33;
+const MAX_HEAD_MAP_ITEMS: usize = 4 * MAX_ROWS;
+// Pinned Rust B=6: 33 comparisons, 3 split levels, 12 key/value moves per level,
+// two internal levels of 12 edge moves and 11 link updates, and at most 3 allocations.
+const MAX_HEAD_ENTRY_WORK: usize =
+    MAX_HEAD_COMPARE_STEPS * 32 + 3 * 12 * 48 + 2 * 12 * 8 + 2 * 11 * 16 + 3;
+// Receipt image checks search every selected row and mutate at most 32 keys twice.
+const MAX_HEAD_MISC_WORK: usize = MAX_BATCH_ROWS * MAX_HEAD_COMPARE_STEPS * 9
+    + 2 * MAX_TX_CHANGES * MAX_HEAD_COMPARE_STEPS * (9 + 16)
+    + MAX_TX_CHANGES * 512
+    + 10_000;
+const MAX_BATCH_COMPARE_STEPS: usize =
+    11 * (usize::BITS - (MAX_BATCH_ROWS - 1).leading_zeros()) as usize;
+const MAX_BINDING_COMPARE_STEPS: usize = 11 * (usize::BITS - 256usize.leading_zeros()) as usize;
+const MAX_BINDING_VALIDATE_WORK: usize = 256 * MAX_BINDING_COMPARE_STEPS * 48 + 20_000;
+// Rust 1.100.1 B=6 nodes split at most once per level; 48 bytes bounds one
+// moved (Vec<u8>, u64, bool) slot, and one allocation is charged per node.
 
 // A drain may retain obsolete keys and multiple versions of each live key.
 // Bound their aggregate independently of the current image.
 const MAX_VERSIONS: usize = MAX_BATCH_ROWS * MAX_OBJECTS;
 pub(super) type Images = BTreeMap<Vec<u8>, Vec<u8>>;
+
+struct HeadMapItems(usize);
+
+impl<'de> serde::Deserialize<'de> for HeadMapItems {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Maps;
+        impl<'de> serde::de::Visitor<'de> for Maps {
+            type Value = usize;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("bounded result map")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut entries = 0usize;
+                while map.next_key::<serde::de::IgnoredAny>()?.is_some() {
+                    entries = entries.saturating_add(1);
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
+                Ok(entries.min(MAX_ROWS))
+            }
+        }
+        deserializer.deserialize_map(Maps).map(Self)
+    }
+}
+
+struct OverlapMapItems(usize);
+
+impl<'de> serde::Deserialize<'de> for OverlapMapItems {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Maps;
+        impl<'de> serde::de::Visitor<'de> for Maps {
+            type Value = usize;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("overlap state")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut entries = 0usize;
+                while let Some(key) = map.next_key::<String>()? {
+                    let count = if matches!(key.as_str(), "r2" | "r3" | "r4" | "r5") {
+                        map.next_value::<HeadMapItems>()?.0
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                        0
+                    };
+                    entries = entries.saturating_add(count).min(MAX_HEAD_MAP_ITEMS);
+                }
+                Ok(entries)
+            }
+        }
+        deserializer.deserialize_map(Maps).map(Self)
+    }
+}
+
+struct StateMapItems(usize);
+
+impl<'de> serde::Deserialize<'de> for StateMapItems {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct State;
+        impl<'de> serde::de::Visitor<'de> for State {
+            type Value = usize;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("WAL head state")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut entries = 0usize;
+                while let Some(key) = map.next_key::<String>()? {
+                    let count = if key == "overlap" {
+                        map.next_value::<OverlapMapItems>()?.0
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                        0
+                    };
+                    entries = entries.saturating_add(count).min(MAX_HEAD_MAP_ITEMS);
+                }
+                Ok(entries)
+            }
+        }
+        deserializer.deserialize_map(State).map(Self)
+    }
+}
+
+struct HeadMapCount(usize);
+
+impl<'de> serde::Deserialize<'de> for HeadMapCount {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Head;
+        impl<'de> serde::de::Visitor<'de> for Head {
+            type Value = usize;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("WAL head tuple")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let state = seq
+                    .next_element::<StateMapItems>()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+                seq.next_element::<serde::de::IgnoredAny>()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+                if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    return Err(serde::de::Error::invalid_length(3, &self));
+                }
+                Ok(state.0)
+            }
+        }
+        deserializer.deserialize_tuple(2, Head).map(Self)
+    }
+}
+
+fn head_preflight_work(bytes: usize) -> Outcome<usize> {
+    // Reserve raw traversal and the maximum decoded-key copy before serde scans input.
+    bytes
+        .checked_mul(4)
+        .ok_or_else(|| "head work overflow".into())
+}
+
+fn count_head_maps(bytes: &[u8]) -> Outcome<usize> {
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    let count = HeadMapCount::deserialize(&mut deserializer)?.0;
+    deserializer.end()?;
+    Ok(count)
+}
+
+fn head_recovery_work(bytes: usize, entries: usize) -> Outcome<usize> {
+    if bytes > MAX_OVERLAP_HEAD {
+        return Err("oversized WAL head".into());
+    }
+    // At most 12 byte units cover the post-count phases: parse plus UTF-8 and
+    // escaped scratch, owned string copies, canonical output and its growth,
+    // output comparison, and source/boundary validation or error positioning.
+    // The earlier 4x reservation pays the separate raw map-count parser pass;
+    // per-entry and fixed terms cover B-tree movement, receipts and notes.
+    bytes
+        .checked_mul(12)
+        .and_then(|n| {
+            entries
+                .min(MAX_HEAD_MAP_ITEMS)
+                .checked_mul(MAX_HEAD_ENTRY_WORK)
+                .and_then(|m| n.checked_add(m))
+        })
+        .and_then(|n| n.checked_add(MAX_HEAD_MISC_WORK))
+        .ok_or_else(|| "head work overflow".into())
+}
+
+fn head_match_work(previous: usize, current: usize, seed: bool) -> Outcome<usize> {
+    previous
+        .checked_add(current)
+        .and_then(|n| n.checked_mul(2))
+        .and_then(|n| n.checked_add(if seed { MAX_BINDING_VALIDATE_WORK } else { 0 }))
+        .ok_or_else(|| "head comparison work overflow".into())
+}
+
+fn record_recovery_work(
+    key_bytes: usize,
+    value_bytes: usize,
+    versions_seen: usize,
+) -> Outcome<usize> {
+    let tree_work = version_entry_work(key_bytes, versions_seen)?;
+    key_bytes
+        .checked_add(value_bytes)
+        .and_then(|n| n.checked_mul(5))
+        .and_then(|n| n.checked_add(key_bytes.checked_mul(3)?))
+        .and_then(|n| n.checked_add(tree_work))
+        .ok_or_else(|| "record work overflow".into())
+}
+
+fn version_entry_work(key_bytes: usize, versions_seen: usize) -> Outcome<usize> {
+    let tree_work = version_tree_work(versions_seen)?;
+    let compare_steps = u32::BITS
+        .checked_sub(u32::try_from(versions_seen)?.leading_zeros())
+        .and_then(|depth| usize::try_from(depth).ok())
+        .unwrap_or(0)
+        .max(1)
+        .checked_mul(11)
+        .ok_or("record work overflow")?;
+    key_bytes
+        .checked_add(8)
+        .and_then(|k| k.checked_mul(compare_steps))
+        .and_then(|n| {
+            key_bytes
+                .checked_mul(MAX_BATCH_COMPARE_STEPS)
+                .and_then(|m| n.checked_add(m))
+        })
+        .and_then(|n| n.checked_add(tree_work))
+        .ok_or_else(|| "record work overflow".into())
+}
+
+fn version_tree_work(versions_seen: usize) -> Outcome<usize> {
+    let population = versions_seen.checked_add(1).ok_or("record work overflow")?;
+    // MAX_VERSIONS is below the B=6 minimum of 3,359,231 keys for nine levels.
+    let mut levels = 1usize;
+    let mut minimum = 1usize;
+    loop {
+        // With B=6, a full-height tree needs 1 + 2*5*(1+6+...) keys.
+        let next = minimum
+            .checked_mul(6)
+            .and_then(|n| n.checked_add(5))
+            .ok_or("record work overflow")?;
+        if next > population {
+            break;
+        }
+        levels = levels.checked_add(1).ok_or("record work overflow")?;
+        minimum = next;
+    }
+    let internal = levels - 1;
+    levels
+        .checked_mul(12 * 48)
+        .and_then(|n| {
+            levels
+                .checked_add(1)
+                .and_then(|allocations| n.checked_add(allocations))
+        })
+        .and_then(|n| {
+            internal
+                .checked_mul(12 * (8 + 16))
+                .and_then(|m| n.checked_add(m))
+        })
+        .ok_or_else(|| "record work overflow".into())
+}
 
 fn check_record(key: &[u8], bytes: usize) -> Outcome<()> {
     match key {
@@ -105,23 +361,65 @@ impl Versions {
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 struct Epoch(u64);
 
-fn owner(path: &str, row: &RowEntry) -> Outcome<Epoch> {
-    let ValueDeletable::Value(bytes) = &row.value else {
-        return Err("invalid owner operation".into());
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum Continuation {
+    #[default]
+    Normal,
+    High,
+    Low,
+}
+
+pub(super) fn owner_value(
+    path: &str,
+    epoch: u64,
+    continuation: Continuation,
+    ready_tail: u64,
+) -> String {
+    let suffix = match continuation {
+        Continuation::Normal => ":n",
+        Continuation::High => ":h",
+        Continuation::Low => ":l",
     };
-    let (installation, value) = std::str::from_utf8(bytes)?
-        .rsplit_once(':')
-        .ok_or("invalid owner")?;
-    let epoch = value.parse::<u64>()?;
-    if installation != path
-        || value != epoch.to_string()
-        || epoch == 0
-        || row.create_ts.is_none()
-        || row.expire_ts.is_some()
+    format!("{path}:{epoch}{suffix}:{ready_tail}")
+}
+
+pub(super) fn decode_owner(bytes: &[u8]) -> Outcome<(String, u64, Continuation, u64)> {
+    let value = std::str::from_utf8(bytes)?;
+    let mut parts = value.split(':');
+    let installation = parts.next().ok_or("invalid owner")?;
+    let epoch = parts.next().ok_or("invalid owner")?;
+    let continuation = match parts.next() {
+        Some("n") => Continuation::Normal,
+        Some("h") => Continuation::High,
+        Some("l") => Continuation::Low,
+        Some(_) => return Err("invalid owner continuation".into()),
+        None => return Err("missing owner continuation".into()),
+    };
+    let ready_tail = parts.next().ok_or("missing owner tail")?;
+    if parts.next().is_some() {
+        return Err("invalid owner".into());
+    }
+    let parsed = epoch.parse::<u64>()?;
+    let tail = ready_tail.parse::<u64>()?;
+    if installation.is_empty()
+        || epoch != parsed.to_string()
+        || parsed == 0
+        || ready_tail != tail.to_string()
     {
         return Err("invalid owner identity".into());
     }
-    Ok(Epoch(epoch))
+    Ok((installation.to_owned(), parsed, continuation, tail))
+}
+
+fn owner(path: &str, row: &RowEntry) -> Outcome<(Epoch, Continuation, u64)> {
+    let ValueDeletable::Value(bytes) = &row.value else {
+        return Err("invalid owner operation".into());
+    };
+    let (installation, epoch, continuation, ready_tail) = decode_owner(bytes)?;
+    if installation != path || row.create_ts.is_none() || row.expire_ts.is_some() {
+        return Err("invalid owner identity".into());
+    }
+    Ok((Epoch(epoch), continuation, ready_tail))
 }
 
 // One GET per selected file. Otherwise SstReader refetches its index and
@@ -131,6 +429,7 @@ async fn fetch(
     key: &Path,
     expected: Option<u64>,
     remaining: &mut u64,
+    work: &mut Option<&mut Counters>,
 ) -> Outcome<Arc<InMemory>> {
     let object = store.get(key).await?;
     let size = object.meta.size;
@@ -141,6 +440,9 @@ async fn fetch(
     {
         return Err("wrong recovery object".into());
     }
+    if let Some(counters) = work.as_deref_mut() {
+        counters.charge_read_work(usize::try_from(size)?)?;
+    }
     *remaining = remaining.checked_sub(size).ok_or("recovery bytes")?;
     let buffer = Arc::new(InMemory::new());
     buffer.put(key, object.bytes().await?.into()).await?;
@@ -149,9 +451,46 @@ async fn fetch(
 
 struct Selected {
     epoch: Epoch,
+    continuation: Continuation,
+    ready_tail: u64,
     batch: Vec<RowEntry>,
     versions_left: usize,
-    previous: Option<(u64, SourceEnd)>,
+    previous: Option<Box<State>>,
+    previous_bytes: usize,
+}
+
+fn charge_record(
+    work: &mut Option<&mut Counters>,
+    row: &RowEntry,
+    versions_seen: usize,
+) -> Outcome<()> {
+    if let Some(counters) = work.as_deref_mut() {
+        if row.key == b"0head"[..] {
+            match &row.value {
+                ValueDeletable::Value(value) => {
+                    if value.len() > MAX_OVERLAP_HEAD {
+                        return Err("oversized WAL head".into());
+                    }
+                    counters.charge_read_work(head_preflight_work(value.len())?)?;
+                    let entries = count_head_maps(value)?;
+                    counters.charge_read_work(head_recovery_work(value.len(), entries)?)?;
+                    counters.charge_read_work(version_entry_work(row.key.len(), versions_seen)?)?;
+                }
+                _ => counters.charge_read_work(record_recovery_work(
+                    row.key.len(),
+                    row.value.len(),
+                    versions_seen,
+                )?)?,
+            }
+        } else {
+            counters.charge_read_work(record_recovery_work(
+                row.key.len(),
+                row.value.len(),
+                versions_seen,
+            )?)?;
+        }
+    }
+    Ok(())
 }
 
 // INV-02/04. Only manifest-selected tables can witness the prior owner and
@@ -163,14 +502,16 @@ async fn selected(
     remaining: &mut u64,
     tables_left: usize,
     expected: Option<&Images>,
+    work: &mut Option<&mut Counters>,
 ) -> Outcome<Selected> {
     let mut versions = Versions::default();
     let paths = PathResolver::new(path, manifest);
     let mut tables = BTreeSet::new();
     let mut views = BTreeSet::new();
-    let mut newest = (0, Epoch(0));
+    let mut newest = (0, Epoch(0), Continuation::Normal, 0);
     let mut head_seq = 0;
     let mut previous = None;
+    let mut previous_bytes = 0;
     let mut batch = Vec::new();
     for view in manifest.all_sst_views() {
         if tables.len() >= tables_left
@@ -182,7 +523,7 @@ async fn selected(
             return Err("unsupported SST view".into());
         }
         let key = paths.sst_path(&view.sst.id);
-        let buffer = fetch(store, &key, None, remaining).await?;
+        let buffer = fetch(store, &key, None, remaining, work).await?;
         let reader = SstReader::new(path, buffer, None, None);
         let file = reader.open(view.sst.id.value()).await?;
         if file.info() != &view.sst.info {
@@ -190,23 +531,25 @@ async fn selected(
         }
         for block in 0..file.index().await?.len() {
             for row in file.read_block(block).await? {
+                charge_record(work, &row, versions.0.len())?;
                 if row.seq == 0 || row.seq > manifest.last_l0_seq() {
                     return Err("invalid selected sequence".into());
                 }
                 if row.key == b"owner"[..] {
-                    let epoch = owner(path, &row)?;
+                    let (epoch, continuation, ready_tail) = owner(path, &row)?;
                     if row.seq == newest.0 || row.seq.cmp(&newest.0) != epoch.cmp(&newest.1) {
                         return Err("conflicting selected owner".into());
                     }
                     if row.seq > newest.0 {
-                        newest = (row.seq, epoch);
+                        newest = (row.seq, epoch, continuation, ready_tail);
                     }
                 } else {
                     versions.observe(&row, expected, MAX_VERSIONS)?;
                     // An owner-only flush leaves the logical head at an older sequence.
                     if row.key == b"0head"[..] && row.seq > head_seq {
-                        let (_, n, cut) = decode_head(&row)?;
-                        previous = Some((n, cut));
+                        let (_, head) = decode_head(&row)?;
+                        previous = Some(head);
+                        previous_bytes = row.value.len();
                         head_seq = row.seq;
                     }
                 }
@@ -228,17 +571,20 @@ async fn selected(
     batch.sort_unstable_by(|a, b| a.key.cmp(&b.key));
     Ok(Selected {
         epoch: newest.1,
+        continuation: newest.2,
+        ready_tail: newest.3,
         batch,
         versions_left: MAX_VERSIONS - versions.0.len(),
         previous,
+        previous_bytes,
     })
 }
 
 enum Body {
     Fence,
-    Seed,
-    Owner(Epoch),
-    Data(u64, SourceEnd),
+    Seed(Box<State>, usize),
+    Owner(Epoch, Continuation, u64),
+    Data(Box<State>, usize),
 }
 
 fn canonical<T: serde::de::DeserializeOwned + serde::Serialize>(bytes: &[u8]) -> Outcome<T> {
@@ -249,7 +595,7 @@ fn canonical<T: serde::de::DeserializeOwned + serde::Serialize>(bytes: &[u8]) ->
     Ok(value)
 }
 
-fn decode_head(row: &RowEntry) -> Outcome<([usize; 3], u64, SourceEnd)> {
+fn decode_head(row: &RowEntry) -> Outcome<([usize; 3], Box<State>)> {
     let ValueDeletable::Value(value) = &row.value else {
         return Err("missing WAL head".into());
     };
@@ -257,15 +603,22 @@ fn decode_head(row: &RowEntry) -> Outcome<([usize; 3], u64, SourceEnd)> {
         return Err("oversized WAL head".into());
     }
     let (state, sizes): (State, [usize; 3]) = canonical(value)?;
-    if sizes.iter().any(|&n| n > MAX_ROWS)
-        || state.cut.0 == 0
-        || state.sequence.0 == 0
+    let source = state.binding_source().ok_or("source format mismatch")?;
+    let (version, _, _, _) = super::cdc::binding(source)?;
+    state.validate_boundary()?;
+    if state.sequence.0 == 1 && state.receipt_changes().len() != sizes[0] {
+        return Err("WAL snapshot count".into());
+    }
+    if !(version..=2).contains(&state.mapping_version())
+        || (state.sequence.0 == 1 && state.mapping_version() != version)
+        || sizes.iter().any(|&n| n > MAX_ROWS)
         || state.sequence.0 > row.seq
-        || (state.sequence.0 == 1) != (row.seq == 1)
+        || (state.sequence.0 == 1) != (row.seq == 1 || state.replacement_seed())
+        || (row.seq == 1 && state.replacement_seed())
     {
         return Err("invalid WAL head".into());
     }
-    Ok((sizes, state.sequence.0, state.cut))
+    Ok((sizes, Box::new(state)))
 }
 
 // Validate even versions that a later WAL will replace before State::restore.
@@ -320,6 +673,41 @@ fn data_column(row: &RowEntry) -> Outcome<usize> {
     }
 }
 
+// Reconstruct the final operation for each touched source key. A replacement
+// also deletes obsolete keys that have no image in the new snapshot.
+fn check_receipt_images(head: &State, rows: &[RowEntry]) -> Outcome<()> {
+    let mut expected = BTreeMap::new();
+    for change in head.receipt_changes() {
+        let image = change
+            .old
+            .as_ref()
+            .or(change.new.as_ref())
+            .ok_or("empty mutation")?;
+        if let Some(previous) = expected.insert(image.key(), change.new.as_ref())
+            && previous != change.old.as_ref()
+        {
+            return Err("discontinuous WAL images".into());
+        }
+    }
+    for row in rows {
+        if !matches!(row.key.first(), Some(b'C' | b'O')) {
+            continue;
+        }
+        match expected.remove(row.key.as_ref()) {
+            Some(Some(image))
+                if row.value.as_bytes().as_deref()
+                    == Some(serde_json::to_vec(image)?.as_slice()) => {}
+            Some(None) if row.value.is_tombstone() => {}
+            None if head.replacement_seed() && row.value.is_tombstone() => {}
+            _ => return Err("WAL receipt images".into()),
+        }
+    }
+    if !expected.is_empty() {
+        return Err("WAL receipt images".into());
+    }
+    Ok(())
+}
+
 // WriteBatch emits one sorted, deduplicated sequence. Only the seed may
 // contain both owner and data. State::restore owns semantic validation.
 fn classify(path: &str, rows: &[RowEntry]) -> Outcome<Body> {
@@ -333,6 +721,7 @@ fn classify(path: &str, rows: &[RowEntry]) -> Outcome<Body> {
     let mut epoch = None;
     let mut counts = [0usize; 3];
     let mut head = None;
+    let mut head_bytes = 0;
     for row in rows {
         if row.seq != first.seq
             || row.create_ts != first.create_ts
@@ -344,7 +733,10 @@ fn classify(path: &str, rows: &[RowEntry]) -> Outcome<Body> {
         }
         match row.key.as_ref() {
             b"owner" => epoch = Some(owner(path, row)?),
-            b"0head" => head = Some(decode_head(row)?),
+            b"0head" => {
+                head_bytes = row.value.len();
+                head = Some(decode_head(row)?);
+            }
             b"catalog" => {
                 let ValueDeletable::Value(value) = &row.value else {
                     return Err("missing WAL catalog".into());
@@ -355,18 +747,25 @@ fn classify(path: &str, rows: &[RowEntry]) -> Outcome<Body> {
             _ => counts[data_column(row)?] += 1,
         }
     }
+    if let Some((_, state)) = &head {
+        check_receipt_images(state, rows)?;
+    }
     match (epoch, head) {
-        (Some(Epoch(1)), Some((sizes, _, _)))
+        (Some((Epoch(1), Continuation::Normal, _)), Some((sizes, head)))
             if first.seq == 1
                 && sizes == counts
                 && catalog
                 && !rows.iter().any(|r| r.value.is_tombstone()) =>
         {
-            Ok(Body::Seed)
+            Ok(Body::Seed(head, head_bytes))
         }
-        (Some(e), None) if rows.len() == 1 && first.seq > 1 => Ok(Body::Owner(e)),
-        (None, Some((_, n, cut))) if counts[0] > 0 && !catalog && first.seq > 1 => {
-            Ok(Body::Data(n, cut))
+        (Some((e, continuation, ready_tail)), None) if rows.len() == 1 && first.seq > 1 => {
+            Ok(Body::Owner(e, continuation, ready_tail))
+        }
+        (None, Some((_, head)))
+            if (counts[0] > 0 || head.replacement_seed()) && !catalog && first.seq > 1 =>
+        {
+            Ok(Body::Data(head, head_bytes))
         }
         _ => Err("invalid WAL contents".into()),
     }
@@ -374,7 +773,7 @@ fn classify(path: &str, rows: &[RowEntry]) -> Outcome<Body> {
 
 fn identity(path: &str, manifest: &VersionedManifest) -> Outcome<()> {
     if !path
-        .strip_prefix("ms110-v1/")
+        .strip_prefix("ms110-v3/")
         .is_some_and(|s| !s.is_empty() && !s.contains('/'))
         || !manifest.initialized()
         || !manifest.external_dbs().is_empty()
@@ -393,9 +792,11 @@ pub(super) async fn verify_drain(
     path: &str,
     manifest: &VersionedManifest,
     expected: &Images,
+    continuation: Continuation,
 ) -> Outcome<()> {
     identity(path, manifest)?;
     let mut remaining = MAX_BYTES;
+    let mut work = None;
     let Selected { epoch, batch, .. } = selected(
         store,
         path,
@@ -403,9 +804,15 @@ pub(super) async fn verify_drain(
         &mut remaining,
         MAX_OBJECTS,
         Some(expected),
+        &mut work,
     )
     .await?;
-    if epoch.0 != manifest.writer_epoch() || !matches!(classify(path, &batch)?, Body::Owner(_)) {
+    if epoch.0 != manifest.writer_epoch()
+        || !matches!(
+            classify(path, &batch)?,
+            Body::Owner(_, found, _) if found == continuation
+        )
+    {
         return Err("missing maintenance owner".into());
     }
     Ok(())
@@ -416,12 +823,34 @@ pub(super) async fn verify_drain(
 pub(super) struct Verified {
     pub files: usize,
     pub seq: u64,
+    pub epoch: u64,
+    pub ownerless_fences: u64,
+    pub continuation: Continuation,
+    pub ready_tail: u64,
 }
 
 pub(super) async fn verify(
     store: Arc<dyn ObjectStore>,
     path: &str,
     manifest: &VersionedManifest,
+) -> Outcome<Verified> {
+    verify_inner(store, path, manifest, None).await
+}
+
+pub(super) async fn verify_with_work(
+    store: Arc<dyn ObjectStore>,
+    path: &str,
+    manifest: &VersionedManifest,
+    work: &mut Counters,
+) -> Outcome<Verified> {
+    verify_inner(store, path, manifest, Some(work)).await
+}
+
+async fn verify_inner(
+    store: Arc<dyn ObjectStore>,
+    path: &str,
+    manifest: &VersionedManifest,
+    mut work: Option<&mut Counters>,
 ) -> Outcome<Verified> {
     identity(path, manifest)?;
     // WalReader::list ignores unexpected names. Check every key directly.
@@ -469,9 +898,12 @@ pub(super) async fn verify(
     let mut remaining = MAX_BYTES;
     let Selected {
         mut epoch,
+        mut continuation,
+        mut ready_tail,
         batch,
         mut versions_left,
         mut previous,
+        mut previous_bytes,
     } = selected(
         store.as_ref(),
         path,
@@ -479,20 +911,23 @@ pub(super) async fn verify(
         &mut remaining,
         tables_left,
         None,
+        &mut work,
     )
     .await?;
     let mut seq = manifest.last_l0_seq();
     let mut fence = false;
     let mut recovering = false;
+    let mut ownerless_fences = 0u64;
     for (index, &(id, size)) in files.iter().enumerate() {
         let key = prefix.clone().join(format!("{id:020}.sst"));
-        let buffer = fetch(store.as_ref(), &key, Some(size), &mut remaining).await?;
+        let buffer = fetch(store.as_ref(), &key, Some(size), &mut remaining, &mut work).await?;
         let mut iter = WalReader::new(path, buffer).get(id).iterator().await?;
         let mut rows = Vec::new();
         while let Some(row) = iter.next().await? {
             if rows.len() == MAX_BATCH_ROWS {
                 return Err("WAL batch capacity".into());
             }
+            charge_record(&mut work, &row, 0)?;
             rows.push(row);
         }
         if (size == 0) != rows.is_empty() {
@@ -504,14 +939,6 @@ pub(super) async fn verify(
                 return Err("unmatched WAL overlap".into());
             }
             continue;
-        }
-        if let Body::Data(n, cut) = body {
-            if let Some((prior, end)) = previous
-                && (prior.checked_add(1) != Some(n) || cut <= end)
-            {
-                return Err("discontinuous WAL receipt".into());
-            }
-            previous = Some((n, cut));
         }
         // A flush can retain every replayed version. Reserve only once for
         // the first overlapping batch and exclude owner-only maintenance.
@@ -530,22 +957,73 @@ pub(super) async fn verify(
             Body::Fence if index <= MAX_IN_FLIGHT - 2 => {
                 recovering = true;
                 epoch = Epoch(epoch.0.checked_add(1).ok_or("fence epoch exhausted")?);
+                ownerless_fences = ownerless_fences
+                    .checked_add(1)
+                    .ok_or("fence count exhausted")?;
             }
-            Body::Seed if index == 1 && fence && epoch == Epoch(1) => {}
+            Body::Seed(head, head_bytes) if index == 1 && fence && epoch == Epoch(1) => {
+                previous = Some(head);
+                previous_bytes = head_bytes;
+                recovering = false;
+                ownerless_fences = 0;
+            }
             // A size-triggered freeze may place the preceding fence exactly
             // at the replay watermark. Require its canonical object and EOF.
-            Body::Owner(e) if index == 0 && boundary_fence && e > epoch => {
+            Body::Owner(e, next, tail) if index == 0 && boundary_fence && e > epoch => {
                 let id = manifest.replay_after_wal_id();
                 let key = prefix.clone().join(format!("{id:020}.sst"));
-                fetch(store.as_ref(), &key, Some(0), &mut remaining).await?;
+                fetch(store.as_ref(), &key, Some(0), &mut remaining, &mut work).await?;
                 epoch = e;
+                continuation = next;
+                ready_tail = tail;
                 recovering = true;
+                ownerless_fences = 0;
             }
             // Under exclusive custody a manifest-only interruption advances
             // writer_epoch with no WAL. Every actual fence consumes an epoch.
-            Body::Owner(e) if fence && e >= epoch => epoch = e,
+            Body::Owner(e, next, tail) if fence && e >= epoch => {
+                epoch = e;
+                continuation = next;
+                ready_tail = tail;
+                ownerless_fences = 0;
+            }
             // A recovered owner flushes before any new ordinary work.
-            Body::Data(..) if index < ORDINARY && !recovering && manifest.last_l0_seq() != 0 => {}
+            Body::Data(head, head_bytes) if index < ORDINARY && !recovering => {
+                ownerless_fences = 0;
+                let prior = previous.as_ref().ok_or("missing selected head")?;
+                if let Some(counters) = work.as_deref_mut() {
+                    counters.charge_read_work(head_match_work(
+                        previous_bytes,
+                        head_bytes,
+                        head.replacement_seed(),
+                    )?)?;
+                }
+                // Selection is the first input after the owner-only activation
+                // flush. A quarantined orders group never mutates its P keys.
+                let installation = path
+                    .strip_prefix("ms110-v3/")
+                    .ok_or("invalid installation")?;
+                if head.replacement_seed()
+                    && let Some(previous_head) = batch.iter().find(|row| row.key == b"0head"[..])
+                {
+                    charge_record(&mut work, previous_head, 0)?;
+                }
+                if head.replacement_seed()
+                    && (manifest.last_l0_seq().checked_add(1) != Some(seq)
+                        || !matches!(classify(path, &batch)?, Body::Owner(_, _, _)))
+                    || head.failed.is_some() && rows.iter().any(|r| r.key.starts_with(b"P"))
+                    || !head.matches_parent(prior, installation, epoch.0)
+                {
+                    return Err(if head.replacement_seed() {
+                        "wrong replacement parent"
+                    } else {
+                        "discontinuous WAL receipt"
+                    }
+                    .into());
+                }
+                previous = Some(head);
+                previous_bytes = head_bytes;
+            }
             _ => return Err("unverified recovery WAL".into()),
         }
         fence = rows.is_empty();
@@ -557,19 +1035,26 @@ pub(super) async fn verify(
     Ok(Verified {
         files: files.len(),
         seq,
+        epoch: epoch.0,
+        ownerless_fences,
+        continuation,
+        ready_tail,
     })
 }
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::super::{Change, Engine, LIMITS, Row, SourceEnd, Tx};
+    use super::super::{Change, Engine, LIMITS, MS110_LIMITS, Row, SourceEnd, Tx};
     use super::*;
+    use rock_algebra::Plan;
+    use rock_engine::JoinCountEngine;
+    use rock_meta::RelationSchema;
     use slatedb::{
         Db, Settings, WriteBatch,
         config::{CloseOptions, FlushOptions, FlushType},
     };
 
-    const PATH: &str = "ms110-v1/test";
+    const PATH: &str = "ms110-v3/test";
 
     async fn open(store: Arc<dyn ObjectStore>) -> Outcome<Db> {
         Ok(Db::builder(PATH, store)
@@ -594,7 +1079,13 @@ pub(super) mod tests {
         format!("{PATH}/wal/{id:020}.sst").into()
     }
 
+    const BOOT: &str = "ms110:1:13:1:postgres:2:wfpub:3:4:5:wfslot:1";
+
     pub(in crate::native) fn batches(n: u64, region: &str) -> Outcome<Vec<WriteBatch>> {
+        Ok(fixture(n, region, 1)?.1)
+    }
+
+    fn fixture(n: u64, region: &str, mapping: u8) -> Outcome<(State, Vec<WriteBatch>)> {
         let (plan, schemas) = crate::w1g_profile()?;
         let mut engine = Engine {
             sales: rock_engine::JoinCountEngine::new(&plan, LIMITS).unwrap(),
@@ -602,25 +1093,567 @@ pub(super) mod tests {
             schemas,
             counters: Default::default(),
         };
-        let mut state = State::new("test:1".into());
+        let mut state = State::new(BOOT.into());
         let mut batches = (1..=n)
             .map(|lsn| {
-                state.apply(
-                    &mut engine,
-                    &Tx {
-                        lsn: SourceEnd(lsn),
-                        xid: u32::try_from(lsn - 1)?,
-                        bytes: 0,
-                        changes: vec![Change {
-                            old: None,
-                            new: Some(Row::C(i64::try_from(lsn)?, region.into())),
-                        }],
-                    },
-                )
+                let tx = Tx {
+                    lsn: SourceEnd(lsn),
+                    xid: u32::try_from(lsn - 1)?,
+                    bytes: 0,
+                    changes: vec![Change {
+                        note: None,
+                        old: None,
+                        new: Some(Row::C(i64::try_from(lsn)?, region.into())),
+                    }],
+                };
+                if lsn == 1 {
+                    state.apply(&mut engine, &tx)
+                } else {
+                    state.apply_bound(&mut engine, &tx, BOOT, mapping)
+                }
             })
             .collect::<Outcome<Vec<_>>>()?;
-        batches[0].put(b"owner", format!("{PATH}:1"));
+        batches[0].put(b"owner", owner_value(PATH, 1, Continuation::Normal, 0));
+        Ok((state, batches))
+    }
+
+    fn repeated_fixture(n: u64, mode: u8) -> Outcome<Vec<WriteBatch>> {
+        let (plan, schemas) = crate::w1g_profile()?;
+        let mut engine = Engine {
+            sales: JoinCountEngine::new(&plan, MS110_LIMITS).unwrap(),
+            filtered: (mode == 5).then(|| JoinCountEngine::new(&plan, MS110_LIMITS).unwrap()),
+            schemas,
+            counters: Default::default(),
+        };
+        let mut state = State::new_overlap(BOOT.into(), mode);
+        let mut region = "North";
+        let mut batches = Vec::with_capacity(usize::try_from(n)?);
+        for lsn in 1..=n {
+            let next = if region == "North" { "South" } else { "North" };
+            let tx = Tx {
+                lsn: SourceEnd(lsn),
+                xid: u32::try_from(lsn - 1)?,
+                bytes: 0,
+                changes: vec![Change {
+                    note: None,
+                    old: (lsn > 1).then(|| Row::C(1, region.into())),
+                    new: Some(Row::C(1, next.into())),
+                }],
+            };
+            batches.push(if lsn == 1 {
+                state.apply(&mut engine, &tx)?
+            } else {
+                state.apply_bound(&mut engine, &tx, BOOT, 1)?
+            });
+            region = next;
+        }
+        batches[0].put(b"owner", owner_value(PATH, 1, Continuation::Normal, 0));
         Ok(batches)
+    }
+
+    fn long_receipt_fixture(n: u64) -> Outcome<Vec<WriteBatch>> {
+        let (plan, schemas) = crate::w1g_profile()?;
+        let mut engine = Engine {
+            sales: JoinCountEngine::new(&plan, LIMITS).unwrap(),
+            filtered: None,
+            schemas,
+            counters: Default::default(),
+        };
+        let mut state = State::new(BOOT.into());
+        let initial = Tx {
+            lsn: SourceEnd(1),
+            xid: 0,
+            bytes: 0,
+            changes: vec![
+                Change {
+                    note: None,
+                    old: None,
+                    new: Some(Row::C(1, "North".into())),
+                },
+                Change {
+                    note: None,
+                    old: None,
+                    new: Some(Row::O(102, 1, 20)),
+                },
+            ],
+        };
+        let mut batches = vec![state.apply(&mut engine, &initial)?];
+        let mut old_note = None;
+        for lsn in 2..=n {
+            let new_note = Some(if lsn % 2 == 0 { "a" } else { "b" }.repeat(8 << 10));
+            let bytes = old_note.as_ref().map_or(0, String::len) + new_note.as_ref().unwrap().len();
+            let old_amount = if lsn % 2 == 0 { 20 } else { 21 };
+            let tx = Tx {
+                lsn: SourceEnd(lsn),
+                xid: u32::try_from(lsn - 1)?,
+                bytes,
+                changes: vec![Change {
+                    note: Some((old_note.clone(), new_note.clone())),
+                    old: Some(Row::O(102, 1, old_amount)),
+                    new: Some(Row::O(102, 1, if old_amount == 20 { 21 } else { 20 })),
+                }],
+            };
+            batches.push(state.apply_bound(&mut engine, &tx, BOOT, 2)?);
+            old_note = new_note;
+        }
+        batches[0].put(b"owner", owner_value(PATH, 1, Continuation::Normal, 0));
+        Ok(batches)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn composed_replacement_work(
+        store: Arc<dyn ObjectStore>,
+        db: &Db,
+        manifest: &VersionedManifest,
+        plan: &Plan,
+        schemas: &[RelationSchema; 2],
+        mode: Option<u8>,
+        cut: u64,
+        padding: usize,
+    ) -> Outcome<usize> {
+        let mut counters = Counters::default();
+        counters.begin_work();
+        counters.charge_read_work(padding)?;
+        verify_with_work(store, PATH, manifest, &mut counters).await?;
+
+        let mut engine = Engine {
+            sales: JoinCountEngine::new(plan, MS110_LIMITS).map_err(|_| "W1-G plan")?,
+            filtered: (mode == Some(5))
+                .then(|| JoinCountEngine::new(plan, MS110_LIMITS).map_err(|_| "W1-G plan"))
+                .transpose()?,
+            schemas: schemas.clone(),
+            counters,
+        };
+        let operation = format!("{:016x}{:032x}", 1, 1);
+        let request = super::super::Request {
+            installation: "test".into(),
+            parent: BOOT.into(),
+            cut: SourceEnd(cut),
+            epoch: 1,
+            operation: operation.clone(),
+        };
+        let state = State::restore_mode_for_request(db, &mut engine, mode, Some(&request)).await?;
+        let init_work = engine.init_work()?;
+        let mut counters = std::mem::take(&mut engine.counters);
+        drop(engine);
+        let mut candidate_engine =
+            super::super::construct_after_seed(&mut counters, init_work, || {
+                Ok(Engine {
+                    sales: JoinCountEngine::new(plan, MS110_LIMITS).map_err(|_| "W1-G plan")?,
+                    filtered: (mode == Some(5))
+                        .then(|| JoinCountEngine::new(plan, MS110_LIMITS).map_err(|_| "W1-G plan"))
+                        .transpose()?,
+                    schemas: schemas.clone(),
+                    counters: Counters::default(),
+                })
+            })?;
+        if candidate_engine.take_init_work()? != init_work {
+            return Err("engine initialization work changed".into());
+        }
+        candidate_engine.counters = counters;
+        let seed = Tx {
+            xid: 0,
+            lsn: SourceEnd(1),
+            bytes: 0,
+            changes: vec![Change {
+                note: None,
+                old: None,
+                new: Some(Row::C(99, "East".into())),
+            }],
+        };
+        let id = format!("ms110:2:13:1:postgres:2:wfpub:3:4:5:wfslot_{operation}:1");
+        state.replacement(&mut candidate_engine, request, "missing", id, &seed)?;
+        Ok(candidate_engine.counters.work_spent())
+    }
+
+    #[test]
+    fn recovery_work_covers_the_largest_version_map_and_charges_heads_below_restore() -> Outcome<()>
+    {
+        assert!(version_tree_work(9)? < version_tree_work(10)?);
+        assert!(version_tree_work(69)? < version_tree_work(70)?);
+        assert!(version_tree_work(70)? < version_tree_work(MAX_VERSIONS - 1)?);
+        assert_eq!(
+            version_tree_work(MAX_VERSIONS - 1)?,
+            8 * 12 * 48 + 9 + 7 * 12 * (8 + 16)
+        );
+        let small = record_recovery_work(9, 128, MAX_BATCH_ROWS)?;
+        let large = record_recovery_work(9, 128, MAX_VERSIONS - 1)?;
+        assert!(large > small);
+        let tuple = |state: String| format!("[{state},[0,0,0]]");
+        let empty = tuple(r#"{"overlap":{"r2":{},"r3":{},"r4":{},"r5":{}}}"#.into());
+        let one = tuple(r#"{"overlap":{"r2":{"North":1},"r3":{},"r4":{},"r5":{}}}"#.into());
+        let empty_maps = count_head_maps(empty.as_bytes())?;
+        let one_maps = count_head_maps(one.as_bytes())?;
+        assert_eq!(empty_maps, 0);
+        assert_eq!(one_maps, 1);
+        assert!(
+            head_recovery_work(one.len(), one_maps)? > head_recovery_work(empty.len(), empty_maps)?
+        );
+        let entries = (0..MAX_ROWS)
+            .map(|i| format!("\"k{i}\":0"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let escaped_full = tuple(format!(
+            r#"{{"\u006fverlap":{{"r2":{{{entries}}},"r3":{{{entries}}},"r4":{{{entries}}},"r5":{{{entries}}}}}}}"#
+        ));
+        let maps = count_head_maps(escaped_full.as_bytes())?;
+        assert_eq!(maps, MAX_HEAD_MAP_ITEMS);
+        assert_eq!(
+            head_recovery_work(escaped_full.len(), maps)?,
+            escaped_full.len() * 12 + MAX_HEAD_MAP_ITEMS * MAX_HEAD_ENTRY_WORK + MAX_HEAD_MISC_WORK
+        );
+        let long_receipt = tuple(format!(
+            r#"{{"overlap":{{"r2":{{}},"r3":{{}},"r4":{{}},"r5":{{}}}},"receipt":"{}"}}"#,
+            "x".repeat(16 << 10)
+        ));
+        let long_maps = count_head_maps(long_receipt.as_bytes())?;
+        assert_eq!(long_maps, 0);
+        assert!(
+            head_recovery_work(long_receipt.len(), long_maps)?
+                < long_receipt.len() * 12
+                    + MAX_HEAD_MAP_ITEMS * MAX_HEAD_ENTRY_WORK
+                    + MAX_HEAD_MISC_WORK
+        );
+        assert!(head_recovery_work(MAX_OVERLAP_HEAD + 1, 0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_head_work_is_reserved_before_decode() -> Outcome<()> {
+        let row = RowEntry {
+            key: b"0head".to_vec().into(),
+            value: ValueDeletable::Value(br#"not-json"#.to_vec().into()),
+            seq: 1,
+            create_ts: None,
+            expire_ts: None,
+        };
+        let mut counters = Counters::default();
+        counters.begin_work();
+        counters.charge_read_work(super::super::LIMITS.work - 1)?;
+        assert_eq!(
+            charge_record(&mut Some(&mut counters), &row, 0)
+                .unwrap_err()
+                .to_string(),
+            "replacement work limit"
+        );
+
+        let head_bytes = br#"[{},[0,0,0]]"#;
+        let head = RowEntry {
+            value: ValueDeletable::Value(head_bytes.to_vec().into()),
+            ..row.clone()
+        };
+        let bytes = head_bytes.len();
+        let preliminary =
+            head_preflight_work(bytes)? + head_recovery_work(bytes, count_head_maps(head_bytes)?)?;
+        let insertion = version_entry_work(head.key.len(), MAX_VERSIONS - 1)?;
+        let mut head_counters = Counters::default();
+        head_counters.begin_work();
+        head_counters
+            .charge_read_work(super::super::LIMITS.work - (preliminary + insertion - 1))?;
+        assert_eq!(
+            charge_record(&mut Some(&mut head_counters), &head, MAX_VERSIONS - 1)
+                .unwrap_err()
+                .to_string(),
+            "replacement work limit"
+        );
+
+        let tombstone = RowEntry {
+            value: ValueDeletable::Tombstone,
+            ..row
+        };
+        assert_eq!(
+            charge_record(&mut Some(&mut counters), &tombstone, MAX_VERSIONS - 1)
+                .unwrap_err()
+                .to_string(),
+            "replacement work limit"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn escaped_binding_source_is_charged_before_decode() -> Outcome<()> {
+        let source = serde_json::to_string(&format!("{}:1", "x\n".repeat(100_000)))?;
+        let head = format!(
+            r#"[{{"cut":1,"sequence":1,"receipt":[1,0,[]],"orders_cut":1,"failed":null,"binding":{{"source":{source},"mapping":1,"gaps":[],"orders":null,"r3":null}}}},[0,0,0]]"#
+        )
+        .into_bytes();
+        assert!(head.len() <= MAX_OVERLAP_HEAD);
+        let row = RowEntry {
+            key: b"0head".to_vec().into(),
+            value: ValueDeletable::Value(head.clone().into()),
+            seq: 1,
+            create_ts: None,
+            expire_ts: None,
+        };
+        let entries = count_head_maps(&head)?;
+        let required = head_preflight_work(head.len())?
+            .checked_add(head_recovery_work(head.len(), entries)?)
+            .and_then(|n| n.checked_add(version_entry_work(row.key.len(), 0).ok()?))
+            .ok_or("head work overflow")?;
+
+        let mut short = Counters::default();
+        short.begin_work();
+        short.charge_read_work(super::super::LIMITS.work - (required - 1))?;
+        assert_eq!(
+            charge_record(&mut Some(&mut short), &row, 0)
+                .unwrap_err()
+                .to_string(),
+            "replacement work limit"
+        );
+
+        let mut exact = Counters::default();
+        exact.begin_work();
+        exact.charge_read_work(super::super::LIMITS.work - required)?;
+        charge_record(&mut Some(&mut exact), &row, 0)?;
+        assert_eq!(exact.work_spent(), super::super::LIMITS.work);
+        let decoded = decode_head(&row);
+        match decoded {
+            Err(error) => assert_eq!(error.to_string(), "source identity size"),
+            Ok(_) => return Err("oversized escaped source was accepted".into()),
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recovery_head_scan_with_multiple_versions_fits_the_replacement_budget() -> Outcome<()>
+    {
+        let store = Arc::new(InMemory::new());
+        let db = open(store.clone()).await?;
+        for batch in repeated_fixture(63, 1)? {
+            append(&db, batch).await?;
+        }
+        let manifest = db.manifest().clone();
+        let mut counters = Counters::default();
+        counters.begin_work();
+        let verified = verify_with_work(store, PATH, &manifest, &mut counters).await?;
+        let work = counters.work_spent();
+        assert_eq!(verified.files, 64);
+        assert!(work >= 63 * MAX_HEAD_MISC_WORK);
+        assert!(work < super::super::LIMITS.work);
+        db.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn long_receipts_at_the_64_file_boundary_fit_the_replacement_budget() -> Outcome<()> {
+        let store = Arc::new(InMemory::new());
+        let db = open(store.clone()).await?;
+        for batch in long_receipt_fixture(63)? {
+            append(&db, batch).await?;
+        }
+        let manifest = db.manifest().clone();
+        let mut counters = Counters::default();
+        counters.begin_work();
+        let verified = verify_with_work(store.clone(), PATH, &manifest, &mut counters).await?;
+        assert_eq!(verified.files, 64);
+        assert!(counters.work_spent() < super::super::LIMITS.work);
+        let (plan, schemas) = crate::w1g_profile()?;
+        let measured =
+            composed_replacement_work(store, &db, &manifest, &plan, &schemas, None, 63, 0).await?;
+        assert!(measured < super::super::LIMITS.work);
+        db.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replacement_work_ledger_covers_full_recovery_and_seed_in_all_modes() -> Outcome<()> {
+        for mode in [1, 2, 5] {
+            let store = Arc::new(InMemory::new());
+            let db = open(store.clone()).await?;
+            for batch in repeated_fixture(63, mode)? {
+                append(&db, batch).await?;
+            }
+            let manifest = db.manifest().clone();
+            let writer_epoch = db.manifest().writer_epoch();
+            let (plan, schemas) = crate::w1g_profile()?;
+            let measured = composed_replacement_work(
+                store.clone(),
+                &db,
+                &manifest,
+                &plan,
+                &schemas,
+                Some(mode),
+                63,
+                0,
+            )
+            .await?;
+            assert!(
+                measured > 0 && measured < super::super::LIMITS.work,
+                "mode {mode}"
+            );
+            assert_eq!(
+                composed_replacement_work(
+                    store.clone(),
+                    &db,
+                    &manifest,
+                    &plan,
+                    &schemas,
+                    Some(mode),
+                    63,
+                    super::super::LIMITS.work - measured,
+                )
+                .await?,
+                super::super::LIMITS.work,
+                "mode {mode} exact boundary"
+            );
+            let over = composed_replacement_work(
+                store,
+                &db,
+                &manifest,
+                &plan,
+                &schemas,
+                Some(mode),
+                63,
+                super::super::LIMITS.work - measured + 1,
+            )
+            .await;
+            assert_eq!(
+                over.unwrap_err().to_string(),
+                "W1-G admission: WorkLimit",
+                "mode {mode} one over"
+            );
+            assert_eq!(
+                db.manifest().writer_epoch(),
+                writer_epoch,
+                "mode {mode} refusal"
+            );
+            db.close().await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replacement_wal_requires_exact_selected_writer_and_mapping() -> Outcome<()> {
+        for (epoch, mapping, fault) in [
+            (3, 1, "mapping"),
+            (1, 2, "epoch"),
+            (3, 2, "preimage"),
+            (3, 2, "insert"),
+            (3, 2, "count"),
+            (3, 2, "ordinary"),
+            (3, 2, "repeated"),
+            (3, 2, "nonempty"),
+            (3, 2, "valid"),
+        ] {
+            let store = Arc::new(InMemory::new());
+            let mut db = open(store.clone()).await?;
+            for batch in fixture(2, "N", 2)?.1 {
+                append(&db, batch).await?;
+            }
+            for writer in 2..=4 {
+                db.close().await?;
+                db = open(store.clone()).await?;
+                let mut marker = WriteBatch::new();
+                marker.put(b"owner", owner_value(PATH, writer, Continuation::Normal, 0));
+                append(&db, marker).await?;
+            }
+            db.flush_with_options(FlushOptions {
+                flush_type: FlushType::MemTable,
+            })
+            .await?;
+            assert_eq!(db.manifest().writer_epoch(), 4);
+            let (prior, _) = fixture(2, "N", mapping)?;
+            let (plan, schemas) = crate::w1g_profile()?;
+            let mut engine = Engine {
+                sales: rock_engine::JoinCountEngine::new(&plan, LIMITS).unwrap(),
+                filtered: None,
+                schemas,
+                counters: Default::default(),
+            };
+            let operation = format!("{epoch:016x}{epoch:032x}");
+            let id = format!("ms110:2:13:1:postgres:2:wfpub:3:4:5:wfslot_{operation}:3");
+            let request = super::super::Request {
+                parent: BOOT.into(),
+                installation: "test".into(),
+                cut: prior.cut,
+                epoch,
+                operation,
+            };
+            let seed = Tx {
+                lsn: SourceEnd(3),
+                xid: 0,
+                bytes: 0,
+                changes: if fault == "nonempty" {
+                    vec![Change {
+                        old: None,
+                        new: Some(Row::O(7, 4, 1)),
+                        note: None,
+                    }]
+                } else {
+                    vec![]
+                },
+            };
+            let (mut state, mut batch) =
+                prior.replacement(&mut engine, request, "missing", id.clone(), &seed)?;
+            let rewrite = |state: &State, batch: &mut WriteBatch, count: usize| -> Outcome<()> {
+                let mut head = serde_json::to_value(state)?;
+                let forged = Row::C(99, "forged".into());
+                match fault {
+                    "preimage" => {
+                        head["receipt"][2] = serde_json::json!([{"old":forged,"new":null}])
+                    }
+                    "repeated" => {
+                        head["receipt"][2][1]["old"] = serde_json::json!(Row::C(4, "forged".into()))
+                    }
+                    _ => head["receipt"][2] = serde_json::json!([{"old":null,"new":forged}]),
+                }
+                let changed: State = serde_json::from_value(head)?;
+                batch.put(b"0head", serde_json::to_vec(&(changed, [count, 0, 0]))?);
+                Ok(())
+            };
+            if matches!(fault, "preimage" | "insert" | "count") {
+                rewrite(&state, &mut batch, usize::from(fault == "insert"))?;
+            }
+            append(&db, batch).await?;
+            // D masks C and C masks S. Final-state restore alone cannot
+            // witness what was selected by the earlier WAL files.
+            for n in [4, 5] {
+                let mut tx = Tx {
+                    lsn: SourceEnd(n),
+                    xid: u32::try_from(n)?,
+                    bytes: 0,
+                    changes: vec![Change {
+                        old: None,
+                        new: Some(Row::C(i64::try_from(n)?, "N".into())),
+                        note: None,
+                    }],
+                };
+                if n == 4 {
+                    tx.changes.push(Change {
+                        old: Some(Row::C(4, "N".into())),
+                        new: Some(Row::C(4, "W".into())),
+                        note: None,
+                    });
+                }
+                let mut batch = state.apply_bound(&mut engine, &tx, &id, 2)?;
+                if matches!(fault, "ordinary" | "repeated") && n == 4 {
+                    rewrite(&state, &mut batch, 1)?;
+                }
+                append(&db, batch).await?;
+            }
+            let result = verify(store.clone(), PATH, &db.manifest()).await;
+            db.close_with_options(CloseOptions { flush_type: None })
+                .await?;
+            if matches!(fault, "valid" | "nonempty") {
+                assert_eq!(result?.files, 3);
+                // A subsequent interruption advances the manifest. Its
+                // writer must not replace the selecting owner's witness.
+                let interrupted = open(store.clone()).await?;
+                assert_eq!(interrupted.manifest().writer_epoch(), 5);
+                assert_eq!(verify(store, PATH, &interrupted.manifest()).await?.files, 4);
+                interrupted.close().await?;
+            } else {
+                let expected = match fault {
+                    "epoch" | "mapping" => "wrong replacement parent",
+                    "preimage" => "snapshot preimage",
+                    "count" => "WAL snapshot count",
+                    "repeated" => "discontinuous WAL images",
+                    _ => "WAL receipt images",
+                };
+                assert_eq!(result.unwrap_err().to_string(), expected, "{fault}");
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -664,22 +1697,26 @@ pub(super) mod tests {
     fn owner_is_exactly_one_canonical_put() {
         let owner = RowEntry {
             key: "owner".into(),
-            value: ValueDeletable::Value("ms110-v1/test:2".into()),
+            value: ValueDeletable::Value(owner_value(PATH, 2, Continuation::Normal, 0).into()),
             seq: 2,
             create_ts: Some(1),
             expire_ts: None,
         };
         let one = std::slice::from_ref(&owner);
-        assert!(matches!(classify(PATH, one), Ok(Body::Owner(Epoch(2)))));
-        assert!(classify("ms110-v1/foreign", one).is_err());
+        assert!(matches!(
+            classify(PATH, one),
+            Ok(Body::Owner(Epoch(2), Continuation::Normal, 0))
+        ));
+        assert!(classify("ms110-v3/foreign", one).is_err());
         assert!(classify(PATH, &[owner.clone(), owner.clone()]).is_err());
         let mut bad = owner.clone();
         bad.expire_ts = Some(2);
         assert!(classify(PATH, &[bad]).is_err());
         for value in [
-            ValueDeletable::Value("ms110-v1/test:02".into()),
-            ValueDeletable::Value("ms110-v1/test:0".into()),
-            ValueDeletable::Merge("ms110-v1/test:2".into()),
+            ValueDeletable::Value("ms110-v3/test:2".into()),
+            ValueDeletable::Value("ms110-v3/test:02:n".into()),
+            ValueDeletable::Value("ms110-v3/test:0:n".into()),
+            ValueDeletable::Merge("ms110-v3/test:2:n".into()),
             ValueDeletable::Tombstone,
         ] {
             let bad = RowEntry {
@@ -687,6 +1724,14 @@ pub(super) mod tests {
                 ..owner.clone()
             };
             assert!(classify(PATH, &[bad]).is_err());
+        }
+        for continuation in [Continuation::High, Continuation::Low] {
+            let mut staged = owner.clone();
+            staged.value = ValueDeletable::Value(owner_value(PATH, 2, continuation, 0).into());
+            assert!(matches!(
+                classify(PATH, &[staged]),
+                Ok(Body::Owner(Epoch(2), found, _)) if found == continuation
+            ));
         }
     }
 
@@ -731,7 +1776,7 @@ pub(super) mod tests {
                     db.close().await?;
                     db = open(store.clone()).await?;
                     let mut marker = WriteBatch::new();
-                    marker.put(b"owner", format!("{PATH}:2"));
+                    marker.put(b"owner", owner_value(PATH, 2, Continuation::Normal, 0));
                     append(&db, marker).await?;
                     db.flush_with_options(FlushOptions {
                         flush_type: FlushType::MemTable,
@@ -758,7 +1803,11 @@ pub(super) mod tests {
                         result?,
                         Verified {
                             files: 1,
-                            seq: physical
+                            seq: physical,
+                            epoch: if owner { 2 } else { 1 },
+                            ownerless_fences: 0,
+                            continuation: Continuation::Normal,
+                            ready_tail: 0,
                         }
                     );
                 }
@@ -785,7 +1834,7 @@ pub(super) mod tests {
                 first.put(customer.key(), b"bad");
             }
             append(&db, first).await?;
-            if fault == "sequence" {
+            if matches!(fault, "sequence" | "cut") {
                 last = batches(2, "N")?.pop().unwrap();
             }
             if fault == "cut" {
@@ -800,9 +1849,17 @@ pub(super) mod tests {
             }
             last.put(customer.key(), serde_json::to_vec(&customer)?);
             append(&db, last).await?;
-            assert!(
-                verify(store.clone(), PATH, &db.manifest()).await.is_err(),
-                "accepted {fault}"
+            let error = verify(store.clone(), PATH, &db.manifest())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                if fault == "malformed" {
+                    "invalid WAL encoding"
+                } else {
+                    "discontinuous WAL receipt"
+                },
+                "{fault}"
             );
             db.close().await?;
         }
@@ -857,7 +1914,7 @@ pub(super) mod tests {
                 ordinary as usize + 1
             );
             let mut marker = WriteBatch::new();
-            marker.put(b"owner", format!("{PATH}:2"));
+            marker.put(b"owner", owner_value(PATH, 2, Continuation::Normal, 0));
             append(&db, marker).await?;
             db.close_with_options(CloseOptions { flush_type: None })
                 .await?;
@@ -887,11 +1944,15 @@ pub(super) mod tests {
                 verify(store.clone(), PATH, &bumped).await?,
                 Verified {
                     files: n + 3,
-                    seq: ordinary + 2
+                    seq: ordinary + 2,
+                    epoch: bumped.writer_epoch(),
+                    ownerless_fences: 1,
+                    continuation: Continuation::Normal,
+                    ready_tail: 0,
                 }
             );
             let mut marker = WriteBatch::new();
-            marker.put(b"owner", format!("{PATH}:3"));
+            marker.put(b"owner", owner_value(PATH, 3, Continuation::Normal, 0));
             append(&interrupted, marker).await?;
             interrupted
                 .close_with_options(CloseOptions { flush_type: None })
@@ -900,7 +1961,11 @@ pub(super) mod tests {
                 verify(store.clone(), PATH, &bumped).await?,
                 Verified {
                     files: n + 4,
-                    seq: ordinary + 3
+                    seq: ordinary + 3,
+                    epoch: bumped.writer_epoch(),
+                    ownerless_fences: 0,
+                    continuation: Continuation::Normal,
+                    ready_tail: 0,
                 }
             );
             // A prior manifest cannot explain the next epoch.
@@ -946,40 +2011,53 @@ pub(super) mod tests {
         assert_eq!(manifest.replay_after_wal_id(), 4);
         let expected = capture(&db).await?;
         assert!(
-            verify_drain(store.as_ref(), PATH, &manifest, &expected)
-                .await
-                .is_err()
+            verify_drain(
+                store.as_ref(),
+                PATH,
+                &manifest,
+                &expected,
+                Continuation::Low
+            )
+            .await
+            .is_err()
         );
         let mut marker = WriteBatch::new();
-        marker.put(b"owner", format!("{PATH}:2"));
+        marker.put(b"owner", owner_value(PATH, 2, Continuation::Low, 0));
         append(&db, marker).await?;
         assert_eq!(
             verify(store.clone(), PATH, &manifest).await?,
-            Verified { files: 1, seq: 3 }
+            Verified {
+                files: 1,
+                seq: 3,
+                epoch: manifest.writer_epoch(),
+                ownerless_fences: 0,
+                continuation: Continuation::Low,
+                ready_tail: 0,
+            }
         );
         db.flush_with_options(FlushOptions {
             flush_type: FlushType::MemTable,
         })
         .await?;
         let drained = db.manifest();
-        verify_drain(store.as_ref(), PATH, &drained, &expected).await?;
+        verify_drain(store.as_ref(), PATH, &drained, &expected, Continuation::Low).await?;
         let mut wrong = expected.clone();
         wrong.remove(b"catalog".as_slice());
         assert!(
-            verify_drain(store.as_ref(), PATH, &drained, &wrong)
+            verify_drain(store.as_ref(), PATH, &drained, &wrong, Continuation::Low)
                 .await
                 .is_err()
         );
         wrong.insert(b"catalog".to_vec(), vec![1]);
         assert!(
-            verify_drain(store.as_ref(), PATH, &drained, &wrong)
+            verify_drain(store.as_ref(), PATH, &drained, &wrong, Continuation::Low)
                 .await
                 .is_err()
         );
         let mut extra = expected;
         extra.insert(b"Sabsent".to_vec(), vec![1]);
         assert!(
-            verify_drain(store.as_ref(), PATH, &drained, &extra)
+            verify_drain(store.as_ref(), PATH, &drained, &extra, Continuation::Low)
                 .await
                 .is_err()
         );

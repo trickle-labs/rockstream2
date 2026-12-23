@@ -17,7 +17,7 @@ use cdc::Source;
 use db::Authority;
 use rock_engine::{JoinCountEngine, Limits};
 use serde_json::{Value, json};
-use state::{Engine, State};
+use state::{Engine, Request, State};
 use std::{
     env,
     error::Error,
@@ -39,6 +39,9 @@ enum Row {
 struct Change {
     old: Option<Row>,
     new: Option<Row>,
+    // Only the receipt needs the unused nullable column from live v2 orders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note: Option<(Option<String>, Option<String>)>,
 }
 #[derive(
     Clone,
@@ -62,6 +65,16 @@ struct Tx {
     changes: Vec<Change>,
 }
 
+// Keep kernel admission identical after handoff and cold restore.
+// Two kernels leave half the row and byte budget for both sets of maps.
+const MS110_LIMITS: Limits = Limits {
+    state_rows: 512,
+    output_rows: 256,
+    bytes: 8 << 20,
+    work: 40_000_000,
+    ..LIMITS
+};
+
 const LIMITS: Limits = Limits {
     input_rows: state::MAX_ROWS,
     state_rows: 2048,
@@ -69,6 +82,15 @@ const LIMITS: Limits = Limits {
     bytes: 32 * 1024 * 1024,
     work: 100_000_000,
 };
+
+fn construct_after_seed<T>(
+    counters: &mut counters::Counters,
+    init_work: usize,
+    construct: impl FnOnce() -> Outcome<T>,
+) -> Outcome<T> {
+    counters.seed_work(init_work)?;
+    construct()
+}
 
 #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
 fn hit(site: &str) -> Result<()> {
@@ -241,6 +263,22 @@ pub(super) fn run() -> Outcome<()> {
         .ok_or("expected Silo port")?;
     let name = args.next().ok_or("expected private bucket")?;
     let bucket = name.to_str().ok_or("invalid bucket")?;
+    let replacement = if mode == "resnapshot" {
+        if !cfg!(all(debug_assertions, feature = "test-publication-gate"))
+            || env::var("ROCKSTREAM_NATIVE_MS110").as_deref() != Ok("1")
+            || env::var_os("ROCKSTREAM_NATIVE_TERMINAL").is_some()
+        {
+            return Err("replacement disabled".into());
+        }
+        let request =
+            env::var("ROCKSTREAM_NATIVE_REQUEST").map_err(|_| "expected replacement request")?;
+        if request.len() > 1024 {
+            return Err("oversized replacement request".into());
+        }
+        Some(serde_json::from_str::<Request>(&request).map_err(|_| "invalid replacement request")?)
+    } else {
+        None
+    };
     let inspection = match mode.to_str() {
         Some("inspect") => Some("orders"),
         Some("inspect-stale") => Some("orders stale"),
@@ -253,7 +291,11 @@ pub(super) fn run() -> Outcome<()> {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         || args.next().is_some()
-        || (mode != "init" && mode != "resume" && mode != "drain" && inspection.is_none())
+        || (mode != "init"
+            && mode != "resume"
+            && mode != "drain"
+            && inspection.is_none()
+            && replacement.is_none())
     {
         return Err("expected native init|resume|inspect|inspect-stale|drain PORT BUCKET".into());
     }
@@ -275,6 +317,7 @@ pub(super) fn run() -> Outcome<()> {
             bucket,
             mode == "init",
             mode == "drain",
+            replacement,
             inspection,
             overlap,
         ))
@@ -287,48 +330,79 @@ async fn bounded<T>(stage: &'static str, op: impl Future<Output = Outcome<T>>) -
         .map_err(|_| format!("{stage} deadline"))?
 }
 
+async fn close_on_resume_error<T>(
+    result: Result<T>,
+    close: impl Future<Output = Outcome<()>>,
+) -> Outcome<T> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(error) => match bounded("close", close).await {
+            Ok(()) => Err(error.into()),
+            Err(close_error) => Err(format!("{error}; close failed: {close_error}").into()),
+        },
+    }
+}
+
 async fn start(
     port: u16,
     bucket: &str,
     fresh: bool,
     drain: bool,
+    replacement: Option<Request>,
     inspection: Option<&str>,
     overlap: Option<u8>,
 ) -> Outcome<()> {
-    let started = Instant::now();
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(20))
+        .ok_or("activation deadline")?;
     let (plan, schemas) = super::w1g_profile()?;
-    let mut engine = Engine {
-        sales: JoinCountEngine::new(&plan, LIMITS).map_err(|_| "W1-G plan")?,
-        counters: counters::Counters::default(),
-        filtered: if overlap == Some(5) {
-            Some(JoinCountEngine::new(&plan, LIMITS).map_err(|_| "W1-G plan")?)
-        } else {
-            None
-        },
-        schemas,
+    let new_engine = |limits| -> Outcome<Engine<'_>> {
+        Ok(Engine {
+            sales: JoinCountEngine::new(&plan, limits).map_err(|_| "W1-G plan")?,
+            counters: counters::Counters::default(),
+            filtered: if overlap == Some(5) {
+                Some(JoinCountEngine::new(&plan, limits).map_err(|_| "W1-G plan")?)
+            } else {
+                None
+            },
+            schemas: schemas.clone(),
+        })
     };
+    let limits = if env::var("ROCKSTREAM_NATIVE_MS110").as_deref() == Ok("1") {
+        MS110_LIMITS
+    } else {
+        LIMITS
+    };
+    let mut engine = new_engine(limits)?;
     if drain {
         bounded("drain", db::drain(port, bucket, &mut engine, overlap)).await?;
         writeln!(io::stdout(), "{}", json!({"drained":true}))?;
         return Ok(());
     }
+    let initial_engine_work = if replacement.is_some() {
+        engine.init_work()?
+    } else {
+        0
+    };
     let authority = bounded(
         "Authority::open",
-        Authority::open(port, bucket, fresh, overlap.is_some()),
+        Authority::open(
+            port,
+            bucket,
+            fresh,
+            overlap.is_some(),
+            replacement.is_some(),
+            initial_engine_work,
+            &mut engine.counters,
+        ),
     )
     .await?;
-    let (mut state, source, seed) = if fresh {
-        let (source, tx, id) = Source::bootstrap(|| {
-            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
-            if env::var("ROCKSTREAM_NATIVE_FAULT").as_deref() == Ok("snapshot") {
-                eprintln!("HIT snapshot");
-                if command(&mut io::stdin().lock())? != "continue" {
-                    return Err("snapshot gate".into());
-                }
-            }
-            Ok(())
-        })?;
-
+    let (mut state, mut source, seed) = if fresh {
+        let (source, tx, id) = if authority.ms110() {
+            Source::bootstrap_native(snapshot_gate)?
+        } else {
+            Source::bootstrap(snapshot_gate)?
+        };
         let mut state = match overlap {
             Some(mode) => State::new_overlap(id, mode),
             None => State::new(id),
@@ -337,38 +411,186 @@ async fn start(
         (state, Some(source), batch)
     } else {
         let state = if let Some(mode) = overlap {
-            bounded(
-                "State::restore",
-                State::restore_overlap(&authority.db, &mut engine, mode),
-            )
-            .await?
+            if let Some(request) = replacement.as_ref() {
+                bounded(
+                    "State::restore",
+                    State::restore_mode_for_request_precharged(
+                        &authority.db,
+                        &mut engine,
+                        Some(mode),
+                        request,
+                    ),
+                )
+                .await?
+            } else {
+                bounded(
+                    "State::restore",
+                    State::restore_overlap(&authority.db, &mut engine, mode),
+                )
+                .await?
+            }
         } else {
-            bounded("State::restore", State::restore(&authority.db, &mut engine)).await?
+            if let Some(request) = replacement.as_ref() {
+                bounded(
+                    "State::restore",
+                    State::restore_mode_for_request_precharged(
+                        &authority.db,
+                        &mut engine,
+                        None,
+                        request,
+                    ),
+                )
+                .await?
+            } else {
+                bounded("State::restore", State::restore(&authority.db, &mut engine)).await?
+            }
         };
+        if authority.ms110() != state.binding_source().is_some() {
+            return Err("source format mismatch".into());
+        }
         (state, None, slatedb::WriteBatch::new())
     };
     // Advance the native replay watermark even on idle replacement. The
     // owner record never changes the source sequence, cut or receipt.
-    bounded("authority.commit", authority.commit(seed, true)).await?;
+    let prior_epoch = authority
+        .epoch
+        .checked_sub(1)
+        .ok_or("missing prior epoch")?;
+    if let Some(request) = &replacement
+        && !state.selected(request)?
+    {
+        state
+            .validate_request(request, bucket, prior_epoch)
+            .map_err(|_| "stale replacement request")?;
+    }
+    let seed_rows = state.batch_rows();
+    bounded("authority.commit", authority.commit(seed, true, seed_rows)).await?;
     bounded("authority.activate", authority.activate()).await?;
     bounded("authority.collect", authority.collect()).await?;
-    if started.elapsed() >= Duration::from_secs(20) {
+    if let Some(request) = replacement
+        && !state.selected(&request)?
+    {
+        bounded("replacement admission", authority.admit()).await?;
+        let reason = Source::loss(&state.source, state.cut, state.mapping_version())?;
+        let slot = format!("wfslot_{}", request.operation);
+        let (mut fresh, tx, id) =
+            Source::replacement_snapshot(&state.source, &slot, snapshot_gate)?;
+        let init_work = engine.init_work()?;
+        let mut counters = std::mem::take(&mut engine.counters);
+        drop(engine);
+        engine = construct_after_seed(&mut counters, init_work, || new_engine(limits))?;
+        if engine.take_init_work()? != init_work {
+            return Err("engine initialization work changed".into());
+        }
+        engine.counters = counters;
+        let (next, batch) = state.replacement(&mut engine, request.clone(), reason, id, &tx)?;
+        #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+        hit("preselect")?;
+        bounded("selection admission", authority.admit()).await?;
+        state.validate_request(&request, bucket, prior_epoch)?;
+        if Source::loss(&state.source, state.cut, state.mapping_version())? != reason {
+            return Err("changed continuity evidence".into());
+        }
+        fresh.recheck(next.cut)?;
+        fresh.retention()?;
+        if Instant::now() >= deadline {
+            return Err("replacement deadline".into());
+        }
+        let replacement_rows = next.batch_rows();
+        bounded(
+            "selection",
+            authority.commit(batch, false, replacement_rows),
+        )
+        .await?;
+        #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+        hit("selected")?;
+        state = next;
+        source = Some(fresh);
+    }
+    engine.counters.finish_activation();
+    if Instant::now() >= deadline {
         return Err("activation deadline".into());
     }
     if inspection.is_none() {
-        let source = match source {
+        let mut source = match source {
             Some(seed) => seed,
-            None => Source::resume(&state.source, state.cut)?,
+            None => {
+                close_on_resume_error(Source::resume(&state.source, state.cut), authority.close())
+                    .await?
+            }
         };
-        serve(&authority, source, &mut engine, &mut state).await?;
+        if authority.ms110() {
+            source.require_mapping(state.mapping_version())?;
+        }
+        if Instant::now() >= deadline {
+            return Err("activation deadline".into());
+        }
+        serve(
+            &authority,
+            source,
+            &mut engine,
+            &mut state,
+            overlap,
+            deadline,
+        )
+        .await?;
     }
     // A blocked inspection pipe must not leave unmonitored background maintenance.
     bounded("close", async { authority.close().await }).await?;
     if let Some(command) = inspection {
-        let result = inspection_result(&state, command, overlap, &mut engine.counters)?;
+        let result = inspect(&authority, &state, command, overlap, &mut engine.counters)?;
         writeln!(io::stdout(), "{result}")?;
     }
     Ok(())
+}
+
+fn inspect(
+    authority: &Authority,
+    state: &State,
+    command: &str,
+    overlap: Option<u8>,
+    counts: &mut counters::Counters,
+) -> Outcome<Value> {
+    let mut result = inspection_result(state, command, overlap, counts)?;
+    if authority.ms110() {
+        result["epoch"] = json!(authority.epoch);
+        result["lineage"] = state.lineage();
+    }
+    Ok(result)
+}
+
+fn snapshot_gate() -> Result<()> {
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    if env::var("ROCKSTREAM_NATIVE_FAULT").as_deref() == Ok("snapshot") {
+        eprintln!("HIT snapshot");
+        if command(&mut io::stdin().lock())? != "continue" {
+            return Err("snapshot gate".into());
+        }
+    }
+    Ok(())
+}
+
+fn ready_write(fd: impl std::os::fd::AsFd, bytes: &[u8], deadline: Instant) -> Outcome<()> {
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+    let flags = fcntl_getfl(&fd)?;
+    fcntl_setfl(&fd, flags | OFlags::NONBLOCK)?;
+    let result = (|| -> Outcome<()> {
+        let mut remaining = bytes;
+        while !remaining.is_empty() {
+            if Instant::now() >= deadline {
+                return Err("activation deadline".into());
+            }
+            match rustix::io::write(&fd, remaining) {
+                Ok(0) => return Err("ready write stopped".into()),
+                Ok(n) => remaining = &remaining[n..],
+                Err(rustix::io::Errno::AGAIN) => thread::sleep(Duration::from_millis(1)),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    })();
+    fcntl_setfl(&fd, flags)?;
+    result
 }
 
 async fn serve(
@@ -376,6 +598,8 @@ async fn serve(
     mut source: Source,
     engine: &mut Engine<'_>,
     state: &mut State,
+    _overlap: Option<u8>,
+    deadline: Instant,
 ) -> Outcome<()> {
     let trace = match env::var_os("ROCKSTREAM_NATIVE_TRACE") {
         None => None,
@@ -396,27 +620,78 @@ async fn serve(
     let mut maintenance = None;
     let mut monitored = Instant::now();
     authority.check()?;
-    source.ack(state.cut)?;
+    if authority.ms110() {
+        // Do not acknowledge a source cut or emit READY unless the next
+        // ordinary WAL batch can retain its full recovery reserve.
+        bounded("initial WAL admission", authority.admit()).await?;
+    }
+    source.ack(state.cut, Some(deadline))?;
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    if state.replacement_seed() {
+        hit("feedback")?;
+        if env::var("ROCKSTREAM_NATIVE_FAULT").as_deref() == Ok("snapshot") {
+            eprintln!(
+                "SEEDED {}",
+                inspect(
+                    authority,
+                    state,
+                    "orders stale",
+                    _overlap,
+                    &mut engine.counters
+                )?
+            );
+            if command(&mut io::stdin().lock())? != "continue" {
+                return Err("seed inspection".into());
+            }
+        }
+    }
+    authority.check()?;
     let (requests, inbox) = mpsc::sync_channel(1);
     let (outbox, replies) = mpsc::sync_channel(1);
     // Slow clients cannot hold the writer or an expired snapshot.
-    thread::spawn(move || {
-        let mut input = io::stdin().lock();
-        let mut output = io::stdout().lock();
-        while let Ok(response) = replies.recv() {
-            if writeln!(output, "{response}")
-                .and_then(|_| output.flush())
-                .is_err()
-            {
-                break;
+    if authority.ms110() {
+        ready_write(
+            io::stdout(),
+            format!("{}\n", json!({"ready":state.cut})).as_bytes(),
+            deadline,
+        )?;
+        thread::spawn(move || {
+            let mut input = io::stdin().lock();
+            let mut output = io::stdout().lock();
+            while let Ok(cmd) = command(&mut input) {
+                if requests.send(cmd).is_err() {
+                    break;
+                }
+                let Ok(response) = replies.recv() else { break };
+                if writeln!(output, "{response}")
+                    .and_then(|_| output.flush())
+                    .is_err()
+                {
+                    break;
+                }
             }
-            let Ok(cmd) = command(&mut input) else { break };
-            if requests.send(cmd).is_err() {
-                break;
+        });
+    } else {
+        // MS-105 keeps READY delivery on the I/O thread so a full stdout pipe
+        // cannot block the CDC progress loop.
+        thread::spawn(move || {
+            let mut input = io::stdin().lock();
+            let mut output = io::stdout().lock();
+            while let Ok(response) = replies.recv() {
+                if writeln!(output, "{response}")
+                    .and_then(|_| output.flush())
+                    .is_err()
+                {
+                    break;
+                }
+                let Ok(cmd) = command(&mut input) else { break };
+                if requests.send(cmd).is_err() {
+                    break;
+                }
             }
-        }
-    });
-    outbox.try_send(json!({"ready":state.cut}))?;
+        });
+        outbox.try_send(json!({"ready":state.cut}))?;
+    }
 
     loop {
         authority.check()?;
@@ -428,6 +703,10 @@ async fn serve(
         reader.expire(false);
         match inbox.try_recv() {
             Ok(cmd) if cmd == "quit" => return Ok(()),
+            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+            Ok(cmd) if cmd == "references" && authority.ms110() => {
+                outbox.try_send(bounded("references", authority.references()).await?)?;
+            }
             Ok(cmd) if matches!(cmd.as_str(), "stats" | "collect" | "maintain") => {
                 if cmd == "maintain" {
                     bounded("authority.flush", authority.flush()).await?;
@@ -471,7 +750,12 @@ async fn serve(
             bounded("authority.admit", authority.admit()).await?;
             let prior = state.cut;
             let r3_failed = state.r3_failed();
-            let batch = state.apply(engine, &tx)?;
+            let batch = if authority.ms110() {
+                source.recheck(tx.lsn)?;
+                state.apply_bound(engine, &tx, source.incarnation(), source.mapping_version())?
+            } else {
+                state.apply(engine, &tx)?
+            };
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
             if tx.lsn == prior
                 && batch.is_empty()
@@ -480,10 +764,20 @@ async fn serve(
                 eprintln!("HIT duplicate {} {}", prior.0, state.sequence.0);
             }
             // No selection or feedback between private evaluation and durable commit.
-            bounded("authority.commit", authority.commit(batch, false)).await?;
+            let batch_rows = state.batch_rows();
+            bounded(
+                "authority.commit",
+                authority.commit(batch, false, batch_rows),
+            )
+            .await?;
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
             hit("after")?;
-            if prior != state.cut && state.sequence.0.is_multiple_of(16) {
+            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+            let hold_checkpoints =
+                env::var("ROCKSTREAM_NATIVE_FAULT").as_deref() == Ok("hold-checkpoints");
+            #[cfg(not(all(debug_assertions, feature = "test-publication-gate")))]
+            let hold_checkpoints = false;
+            if prior != state.cut && state.sequence.0.is_multiple_of(16) && !hold_checkpoints {
                 bounded("authority.flush", authority.flush()).await?;
             }
             reader.expire(
@@ -491,7 +785,7 @@ async fn serve(
                     && (state.failed == Some(tx.lsn) || (!r3_failed && state.r3_failed())),
             );
             authority.check()?;
-            source.ack(state.cut)?;
+            source.ack(state.cut, None)?;
             if prior != state.cut
                 && let Some(socket) = &trace
             {
@@ -514,6 +808,66 @@ async fn serve(
 mod inspection_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn resume_failure_closes_and_preserves_both_errors() {
+        use std::cell::Cell;
+        let closed = Cell::new(false);
+        let result = close_on_resume_error::<()>(Err("replication slot missing".into()), async {
+            closed.set(true);
+            Ok(())
+        })
+        .await;
+        assert!(closed.get());
+        assert_eq!(result.unwrap_err().to_string(), "replication slot missing");
+        let result = close_on_resume_error::<()>(Err("replication slot missing".into()), async {
+            Err("storage reserve exhausted".into())
+        })
+        .await;
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "replication slot missing; close failed: storage reserve exhausted"
+        );
+        let result =
+            close_on_resume_error(Ok(7), async { panic!("successful resume must not close") })
+                .await;
+        assert_eq!(result.unwrap(), 7);
+    }
+
+    #[test]
+    fn ready_refuses_a_full_pipe_at_deadline() -> Outcome<()> {
+        use std::os::unix::net::UnixStream;
+        let (mut writer, mut reader) = UnixStream::pair()?;
+        writer.set_nonblocking(true)?;
+        while writer.write(&[1; 4096]).is_ok() {}
+        writer.set_nonblocking(false)?;
+        let start = Instant::now();
+        assert!(ready_write(&writer, b"ready\n", start + Duration::from_millis(20)).is_err());
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(!rustix::fs::fcntl_getfl(&writer)?.contains(rustix::fs::OFlags::NONBLOCK));
+        reader.set_nonblocking(true)?;
+        let mut drained = [0; 8192];
+        loop {
+            match reader.read(&mut drained) {
+                Ok(0) => return Err("unexpected EOF".into()),
+                Ok(_) => (),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        reader.set_nonblocking(false)?;
+        ready_write(&writer, b"ready\n", Instant::now() + Duration::from_secs(2))?;
+        assert!(!rustix::fs::fcntl_getfl(&writer)?.contains(rustix::fs::OFlags::NONBLOCK));
+        let mut actual = [0; 6];
+        reader.read_exact(&mut actual)?;
+        assert_eq!(&actual, b"ready\n");
+        writer.set_nonblocking(true)?;
+        ready_write(&writer, b"again\n", Instant::now() + Duration::from_secs(2))?;
+        assert!(rustix::fs::fcntl_getfl(&writer)?.contains(rustix::fs::OFlags::NONBLOCK));
+        reader.read_exact(&mut actual)?;
+        assert_eq!(&actual, b"again\n");
+        Ok(())
+    }
+
     #[test]
     fn inspection_counts_results_and_preserves_original_shape() -> Outcome<()> {
         let (plan, schemas) = super::super::w1g_profile()?;
@@ -532,10 +886,12 @@ mod inspection_tests {
                 bytes: 0,
                 changes: vec![
                     Change {
+                        note: None,
                         old: None,
                         new: Some(Row::C(1, "North".into())),
                     },
                     Change {
+                        note: None,
                         old: None,
                         new: Some(Row::O(1, 1, 100)),
                     },
@@ -554,6 +910,34 @@ mod inspection_tests {
             "source":"a:1","cut":1,"sequence":1})
         );
         assert_eq!(counts.json()["read_state_rows"], json!(6));
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_engine_is_constructed_only_after_work_reservation() -> Outcome<()> {
+        let work = 17;
+        let mut exact = counters::Counters::default();
+        exact.begin_work();
+        exact.charge_work(LIMITS.work - work)?;
+        let mut constructed = false;
+        construct_after_seed(&mut exact, work, || {
+            constructed = true;
+            Ok(())
+        })?;
+        assert!(constructed);
+
+        let mut short = counters::Counters::default();
+        short.begin_work();
+        short.charge_work(LIMITS.work - work + 1)?;
+        let mut constructed = false;
+        assert!(
+            construct_after_seed(&mut short, work, || {
+                constructed = true;
+                Ok(())
+            })
+            .is_err()
+        );
+        assert!(!constructed);
         Ok(())
     }
 }

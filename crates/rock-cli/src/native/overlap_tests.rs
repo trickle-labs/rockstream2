@@ -23,6 +23,7 @@ fn transaction(lsn: u64, changes: Vec<Change>) -> Tx {
 
 fn insert(row: Row) -> Change {
     Change {
+        note: None,
         old: None,
         new: Some(row),
     }
@@ -30,6 +31,7 @@ fn insert(row: Row) -> Change {
 
 fn update(old: Row, new: Row) -> Change {
     Change {
+        note: None,
         old: Some(old),
         new: Some(new),
     }
@@ -100,6 +102,7 @@ async fn negative_boundary_freezes_only_r3_across_restart() -> Outcome<()> {
         vec![
             update(Row::O(3, 9, -1), Row::O(3, 9, 1)),
             Change {
+                note: None,
                 old: Some(Row::O(1, 1, -5000)),
                 new: None,
             },

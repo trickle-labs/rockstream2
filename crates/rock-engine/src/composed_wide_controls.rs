@@ -160,8 +160,12 @@ fn fallback_affected_key_work_does_not_scan_unrelated_sources() {
         .map(|n| measure(n, Control::Indexed))
         .collect();
     eprintln!("wide fallback indexed 1/10/100 {results:?}");
-    assert_eq!(results[0], results[1]);
-    assert_eq!(results[1], results[2]);
+    for (max_rows, actual) in [(10, results[1]), (100, results[2])] {
+        assert!(actual.0 <= crate::join::probe_work_ceiling(results[0].0, max_rows));
+        assert_eq!(actual.1, results[0].1);
+        assert_eq!(actual.2, results[0].2);
+        assert!(actual.3 <= results[0].3 + 8192);
+    }
     let scan = measure(100, Control::Scan);
     let copy = measure(100, Control::Copy);
     eprintln!("wide fallback synthetic scan {scan:?}, copy {copy:?}");

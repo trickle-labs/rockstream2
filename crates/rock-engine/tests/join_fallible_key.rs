@@ -350,7 +350,22 @@ fn work_and_byte_rejection_is_atomic() {
             if byte_limit {
                 bound.bytes = 9_000;
             } else {
-                bound.work = 3_000_000;
+                let mut lo = 0;
+                let mut hi = bound.work;
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let mut probe = bound;
+                    probe.work = mid;
+                    let admitted = JoinEngine::new(&p, probe).is_ok_and(|mut e| {
+                        e.apply(Epoch(0), &vec![(l.clone(), 1)], &vec![]).is_ok()
+                    });
+                    if admitted {
+                        hi = mid;
+                    } else {
+                        lo = mid + 1;
+                    }
+                }
+                bound.work = lo;
             }
             let mut engine = JoinEngine::new(&p, bound).unwrap();
             let error = if byte_limit {
@@ -468,7 +483,23 @@ fn resource_exhaustion_may_precede_invalid_source_and_is_atomic() {
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         let p = plan(false, false);
         let mut bound = limits();
-        bound.work = 3_000_000;
+        // Keep enough work to construct the plan but not process the whole
+        // invalid batch. Rejection must still leave the epoch reusable.
+        let mut lo = 0;
+        let mut hi = bound.work;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let mut probe = bound;
+            probe.work = mid;
+            let admitted = JoinEngine::new(&p, probe)
+                .is_ok_and(|mut e| e.apply(Epoch(0), &vec![], &vec![]).is_ok());
+            if admitted {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        bound.work = lo;
         let mut engine = JoinEngine::new(&p, bound).unwrap();
         let left = (0..12)
             .map(|i| (row(&schema(1), i, Some(4), Some(1)), 1))

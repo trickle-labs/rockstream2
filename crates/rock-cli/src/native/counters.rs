@@ -1,4 +1,5 @@
 //! Optional per-process diagnostic counters. These are not durable state.
+use rock_engine::JoinCountEngine;
 use serde_json::{Value, json};
 
 #[derive(Default)]
@@ -37,8 +38,56 @@ impl Access {
     }
 }
 
+#[derive(Default, serde::Serialize)]
+struct Kernels {
+    applies: usize,
+    work: usize,
+    state_rows: usize,
+    state_bytes: usize,
+    output_rows: usize,
+}
+
+impl Kernels {
+    fn record(&mut self, kernel: &JoinCountEngine<'_>, filtered: bool) -> Result<(), &'static str> {
+        let add = |a: usize, b| a.checked_add(b).ok_or("counter overflow");
+        self.applies = add(self.applies, 1)?;
+        self.work = add(self.work, kernel.last_work())?;
+        self.output_rows = add(self.output_rows, kernel.output().len())?;
+        // Each hydration step and the seed run sales first, then its filtered
+        // peer. Keep only the latest pair's resident charge across steps.
+        let (rows, bytes) = kernel.accounted_state().ok_or("kernel accounting")?;
+        if filtered {
+            self.state_rows = add(self.state_rows, rows)?;
+            self.state_bytes = add(self.state_bytes, bytes)?;
+        } else {
+            self.state_rows = rows;
+            self.state_bytes = bytes;
+        }
+        Ok(())
+    }
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct MapCharge {
+    pub state_rows: usize,
+    pub output_rows: usize,
+    pub bytes: usize,
+    pub work: usize,
+}
+
+#[derive(Default, serde::Serialize)]
+struct Replacement {
+    hydration: Kernels,
+    seed: Kernels,
+    maps: Option<MapCharge>,
+    #[serde(skip)]
+    complete: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Counters {
+    replacement: Option<Replacement>,
+    replacement_work_remaining: Option<usize>,
     unfiltered: Access,
     filtered: Access,
     source_map_accesses: usize,
@@ -51,6 +100,108 @@ pub(super) struct Counters {
 }
 
 impl Counters {
+    pub fn begin_work(&mut self) {
+        if self.replacement_work_remaining.is_none() {
+            self.replacement_work_remaining = Some(super::LIMITS.work);
+        }
+    }
+
+    pub fn begin_hydration(&mut self) {
+        if self.replacement_work_remaining.is_none() {
+            self.begin_work();
+        }
+        self.replacement = Some(Replacement::default());
+    }
+
+    pub fn hydration_work(&mut self, work: usize) -> Result<(), &'static str> {
+        if let Some(r) = &mut self.replacement {
+            r.hydration.work = r
+                .hydration
+                .work
+                .checked_add(work)
+                .ok_or("counter overflow")?;
+        }
+        Ok(())
+    }
+
+    pub fn work_limit(&self) -> usize {
+        self.replacement_work_remaining.unwrap_or(usize::MAX)
+    }
+
+    pub fn work_spent(&self) -> usize {
+        self.replacement_work_remaining
+            .map_or(0, |remaining| super::LIMITS.work - remaining)
+    }
+
+    pub fn charge_work(&mut self, work: usize) -> Result<(), &'static str> {
+        if let Some(remaining) = &mut self.replacement_work_remaining {
+            *remaining = remaining
+                .checked_sub(work)
+                .ok_or("replacement work limit")?;
+        }
+        Ok(())
+    }
+
+    pub fn charge_read_work(&mut self, work: usize) -> Result<(), &'static str> {
+        self.charge_work(work)?;
+        if let Some(r) = &mut self.replacement
+            && r.maps.is_none()
+        {
+            r.hydration.work = r
+                .hydration
+                .work
+                .checked_add(work)
+                .ok_or("counter overflow")?;
+        }
+        Ok(())
+    }
+
+    pub fn seed_work(&mut self, work: usize) -> Result<(), &'static str> {
+        self.charge_work(work)?;
+        if let Some(r) = &mut self.replacement
+            && !r.complete
+        {
+            r.seed.work = r.seed.work.checked_add(work).ok_or("counter overflow")?;
+        }
+        Ok(())
+    }
+
+    pub fn kernel(
+        &mut self,
+        kernel: &JoinCountEngine<'_>,
+        filtered: bool,
+    ) -> Result<(), &'static str> {
+        match &mut self.replacement {
+            Some(r) if r.maps.is_none() => r.hydration.record(kernel, filtered),
+            Some(r) if !r.complete => r.seed.record(kernel, filtered),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn reserve_maps(&mut self, charge: MapCharge) -> Result<(), &'static str> {
+        if let Some(remaining) = &mut self.replacement_work_remaining {
+            *remaining = remaining
+                .checked_sub(charge.work)
+                .ok_or("replacement work limit")?;
+        }
+        if let Some(r) = &mut self.replacement {
+            r.maps = Some(charge);
+        }
+        Ok(())
+    }
+
+    pub fn finish_activation(&mut self) {
+        self.replacement_work_remaining = None;
+        if let Some(r) = &mut self.replacement {
+            if r.maps.is_some() {
+                r.complete = true;
+            } else {
+                // An exact retry reused the selected operation without a new seed.
+                self.replacement = None;
+            }
+        }
+    }
+
     pub fn read(&mut self, state_rows: usize, copied_rows: usize) -> Result<(), &'static str> {
         self.read_state_rows = self
             .read_state_rows
@@ -121,7 +272,7 @@ impl Counters {
     }
 
     pub fn json(&self) -> Value {
-        json!({
+        let mut result = json!({
             "instrumented": cfg!(rockstream_w1_ladder),
             "unfiltered": if cfg!(rockstream_w1_ladder) { self.unfiltered.json() } else { Value::Null },
             "filtered": if cfg!(rockstream_w1_ladder) { self.filtered.json() } else { Value::Null },
@@ -137,7 +288,13 @@ impl Counters {
                 "r5": self.result_map_accesses[4], "orders": self.result_map_accesses[5],
                 "head_serialization_visits": self.result_map_accesses[6]
             }
-        })
+        });
+        if let Some(replacement) = &self.replacement
+            && replacement.complete
+        {
+            result["replacement"] = json!(replacement);
+        }
+        result
     }
 }
 
@@ -148,6 +305,9 @@ mod tests {
     #[test]
     fn map_counts_are_checked_and_uninstrumented_counts_are_explicit() {
         let mut counts = Counters::default();
+        counts.begin_hydration();
+        counts.finish_activation();
+        assert!(counts.replacement.is_none());
         counts.source(3).unwrap();
         counts.result(0, 5).unwrap();
         counts.read(7, 9).unwrap();

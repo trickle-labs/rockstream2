@@ -33,6 +33,7 @@ pub struct JoinCountEngine<'a> {
     input: &'a Plan,
     staged: bool,
     limits: Limits,
+    init_work: usize,
     last_work: usize,
 }
 
@@ -81,7 +82,7 @@ impl<'a> JoinCountEngine<'a> {
         if left.iter().chain(right).any(|(_, weight)| *weight != 1) {
             return Err(Error::InvalidMultiplicity);
         }
-        engine.apply_with_precharged_work(Epoch(0), left, right, input_rows)?;
+        engine.apply_with_precharged_work(Epoch(0), left, right, input_rows, limits.work)?;
         Ok(engine)
     }
 
@@ -269,18 +270,31 @@ impl<'a> JoinCountEngine<'a> {
             ..limits
         };
         let count = CountEngine::new_inner(plan, count_limits, true)?;
+        let init_work = limits
+            .work
+            .checked_sub(remaining_work)
+            .and_then(|n| n.checked_add(count.plan_work))
+            .ok_or(Error::WorkLimit)?;
         Ok(Self {
             join,
             count,
             input,
             staged,
             limits,
+            init_work,
             last_work: 0,
         })
     }
-    /// Logical work charged by the latest successful epoch application.
+    /// Logical work charged by the latest positional epoch application.
     pub fn last_work(&self) -> usize {
         self.last_work
+    }
+    /// Logical work used to validate and construct this plan's empty state.
+    pub fn init_work(&self) -> usize {
+        self.init_work
+    }
+    pub fn take_init_work(&mut self) -> usize {
+        std::mem::take(&mut self.init_work)
     }
     /// Current engine-owned logical state charge as `(rows, bytes)`.
     /// Excludes plan descriptors and allocator/container overhead.
@@ -299,6 +313,13 @@ impl<'a> JoinCountEngine<'a> {
     }
     pub fn current_results(&self) -> Result<Vec<(Row, i64)>, Error> {
         self.count.current_results()
+    }
+    /// Read current results while reporting work charged even on failure.
+    pub fn current_results_bounded(
+        &self,
+        remaining_work: usize,
+    ) -> (Result<Vec<(Row, i64)>, Error>, usize) {
+        self.count.current_results_bounded(remaining_work)
     }
     pub fn sources(&self) -> (RelationId, RelationId) {
         self.join.sources()
@@ -340,7 +361,7 @@ impl<'a> JoinCountEngine<'a> {
             self.join
                 .prepare_self_for_reducer(epoch, changes, &mut budget)?
         };
-        self.finish_epoch(epoch, joined, &mut budget)
+        self.finish_epoch(epoch, joined, &mut budget, self.limits.work)
     }
     #[allow(clippy::ptr_arg)]
     pub fn apply(
@@ -349,7 +370,18 @@ impl<'a> JoinCountEngine<'a> {
         left: &Vec<(Row, i64)>,
         right: &Vec<(Row, i64)>,
     ) -> Result<&[(Row, i64)], Error> {
-        self.apply_with_precharged_work(epoch, left, right, 0)
+        self.apply_with_precharged_work(epoch, left, right, 0, self.limits.work)
+    }
+    /// Apply within both the configured work limit and a caller's remaining work.
+    #[allow(clippy::ptr_arg)]
+    pub fn apply_bounded_work(
+        &mut self,
+        epoch: Epoch,
+        left: &Vec<(Row, i64)>,
+        right: &Vec<(Row, i64)>,
+        remaining_work: usize,
+    ) -> Result<&[(Row, i64)], Error> {
+        self.apply_with_precharged_work(epoch, left, right, 0, self.limits.work.min(remaining_work))
     }
     fn apply_with_precharged_work(
         &mut self,
@@ -357,19 +389,25 @@ impl<'a> JoinCountEngine<'a> {
         left: &Vec<(Row, i64)>,
         right: &Vec<(Row, i64)>,
         precharged_work: usize,
+        work_limit: usize,
     ) -> Result<&[(Row, i64)], Error> {
+        self.last_work = 0;
         let mut budget = Budget {
             remaining_bytes: self.limits.bytes,
-            remaining_work: self
-                .limits
-                .work
+            remaining_work: work_limit
                 .checked_sub(precharged_work)
                 .ok_or(Error::WorkLimit)?,
         };
-        let joined = self
-            .join
-            .prepare_for_reducer(epoch, left, right, &mut budget)?;
-        self.finish_epoch(epoch, joined, &mut budget)
+        let result = (|| {
+            let joined = self
+                .join
+                .prepare_for_reducer(epoch, left, right, &mut budget)?;
+            self.finish_epoch(epoch, joined, &mut budget, work_limit)
+                .map(|_| ())
+        })();
+        self.last_work = work_limit - budget.remaining_work;
+        result?;
+        Ok(self.count.output())
     }
     /// Apply one complete epoch with one batch per physical source.
     pub fn apply_sources(
@@ -385,7 +423,7 @@ impl<'a> JoinCountEngine<'a> {
             let joined = self
                 .join
                 .prepare_count_sources(epoch, batches, &mut budget, true)?;
-            return self.finish_epoch(epoch, joined, &mut budget);
+            return self.finish_epoch(epoch, joined, &mut budget, self.limits.work);
         }
         if self.join.role_state.is_empty() {
             return Err(Error::UnsupportedPlan);
@@ -393,13 +431,14 @@ impl<'a> JoinCountEngine<'a> {
         let joined = self
             .join
             .prepare_role_sources(epoch, batches, &mut budget, true)?;
-        self.finish_epoch(epoch, joined, &mut budget)
+        self.finish_epoch(epoch, joined, &mut budget, self.limits.work)
     }
     fn finish_epoch(
         &mut self,
         epoch: Epoch,
         mut joined: crate::join::JoinEpoch,
         budget: &mut Budget,
+        work_limit: usize,
     ) -> Result<&[(Row, i64)], Error> {
         if self.staged {
             joined.reducer_delta = crate::ordered_stages::apply(
@@ -426,7 +465,7 @@ impl<'a> JoinCountEngine<'a> {
         {
             return Err(Error::StateLimit);
         }
-        self.last_work = self.limits.work - budget.remaining_work;
+        self.last_work = work_limit - budget.remaining_work;
         self.join.commit_epoch(joined);
         self.count.commit_epoch(counted);
         #[cfg(any(test, rockstream_w1_ladder))]
@@ -680,12 +719,31 @@ mod tests {
         assert!(sparse.reducer_delta.is_empty());
         let sparse_bytes = high.bytes - sparse_budget.remaining_bytes;
         let sparse_work = high.work - sparse_budget.remaining_work;
+        let negative = vec![(small_left[0].0.clone(), -1)];
+        let mut retry_probe = JoinCountEngine::new(&plan, high).unwrap();
+        retry_probe
+            .apply(Epoch(0), &small_left, &small_right)
+            .unwrap();
+        let retry_work = retry_probe.last_work();
+        retry_probe.apply(Epoch(1), &negative, &vec![]).unwrap();
+        let retry_retraction_work = retry_probe.last_work();
+        let retry_ceiling = small_work
+            .max(sparse_work)
+            .max(retry_work)
+            .max(retry_retraction_work);
+        let dense_limits = Limits {
+            state_rows: 256,
+            ..high
+        };
+        let mut dense_probe = JoinCountEngine::new(&plan, dense_limits).unwrap();
+        dense_probe.apply(Epoch(0), &left, &right).unwrap();
+        assert!(retry_ceiling < dense_probe.last_work());
         for byte_limit in [true, false] {
             let mut bounded = high;
             if byte_limit {
                 bounded.bytes = small_bytes.max(sparse_bytes);
             } else {
-                bounded.work = small_work.max(sparse_work);
+                bounded.work = retry_ceiling;
             }
             let mut engine = JoinCountEngine::new(&plan, bounded).unwrap();
             let mut replay = JoinCountEngine::new(&plan, bounded).unwrap();
@@ -727,7 +785,6 @@ mod tests {
             let one = Row::new(plan.schema(), vec![Value::BigInt(1)]).unwrap();
             assert_eq!(retried, vec![(zero.clone(), -1), (one.clone(), 1)]);
             assert_eq!(retried, clean);
-            let negative = vec![(small_left[0].0.clone(), -1)];
             let retracted = engine.apply(Epoch(1), &negative, &vec![]).unwrap().to_vec();
             let clean_retracted = replay.apply(Epoch(1), &negative, &vec![]).unwrap().to_vec();
             assert_eq!(retracted, vec![(one, -1), (zero, 1)]);

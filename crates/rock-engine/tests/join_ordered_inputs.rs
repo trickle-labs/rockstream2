@@ -1,6 +1,8 @@
 //! Ordered, identity-preserving transforms on join inputs.
 use rock_algebra::{Expr, Plan, Projection, ReferenceLimits, Sources, evaluate};
 use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
+#[cfg(rockstream_w1_ladder)]
+use rock_engine::w1_observe::{self, Control, Counts};
 use rock_engine::{Error, JoinCountEngine, Limits};
 use std::collections::BTreeMap;
 fn f(id: u64, ty: LogicalType, nullable: bool) -> Field {
@@ -943,6 +945,12 @@ fn diagnostic_same_key_excluded_rows_report_fixed_work_admission() {
 fn measured_unrelated_keys_keep_fixed_epoch_work_bound() {
     let p = plan();
     let mut measures = Vec::new();
+    let probe_steps = |rows: usize| (usize::BITS - rows.leading_zeros()) as usize * 22;
+    let work_ceiling = |work_at_one_row: usize, max_rows: usize| {
+        work_at_one_row
+            .saturating_mul(probe_steps(max_rows))
+            .div_ceil(probe_steps(1))
+    };
     for background in [1usize, 10, 100] {
         let fits = |work| {
             let mut b = limits();
@@ -989,6 +997,70 @@ fn measured_unrelated_keys_keep_fixed_epoch_work_bound() {
         measures.push((background, high));
     }
     eprintln!("unrelated keys, fixed work admission: {measures:?}");
-    assert_eq!(measures[0].1, measures[1].1);
-    assert_eq!(measures[1].1, measures[2].1);
+    assert!(measures[1].1 <= work_ceiling(measures[0].1, 10));
+    assert!(measures[2].1 <= work_ceiling(measures[0].1, 100));
+    #[cfg(rockstream_w1_ladder)]
+    {
+        let measure = |background, control| {
+            let mut b = limits();
+            b.state_rows = 512;
+            let mut engine = JoinCountEngine::new(&p, b).unwrap();
+            w1_observe::set_control(Control::Indexed);
+            engine
+                .apply(Epoch(0), &vec![], &vec![(rr(7, "North"), 1)])
+                .unwrap();
+            for i in 0..background {
+                engine
+                    .apply(
+                        Epoch(i as u64 + 1),
+                        &vec![(lr(1000 + i as i64, 1000 + i as i64, Some(0), Some(true)), 1)],
+                        &vec![],
+                    )
+                    .unwrap();
+            }
+            w1_observe::set_control(control);
+            w1_observe::reset();
+            let out = Row::new(
+                p.schema(),
+                vec![Value::Text("North".into()), Value::BigInt(2)],
+            )
+            .unwrap();
+            let allocation = allocation_counter::measure(|| {
+                assert_eq!(
+                    engine
+                        .apply(
+                            Epoch(background as u64 + 1),
+                            &vec![(lr(1, 7, Some(0), Some(true)), 2)],
+                            &vec![],
+                        )
+                        .unwrap(),
+                    &[(out, 1)]
+                );
+            });
+            let work = engine.last_work();
+            let counts = w1_observe::snapshot();
+            w1_observe::set_control(Control::Indexed);
+            (work, counts, allocation.bytes_total)
+        };
+        let indexed: Vec<_> = [1, 10, 100]
+            .into_iter()
+            .map(|n| measure(n, Control::Indexed))
+            .collect();
+        let within = |actual: (usize, Counts, u64), max_rows| {
+            actual.0 <= work_ceiling(indexed[0].0, max_rows)
+                && actual.1.visits <= indexed[0].1.visits + 50
+                && actual.1.probes == indexed[0].1.probes
+                && actual.1.matches == indexed[0].1.matches
+                && actual.1.copied_bytes == indexed[0].1.copied_bytes
+                && actual.2 <= indexed[0].2 + 8192
+        };
+        assert!(within(indexed[1], 10));
+        assert!(within(indexed[2], 100));
+        let scan = measure(100, Control::Scan);
+        let copy = measure(100, Control::Copy);
+        assert!(!within(scan, 100));
+        assert!(!within(copy, 100));
+        assert!(scan.1.visits > indexed[0].1.visits + 50);
+        assert!(copy.2 > indexed[0].2 + 8192);
+    }
 }

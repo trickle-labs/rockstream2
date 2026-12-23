@@ -252,9 +252,26 @@ fn cumulative_work_limit_rejects_and_retries() {
             panic!()
         };
         let mut b = limits();
-        b.work = 4_000_000;
         let a = vec![(row(&schema(1), 1, Some(1)), 1)];
         let c = vec![(row(&schema(3), 1, Some(1)), 1)];
+        // Preserve both controls at their exact shared admission boundary.
+        let mut lo = 0;
+        let mut hi = b.work;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let mut probe = b;
+            probe.work = mid;
+            let direct_ok = rock_engine::JoinEngine::new(join, probe)
+                .is_ok_and(|mut e| e.apply(Epoch(0), &a, &c).is_ok());
+            let partial_ok = JoinCountEngine::new(&p, probe)
+                .is_ok_and(|mut e| e.apply(Epoch(0), &a, &vec![]).is_ok());
+            if direct_ok && partial_ok {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        b.work = lo;
         let mut direct = rock_engine::JoinEngine::new(join, b).unwrap();
         assert_eq!(direct.apply(Epoch(0), &a, &c).unwrap().len(), 1);
         let mut e = JoinCountEngine::new(&p, b).unwrap();

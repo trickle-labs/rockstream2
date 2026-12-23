@@ -354,10 +354,24 @@ fn paired_work_and_state_exhaustion_leave_both_sources_at_the_old_epoch() {
     let (p, left, right) = ungrouped(2);
     let l = Row::new(&left, vec![Value::BigInt(1)]).unwrap();
     let r = amount(&right, Some(1));
+    let mut lo = 0;
+    let mut hi = limits().work;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let mut probe = limits();
+        probe.work = mid;
+        let admitted = JoinCountEngine::new(&p, probe)
+            .is_ok_and(|mut e| e.apply(Epoch(0), &vec![], &vec![(r.clone(), 1)]).is_ok());
+        if admitted {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
     for (bounds, error) in [
         (
             Limits {
-                work: 2_500_000,
+                work: lo,
                 ..limits()
             },
             Error::WorkLimit,

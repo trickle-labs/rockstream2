@@ -57,6 +57,7 @@ impl Store {
             keys,
             role,
             &self.entries,
+            self.rows,
             budget,
             role.map(|_| &mut deferred),
         )?;
@@ -88,7 +89,10 @@ fn account_prepared<'a>(
     budget: &mut Budget,
 ) -> Result<(), Error> {
     for p in items {
-        charge_probe(budget, &p.key, &p.row)?;
+        let max_rows = (*rows)
+            .checked_add(usize::from(p.old == 0 && p.new != 0))
+            .ok_or(Error::StateLimit)?;
+        charge_probe(budget, &p.key, &p.row, max_rows)?;
         if p.old == 0 && p.new != 0 {
             *rows = rows.checked_add(1).ok_or(Error::StateLimit)?;
             *peak = peak.checked_add(1).ok_or(Error::StateLimit)?;
@@ -133,7 +137,18 @@ const NODE_FIXED: usize = 15 * size_of::<usize>();
 const OUTER_NODE: usize = NODE_FIXED + 11 * size_of::<(Key, BTreeMap<Row, Stored>)>();
 const INNER_NODE: usize = NODE_FIXED + 11 * size_of::<(Row, Stored)>();
 const ENTRY_BYTES: usize = 2 * (OUTER_NODE + INNER_NODE);
-const PROBE_STEPS: usize = 32 * usize::BITS as usize;
+// Each arrangement lookup visits two B-tree levels with at most 11 keys per
+// node. A nonempty internal node has at least two children, so `rows` entries
+// bound each map's search depth by ceil(log2(rows + 1)).
+fn probe_steps(rows: usize) -> usize {
+    (usize::BITS - rows.leading_zeros()) as usize * 22
+}
+#[cfg(test)]
+pub(super) fn probe_work_ceiling(work_at_one_row: usize, max_rows: usize) -> usize {
+    work_at_one_row
+        .saturating_mul(probe_steps(max_rows))
+        .div_ceil(probe_steps(1))
+}
 pub(super) const RESULT_NODE: usize = 2 * (NODE_FIXED + 11 * size_of::<(Row, Stored)>());
 
 pub(super) struct Prepared {
@@ -598,7 +613,7 @@ impl<'a> JoinEngine<'a> {
             self.last_work = self.limits.work - budget.remaining_work;
         }
         self.commit_epoch(prepared);
-        #[cfg(test)]
+        #[cfg(any(test, rockstream_w1_ladder))]
         crate::w1_observe::scan_if_enabled(self);
         Ok(&self.output)
     }
@@ -685,7 +700,16 @@ impl<'a> JoinEngine<'a> {
             budget.work(row.values().len().checked_add(1).ok_or(Error::WorkLimit)?)?;
             budget.bytes(row.allocated_bytes().ok_or(Error::ByteLimit)?)?;
         }
-        let _ = prepare_impl(batch, schema, keys, None, state, budget, None)?;
+        let _ = prepare_impl(
+            batch,
+            schema,
+            keys,
+            None,
+            state,
+            self.state_rows,
+            budget,
+            None,
+        )?;
         Ok(())
     }
 
@@ -964,6 +988,7 @@ impl<'a> JoinEngine<'a> {
             &self.left_keys,
             Some(left_plan),
             &self.left,
+            self.state_rows,
             budget,
             self.left_derived.then_some(&mut deferred_overflow),
         )?;
@@ -976,6 +1001,7 @@ impl<'a> JoinEngine<'a> {
                 &self.right_keys,
                 Some(right_plan),
                 &self.right,
+                self.state_rows,
                 budget,
                 self.right_derived.then_some(&mut deferred_overflow),
             )?
@@ -1049,6 +1075,7 @@ impl<'a> JoinEngine<'a> {
             r,
             &self.left,
             right_state,
+            self.state_rows,
             budget,
             |p, row, counts, left_change, budget| {
                 emit(
@@ -1504,6 +1531,14 @@ fn input_passes(plan: &Plan, row: &Row, budget: &mut Budget) -> Result<bool, Err
 }
 
 pub(super) fn charge_result_probe(budget: &mut Budget, row: &Row) -> Result<(), Error> {
+    charge_result_probe_at_rows(budget, row, usize::MAX)
+}
+
+pub(super) fn charge_result_probe_at_rows(
+    budget: &mut Budget,
+    row: &Row,
+    rows: usize,
+) -> Result<(), Error> {
     budget.work(row.values().len().checked_add(1).ok_or(Error::WorkLimit)?)?;
     let (allocated, numeric_count) = row
         .allocated_bytes_and_numeric_count()
@@ -1512,7 +1547,8 @@ pub(super) fn charge_result_probe(budget: &mut Budget, row: &Row) -> Result<(), 
         .checked_add(size_of::<(Row, Stored)>() + size_of::<usize>())
         .and_then(|n| n.checked_add(rock_core::numeric_comparison_work_for_count(numeric_count)?))
         .ok_or(Error::WorkLimit)?;
-    budget.work(bytes.checked_mul(PROBE_STEPS).ok_or(Error::WorkLimit)?)
+    let steps = (usize::BITS - rows.leading_zeros()) as usize * 11;
+    budget.work(bytes.checked_mul(steps).ok_or(Error::WorkLimit)?)
 }
 
 fn field_index(schema: &Schema, id: FieldId) -> usize {
@@ -1636,7 +1672,12 @@ pub(super) fn charge_compare(budget: &mut Budget, key: &Key, row: &Row) -> Resul
     )
 }
 
-pub(super) fn charge_probe(budget: &mut Budget, key: &Key, row: &Row) -> Result<(), Error> {
+pub(super) fn charge_probe(
+    budget: &mut Budget,
+    key: &Key,
+    row: &Row,
+    rows: usize,
+) -> Result<(), Error> {
     budget.work(
         key.len()
             .checked_add(row.values().len())
@@ -1659,7 +1700,11 @@ pub(super) fn charge_probe(budget: &mut Budget, key: &Key, row: &Row) -> Result<
             )
         })
         .ok_or(Error::WorkLimit)?;
-    budget.work(bytes.checked_mul(PROBE_STEPS).ok_or(Error::WorkLimit)?)
+    budget.work(
+        bytes
+            .checked_mul(probe_steps(rows))
+            .ok_or(Error::WorkLimit)?,
+    )
 }
 pub(super) fn prepare(
     batch: &[(Row, i64)],
@@ -1667,9 +1712,12 @@ pub(super) fn prepare(
     indices: &[usize],
     key_plan: Option<&Plan>,
     state: &Arrangement,
+    row_limit: usize,
     budget: &mut Budget,
 ) -> Result<Vec<Prepared>, Error> {
-    prepare_impl(batch, schema, indices, key_plan, state, budget, None)
+    prepare_impl(
+        batch, schema, indices, key_plan, state, row_limit, budget, None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1679,6 +1727,7 @@ pub(super) fn prepare_impl(
     indices: &[usize],
     key_plan: Option<&Plan>,
     state: &Arrangement,
+    state_rows: usize,
     budget: &mut Budget,
     mut deferred: Option<&mut bool>,
 ) -> Result<Vec<Prepared>, Error> {
@@ -1752,9 +1801,14 @@ pub(super) fn prepare_impl(
                 }
             }
         }
-        charge_probe(budget, &key, &c.row)?;
-        observe!(probes, 1);
-        let stored = state.get(&key).and_then(|b| b.get(&c.row));
+        budget.work(1)?;
+        let stored = if state.is_empty() {
+            None
+        } else {
+            charge_probe(budget, &key, &c.row, state_rows)?;
+            observe!(probes, 1);
+            state.get(&key).and_then(|b| b.get(&c.row))
+        };
         let old = stored.map_or(0, Stored::multiplicity);
         let charge = stored.map_or(0, |entry| entry.charge);
         let value = i128::from(old)
@@ -1786,11 +1840,14 @@ pub(super) fn prepare_impl(
                 .ok_or(Error::WorkLimit)?,
         )?;
         let mut key_size = key_bytes(&prepared[i].key)?;
-        charge_probe(budget, &prepared[i].key, &prepared[i].row)?;
-        observe!(probes, 1);
-        if let Some((existing, _)) = state.get_key_value(&prepared[i].key) {
-            budget.work(existing.len().checked_add(1).ok_or(Error::WorkLimit)?)?;
-            key_size = key_size.max(key_bytes(existing)?);
+        budget.work(1)?;
+        if !state.is_empty() {
+            charge_probe(budget, &prepared[i].key, &prepared[i].row, state_rows)?;
+            observe!(probes, 1);
+            if let Some((existing, _)) = state.get_key_value(&prepared[i].key) {
+                budget.work(existing.len().checked_add(1).ok_or(Error::WorkLimit)?)?;
+                key_size = key_size.max(key_bytes(existing)?);
+            }
         }
         for p in &prepared {
             charge_compare(budget, &p.key, &p.row)?;
@@ -1812,6 +1869,7 @@ pub(super) fn visit_changed_pairs(
     r: &[Prepared],
     left_state: &Arrangement,
     right_state: &Arrangement,
+    state_rows: usize,
     budget: &mut Budget,
     mut visit: impl FnMut(&Prepared, &Row, (i64, i64), bool, &mut Budget) -> Result<(), Error>,
 ) -> Result<(), Error> {
@@ -1819,13 +1877,16 @@ pub(super) fn visit_changed_pairs(
         if has_null(&p.key) {
             continue;
         }
-        charge_probe(budget, &p.key, &p.row)?;
-        observe!(probes, 1);
-        if let Some(bucket) = right_state.get(&p.key) {
-            for (row, stored) in bucket {
-                let old = stored.multiplicity();
-                let new = prepared_count(r, &p.key, row, old, budget)?;
-                visit(p, row, (old, new), true, budget)?;
+        budget.work(1)?;
+        if !right_state.is_empty() {
+            charge_probe(budget, &p.key, &p.row, state_rows)?;
+            observe!(probes, 1);
+            if let Some(bucket) = right_state.get(&p.key) {
+                for (row, stored) in bucket {
+                    let old = stored.multiplicity();
+                    let new = prepared_count(r, &p.key, row, old, budget)?;
+                    visit(p, row, (old, new), true, budget)?;
+                }
             }
         }
     }
@@ -1833,13 +1894,16 @@ pub(super) fn visit_changed_pairs(
         if has_null(&p.key) {
             continue;
         }
-        charge_probe(budget, &p.key, &p.row)?;
-        observe!(probes, 1);
-        if let Some(bucket) = left_state.get(&p.key) {
-            for (row, stored) in bucket {
-                let old = stored.multiplicity();
-                let new = prepared_count(l, &p.key, row, old, budget)?;
-                visit(p, row, (old, new), false, budget)?;
+        budget.work(1)?;
+        if !left_state.is_empty() {
+            charge_probe(budget, &p.key, &p.row, state_rows)?;
+            observe!(probes, 1);
+            if let Some(bucket) = left_state.get(&p.key) {
+                for (row, stored) in bucket {
+                    let old = stored.multiplicity();
+                    let new = prepared_count(l, &p.key, row, old, budget)?;
+                    visit(p, row, (old, new), false, budget)?;
+                }
             }
         }
         for left in l {
@@ -2044,6 +2108,15 @@ mod self_join_locality_tests {
     use rock_core::{Field, LogicalType};
 
     #[test]
+    fn arrangement_probe_bound_tracks_the_maximum_tree_depth() {
+        assert_eq!(probe_steps(0), 0);
+        assert_eq!(probe_steps(1), 22);
+        assert_eq!(probe_steps(256), 198);
+        assert_eq!(probe_steps(2048), 264);
+        assert_eq!(probe_steps(usize::MAX), usize::BITS as usize * 22);
+    }
+
+    #[test]
     fn different_key_self_join_charged_work_is_independent_of_unrelated_rows() {
         let schema = Schema::new(vec![
             Field {
@@ -2087,7 +2160,7 @@ mod self_join_locality_tests {
         };
         let row = |a, b| Row::new(&schema, vec![Value::BigInt(a), Value::BigInt(b)]).unwrap();
         let mut used = Vec::new();
-        for unrelated in [0, 128] {
+        for unrelated in [0, 1, 128] {
             let mut e = JoinEngine::new(&plan, limits).unwrap();
             for i in 0..unrelated {
                 e.apply_self(Epoch(i as u64), &vec![(row(10_000 + i, 20_000 + i), 1)])
@@ -2104,9 +2177,10 @@ mod self_join_locality_tests {
             assert_eq!(prepared.output.len(), 2);
             used.push(limits.work - budget.remaining_work);
         }
-        assert_eq!(
-            used[0], used[1],
-            "unrelated rows must not increase logical work charge"
+        assert!(used[0] < used[1], "empty arrangements skip actual lookups");
+        assert!(
+            used[2] <= probe_work_ceiling(used[1], 128),
+            "work must remain within the maximum B-tree probe-depth growth"
         );
     }
 }
