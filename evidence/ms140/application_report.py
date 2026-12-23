@@ -352,7 +352,8 @@ def reduce_case(rows, campaign, expected, pins):
                    and m.get('status') in (200, 204) and type(m.get('keys')) is list
                    and type(m.get('before')) is dict and type(m.get('after')) is dict
                    for k in m['keys'] if m['before'].get(k) is not None and m['after'].get(k) is None}
-        need(valid_keys and set(eligible) <= deleted and set(eligible).isdisjoint(inv),
+        need(valid_keys and set(eligible) <= deleted and set(eligible).isdisjoint(stocks['initial'])
+             and type(staged.get('newer')) is str and staged['newer'] in stocks['initial'],
              'reclamation disappearance unverified')
         need(staged.get('objects') == failed.get('objects_before') == 256
              and type(failed.get('objects_after_failure')) is int and failed['objects_after_failure'] >= 192

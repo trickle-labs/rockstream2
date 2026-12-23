@@ -323,8 +323,10 @@ class Controls(unittest.TestCase):
                                        started_ns=3, ended_ns=4, outcome='response', delivery='delivered', status=403))
         close['mutations'].append(dict(method='DELETE', keys=['private'], before={'private': 3}, after={'private': None},
                                        started_ns=5, ended_ns=6, outcome='response', delivery='delivered', status=204))
-        close['inventory'] = {}
-        close['stats'].update(live_count=0, live_bytes=0)
+        close['mutations'].append(dict(method='PUT', keys=['other'], before={'other': None}, after={'other': 3},
+                                       started_ns=7, ended_ns=8, outcome='response', delivery='delivered', status=200))
+        close['inventory'] = {'other': 3}
+        close['stats'].update(peak_count=2)
         # The first normal drain precedes the injected failure; closes are incremental.
         initial_close = copy.deepcopy(close)
         initial_close['mutations'] = initial_close['mutations'][:1]
@@ -341,6 +343,18 @@ class Controls(unittest.TestCase):
                 self.assertEqual(result['status'], 'observed', result['issues'])
                 self.assertNotIn('private', str(result))
                 self.assertEqual(report.reduce_case([r for r in rows if r['event'] != required], campaign, case, PINS)['status'], 'incomplete')
+        for key, method, size, before, code in [('private', 'PUT', 0, None, 200), ('other', 'DELETE', None, 3, 204)]:
+            broken = copy.deepcopy(reclaim)
+            final = [r for r in broken if r['event'] == 'ms140_store_close'][-1]
+            final['mutations'].append(dict(method=method, keys=[key], before={key: before}, after={key: size},
+                                           started_ns=9, ended_ns=10, outcome='response', delivery='delivered', status=code))
+            inv = final['inventory']
+            if size is None:
+                del inv[key]
+            else:
+                inv[key] = size
+            final['stats'].update(live_count=len(inv), live_bytes=sum(inv.values()))
+            self.assertEqual(report.reduce_case(broken, 'reclaim', 'failed-aged-delete-recovery', PINS)['status'], 'incomplete')
         broken = copy.deepcopy(reclaim)
         [r for r in broken if r['event'] == 'ms140_store_close'][0]['stats']['failed_deletes'] = 1
         self.assertEqual(report.reduce_case(broken, 'reclaim', 'failed-aged-delete-recovery', PINS)['status'], 'incomplete')
