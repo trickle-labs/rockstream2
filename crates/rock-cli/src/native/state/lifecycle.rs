@@ -1270,7 +1270,8 @@ impl State {
         let at = self.boundary();
         let l = self.lifecycle.as_mut().ok_or("no lifecycle")?;
         l.begin(false)?;
-        l.cancel(at, why)
+        l.cancel(at, why)?;
+        self.trim_delivery()
     }
 
     pub(in crate::native) fn begin_delivery(&mut self) -> Outcome<()> {
@@ -1355,6 +1356,8 @@ impl State {
         }
         if creating {
             self.activate_delivery(crate::native::subscription::now()?)?;
+        } else {
+            self.trim_delivery()?;
         }
         Ok(())
     }

@@ -32,7 +32,12 @@ impl Session<'_> {
             d.head()?.logical,
         ))?;
         let tag = hmac::sign(delivery_key()?, &bytes);
-        let mut binding = String::with_capacity(64);
+        // SnapshotBegin must identify the output schema before any row is decoded.
+        let mut binding = match d.target {
+            Target::Sales => String::from("v1.sales."),
+            Target::Group => String::from("v1.orders-balances."),
+            Target::View => format!("v1.view.{}.", d.query),
+        };
         for b in tag.as_ref() {
             write!(binding, "{b:02x}")?;
         }

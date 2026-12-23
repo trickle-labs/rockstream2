@@ -228,6 +228,17 @@ impl State {
                 .is_some_and(|d| ms < d.ms || d.slots.iter().any(|s| s.live() && !s.expired(ms)))
     }
 
+    pub(super) fn trim_delivery(&mut self) -> Outcome<()> {
+        if let Some(d) = self.delivery.as_mut() {
+            let upper = d
+                .history
+                .last()
+                .map_or(Position(0), |v| v.delivery_sequence);
+            d.trim(crate::native::subscription::now()?, upper)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn activate_delivery(&mut self, ms: u64) -> Outcome<()> {
         if let Some(d) = self.delivery.as_mut()
             && d.target == Target::View
@@ -418,20 +429,22 @@ impl State {
         };
         let activated = prior.target_sealed() && !self.target_sealed();
         if kind == "lifecycle" {
-            if !activated {
-                return a == b;
+            if growth != 0 || a.grants != b.grants {
+                return false;
             }
-            if growth != 0
-                || a.grants != b.grants
-                || b.history.len() != 1
-                || prior.awaiting_retirement(b.ms)
-                || !b.head().is_ok_and(|h| {
-                    h.logical == h.physical
-                        && h.parent.0 == 0
-                        && Some(h.physical.0) == self.physical_generation()
-                        && Output::select(self, b.target).is_ok_and(|q| q == h.rows)
-                })
-            {
+            if activated {
+                if b.history.len() != 1
+                    || prior.awaiting_retirement(b.ms)
+                    || !b.head().is_ok_and(|h| {
+                        h.logical == h.physical
+                            && h.parent.0 == 0
+                            && Some(h.physical.0) == self.physical_generation()
+                            && Output::select(self, b.target).is_ok_and(|q| q == h.rows)
+                    })
+                {
+                    return false;
+                }
+            } else if a.history.last() != b.history.last() || !a.history.ends_with(&b.history) {
                 return false;
             }
         }

@@ -526,11 +526,17 @@ fn view_replacement_keeps_old_frames_and_drop_seals_only_the_old_generation() ->
     assert!(s.run_step(1, true)?);
     select(&mut s, Activate(1, SourceEnd(1)))?;
     let pin = ask(&mut s, "protect 1", true)?;
+    assert_eq!(pin["physical"], 1);
+    assert_eq!(pin["logical"], 1);
+    assert_eq!(pin["sequence"], 1);
+    assert_eq!(pin["xid"], 0);
+    assert_eq!(pin["mapping"], 1);
     let initial_pin = recover(&s)?;
     assert!(initial_pin.delivery_follows(&empty, "gap"));
     let reg = ask(&mut s, "sub 0 0 1 register", true)?;
     let start = format!("sub 0 1 0 pull {}", reg["token"].as_str().unwrap());
     let first = ask(&mut s, &start, false)?;
+    assert!(first["binding"].as_str().unwrap().starts_with("v1.view.1."));
     assert_eq!(first["kind"], "begin");
     select(&mut s, Build(2, 1, SourceEnd(1)))?;
     assert_eq!(ask(&mut s, &start, false)?, first);
@@ -646,6 +652,42 @@ fn inactive_view_controls_before_first_build() -> Outcome<()> {
     for operation in ["renew", "cancel", "ack partial"] {
         let cmd = format!("sub 0 0 1 {operation}");
         assert_eq!(command(&mut state, &cmd, ms, false)?["error"], "inactive");
+    }
+    Ok(())
+}
+
+#[test]
+fn lifecycle_turns_retire_expired_copies_without_a_source_write() -> Outcome<()> {
+    use crate::native::state::lifecycle::{Control::Build, Reason};
+    for abort in [false, true] {
+        let mut s = seed()?;
+        let now = subscription::now()?;
+        command(&mut s, "sub 0 0 1 register", now, true)?;
+        command(&mut s, "protect 1", now, true)?;
+        let build = Build(1, 0, SourceEnd(1));
+        if abort {
+            s.select(build, 1)?;
+            s.control_batch()?;
+        }
+        // Age the selected protection without sleeping or advancing the shared clock.
+        let mut d = serde_json::to_value(s.delivery.as_ref().unwrap())?;
+        for field in ["/ms", "/slots/0/created", "/pin/created"] {
+            *d.pointer_mut(field).unwrap() = json!(now - 120_000);
+        }
+        d["slots"][0]["renewed"] = json!(0);
+        s.delivery = Some(serde_json::from_value(d)?);
+        let parent = recover(&s)?;
+        if abort {
+            s.abort_view(Reason::Capacity)?;
+        } else {
+            s.select(build, 1)?;
+        }
+        s.control_batch()?;
+        let next = recover(&s)?;
+        next.check_selected_parent(&parent, "test", 1)?;
+        let d = next.delivery.as_ref().unwrap();
+        assert_eq!(d.slots[0].status, Status::Expired);
+        assert!(serde_json::to_value(&d.pin)?["copy"].is_null());
     }
     Ok(())
 }

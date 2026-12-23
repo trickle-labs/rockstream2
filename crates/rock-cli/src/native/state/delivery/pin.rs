@@ -163,9 +163,14 @@ impl State {
             return Ok((json!({"status":"released","id":n}), changed));
         }
         let v = d.pin.copy.as_ref().ok_or("missing protected result")?;
-        Ok((
-            json!({"status":"protected","id":n,"cut":v.cut,"rows":v.rows.read()?}),
-            changed,
-        ))
+        let mut response = json!({"status":"protected","id":n,"cut":v.cut,"rows":v.rows.read()?});
+        if d.target == Target::View {
+            response["logical"] = json!(v.logical);
+            response["physical"] = json!(v.physical);
+            response["sequence"] = json!(v.delivery_sequence);
+            response["xid"] = json!(v.xid);
+            response["mapping"] = json!(v.mapping);
+        }
+        Ok((response, changed))
     }
 }
