@@ -1237,7 +1237,7 @@ def checkpoint_state(value):
     result = {}
     for item in value.split(","):
         checkpoint_id, manifest_id, expiry = item.split(":")
-        result[(int(checkpoint_id), int(manifest_id))] = None if expiry == "-" else int(expiry)
+        result[(str(checkpoint_id), int(manifest_id))] = None if expiry == "-" else int(expiry)
     return result
 
 
@@ -1250,7 +1250,7 @@ def expected_checkpoint_state(refs):
             if expire_time is None
             else int(datetime.fromisoformat(expire_time.replace("Z", "+00:00")).timestamp() * 1000)
         )
-        result[(int(checkpoint["id"]), int(checkpoint["manifest_id"]))] = expiry
+        result[(str(checkpoint["id"]), int(checkpoint["manifest_id"]))] = expiry
     return result
 
 
