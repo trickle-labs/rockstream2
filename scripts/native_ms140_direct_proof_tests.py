@@ -69,7 +69,8 @@ class FakeBucket:
 class FakeBase:
     def __init__(self, run, test):
         self.run, self.test = run, test
-        self.equal = test.assertEqual
+        from native_lifecycle_fixture import base
+        self.equal = base.equal
         self.line = lambda pipe: pipe.readline().rstrip("\n")
 
     def commit(self, sql, statement):

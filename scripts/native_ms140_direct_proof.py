@@ -86,7 +86,7 @@ def _check(ask, run, base, proof, state):
         base.equal(ask(name), state[name])
     expected = sales(state)
     query_bag = sql_matrix.snapshot(run.sql, QUERY, state["lineage"]["images"])
-    base.equal(query_bag, Counter(expected))
+    proof.require(query_bag == Counter(expected), "direct query differs from raw sales")
     proof.record("ms140_direct_results", cut=state["cut"], rows=state["sales"]["rows"],
                  lineage_receipt=state["lineage"]["receipt"])
     return expected
