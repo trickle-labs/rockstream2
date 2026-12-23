@@ -4,6 +4,7 @@ use super::{Outcome, Sale, SourceEnd, State, bounded_sequence, to_vec};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+mod pin;
 mod protocol;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
@@ -13,7 +14,7 @@ struct Generation(u64);
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 struct RequestId(u64);
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Version {
     delivery_sequence: Position,
@@ -78,6 +79,7 @@ pub(in crate::native) struct Delivery {
     revision: u64,
     ms: u64,
     slots: [Slot; 3],
+    pin: pin::Pin,
     #[serde(deserialize_with = "bounded_sequence::<_, Version, 4>")]
     history: Vec<Version>,
 }
@@ -107,6 +109,7 @@ impl Delivery {
             return Err("delivery clock regression".into());
         }
         self.ms = ms;
+        self.pin.trim(ms);
         for slot in &mut self.slots {
             if slot.live()
                 && (slot.expired(ms)
@@ -136,6 +139,7 @@ impl State {
             revision: 0,
             ms: 0,
             slots: Default::default(),
+            pin: Default::default(),
             history: Vec::with_capacity(4),
         });
         Ok(())
@@ -232,23 +236,9 @@ impl State {
             return Err("invalid delivery chain".into());
         }
         for v in &d.history {
-            if v.delivery_sequence.0 == 0
-                || v.cut <= v.parent
-                || (v.parent.0 == 0) != (v.delivery_sequence.0 == 1)
-                || v.rows.len() > 16
-                || v.rows.windows(2).any(|p| p[0].0 >= p[1].0)
-                || v.rows.iter().any(|(k, n, c)| {
-                    k.len() > 32
-                        || k.contains('\0')
-                        || !(1..=31).contains(n)
-                        || c.len() > 40
-                        || !c.parse::<i128>().is_ok_and(|x| x.to_string() == *c)
-                })
-            {
-                return Err("invalid delivery rows".into());
-            }
+            v.validate()?;
         }
-        let mut requests = 0_u64;
+        let mut requests = d.pin.validate(d)?;
         for s in d.slots {
             requests = requests
                 .checked_add(s.request.0)
@@ -283,7 +273,8 @@ impl State {
         let (Some(a), Some(b)) = (&prior.delivery, &self.delivery) else {
             return !self.delivering() && !prior.delivering();
         };
-        if a.installation != b.installation
+        if !b.pin.follows(a, b, kind == "gap")
+            || a.installation != b.installation
             || a.ms > b.ms
             || self.binding_source() != prior.binding_source()
             || a.history
@@ -373,3 +364,24 @@ impl Slot {
 
 #[cfg(test)]
 mod tests;
+
+impl Version {
+    fn validate(&self) -> Outcome<()> {
+        if self.delivery_sequence.0 == 0
+            || self.cut <= self.parent
+            || (self.parent.0 == 0) != (self.delivery_sequence.0 == 1)
+            || self.rows.len() > 16
+            || self.rows.windows(2).any(|p| p[0].0 >= p[1].0)
+            || self.rows.iter().any(|(k, n, c)| {
+                k.len() > 32
+                    || k.contains('\0')
+                    || !(1..=31).contains(n)
+                    || c.len() > 40
+                    || !c.parse::<i128>().is_ok_and(|x| x.to_string() == *c)
+            })
+        {
+            return Err("invalid delivery rows".into());
+        }
+        Ok(())
+    }
+}

@@ -44,7 +44,7 @@ fn bounded_json(value: &impl Serialize, capacity: usize, prefix: &[u8]) -> Outco
 
 const DOMAIN: &[u8] = b"rockstream/ms140/head/v1\0";
 const DATA: usize = 52 << 10;
-const DELIVERY: usize = 4 * 8192 + 4096 - 160;
+pub(super) const DELIVERY: usize = 5 * 8192 + 4096 - 160;
 
 impl State {
     pub(in crate::native) fn delivering(&self) -> bool {

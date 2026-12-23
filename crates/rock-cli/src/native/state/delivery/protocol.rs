@@ -158,6 +158,9 @@ impl State {
         if cmd.len() > 2048 {
             return reject("delivery unavailable");
         }
+        if let Some((op @ ("protect" | "protected" | "release"), arg)) = cmd.split_once(' ') {
+            return self.pin_request(op, arg, ms);
+        }
         let mut parts = cmd.split(' ');
         let (Some("sub"), Some(index), Some(generation), Some(request), Some(operation)) = (
             parts.next(),

@@ -5,6 +5,10 @@ use rock_engine::JoinCountEngine;
 const SOURCE: &str = "ms110:1:13:1:postgres:2:wfpub:3:4:5:wfslot:1";
 
 fn seed() -> Outcome<State> {
+    Ok(start()?.0)
+}
+
+fn start() -> Outcome<(State, Engine)> {
     subscription::test_key();
     let mut s = State::new_overlap(SOURCE.into(), 5);
     s.init_application(rock_sql::ApplicationQuery::Left);
@@ -32,7 +36,7 @@ fn seed() -> Outcome<State> {
                 .collect(),
         },
     )?;
-    Ok(s)
+    Ok((s, engine))
 }
 
 fn command(s: &mut State, cmd: &str, ms: u64, write: bool) -> Outcome<Value> {
@@ -137,5 +141,58 @@ fn snapshot_ack_requires_end_and_resolves_lost_reply() -> Outcome<()> {
     let pull = format!("sub 0 1 0 pull {}", token.as_str().unwrap());
     assert_eq!(command(&mut cold, &pull, ms, false)?["status"], "current");
     assert!(!cold.check_release(&pull, ms + 60_000)?);
+    Ok(())
+}
+
+#[test]
+fn pin_survives_suffix_collection_then_releases_or_expires() -> Outcome<()> {
+    let (mut s, mut engine) = start()?;
+    let ms = subscription::now()?;
+    let parent = recover(&s)?;
+    let first = command(&mut s, "protect 1", ms, true)?;
+    assert_eq!(
+        first,
+        json!({"status":"protected","id":1,"cut":1,"rows":[["North",1,"42"]]})
+    );
+    let previous = recover(&s)?;
+    previous.check_selected_parent(&parent, "test", 1)?;
+    assert_eq!(command(&mut s, "protect 1", ms, false)?, first);
+    assert_eq!(
+        command(&mut s, "protect 2", ms, false)?["error"],
+        "pin capacity"
+    );
+    s.apply(
+        &mut engine,
+        &Tx {
+            xid: 1,
+            lsn: SourceEnd(2),
+            bytes: 0,
+            changes: vec![Change {
+                old: Some(Row::O(1, 1, 42)),
+                new: Some(Row::O(1, 1, 43)),
+                note: None,
+            }],
+        },
+    )?;
+    let mut cold = recover(&s)?;
+    assert!(cold.delivery.as_ref().unwrap().find(Position(1)).is_err());
+    let now = subscription::now()?;
+    assert_eq!(command(&mut cold, "protected 1", now, false)?, first);
+    let released = command(&mut s, "release 1", now, true)?;
+    assert_eq!(command(&mut s, "release 1", now, false)?, released);
+    recover(&s)?.check_selected_parent(&cold, "test", 1)?;
+    assert_eq!(
+        command(&mut s, "protected 1", now, false)?["error"],
+        "RS_SNAPSHOT_EXPIRED"
+    );
+    assert_eq!(command(&mut s, "protect 2", now, true)?["cut"], 2);
+    assert!(s.pin_release_valid(now + 119_999)?);
+    assert!(!s.pin_release_valid(now + 120_000)?);
+    assert_eq!(
+        command(&mut s, "protected 2", now + 120_000, false)?["error"],
+        "RS_SNAPSHOT_EXPIRED"
+    );
+    command(&mut s, "protect 3", now + 120_000, true)?;
+    recover(&s)?.check_selected_parent(&cold, "test", 1)?;
     Ok(())
 }

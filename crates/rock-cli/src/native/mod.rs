@@ -849,7 +849,13 @@ async fn serve(
             online::tick(authority, state).await?;
         }
         match inbox.try_recv() {
-            Ok(cmd) if state.delivering() && cmd.starts_with("sub ") => {
+            Ok(cmd)
+                if state.delivering()
+                    && matches!(
+                        cmd.split_once(' '),
+                        Some(("sub" | "protect" | "protected" | "release", _))
+                    ) =>
+            {
                 outbox.try_send(subscription::request(authority, state, &cmd).await?)?;
             }
             Ok(cmd) if cmd.len() >= 64 => {

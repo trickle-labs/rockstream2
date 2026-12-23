@@ -46,7 +46,7 @@ struct StateHead {
     delivery: Option<super::super::delivery::Delivery>,
 }
 
-const MAX_DELIVERY_BYTES: usize = 36 * 1024 - 160;
+const MAX_DELIVERY_BYTES: usize = super::super::seal::DELIVERY;
 
 #[derive(Deserialize)]
 struct Overlap {

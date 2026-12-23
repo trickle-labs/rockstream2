@@ -96,6 +96,9 @@ pub(super) async fn request(a: &Authority, s: &mut State, cmd: &str) -> Outcome<
     if result.get("token").is_some() && !s.check_release(cmd, now()?)? {
         return Ok(json!({"error":"RS_CURSOR_EXPIRED"}));
     }
+    if result["status"] == "protected" && !s.pin_release_valid(now()?)? {
+        return Ok(json!({"error":"RS_SNAPSHOT_EXPIRED"}));
+    }
     Ok(result)
 }
 
