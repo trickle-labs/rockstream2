@@ -9,6 +9,7 @@ from collections import Counter
 from pathlib import Path
 
 from native_ms140_app import Client
+from native_ms140_supervisor import Supervisor
 from native_ms140_oracle import boundary
 
 MEMBERS = ('orders', 'balances')
@@ -141,11 +142,20 @@ def exercise(run, base, proof):
                 denied(clients[0].call(ask, 'register', mutation=True))
                 grant(ask, 0, 2)
                 denied(clients[0].call(ask, 'register', mutation=True))
-                for slot in range(3):
+                mux = Supervisor(run.ms140_credentials)
+                for slot, channel in enumerate(mux.channels):
                     grant(ask, slot, 3)
                     clients[slot].register(ask)
-                    clients[slot].unit(ask, initial, initial_bags, snapshot=True)
+                    channel.submit(1, 0, 'pull', clients[slot].token)
+                # Interrupt three snapshots at Begin. Retry each from its original handle.
+                for slot, channel in enumerate(mux.channels):
+                    base.equal(mux.turn(ask), slot)
+                    begin = channel.receive()
+                    base.equal(begin['kind'], 'begin')
+                    frames = clients[slot].unit(ask, initial, initial_bags, snapshot=True)
+                    base.equal(begin, frames[0])
                     clients[slot].ack(ask)
+                record('ms140_snapshot_restarts', count=3, boundary=boundary(initial))
                 first, first_bags = change(ask, initial,
                     'DELETE FROM orders WHERE order_id=101; INSERT INTO orders VALUES (111,1,10);',
                     [('O', 101), ('O', 111)])

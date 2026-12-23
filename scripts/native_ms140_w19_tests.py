@@ -39,7 +39,7 @@ class FakeRun(PriorRun):
         return state
 
     def issue(self, slot, generation, position, offset, snapshot):
-        token = f't{slot}-{generation}-{position}-{offset}-{int(snapshot)}'
+        token = f't{slot}g{generation}p{position}o{offset}s{int(snapshot)}'
         self.tokens[token] = (slot, generation, position, offset, snapshot)
         return token
 

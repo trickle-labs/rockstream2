@@ -1,4 +1,4 @@
-"""First bounded sales-only MS-140 replay on the exclusive MS-120 fixture."""
+"""Bounded MS-140 application exercises on the exclusive MS-120 fixture."""
 import argparse
 import hashlib
 import json
@@ -29,8 +29,8 @@ class Subscription:
         result = ask(command + (f' {token}' if token is not None else ''))
         self.record('ms140_control', slot=self.principal, operation=operation,
                     request=request, latency_ns=time.monotonic_ns() - start,
-                    success=result.get('status') in ('registered', 'acked', 'cancelled', 'revoked'))
-        if 'error' not in result:
+                    success=result.get('status') in ('registered', 'acked', 'cancelled', 'renewed'))
+        if 'error' not in result and result.get('status') != 'pending':
             self.request = request
         return result
 
@@ -267,12 +267,40 @@ def exercise(run, base, proof):
            inventory=inventory, objects=len(matching), remaining=0)
 
 
+def schedule(campaign):
+    """One reviewed schedule. Fresh installation per point."""
+    if campaign == 'application':
+        import native_ms140_w19 as group
+        import native_ms140_cdc as cdc
+        return [('sales', exercise, ()), ('w19', group.exercise, ())] + [
+            (case, cdc.exercise, (case,)) for case in cdc.CASES]
+    if campaign == 'sql':
+        import native_ms140_sql as matrix
+        return [(f'{"direct" if direct else "cdc"}-{q}', matrix.exercise, (q, direct))
+                for q in range(1, 11) for direct in (False, True)]
+    if campaign == 'economics':
+        import native_ms140_costs as costs
+        return [(f'{arm}-{rep}', costs.exercise, (arm,)) for arm, rep in costs.schedule()]
+    raise ValueError('unrecognized campaign')
+
+
+def check_exclusion():
+    import socket
+    from native_lifecycle_fixture import lock_fixture, local_endpoint, check_daemon, ids
+    with lock_fixture(), local_endpoint(), socket.socket() as owner:
+        check_daemon()
+        if ids('container') or ids('network'):
+            raise RuntimeError('unreconciled fixture')
+        owner.bind(('127.0.0.1', 45483))
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, required=True)
     parser.add_argument('--binary-sha256', required=True)
     parser.add_argument('--source-revision', required=True)
     parser.add_argument('--source-tree-sha256', required=True)
+    parser.add_argument('--campaign', choices=('application', 'sql', 'economics'), required=True)
     args = parser.parse_args()
     campaign_deadline = time.monotonic() + 45 * 60
     if time.monotonic() + 675 >= campaign_deadline:
@@ -281,12 +309,20 @@ if __name__ == '__main__':
         raise InterruptedError('campaign interrupted')
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(sig, interrupted)
-    with fixture(args.source_revision, args.source_tree_sha256, args.binary,
-                 args.binary_sha256, 5, 'ms140') as resources:
-        signal.signal(signal.SIGALRM, resources[1].timeout)
-        exercise(*resources)
-        proof = resources[2]
-        if (proof.source_pin(proof.ROOT) != (args.source_revision, args.source_tree_sha256)
-                or hashlib.sha256(args.binary.read_bytes()).hexdigest() != args.binary_sha256
-                or time.monotonic() >= campaign_deadline):
-            raise RuntimeError('campaign identity or deadline changed')
+    check_exclusion()
+    for case, execute, params in schedule(args.campaign):
+        if time.monotonic() + 675 >= campaign_deadline:
+            raise RuntimeError('campaign admission deadline')
+        with fixture(args.source_revision, args.source_tree_sha256, args.binary,
+                     args.binary_sha256, 5, 'ms140') as resources:
+            run, base, proof = resources
+            signal.signal(signal.SIGALRM, base.timeout)
+            proof.record('ms140_case', case=case, campaign=args.campaign, deadline=campaign_deadline)
+            execute(run, base, proof, *params)
+            if (proof.source_pin(proof.ROOT) != (args.source_revision, args.source_tree_sha256)
+                    or hashlib.sha256(args.binary.read_bytes()).hexdigest() != args.binary_sha256
+                    or run.bucket.mutation_truncated or time.monotonic() >= campaign_deadline):
+                raise RuntimeError('campaign identity, trace coverage or deadline changed')
+        check_exclusion()
+        proof.require(time.monotonic() < campaign_deadline, 'cleanup exceeded deadline')
+        proof.record('ms140_case_complete', case=case, campaign=args.campaign)

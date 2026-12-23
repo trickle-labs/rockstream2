@@ -131,5 +131,18 @@ class DriverTests(unittest.TestCase):
         self.assertTrue(any(c.startswith('build 2 ') for c in run.commands))
 
 
+class CampaignTests(unittest.TestCase):
+    def test_schedule_has_exact_source_cross_product_and_interleaved_repetitions(self):
+        sql = driver.schedule('sql')
+        self.assertEqual([args for _, _, args in sql],
+                         [(i, direct) for i in range(1, 11) for direct in (False, True)])
+        econom = driver.schedule('economics')
+        self.assertEqual(len(econom), 24)
+        self.assertEqual(len(set(name for name, _, _ in econom)), 24)
+        self.assertIn('w19', [name for name, _, _ in driver.schedule('application')])
+        with self.assertRaises(ValueError):
+            driver.schedule('other')
+
+
 if __name__ == '__main__':
     unittest.main()
