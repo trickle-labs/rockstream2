@@ -218,6 +218,18 @@ class LineageTests(unittest.TestCase):
             execute(run)
         self.assertEqual(run.rejections, [])
 
+    def test_null_feedback_cannot_be_replaced_after_loss(self):
+        run = FakeRun()
+        original = run.sql
+        def sql(statement):
+            value = original(statement)
+            if 'FROM pg_replication_slots' in statement and run.reason and not run.rejections:
+                return json.dumps(dict(json.loads(value), confirmed=None))
+            return value
+        with patch.object(run, 'sql', side_effect=sql), self.assertRaises(AssertionError):
+            execute(run)
+        self.assertEqual(len(run.rejections), 1)
+
     def test_wrong_low_sentinel_result_is_rejected(self):
         run = FakeRun()
         with self.assertRaisesRegex(AssertionError, 'Low/896 sentinel drain did not reach Low/709'):
@@ -254,7 +266,7 @@ class LineageTests(unittest.TestCase):
                 return ''
             return FakeRun.sql(run, statement)
         with patch.object(base, 'commit', return_value=11), patch.object(run, 'sql', side_effect=sql):
-            self.assertEqual(lineage._invalidate(run, base, run.state(), Proof(), base.equal, 'wal_removed'), 11)
+            self.assertEqual(lineage._invalidate(run, base, run.state(), Proof(), base.equal, 'wal_removed'), (11, 10))
 
     def test_unknown_case_is_rejected_before_process_start(self):
         run = FakeRun()

@@ -63,7 +63,7 @@ def _invalidate(run, base, state, proof, equal, reason):
         proof.require(invalidated['reason'] == reason, f'{reason} fault was not observed')
         if not idle:
             equal(invalidated['status'], 'lost')
-        equal(invalidated['confirmed'], state['cut'])
+        proof.require(invalidated['confirmed'] in (None, state['cut']), 'feedback crossed loss')
         proof.record('ms140_lineage_fault_hit', reason=reason, boundary=boundary(state),
                      confirmed=invalidated['confirmed'], gap_commit=gap, inactive=True)
     finally:
@@ -71,7 +71,7 @@ def _invalidate(run, base, state, proof, equal, reason):
         equal(run.sql('SELECT pg_reload_conf()'), 't')
         equal(run.sql('SHOW ' + setting), default)
     run.reason = reason
-    return gap
+    return gap, invalidated['confirmed']
 
 
 def _active_installation(run, base, proof, subscription_type):
@@ -113,11 +113,12 @@ def exercise(run, base, proof, case, subscription_type):
 
     equal, require, record = base.equal, proof.require, proof.record
     initial, sub, old_cursor, identity, old_bag = _active_installation(run, base, proof, subscription_type)
-    gap = _invalidate(run, base, initial, proof, equal, case)
+    gap, confirmed = _invalidate(run, base, initial, proof, equal, case)
 
     # The owner starts only after PostgreSQL has recorded the loss. The exact Rust
     # wrapper includes the last durable cut in the error delivered to the caller.
     reason = f'replication slot invalid: {case} (last committed cut {initial["cut"]})'
+    equal(_slot_state(run)['confirmed'], confirmed)
     run.reject(reason)
     run.drain()
     _, low = proof.drain_process(run, expected_files=0, expected_continuation='Low',
@@ -129,11 +130,14 @@ def exercise(run, base, proof, case, subscription_type):
     lost = _slot_state(run)
     require(lost['reason'] == case and lost['inactive'],
             'source loss changed before post-exclusion inspection')
-    equal(lost['confirmed'], initial['cut'])
+    equal(lost['confirmed'], confirmed)
+    started = time.monotonic_ns()
     with run.worker('inspect-stale') as child:
         observed = json.loads(base.line(child.stdout))
         equal(child.wait(timeout=20), 0)
         equal(child.stdout.read(1), '')
+    elapsed = time.monotonic_ns() - started
+    require(elapsed <= 20_000_000_000, 'lineage inspection exceeded 20 seconds')
     run.drain()
 
     lifecycle = observed.pop('lifecycle')
@@ -144,7 +148,7 @@ def exercise(run, base, proof, case, subscription_type):
                 sequence=initial['sequence'], bag=old_bag)
     epoch = proof.verify_inspection(observed, initial, run.count)
     record('ms140_lineage_old_head', boundary=boundary(initial), gap_commit=gap,
-           owner_excluded=True, epoch=epoch, source_error=reason,
+           owner_excluded=True, elapsed_ns=elapsed, epoch=epoch, source_error=reason,
            confirmed=lost['confirmed'], subscriber_generation=sub.generation,
            acknowledged_boundary=boundary(initial))
     return {'old_cursor': old_cursor, 'identity': identity, 'images': proof.images(run.sql),
