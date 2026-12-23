@@ -1,10 +1,29 @@
 """Pure checks that version tracking includes successful and ambiguous PUTs."""
 import threading
 import unittest
-from native_silo import Bucket
+from unittest.mock import patch
+from native_silo import Bucket, BYTE_STOP, OBJECT_STOP
 
 
 class StoreTests(unittest.TestCase):
+    def test_successor_shares_requests_and_reserves_old_inventory(self):
+        for inventory in ({str(i): 1 for i in range(OBJECT_STOP - 1)}, {'big': BYTE_STOP - 1}):
+            with patch.object(Bucket, 'start'), patch.object(Bucket, 'stop') as stop, \
+                    patch('native_silo.request', return_value=(200, {}, b'', None)) as sent:
+                old = Bucket(9000)
+                old.fault = None
+                old.objects.update(inventory)
+                self.assertTrue(old.request_budget.product_request())
+                new = Bucket(9000, predecessor=old)
+                stop.assert_called_once()
+                self.assertIs(new.request_budget, old.request_budget)
+                self.assertEqual(new.request_budget.stats()['total'], 3)
+                with self.assertRaisesRegex(AssertionError, 'fixture containment stop'):
+                    new._exchange('PUT', f'/{new.name}/new', {}, b'x')
+                self.assertEqual(sent.call_count, 2)
+                self.assertEqual(new.inventory_snapshot(), {})
+                self.assertEqual(old.inventory_snapshot(), inventory)
+
     def test_put_observation_does_not_capture_payload(self):
         bucket = Bucket.__new__(Bucket)
         bucket.lock = threading.Lock()

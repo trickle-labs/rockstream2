@@ -182,12 +182,13 @@ class Store:
         self.attestation = attestation
 
     @contextmanager
-    def bucket(self, request_limit=REQUEST_LIMIT, cleanup_reserve=CLEANUP_RESERVE):
+    def bucket(self, request_limit=REQUEST_LIMIT, cleanup_reserve=CLEANUP_RESERVE, *, predecessor=None):
         b = Bucket(
             self.port,
             self.attestation,
             request_limit=request_limit,
             cleanup_reserve=cleanup_reserve,
+            predecessor=predecessor,
         )
         try:
             yield b
@@ -375,6 +376,7 @@ class Bucket:
     marker = None
     stop_observer = None
     trace_mutations = False
+    prior_count = prior_bytes = 0
 
     def __init__(
         self,
@@ -382,16 +384,28 @@ class Bucket:
         attestation=None,
         request_limit=REQUEST_LIMIT,
         cleanup_reserve=CLEANUP_RESERVE,
+        *,
+        predecessor=None,
     ):
         self.upstream = port
         self.attestation = attestation
         self.name = "native-" + uuid4().hex
         self.base = f"http://127.0.0.1:{port}/{self.name}"
         self.deadline = None
-        self.request_budget = RequestBudget(
-            request_limit=request_limit,
-            cleanup_reserve=cleanup_reserve,
-        )
+        if predecessor is None:
+            self.request_budget = RequestBudget(
+                request_limit=request_limit, cleanup_reserve=cleanup_reserve)
+        else:
+            # The supervised source break keeps the old namespace immutable.
+            # Retire its listener before the new bucket can spend any budget.
+            expect(predecessor.upstream, port, "different Silo upstream")
+            expect(predecessor.fault, None, "unresolved predecessor fault")
+            predecessor.stop()
+            retained = predecessor.inventory_snapshot()
+            self.prior_count = predecessor.prior_count + len(retained)
+            self.prior_bytes = predecessor.prior_bytes + sum(retained.values())
+            self.request_budget = predecessor.request_budget
+            self.deadline = predecessor.deadline
         self.lock = threading.Lock()
         expect(self.control_request("PUT")[0], 200, "create Silo bucket")
         self.objects = {}
@@ -725,12 +739,13 @@ class Bucket:
                 for pending_key, pending_size in self.pending_puts.values():
                     projected[pending_key] = max(projected.get(pending_key, 0), pending_size)
                 projected[key] = max(projected.get(key, 0), len(body))
-                projected_bytes = sum(projected.values())
-                if len(projected) >= OBJECT_STOP or projected_bytes >= BYTE_STOP:
+                projected_count = self.prior_count + len(projected)
+                projected_bytes = self.prior_bytes + sum(projected.values())
+                if projected_count >= OBJECT_STOP or projected_bytes >= BYTE_STOP:
                     # A hit fails the experiment; this guard is not product-enforcement evidence.
                     self.counts["containment_stops"] += 1
                     self.error = AssertionError(
-                        f"fixture containment stop at {len(projected)} objects/{projected_bytes} bytes"
+                        f"fixture containment stop at {projected_count} objects/{projected_bytes} bytes"
                     )
                     raise self.error
                 reservation = self.next_reservation
