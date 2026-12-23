@@ -106,6 +106,36 @@ fn equal_output_new_cut_invalidates_verified_candidate_until_caught_up() -> Outc
 }
 
 #[test]
+fn recovery_rejects_build_start_inconsistent_with_source_snapshot() -> Outcome<()> {
+    let (plan, schemas) = w1g_profile()?;
+    let mut hot = engine(&plan, &schemas);
+    let mut state = seed(&mut hot)?;
+    build(&mut state, 3)?;
+    state.apply_bound(&mut hot, &tx(42, vec![insert(Row::O(8, 99, 25))]), BOOT, 1)?;
+    assert!(state.run_step(3, true)?);
+    state.select(Control::Activate(1, state.cut), 3)?;
+    let mut cold = copied_head(&state)?;
+    cold.validate_recovered_head(cold.counts())?;
+    assert!(matches!(
+        cold.decide(Control::Build(1, 0, SourceEnd(1)), 4),
+        Decision::Report
+    ));
+    assert!(matches!(
+        cold.decide(Control::Build(1, 0, SourceEnd(2)), 4),
+        Decision::Reject
+    ));
+    let intent = cold.lifecycle.as_mut().unwrap().last.as_mut().unwrap();
+    intent.start.end = SourceEnd(2);
+    assert_eq!(
+        cold.validate_recovered_head(cold.counts())
+            .unwrap_err()
+            .to_string(),
+        "invalid lifecycle outcome"
+    );
+    Ok(())
+}
+
+#[test]
 fn recovery_rejects_empty_mutation_before_final_receipt() -> Outcome<()> {
     let (plan, schemas) = w1g_profile()?;
     let mut hot = engine(&plan, &schemas);
@@ -235,6 +265,12 @@ fn tail_four_is_retained_and_fifth_cancels_without_exposing_a_view() -> Outcome<
     assert_eq!(state.status()["reason"], "capacity");
     assert_eq!(state.sequence.0, 6);
     assert_eq!(state.read("view"), json!({"error":"absent"}));
+    let mut cold = copied_head(&state)?;
+    cold.validate_recovered_head(cold.counts())?;
+    let at = cold.boundary();
+    let intent = cold.lifecycle.as_mut().unwrap().last.as_mut().unwrap();
+    intent.phase = Phase::Cancelled(at, Reason::Operator);
+    assert!(cold.validate_recovered_head(cold.counts()).is_err());
     Ok(())
 }
 

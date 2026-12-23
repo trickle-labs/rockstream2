@@ -1595,6 +1595,35 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn online_reconstruction_work_is_reserved_before_decode() -> Outcome<()> {
+        let bytes = br#"[{"lifecycle":{"rows":{"N":1}}},[2,1,1]]"#;
+        let row = RowEntry {
+            key: b"0head".to_vec().into(),
+            value: ValueDeletable::Value(bytes.to_vec().into()),
+            seq: 3,
+            create_ts: None,
+            expire_ts: None,
+        };
+        let required = 2 * head_preflight_work(bytes.len())?
+            + head_recovery_work(bytes.len(), count_head_maps(bytes)?)?
+            + version_entry_work(row.key.len(), 0)?
+            + 139_360;
+        for short in [0, 1] {
+            let mut counters = Counters::default();
+            counters.begin_work();
+            counters.charge_read_work(super::super::LIMITS.work - (required - short))?;
+            let result = charge_record("ms120-v1/test", &mut Some(&mut counters), &row, 0);
+            if short == 0 {
+                result?;
+                assert_eq!(counters.work_limit(), 0);
+            } else {
+                assert_eq!(result.unwrap_err().to_string(), "replacement work limit");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn escaped_binding_source_is_charged_before_decode() -> Outcome<()> {
         let source = serde_json::to_string(&format!("{}:1", "x\n".repeat(100_000)))?;
         let head = format!(

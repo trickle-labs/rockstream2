@@ -516,10 +516,14 @@ impl State {
         let Some(l) = &self.lifecycle else {
             return Ok(());
         };
+        let seed = Boundary {
+            sequence: 1,
+            end: self.online_seed()?,
+            xid: 0,
+        };
         if !l.legal(self.boundary())
             || l.coverage.len() != sizes[0]
             || l.coverage.windows(2).any(|w| w[0].key() >= w[1].key())
-            || !self.valid_online_binding()
             || sizes.into_iter().any(|n| n > ROWS)
             || l.rows.len() > ROWS
             || (l.active().is_none() && !l.rows.is_empty())
@@ -552,11 +556,20 @@ impl State {
                 Phase::Dropped if r.parent.is_some() => r.start,
                 Phase::Dropped => return Err("drop without generation".into()),
             };
+            // Capacity cancellation can consume the first transaction that did not fit.
+            let limit = if matches!(r.phase, Phase::Cancelled(_, Reason::Capacity)) {
+                TAIL + 1
+            } else {
+                TAIL
+            };
             if r.id.0 == 0
                 || r.parent
                     .is_some_and(|p| p.generation.0 == 0 || p.generation.0 >= r.id.0)
-                || r.start.end.0 == 0
-                || r.start.sequence == 0
+                || !seed.precedes(r.start)
+                || at
+                    .sequence
+                    .checked_sub(r.start.sequence)
+                    .is_none_or(|n| n > limit as u64)
                 || !r.start.precedes(at)
                 || !at.precedes(self.boundary())
             {

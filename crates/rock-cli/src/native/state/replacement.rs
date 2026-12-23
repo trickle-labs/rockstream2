@@ -505,14 +505,15 @@ impl State {
         Ok(())
     }
 
-    pub(super) fn valid_online_binding(&self) -> bool {
-        self.binding.as_ref().is_some_and(|b| {
-            b.mapping == 1
-                && b.gaps.is_empty()
-                && b.orders.is_none()
-                && b.r3.is_none()
-                && b.source.starts_with("ms110:1:")
-        })
+    pub(super) fn online_seed(&self) -> Outcome<SourceEnd> {
+        let b = self.binding.as_ref().ok_or("missing online binding")?;
+        let (1, _, "wfslot", end) = binding(&b.source)? else {
+            return Err("invalid online binding".into());
+        };
+        if b.mapping != 1 || !b.gaps.is_empty() || b.orders.is_some() || b.r3.is_some() {
+            return Err("invalid online binding".into());
+        }
+        Ok(SourceEnd(end))
     }
 
     pub(super) fn restore_binding(&mut self, owner: Option<&[u8]>) -> Outcome<()> {
