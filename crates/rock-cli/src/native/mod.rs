@@ -559,6 +559,7 @@ async fn start(
         }
         (state, None, slatedb::WriteBatch::new())
     };
+    state.check_delivery_time()?;
     // Advance the native replay watermark even on idle replacement. The
     // owner record never changes the source sequence, cut or receipt.
     let prior_epoch = authority
@@ -760,6 +761,7 @@ async fn serve(
         }
     }
     online::expire(authority, state).await?;
+    state.check_delivery_time()?;
     source.ack(state.cut, Some(deadline))?;
     #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
     if state.replacement_seed() {
@@ -1002,6 +1004,7 @@ async fn serve(
             );
             authority.check()?;
             online::expire(authority, state).await?;
+            state.check_delivery_time()?;
             source.ack(state.cut, None)?;
             if prior != state.cut
                 && let Some(socket) = &trace

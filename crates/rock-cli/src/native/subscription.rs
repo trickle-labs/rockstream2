@@ -66,15 +66,66 @@ pub(super) fn configure(query: Option<rock_sql::ApplicationQuery>) -> Outcome<()
     }
     let mut bytes = [0u8; 32];
     file.read_exact(&mut bytes)?;
-    KEY.set(hmac::Key::new(hmac::HMAC_SHA256, &bytes))
+    let origin = std::env::var("ROCKSTREAM_NATIVE_CLOCK_ORIGIN_MS")?.parse::<u64>()?;
+    ORIGIN.set(origin).map_err(|_| "duplicate clock")?;
+    now()?;
+    // A replacement without the original custody parameters cannot reopen the sealed head.
+    let master = hmac::Key::new(hmac::HMAC_SHA256, &bytes);
+    let scoped = hmac::sign(&master, &origin.to_be_bytes());
+    KEY.set(hmac::Key::new(hmac::HMAC_SHA256, scoped.as_ref()))
         .map_err(|_| "subscription configuration already set".into())
+}
+
+// The same supervisor measures one UTC origin against the host clock and
+// supplies it across all workers, including inspection and drain. Lease time
+// is independent of subsequent UTC steps. Clock disagreement stops the owner.
+static ORIGIN: OnceLock<u64> = OnceLock::new();
+
+fn supervised_ms(origin: u64, elapsed: u64, wall: u64) -> Outcome<u64> {
+    let lease = origin
+        .checked_add(elapsed)
+        .ok_or("delivery clock overflow")?;
+    if lease.abs_diff(wall) > 100 {
+        return Err("delivery clock uncertain".into());
+    }
+    Ok(lease)
+}
+
+#[test]
+fn expiry_cannot_reverse_across_a_cold_clock_step() -> Outcome<()> {
+    // Even a small backwards wall-clock adjustment cannot move a lease backwards.
+    let t = 1_800_000_000_000;
+    for duration in [60_000, 120_000] {
+        let expired = supervised_ms(t, duration, t + duration)?;
+        assert!(supervised_ms(t, duration + 1, expired - 1000).is_err());
+        assert!(supervised_ms(t, duration + 1, expired - 50)? > expired);
+    }
+    assert!(supervised_ms(t, 0, t + 101).is_err());
+    assert!(supervised_ms(u64::MAX, 1, 0).is_err());
+    Ok(())
+}
+
+fn lease_time() -> Outcome<u64> {
+    let wall = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+    let Some(&origin) = ORIGIN.get() else {
+        if enabled() {
+            return Err("missing delivery clock".into());
+        }
+        return Ok(wall);
+    };
+    let ticks = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    let elapsed = u64::try_from(ticks.tv_sec)?
+        .checked_mul(1000)
+        .and_then(|s| s.checked_add(u64::try_from(ticks.tv_nsec).ok()? / 1_000_000))
+        .ok_or("invalid delivery clock")?;
+    supervised_ms(origin, elapsed, wall)
 }
 
 pub(super) fn now() -> Outcome<u64> {
     use std::sync::Mutex;
     static FLOOR: Mutex<u64> = Mutex::new(0);
     let mut floor = FLOOR.lock().map_err(|_| "unknown delivery clock")?;
-    let ms = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+    let ms = lease_time()?;
     if *floor > ms {
         return Err("delivery clock regression".into());
     }

@@ -109,6 +109,7 @@ class FixtureTests(unittest.TestCase):
             for path in paths:
                 path.write_bytes(b'a' * 32)
                 path.chmod(0o600)
+            run.ms140_origin = (time.time_ns() - time.clock_gettime_ns(time.CLOCK_MONOTONIC)) // 1_000_000
             run.ms140_key = paths[0]
             run.ms140_key_identity = (paths[0].stat().st_dev, paths[0].stat().st_ino)
             run.ms140_principal_files = paths[1:]
@@ -129,6 +130,11 @@ class FixtureTests(unittest.TestCase):
                     self.assertEqual(env.get('ROCKSTREAM_NATIVE_MS140_DIRECT'), '1' if direct else None)
                     for i, path in enumerate(paths[1:]):
                         self.assertEqual(env[f'ROCKSTREAM_NATIVE_PRINCIPAL_{i}'], f'file:{path}')
+                    self.assertEqual(env['ROCKSTREAM_NATIVE_CLOCK_ORIGIN_MS'], str(run.ms140_origin))
+                with patch.object(run, 'ms140_origin', run.ms140_origin + 1000):
+                    with self.assertRaisesRegex(AssertionError, 'clock custody'):
+                        with run.worker('inspect'):
+                            pass
                 paths[1].chmod(0o644)
                 with self.assertRaisesRegex(AssertionError, 'principal custody'):
                     with run.worker('inspect'):

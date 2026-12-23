@@ -30,6 +30,9 @@ class FakeBucket:
             raise AssertionError('invalid fault arm')
         self.fault, self.hit = fault, False
 
+    def stats(self):
+        return dict(wal_count=self.actions.count('lose'), wal_bytes=100*self.actions.count('lose'))
+
     def wait(self):
         if not self.hit:
             raise AssertionError('WAL PUT fault did not fire')
@@ -238,7 +241,9 @@ class FakeRun(PriorRun):
     @contextmanager
     def process(self, mode='resume', fault=None, kill=False, delayed=False):
         self.processes.append((mode, fault, kill, delayed))
-        yield self.ask, None
+        from unittest.mock import patch
+        with patch.object(driver.select, "select", return_value=([], [], [])):
+            yield self.ask, SimpleNamespace(stdin=io.StringIO(), stdout=io.StringIO())
 
     @contextmanager
     def worker(self, mode):

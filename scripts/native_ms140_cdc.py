@@ -8,13 +8,63 @@ from native_ms140_oracle import sales
 _spec = importlib.util.spec_from_file_location('ms140_sales', Path(__file__).with_name('check-native-ms140.py'))
 _driver = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_driver)
-CASES = ('additive',)
+CASES = ('additive', 'frozen', 'renamed', 'identity', 'generated', 'note-over')
+
+
+def rejected_input(run, base, proof, case):
+    # Keep the same sealed installation. Denied source progress must not
+    # replace the last certified cut or return a subscription over a gap.
+    equal = base.equal
+    reason = 'delivery note limit' if case == 'note-over' else None
+    with run.process('init', fault='manual', error=reason) as (ask, _):
+        ready = ask()
+        state = run.snapshot()
+        equal(ready, {'ready': state['cut']})
+        run.observe(ask, state)
+        sub = _driver.Subscription(0, run.ms140_credentials[0], proof.record)
+        equal(ask('grant 0 1 1'), {'status': 'granted', 'revision': 1})
+        sub.register(ask)
+        sub.unit(ask, state, snapshot=True)
+        sub.ack(ask)
+        if reason:
+            attempted = base.commit(run.sql, proof.NOTE +
+                "UPDATE orders SET amount=5,note=repeat('n',33) WHERE order_id=102;")
+            proof.require(attempted > state['cut'], 'missing oversized transaction')
+    if not reason:
+        run.sql(proof.DDL[case])
+        if case == 'identity':
+            # Observe real pgoutput. After U and the relation OID there must be
+            # N (new tuple only), so the engine cannot reconstruct a FULL preimage.
+            attempted = base.commit(run.sql, 'UPDATE orders SET amount=11 WHERE order_id=101;')
+            proof.require(attempted > state['cut'], 'missing post-DDL transaction')
+            marker = run.sql("""SELECT chr(get_byte(data,5))
+              FROM pg_logical_slot_peek_binary_changes('wfslot',NULL,NULL,
+                 'proto_version','1','publication_names','wfpub')
+              WHERE get_byte(data,0)=ascii('U')""")
+            equal(marker, 'N')
+            proof.record('ms140_before_image_absent', new_tuple_first=True, attempted=attempted)
+        elif case == 'renamed':
+            equal(run.sql("SELECT count(*) FROM pg_attribute WHERE attrelid='orders'::regclass AND attname='cost' AND NOT attisdropped"), '1')
+        run.reject('publication coverage')
+        run.drain()
+    equal(run.slot_status()['confirmed'], state['cut'])
+    with run.worker('inspect-stale') as child:
+        observed = json.loads(base.line(child.stdout))
+        equal(child.wait(timeout=20), 0)
+        equal(child.stdout.read(1), '')
+    run.drain()
+    equal(observed.pop('view'), {'error': 'absent'})
+    equal(observed.pop('lifecycle')['status'], 'absent')
+    proof.verify_inspection(observed, state, run.count)
+    proof.record('ms140_rejection', case=case, cut=state['cut'], guard=reason or 'publication coverage')
 
 
 def exercise(run, base, proof, case):
     if case not in CASES:
         raise ValueError('unknown CDC case')
     run.ms140_target, run.ms140_sql, run.ms140_direct = 'sales', SQL[0], False
+    if case not in ('additive','frozen'):
+        return rejected_input(run, base, proof, case)
     equal = base.equal
     sub = _driver.Subscription(0, run.ms140_credentials[0], proof.record)
 
@@ -23,8 +73,16 @@ def exercise(run, base, proof, case):
                     sequence=state['sequence'], bag=snapshot(run.sql, 1))
 
     def advance(ask, state, dml):
-        state = run.change(state, dml, [('O', 102)], mapping=2)
-        equal(state['lineage']['mapping'], 2)
+        if case == 'frozen':
+            first = state['sequence'] == 1
+            state = run.change(state, f"UPDATE orders SET amount={110 if first else 21} WHERE order_id=102;",
+                               [('O', 102)], freeze=first)
+            for name in ('orders', 'r3'):
+                equal(state[name]['status'], 'quarantined')
+                equal(state[name]['error_code'], '22003')
+        else:
+            state = run.change(state, dml, [('O', 102)], mapping=2)
+            equal(state['lineage']['mapping'], 2)
         run.observe(ask, state)
         sales(state)
         view(ask, state)

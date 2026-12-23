@@ -157,6 +157,15 @@ impl State {
         Ok(())
     }
 
+    pub(in crate::native) fn check_delivery_time(&self) -> Outcome<()> {
+        if let Some(d) = &self.delivery
+            && crate::native::subscription::now()? < d.ms
+        {
+            return Err("delivery clock regression".into());
+        }
+        Ok(())
+    }
+
     pub(in crate::native) fn delivery_stats(&self, reply: &mut Value, ms: u64) -> Outcome<()> {
         let d = self.delivery.as_ref().ok_or("missing delivery")?;
         if ms < d.ms {

@@ -248,6 +248,10 @@ class Run(base.Run):
                                 "MS-140 principal custody lost")
                         env[f"ROCKSTREAM_NATIVE_PRINCIPAL_{i}"] = f"file:{path}"
                     env["ROCKSTREAM_NATIVE_SQL"] = self.ms140_sql
+                    elapsed = time.clock_gettime_ns(time.CLOCK_MONOTONIC) // 1_000_000
+                    require(abs(time.time_ns() // 1_000_000 - elapsed - self.ms140_origin) <= 100,
+                            "delivery clock custody lost")
+                    env["ROCKSTREAM_NATIVE_CLOCK_ORIGIN_MS"] = str(self.ms140_origin)
                     env["ROCKSTREAM_NATIVE_TARGET"] = self.ms140_target
                     if self.ms140_direct:
                         env["ROCKSTREAM_NATIVE_MS140_DIRECT"] = "1"

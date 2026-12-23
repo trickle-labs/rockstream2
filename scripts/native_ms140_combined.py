@@ -1,5 +1,6 @@
 """One bounded MS-140 recovery across a pinned W1-G view and its subscription."""
 import json
+import select
 import tempfile
 import time
 from pathlib import Path
@@ -90,9 +91,10 @@ def exercise(run, base, proof, history, committed):
         client_dir.mkdir(mode=0o700)
         client = ViewSubscription(0, run.ms140_credentials[0], str(client_dir), record)
         try:
-            with run.process('init', fault='manual', kill=True, delayed=True) as (ask, _):
+            with run.process('init', fault='manual', kill=True, delayed=True) as (ask, child):
+                ready = ask()
                 initial = run.snapshot()
-                equal(ask(), {'ready': initial['cut']})
+                equal(ready, {'ready': initial['cut']})
                 run.observe(ask, initial)
                 equal(ask(f"build 1 0 {initial['cut']}")['status'], 'pending')
                 equal(ask('verify 1')['status'], 'verified')
@@ -130,11 +132,19 @@ def exercise(run, base, proof, history, committed):
                 moved = run.change(common, MOVE, [('C', 1)])
                 run.bucket.wait()
                 require(run.bucket.active() > 0, 'faulted WAL PUT was not held in flight')
+                print('view', file=child.stdin, flush=True)
+                require(not select.select([child.stdout], [], [], 0.15)[0], 'read released during uncertain publication')
                 equal(run.slot_status()['confirmed'], common['cut'])
                 record('ms140_combined_fault_hit', history=history, committed=committed,
                        boundary=boundary(moved), expected_resolution='lose' if committed else 'drop')
 
+            before = run.bucket.stats()
             run.bucket.release('lose' if committed else 'drop')
+            after = run.bucket.stats()
+            equal(after['wal_count'], before['wal_count'] + int(committed))
+            added = after['wal_bytes'] - before['wal_bytes']
+            require(added > 0 if committed else added == 0, 'ambiguous WAL outcome not observed')
+            record('ms140_combined_wal', added=added, committed=committed)
             run.drain()
             require(run.slot_status()['confirmed'] == common['cut'],
                     'source feedback crossed the unresolved publication')

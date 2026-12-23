@@ -261,6 +261,8 @@ def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case):
                     run = replacement.Run(raw, count, case)
                     if case == "ms140":
                         run.silo_id = cid
+                        run.ms140_origin = (time.time_ns() - time.clock_gettime_ns(time.CLOCK_MONOTONIC)) // 1_000_000
+                        replacement.record("ms140_clock", origin_ms=run.ms140_origin, uncertainty_ms=100)
                         run.bucket.trace_mutations = True
                         initial = run.bucket.inventory()
                         replacement.require(not initial, "MS-140 fixture bucket is not empty")

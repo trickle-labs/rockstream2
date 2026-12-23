@@ -1316,6 +1316,17 @@ mod tests {
         );
         assert_eq!(mixed.latest, 10);
 
+        // An UPDATE without the old tuple may never advance the certified end.
+        for tag in *b"NK" {
+            let mut missing = decoder();
+            missing.event(BEGIN, 0).unwrap();
+            let mut update = insert.to_vec();
+            update[0] = b'U';
+            update[5] = tag;
+            assert_eq!(missing.event(&update, 0), Err("full image required".into()));
+            assert_eq!(missing.latest, 10);
+        }
+
         let mut update = b"U\0\0\0\x02O".to_vec();
         update.extend_from_slice(&insert[6..]);
         update.extend_from_slice(b"t\0\0\0\x03old");
