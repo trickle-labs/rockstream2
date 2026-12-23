@@ -75,6 +75,20 @@ admission and publication controls. No alternate publication protocol is involve
 | PI-01, INV-02/04/05/06/09 | [Replay](crates/rock-cli/src/native/recovery_tail.rs) validates surviving results and [open and drain](crates/rock-cli/src/native/db.rs) reject the wrong definition before fencing. [Selection](crates/rock-cli/src/native/state/lifecycle.rs) requires exact images, cut, proof and plan. | [Cold lifecycle cases](crates/rock-cli/src/native/online/tests/application.rs) challenge lost support, wrong weights, stale inputs and duplicate receipts. [Process histories](scripts/check-native-ms130.py) and [paired comparisons](scripts/native_ms130_compare.py) require equal initial output and different correct subsequent results. |
 | INV-07 | [Preflight](crates/rock-cli/src/native/state/lifecycle/preflight.rs) bounds decoding. The existing aggregate lifecycle reservation covers affected scans, indexes, result vectors, scratch and copies. Refuse or cancel on capacity loss. | Inspect exact and excess limits, the [shared recovery budget test](crates/rock-cli/src/native/online/tests.rs), fixed updates with unrelated rows, independent sibling overflow and post-drop WAL settlement. |
 
+**MS-140 sales experiment.** [#745](https://github.com/trickle-labs/rockstream2/issues/745)
+owns the [bounded experiment](evidence/ms140/README.md). Replay
+[delivery schedules](models/g2/delivery.qnt) alongside the existing native
+and lifecycle models. Apply the following correspondence only to the
+[private sales path](docs/reference/native.md#experimental-ms-140-sales-retention).
+The group and grant schedules remain model obligations until exercised
+at an authenticated application boundary.
+
+| Obligation | Guard and failure action | Distinguishing evidence |
+| --- | --- | --- |
+| PI-01, INV-01–05 | [Advance](crates/rock-cli/src/native/state/delivery.rs) the suffix in the data batch. Register, cancel and acknowledge under exclusive ownership. [Replay](crates/rock-cli/src/native/recovery_tail.rs) checks the sealed head, counts, parent and separate control revision before writable activation. Stop on uncertainty. | [Process case](scripts/check-native-ms140.py) interrupts A, kills after B, checks the recovered cut and delivers A/B/C against [raw images](scripts/native_ms140_oracle.py) and PostgreSQL. The [client controls](scripts/native_ms140_client_tests.py) reject skipped and mixed boundaries. |
+| INV-05/06/08/09 | [Frame selection](crates/rock-cli/src/native/state/delivery/protocol.rs) checks scope, position, tag and expiry. Only a valid end acknowledges a unit. Fail on altered [head identity](crates/rock-cli/src/native/state/seal.rs). | [Control cases](crates/rock-cli/src/native/state/delivery/tests.rs) cover idle registration, compaction gaps, expiry, old generation, partial and duplicate acknowledgement. The process case exercises revocation, wrong slot, lag three and four, collection and a cold survivor. Restore into another incarnation (INV-10) is excluded. |
+| INV-07 | [Admission](crates/rock-cli/src/native/subscription.rs) reserves work and checks the unflushed distance before the next ordinary append. Preserve the pending terminal grant. Refuse excess rows, work or storage. | [Cold test](crates/rock-cli/src/native/online/tests/delivery.rs) exercises 32 images, the 33rd refusal, large two-sided work rejection, four retained versions, expiration and shared hydration work. [Silo tracing](scripts/native_silo.py) observes mutation attempts through shutdown. Long-run settlement remains open. |
+
 ## 3. Production architecture for deterministic verification
 
 - Keep semantic kernels and metadata transition functions pure where practical. Separate state transition decisions from side effects; keep one implementation of production semantics and one independently implemented oracle.
