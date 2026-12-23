@@ -161,52 +161,70 @@ pub(super) fn writer_settings(ms110: bool, path: &str) -> Settings {
         // Budget the heartbeat writes of a slow inherited merge. Reclaim
         // a lost worker early enough to finish within the 12s flush limit.
         if let Some(c) = &mut writer.compactor_options {
-            c.worker_heartbeat_timeout = Duration::from_secs(6);
+            c.worker_heartbeat_timeout = Duration::from_secs(8);
             if let Some(w) = &mut c.worker {
-                w.heartbeat_interval = Duration::from_secs(3);
+                w.heartbeat_interval = Duration::from_secs(5);
             }
         }
     }
     writer
 }
 
-struct OnlineScheduler {
-    budget: Budget,
-    normal: Box<dyn CompactionScheduler>,
-    recovery: Box<dyn CompactionScheduler>,
-}
+// The fresh online format has one tree and at most one sorted run.
+// Fold that run into each L0 merge, avoiding an independent consolidation
+// that could compete with the mandatory owner flush or terminal WAL.
+struct OnlineScheduler(Box<dyn CompactionScheduler>);
 
-impl CompactionSchedulerSupplier for Budget {
+struct OnlineSupplier;
+
+#[cfg(test)]
+mod compaction_test;
+
+impl CompactionSchedulerSupplier for OnlineSupplier {
     fn compaction_scheduler(
         &self,
         options: &slatedb::config::CompactorOptions,
     ) -> Box<dyn CompactionScheduler + Send + Sync> {
-        let supplier = SizeTieredCompactionSchedulerSupplier;
-        let mut recovery = options.clone();
-        // Do not make the L0 flush wait behind size-tier backpressure
-        // from sorted runs that are intentionally deferred.
-        recovery
-            .scheduler_options
-            .insert("include_size_threshold".into(), "0".into());
-        recovery
-            .scheduler_options
-            .insert("sorted_run_consolidation_threshold".into(), "0".into());
-        Box::new(OnlineScheduler {
-            budget: self.clone(),
-            normal: supplier.compaction_scheduler(options),
-            recovery: supplier.compaction_scheduler(&recovery),
-        })
+        Box::new(OnlineScheduler(
+            SizeTieredCompactionSchedulerSupplier.compaction_scheduler(options),
+        ))
     }
+}
+
+fn online_job(spec: &CompactionSpec) -> bool {
+    let sources = spec.sources();
+    let l0 = sources
+        .iter()
+        .take_while(|s| matches!(s, SourceId::SstView(_)))
+        .count();
+    spec.segment().is_empty()
+        && spec.destination() == Some(0)
+        && sources.len() <= 8
+        && l0 >= 4
+        && matches!(&sources[l0..], [] | [SourceId::SortedRun(0)])
 }
 
 impl CompactionScheduler for OnlineScheduler {
     fn propose(&self, state: &CompactorStateView) -> Vec<CompactionSpec> {
-        if self.budget.can_consolidate() {
-            return self.normal.propose(state);
+        let head = state.manifest();
+        if head.l0().len() < 4
+            || state
+                .compactions()
+                .is_some_and(|jobs| jobs.recent_compactions().any(|job| job.active()))
+        {
+            return vec![];
         }
-        let mut jobs = self.recovery.propose(state);
-        jobs.retain(|job| matches!(job.sources().first(), Some(SourceId::SstView(_))));
-        jobs
+        // Keep the oldest consecutive inputs within SlateDB's eight-source limit.
+        let skip = (head.l0().len() + head.compacted().len()).saturating_sub(8);
+        let inputs = head
+            .l0()
+            .iter()
+            .skip(skip)
+            .map(|v| SourceId::SstView(v.id))
+            .chain(head.compacted().iter().map(|r| SourceId::SortedRun(r.id)))
+            .collect();
+        let job = CompactionSpec::new(inputs, 0);
+        if online_job(&job) { vec![job] } else { vec![] }
     }
 
     fn validate(
@@ -214,7 +232,7 @@ impl CompactionScheduler for OnlineScheduler {
         state: &CompactorStateView,
         spec: &CompactionSpec,
     ) -> Result<(), slatedb::Error> {
-        self.normal.validate(state, spec)
+        self.0.validate(state, spec)
     }
 }
 
@@ -226,7 +244,7 @@ fn writer_builder(
     let mut settings = writer_settings(budget.is_some(), &path);
     let mut builder = Db::builder(path.clone(), writer.clone());
     if path.starts_with("ms120-v1/") {
-        let scheduler = budget.ok_or("missing online budget")?.clone();
+        budget.ok_or("missing online budget")?;
         let compactor = slatedb::CompactorBuilder::new(path, writer)
             .with_options(
                 settings
@@ -234,7 +252,7 @@ fn writer_builder(
                     .take()
                     .ok_or("missing online compactor")?,
             )
-            .with_scheduler_supplier(Arc::new(scheduler));
+            .with_scheduler_supplier(Arc::new(OnlineSupplier));
         builder = builder.with_compactor_builder(compactor);
     }
     Ok(builder.with_settings(settings))
@@ -359,6 +377,16 @@ async fn prepare(
                 || jobs.compactor_epoch() > manifest.compactor_epoch()
             {
                 return Err("inconsistent metadata".into());
+            }
+            if version == "ms120-v1" {
+                let mut active = jobs.recent_compactions().filter(|job| job.active());
+                if manifest.compacted().len() > 1
+                    || manifest.compacted().iter().any(|r| r.id != 0)
+                    || active.next().is_some_and(|job| !online_job(job.spec()))
+                    || active.next().is_some()
+                {
+                    return Err("invalid online compaction".into());
+                }
             }
             let verified = if let Some(work) = evaluation {
                 recovery_tail::verify_with_work(store.clone(), &path, &manifest, work).await?
@@ -1510,11 +1538,11 @@ mod tests {
             let w = c.worker.unwrap();
             assert_eq!(
                 c.worker_heartbeat_timeout.as_secs(),
-                if limit == 4 { 6 } else { 2 }
+                if limit == 4 { 8 } else { 2 }
             );
             assert_eq!(
                 w.heartbeat_interval.as_millis(),
-                if limit == 4 { 3000 } else { 250 }
+                if limit == 4 { 5000 } else { 250 }
             );
         }
         let drain = super::settings(true);

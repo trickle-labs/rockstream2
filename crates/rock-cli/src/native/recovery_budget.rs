@@ -4,13 +4,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 const MIB: u64 = 1 << 20;
 const BUILD_WORK: Cost = Cost {
-    objects: 18,
+    objects: 21,
     bytes: MIB,
 };
 // A cold writer may need compaction to free a stock L0 slot before
 // flushing its owner. Fund that work by admitting fewer pending objects.
 const OPEN_WORK: Cost = Cost {
-    objects: 26,
+    objects: 25,
     bytes: 3 * MIB / 4,
 };
 const ONLINE_GC: Cost = Cost {
@@ -1292,14 +1292,6 @@ impl Budget {
         }
     }
 
-    // The small startup and pending grants fund inherited work and L0
-    // relief only. Consolidation resumes under an ordinary grant.
-    pub fn can_consolidate(&self) -> bool {
-        self.ledger
-            .lock()
-            .is_ok_and(|ledger| !ledger.work_denied && ledger.work.puts.objects > OPEN_WORK.objects)
-    }
-
     pub fn check(&self) -> Outcome<()> {
         let ledger = self.ledger.lock().map_err(|_| "storage accounting")?;
         if ledger.work_denied {
@@ -2347,7 +2339,7 @@ impl Budget {
 }
 
 // INV-07. Bound every prefix without deletion credit. A pending grant
-// includes both WAL slots. A stock open adds 26 work + 4 GC + 2 WAL,
+// includes both WAL slots. A stock open adds 25 work + 4 GC + 2 WAL,
 // a maintenance drain has no WAL. Include an interrupted terminal, two
 // interrupted opens, six maintenance attempts (including the Low
 // sentinel), cleanup and stock admission (7 grants). A successful drain
@@ -7124,7 +7116,7 @@ mod online_tests {
     }
 
     fn stock_puts(writer: &Budget, control: &Budget, first_wal: u64) -> Outcome<Cost> {
-        let count = if first_wal == 1 { 18 } else { 26 };
+        let count = if first_wal == 1 { 18 } else { 25 };
         for i in 0..count {
             let bytes = if i == 0 { 3 * MIB / 4 - (count - 1) } else { 1 };
             let key = match i {
@@ -7174,8 +7166,8 @@ mod online_tests {
     }
 
     fn pending_puts(writer: &Budget, control: &Budget, wal: u64) -> Outcome<Cost> {
-        for i in 0..18 {
-            let bytes = if i == 0 { MIB - 17 } else { 1 };
+        for i in 0..21 {
+            let bytes = if i == 0 { MIB - 20 } else { 1 };
             assert!(writer.charge(Some(("ms120-v1/online/compacted/build.sst", bytes))));
             writer.confirmed(bytes);
         }
@@ -7201,16 +7193,12 @@ mod online_tests {
             .clone()
             .activate_fresh(Cost::default(), 0, u64::MAX, 0)?;
         let zero = Cost::default();
-        assert!(!b.can_consolidate());
-        b.refresh(zero, zero, Some(57))?;
-        assert!(b.can_consolidate());
         assert!(b.refresh_pending(zero, zero, 57, 56)?);
-        assert!(!b.can_consolidate());
         assert!(b.charge(Some((
             "ms120-v1/test/wal/00000000000000000057.sst",
             MIB / 2
         ))));
-        for _ in 0..18 {
+        for _ in 0..21 {
             assert!(b.charge(Some(("ms120-v1/test/compacted/test.sst", 1))));
         }
         for _ in 0..4 {
@@ -7423,7 +7411,7 @@ mod online_tests {
             assert_eq!(ledger.control.puts, empty);
         }
         let (pending, ids) = carry(&writer, empty)?;
-        assert_eq!((pending.objects, ids.wal.0), (47, 3));
+        assert_eq!((pending.objects, ids.wal.0), (50, 3));
 
         // Stock owner becomes durable but is interrupted before MemTable flush.
         let control = Budget::new(PATH);
@@ -7449,7 +7437,7 @@ mod online_tests {
         assert_eq!(opener.ready_tail()?, 896);
         assert!(Budget::continuation_requires_drain(Low, 896));
         let (lost, ids) = carry(&opener, pending)?;
-        assert_eq!((lost.objects, ids.wal.0, ids.writer_epoch.0), (79, 5, 2));
+        assert_eq!((lost.objects, ids.wal.0, ids.writer_epoch.0), (81, 5, 2));
 
         let control = Budget::new(PATH);
         let attempts =
@@ -7475,7 +7463,7 @@ mod online_tests {
         drain_puts(&drain, 6, MIB / 4)?;
         assert_eq!(drain.ready_tail()?, 709);
         let (drained, ids) = carry(&drain, lost)?;
-        assert_eq!((drained.objects, ids.wal.0, ids.writer_epoch.0), (85, 5, 3));
+        assert_eq!((drained.objects, ids.wal.0, ids.writer_epoch.0), (87, 5, 3));
         assert_eq!(ids.manifest.0, 5);
 
         let control = Budget::new(PATH);
@@ -7499,7 +7487,7 @@ mod online_tests {
         let (current, ids) = carry(&resumed, drained)?;
         assert_eq!(
             (current.objects, ids.wal.0, ids.writer_epoch.0),
-            (117, 7, 4)
+            (118, 7, 4)
         );
         assert!(!resumed.refresh_pending(resumed.before_list()?, current, 8, 0)?);
         resumed.reserve_sequence_rows(1)?;
@@ -7508,7 +7496,7 @@ mod online_tests {
             MIB / 2
         ))));
         let (cancelled, ids) = carry(&resumed, drained)?;
-        assert_eq!((cancelled.objects, ids.wal.0, ids.sequence.0), (118, 8, 9));
+        assert_eq!((cancelled.objects, ids.wal.0, ids.sequence.0), (119, 8, 9));
         assert!(!resumed.charge(Some(("ms120-v1/online/compacted/late.sst", 1))));
         Ok(())
     }

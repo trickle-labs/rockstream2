@@ -177,9 +177,11 @@ prevent renewal. Let maintenance reclaim space before starting a new
 operation. Budgeting takes no advance credit for deletion.
 
 Only this fresh profile limits stock writers to four L0 tables to reserve
-space for mandatory offline flushes. New sorted-run consolidation waits
-for ordinary capacity. Recovery can still complete an inherited job and
-clear a full L0. An older experimental store already at eight L0 tables
+space for mandatory offline flushes. One job merges the oldest L0 inputs
+with the sole existing sorted run (at most eight sources). Rewriting
+that run avoids a separate competing job. Stock startup allows 25 work
+PUTs and the pending grant allows 21. Both retain four GC PUTs and
+two WAL slots. Recovery can finish a scheduled merge and clear a full L0. An older experimental store already at eight L0 tables
 can stall in a mandatory offline drain with compaction disabled. Stop at
 the deadline and preserve the store for investigation. Do not loop
 restarts, delete live objects or change formats to recover it.
