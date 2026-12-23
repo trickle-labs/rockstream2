@@ -161,6 +161,59 @@ fn compacted_terminals_preserve_the_original_build_request() -> Outcome<()> {
 }
 
 #[test]
+fn compacted_admission_cannot_replace_a_retained_start_image() -> Outcome<()> {
+    let (plan, schemas) = w1g_profile()?;
+    let mut hot = engine(&plan, &schemas);
+    let mut state = seed(&mut hot)?;
+    let origin = copied_head(&state)?;
+    build(&mut state, 3)?;
+    let change = Change {
+        old: Some(Row::C(1, "North".into())),
+        new: Some(Row::C(1, "East".into())),
+        note: None,
+    };
+    state.apply_bound(&mut hot, &tx(2, vec![change]), BOOT, 1)?;
+    state.apply_bound(&mut hot, &tx(3, vec![insert(Row::O(8, 99, 25))]), BOOT, 1)?;
+    let mut cold = copied_head(&state)?;
+    cold.check_selected_parent(&origin, "test", 3)?;
+    let Some(Intent {
+        phase: Phase::Pending(b),
+        ..
+    }) = cold.lifecycle.as_mut().and_then(|l| l.last.as_mut())
+    else {
+        panic!("expected pending")
+    };
+    b.snapshot[0] = Row::C(1, "West".into());
+    b.tail[0].changes[0].old = Some(b.snapshot[0].clone());
+    cold.validate_recovered_head(cold.counts())?;
+    assert!(cold.check_selected_parent(&origin, "test", 3).is_err());
+    Ok(())
+}
+
+#[test]
+fn compacted_control_preserves_the_last_good_group_cut() -> Outcome<()> {
+    let (plan, schemas) = w1g_profile()?;
+    let mut hot = engine(&plan, &schemas);
+    let mut state = seed(&mut hot)?;
+    state.apply_bound(&mut hot, &tx(42, vec![insert(Row::O(8, 99, 25))]), BOOT, 1)?;
+    let prior = copied_head(&state)?;
+    build(&mut state, 3)?;
+    state.apply_bound(
+        &mut hot,
+        &tx(43, vec![insert(Row::O(9, 99, 10000))]),
+        BOOT,
+        1,
+    )?;
+    let mut cold = copied_head(&state)?;
+    assert_eq!(cold.failed, Some(SourceEnd(43)));
+    assert_eq!(cold.orders_cut, SourceEnd(42));
+    cold.check_selected_parent(&prior, "test", 3)?;
+    cold.orders_cut = SourceEnd(1);
+    assert!(cold.check_selected_parent(&prior, "test", 3).is_err());
+    Ok(())
+}
+
+#[test]
 fn compacted_gap_keeps_the_pending_snapshot_and_request() -> Outcome<()> {
     let (plan, schemas) = w1g_profile()?;
     let mut hot = engine(&plan, &schemas);

@@ -238,6 +238,10 @@ impl Lifecycle {
         }
         let Some(new) = &self.last else { return false };
         upper.precedes(new.start)
+            && (upper != new.start
+                || self
+                    .pending()
+                    .is_none_or(|build| build.snapshot == prev.coverage))
             && (new.parent == prev.active()
                 || prev.last.as_ref().is_some_and(|old| {
                     matches!(old.phase, Phase::Pending(_)) && new.parent == Some(old.target())
@@ -704,20 +708,9 @@ impl State {
             || b.source_revision
                 .checked_sub(a.revision)
                 .is_none_or(|n| n < advance)
-            || prior.failed.is_some()
-                && (prior.failed != self.failed || prior.orders_cut != self.orders_cut)
+            || !self.preserves_groups(prior, advance > 1)
         {
             return false;
-        }
-        match (&prior.overlap, &self.overlap) {
-            (None, None) => {}
-            (Some(old), Some(new))
-                if old.mode == new.mode
-                    && (old.r3_failed.is_none()
-                        || (old.r3_failed == new.r3_failed
-                            && old.r3_cut == new.r3_cut
-                            && old.r3 == new.r3)) => {}
-            _ => return false,
         }
         advance != 1
             || replay(

@@ -160,6 +160,44 @@ impl State {
         self.sequence.0 == 1 && self.binding.as_ref().is_some_and(|b| !b.gaps.is_empty())
     }
 
+    pub(super) fn preserves_groups(&self, prior: &Self, multiple_inputs: bool) -> bool {
+        let preserved = |before, after, good, same_result| match (before, after) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a == b && same_result,
+            // Across multiple inputs the first failure can be anywhere strictly after the old cut.
+            (None, Some(b)) if multiple_inputs => {
+                prior.cut <= good
+                    && good < b
+                    && b <= self.cut
+                    && (good != prior.cut || same_result && b < self.cut)
+            }
+            (None, Some(b)) => b == self.cut && same_result,
+            _ => false,
+        };
+        if !preserved(
+            prior.failed,
+            self.failed,
+            self.orders_cut,
+            prior.orders_cut == self.orders_cut
+                && (!self.online() || prior.wal_sizes[2] == self.wal_sizes[2]),
+        ) {
+            return false;
+        }
+        match (&prior.overlap, &self.overlap) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.mode == b.mode
+                    && preserved(
+                        a.r3_failed,
+                        b.r3_failed,
+                        b.r3_cut,
+                        a.r3_cut == b.r3_cut && a.r3 == b.r3,
+                    )
+            }
+            _ => false,
+        }
+    }
+
     // Compare the durable heads directly. A later manifest-only activation
     // can raise the manifest epoch without changing the selected owner.
     pub(in crate::native) fn matches_parent(
@@ -182,29 +220,8 @@ impl State {
         {
             return false;
         }
-        let preserved = |before, after, same_result| match (before, after) {
-            (None, None) => true,
-            (Some(a), Some(b)) => a == b && same_result,
-            (None, Some(b)) => b == self.cut && same_result,
-            _ => false,
-        };
-        if !preserved(
-            prior.failed,
-            self.failed,
-            prior.orders_cut == self.orders_cut,
-        ) {
+        if !self.preserves_groups(prior, false) {
             return false;
-        }
-        match (&prior.overlap, &self.overlap) {
-            (None, None) => {}
-            (Some(a), Some(b))
-                if a.mode == b.mode
-                    && preserved(
-                        a.r3_failed,
-                        b.r3_failed,
-                        a.r3_cut == b.r3_cut && a.r3 == b.r3,
-                    ) => {}
-            _ => return false,
         }
         if !self.replacement_seed() {
             return prior.sequence.0.checked_add(1) == Some(self.sequence.0)
