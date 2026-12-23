@@ -4,7 +4,7 @@ import time
 
 from native_ms140_oracle import boundary, sales
 
-CASES = ('idle-timeout-stale-head',)
+CASES = ('idle_timeout', 'wal_removed')
 DISCONTINUITY = 'UPDATE orders SET amount=26 WHERE order_id=102;'
 
 SLOT_STATE = """
@@ -25,7 +25,7 @@ def _slot_state(run):
     return value
 
 
-def _idle_timeout(run, base, state, proof, equal):
+def _invalidate(run, base, state, proof, equal, reason):
     gap = base.commit(run.sql, DISCONTINUITY)
     status = _slot_state(run)
     proof.require(status['inactive'] and status['since'], 'source predecessor is not inactive')
@@ -35,12 +35,18 @@ def _idle_timeout(run, base, state, proof, equal):
     proof.record('ms140_lineage_before_loss', boundary=boundary(state), gap_commit=gap,
                  confirmed=status['confirmed'], inactive_since=status['since'])
 
-    run.sql("ALTER SYSTEM SET idle_replication_slot_timeout = '1s'")
+    idle = reason == 'idle_timeout'
+    setting, value, default = (('idle_replication_slot_timeout', '1s', '0') if idle
+                               else ('max_slot_wal_keep_size', '1MB', '64MB'))
+    run.sql(f"ALTER SYSTEM SET {setting} = '{value}'")
     equal(run.sql('SELECT pg_reload_conf()'), 't')
-    equal(run.sql('SHOW idle_replication_slot_timeout'), '1s')
+    equal(run.sql('SHOW ' + setting), value)
     try:
-        invalidated = None
-        for attempt in range(6):
+        if not idle:
+            equal(run.sql('SHOW wal_segment_size'), '16MB')
+            for _ in range(2):
+                run.sql("SELECT pg_logical_emit_message(false,'fixture','x'),pg_switch_wal()")
+        for attempt in range(6 if idle else 3):
             started = time.monotonic_ns()
             run.sql('CHECKPOINT')
             invalidated = _slot_state(run)
@@ -48,22 +54,23 @@ def _idle_timeout(run, base, state, proof, equal):
                          elapsed_ns=time.monotonic_ns() - started, reason=invalidated['reason'],
                          confirmed=invalidated['confirmed'], insert=invalidated['insert'])
             proof.require(invalidated['inactive'], 'replication slot became active during expiry')
-            if invalidated['reason'] == 'idle_timeout':
+            proof.require(0 <= invalidated['insert'] - status['insert'] <= 34 << 20,
+                          'source fault WAL exceeded the existing bounded case')
+            if invalidated['reason'] is not None:
                 break
             if attempt < 5:
                 time.sleep(1)
-        proof.require(invalidated['reason'] == 'idle_timeout', 'idle_timeout fault was not observed')
+        proof.require(invalidated['reason'] == reason, f'{reason} fault was not observed')
+        if not idle:
+            equal(invalidated['status'], 'lost')
         equal(invalidated['confirmed'], state['cut'])
-        proof.require(invalidated['insert'] >= status['insert']
-                      and invalidated['insert'] - status['insert'] <= 34 << 20,
-                      'source fault WAL exceeded the existing bounded case')
-        proof.record('ms140_lineage_fault_hit', reason='idle_timeout', boundary=boundary(state),
+        proof.record('ms140_lineage_fault_hit', reason=reason, boundary=boundary(state),
                      confirmed=invalidated['confirmed'], gap_commit=gap, inactive=True)
     finally:
-        run.sql('ALTER SYSTEM RESET idle_replication_slot_timeout')
+        run.sql('ALTER SYSTEM RESET ' + setting)
         equal(run.sql('SELECT pg_reload_conf()'), 't')
-        equal(run.sql('SHOW idle_replication_slot_timeout'), '0')
-    run.reason = 'idle_timeout'
+        equal(run.sql('SHOW ' + setting), default)
+    run.reason = reason
     return gap
 
 
@@ -105,11 +112,11 @@ def exercise(run, base, proof, case, subscription_type):
 
     equal, require, record = base.equal, proof.require, proof.record
     initial, sub, old_cursor, identity = _active_installation(run, base, proof, subscription_type)
-    gap = _idle_timeout(run, base, initial, proof, equal)
+    gap = _invalidate(run, base, initial, proof, equal, case)
 
-    # The owner starts only after PostgreSQL has recorded idle_timeout. The exact Rust
+    # The owner starts only after PostgreSQL has recorded the loss. The exact Rust
     # wrapper includes the last durable cut in the error delivered to the caller.
-    reason = f'replication slot invalid: idle_timeout (last committed cut {initial["cut"]})'
+    reason = f'replication slot invalid: {case} (last committed cut {initial["cut"]})'
     run.reject(reason)
     run.drain()
     _, low = proof.drain_process(run, expected_files=0, expected_continuation='Low',
@@ -119,7 +126,7 @@ def exercise(run, base, proof, case, subscription_type):
     time.sleep(1.2)
 
     lost = _slot_state(run)
-    require(lost['reason'] == 'idle_timeout' and lost['inactive'],
+    require(lost['reason'] == case and lost['inactive'],
             'source loss changed before post-exclusion inspection')
     equal(lost['confirmed'], initial['cut'])
     with run.worker('inspect-stale') as child:
@@ -139,4 +146,47 @@ def exercise(run, base, proof, case, subscription_type):
            owner_excluded=True, epoch=epoch, source_error=reason,
            confirmed=lost['confirmed'], subscriber_generation=sub.generation,
            acknowledged_boundary=boundary(initial))
-    return {'old_cursor': old_cursor, 'identity': identity}
+    return {'old_cursor': old_cursor, 'identity': identity, 'images': proof.images(run.sql),
+            'case': case}
+
+
+def successor(run, base, proof, prior, subscription_type):
+    # Explicit new installation after teardown. Never extend or rewrite the old stream.
+    old = prior['identity']
+    proof.require(old['installation'] != run.bucket.name, 'reused installation')
+    base.commit(run.sql, DISCONTINUITY)
+    base.equal(proof.images(run.sql), prior['images'])
+    with run.process('init', fault='manual') as (ask, _):
+        ready = ask()
+        state = run.snapshot()
+        base.equal(ready, {'ready': state['cut']})
+        run.observe(ask, state)
+        base.equal(state['lineage']['images'], prior['images'])
+        proof.require(state['source'].split(':')[2] != old['source'].split(':')[2],
+                      'source system identifier did not change')
+        base.equal(ask('grant 0 1 1'), {'status':'granted','revision':1})
+        sub = subscription_type(0, run.ms140_credentials[0], proof.record)
+        sub.register(ask)
+        sub.unit(ask, state, snapshot=True)
+        sub.ack(ask)
+        base.equal(sub.generation, old['generation'])
+        base.equal(sub.pull(ask, prior['old_cursor']), {'error':'invalid cursor'})
+        base.equal(sub.pull(ask, sub.token), {'status':'current'})
+        following = run.change(state, 'UPDATE orders SET amount=27 WHERE order_id=102;', [('O',102)])
+        run.observe(ask, following)
+        proof.require(sales(following) != sales(state), 'non-distinguishing change')
+        sub.unit(ask, following)
+        sub.ack(ask)
+        base.equal(sub.mutate(ask, 'cancel'), {'status':'cancelled'})
+        proof.record('ms140_lineage_rebootstrap', reason=prior['case'], old_cursor_refused=True,
+                     same_images=True, initial=boundary(state), following=boundary(following))
+
+
+def schedule(subscription_type):
+    cases = []
+    for reason in CASES:
+        saved = {}
+        def lose(run, base, proof, reason=reason, saved=saved):
+            saved.update(exercise(run, base, proof, reason, subscription_type))
+        cases.extend([(reason, lose, ()), (reason + '-new-source', successor, (saved, subscription_type))])
+    return cases

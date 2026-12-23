@@ -154,6 +154,7 @@ class FakeRun:
 
 
 class Proof:
+    images = staticmethod(lambda sql: [])
     def __init__(self, ready_tail=709):
         self.ready_tail = ready_tail
         self.events = []
@@ -221,6 +222,37 @@ class LineageTests(unittest.TestCase):
             execute(run, Proof(ready_tail=708))
         self.assertEqual(run.rejections, [
             'replication slot invalid: idle_timeout (last committed cut 10)'])
+
+    def test_explicit_bootstrap_refuses_reused_installation_or_mismatched_images(self):
+        cases = lineage.schedule(FakeSubscription)
+        self.assertEqual([name for name, _, _ in cases],
+                         ['idle_timeout', 'idle_timeout-new-source', 'wal_removed', 'wal_removed-new-source'])
+        run = FakeRun()
+        _, prior = execute(run)
+        with self.assertRaisesRegex(AssertionError, 'reused installation'):
+            lineage.successor(run, base, Proof(), prior, FakeSubscription)
+        run.bucket.name = 'other'
+        prior['images'] = [{'C': [1, 'West']}]
+        with patch.object(base, 'commit', return_value=11), self.assertRaises(AssertionError):
+            lineage.successor(run, base, Proof(), prior, FakeSubscription)
+        self.assertEqual(len(run.processes), 1)
+
+    def test_checkpoint_lag_requires_reported_wal_loss(self):
+        run = FakeRun()
+        def sql(statement):
+            if statement.startswith('ALTER SYSTEM') or statement.startswith('SELECT pg_logical_emit'):
+                run.setting = '0' if 'RESET' in statement else '1MB'
+                return ''
+            if statement == 'SHOW wal_segment_size':
+                return '16MB'
+            if statement == 'SHOW max_slot_wal_keep_size':
+                return '64MB' if run.setting == '0' else run.setting
+            if statement == 'CHECKPOINT':
+                run.reason = 'wal_removed'
+                return ''
+            return FakeRun.sql(run, statement)
+        with patch.object(base, 'commit', return_value=11), patch.object(run, 'sql', side_effect=sql):
+            self.assertEqual(lineage._invalidate(run, base, run.state(), Proof(), base.equal, 'wal_removed'), 11)
 
     def test_unknown_case_is_rejected_before_process_start(self):
         run = FakeRun()
