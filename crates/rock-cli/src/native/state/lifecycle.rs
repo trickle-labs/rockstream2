@@ -147,6 +147,19 @@ impl Lifecycle {
         }
         Ok(())
     }
+    // Count only revisions after the surviving predecessor. Capacity cancellation can
+    // share an input revision only if that input was consumed during this build.
+    fn separate_finish(&self, since: u64) -> bool {
+        self.last.as_ref().is_some_and(|r| match r.phase {
+            Phase::Active(_) => true,
+            Phase::Cancelled(at, why) => {
+                why != Reason::Capacity
+                    || self.source_revision != self.revision
+                    || at.sequence <= since.max(r.start.sequence)
+            }
+            _ => false,
+        })
+    }
     fn legal(&self, point: Boundary) -> bool {
         let p = self.before;
         if self.revision <= p.revision
@@ -161,20 +174,12 @@ impl Lifecycle {
         if p.revision == 0 {
             return false;
         }
-        // Each input and operation took a distinct revision. Selection took one more.
-        let separate_finish = self.last.as_ref().is_some_and(|r| match r.phase {
-            Phase::Active(_) => true,
-            Phase::Cancelled(_, why) => {
-                why != Reason::Capacity || self.source_revision != self.revision
-            }
-            _ => false,
-        });
         if (point.sequence == 1) != (self.source_revision == 1)
             || self.source_revision < point.sequence
             || self
                 .revision
                 .checked_sub(point.sequence)
-                .and_then(|n| n.checked_sub(u64::from(separate_finish)))
+                .and_then(|n| n.checked_sub(u64::from(self.separate_finish(0))))
                 .is_none_or(|slots| self.id().0 > slots)
         {
             return false;
@@ -691,8 +696,11 @@ impl State {
         let Some(operations) = b.id().0.checked_sub(a.id().0) else {
             return false;
         };
+        let finish =
+            (operations != 0 || a.pending().is_some()) && b.separate_finish(prior.sequence.0);
         if b.revision
             .checked_sub(a.revision)
+            .and_then(|n| n.checked_sub(u64::from(finish)))
             .and_then(|n| n.checked_sub(advance))
             .is_none_or(|n| n < operations)
         {

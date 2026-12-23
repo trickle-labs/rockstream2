@@ -545,6 +545,41 @@ fn retained_receipt_cannot_reconstruct_a_33_row_parent() -> Outcome<()> {
 }
 
 #[test]
+fn compacted_terminal_cannot_reuse_an_earlier_owner_revision() -> Outcome<()> {
+    let (plan, schemas) = w1g_profile()?;
+    let mut hot = engine(&plan, &schemas);
+    let mut state = seed(&mut hot)?;
+    state.set_owner_sequence(2);
+    build(&mut state, 2)?;
+    let row = Row::O(7, 1, 50);
+    let update = Change {
+        old: Some(row.clone()),
+        new: Some(row),
+        note: None,
+    };
+    state.apply_bound(&mut hot, &tx(2, vec![update.clone(); 32]), BOOT, 1)?;
+    assert!(state.pending());
+    let prior = copied_head(&state)?;
+    state.apply_bound(&mut hot, &tx(3, vec![update.clone()]), BOOT, 1)?;
+    assert_eq!(state.status()["reason"], "capacity");
+    let at = state.boundary();
+    state.apply_bound(&mut hot, &tx(4, vec![update]), BOOT, 1)?;
+    let mut cold = copied_head(&state)?;
+    cold.validate_recovered_head(cold.counts())?;
+    cold.check_selected_parent(&prior, "test", 2)?;
+    cold.lifecycle
+        .as_mut()
+        .unwrap()
+        .last
+        .as_mut()
+        .unwrap()
+        .phase = Phase::Cancelled(at, Reason::Operator);
+    cold.validate_recovered_head(cold.counts())?;
+    assert!(cold.check_selected_parent(&prior, "test", 2).is_err());
+    Ok(())
+}
+
+#[test]
 fn full_width_receipt_and_snapshot_leave_room_for_terminal_control() -> Outcome<()> {
     let (plan, schemas) = w1g_profile()?;
     let mut engine = engine(&plan, &schemas);

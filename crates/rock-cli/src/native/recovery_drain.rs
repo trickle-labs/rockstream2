@@ -1225,8 +1225,8 @@ mod tests {
                 recovery_tail::owner_value(
                     path,
                     first_epoch,
-                    recovery_tail::Continuation::Low,
-                    super::super::super::recovery_budget::LOW_DRAIN_TAIL,
+                    recovery_tail::Continuation::Normal,
+                    super::super::super::recovery_budget::NORMAL_FRESH_READY_TAIL,
                 ),
             );
             flush_durable(&db, seed).await?;
