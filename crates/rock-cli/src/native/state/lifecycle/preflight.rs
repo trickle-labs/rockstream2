@@ -221,7 +221,7 @@ mod tests {
                         "logical": 1,
                         "physical": 1,
                         "mapping": 0,
-                        "rows": {"view": application}
+                        "rows": {"rows": {"view": application}}
                     })
                 })
                 .collect::<Vec<_>>()
@@ -233,7 +233,7 @@ mod tests {
     fn cold_preflight_rejects_totals_in_each_view_delivery_position() {
         let mut head = base();
         head[0]["delivery"] = delivery_with_view(32, 0);
-        assert!(accepted(&head));
+        preflight(&serde_json::to_vec(&head).unwrap()).unwrap();
         head[0]["delivery"] = delivery_with_view(32, 32);
         assert!(!accepted(&head));
     }
