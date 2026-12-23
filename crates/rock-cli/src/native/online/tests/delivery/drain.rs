@@ -186,16 +186,14 @@ impl ObjectStore for CheckpointStore {
         path: &Path,
         opts: PutMultipartOptions,
     ) -> StoreResult<Box<dyn MultipartUpload>> {
-        if self.checkpoint_armed.load(Ordering::SeqCst) && is_manifest(path) {
-            if self
-                .fail_checkpoint_selection(path, Bytes::new())
-                .await
-                .map_err(|_| injected_store_failure("checkpoint prefix capture failed"))?
-            {
-                return Err(injected_store_failure(
-                    "checkpoint manifest selection interrupted",
-                ));
-            }
+        if self
+            .fail_checkpoint_selection(path, Bytes::new())
+            .await
+            .map_err(|_| injected_store_failure("checkpoint prefix capture failed"))?
+        {
+            return Err(injected_store_failure(
+                "checkpoint manifest selection interrupted",
+            ));
         }
         if self.wal_failed.load(Ordering::SeqCst) && is_wal_key(path.as_ref()) {
             self.wal_attempts.fetch_add(1, Ordering::SeqCst);
@@ -278,6 +276,23 @@ fn retained_history_sequences(state: &State) -> Outcome<BTreeSet<u64>> {
                 .ok_or_else(|| "invalid retained delivery position".into())
         })
         .collect()
+}
+
+async fn activate(db: &Db, state: &mut State, tail: u64) -> Outcome<()> {
+    let mut owner = slatedb::WriteBatch::new();
+    owner.put(
+        b"owner",
+        recovery_tail::owner_value(
+            DIRECT,
+            db.manifest().writer_epoch(),
+            Continuation::Low,
+            tail,
+        ),
+    );
+    super::super::append(db, owner).await?;
+    flush_fixture(db).await?;
+    state.set_owner_sequence(db.snapshot()?.seq());
+    Ok(())
 }
 
 async fn change(db: &Db, s: &mut State, engine: &mut Engine<'_>, sequence: u64) -> Outcome<()> {
@@ -422,40 +437,18 @@ async fn run_drain(suffix: usize) -> Outcome<()> {
     }
     let mut manifest = db.manifest();
     let retained_positions = retained_delivery_sequences(&state)?;
-    let retained_view = state.read("sales")["rows"].clone();
+    let retained_view = state.read("view")["rows"].clone();
     let prior_receipt = state
         .direct_receipt()
         .cloned()
         .ok_or("missing pre-drain direct receipt")?;
-    db.close_with_options(CloseOptions { flush_type: None })
-        .await?;
-    let mut cold = make();
-    start_cold_ledger(&mut cold)?;
-    let mut verified =
-        recovery_tail::verify_with_work(store.clone(), DIRECT, &manifest, &mut cold.counters)
-            .await?;
-    assert_eq!(verified.files, suffix);
-
     if suffix == 8 {
+        // Interrupt the normal barrier after the terminal cancellation, before D.
         store.arm_checkpoint_failure().await?;
-        let failed_budget = terminal_drain_budget(verified.files)?;
-        let interrupted = recovery_drain::drain(
-            store.clone(),
-            DIRECT,
-            crate::native::db::settings(true),
-            &manifest,
-            &verified,
-            896,
-            failed_budget,
-            &mut cold,
-            Some(5),
-        )
-        .await;
-        assert!(
-            interrupted.is_err(),
-            "the checkpoint manifest PUT must fail"
-        );
-        assert!(cold.counters.work_spent() <= LIMITS.work);
+        assert!(checkpoint(&db).await.is_err());
+        let _ = db
+            .close_with_options(CloseOptions { flush_type: None })
+            .await;
         let captured = store
             .take_checkpoint_capture()
             .ok_or("missing prefix capture at checkpoint selection")?;
@@ -484,18 +477,19 @@ async fn run_drain(suffix: usize) -> Outcome<()> {
             selected.replay_after_wal_id(),
             manifest.replay_after_wal_id()
         );
-        assert_eq!(selected.next_wal_sst_id(), manifest.next_wal_sst_id());
+        assert_eq!(selected.writer_epoch(), manifest.writer_epoch());
         manifest = selected;
-
-        // A new cold process verifies the still-selected full suffix before
-        // retrying the checkpoint. Its ledger includes verification and drain.
-        cold = make();
-        start_cold_ledger(&mut cold)?;
-        verified =
-            recovery_tail::verify_with_work(store.clone(), DIRECT, &manifest, &mut cold.counters)
-                .await?;
-        assert_eq!(verified.files, 8);
+    } else {
+        db.close_with_options(CloseOptions { flush_type: None })
+            .await?;
     }
+
+    let mut cold = make();
+    start_cold_ledger(&mut cold)?;
+    let verified =
+        recovery_tail::verify_with_work(store.clone(), DIRECT, &manifest, &mut cold.counters)
+            .await?;
+    assert_eq!(verified.files, suffix);
 
     let before = cold.counters.work_spent();
     let writer = terminal_drain_budget(verified.files)?;
@@ -539,7 +533,7 @@ async fn run_drain(suffix: usize) -> Outcome<()> {
             &mut first_input.counters,
         )
         .await?;
-        assert_eq!(checkpoint_verified.seq, 7);
+        assert_eq!(checkpoint_verified.seq, verified.seq + 1);
         let mut checkpoint_state =
             State::restore_mode(&checkpoint_db, &mut first_input, Some(5)).await?;
         assert_eq!(checkpoint_state.direct_receipt(), Some(&prior_receipt));
@@ -553,7 +547,7 @@ async fn run_drain(suffix: usize) -> Outcome<()> {
             retained_history_sequences(&checkpoint_state)?,
             BTreeSet::from([5, 6, 7, 8])
         );
-        assert_eq!(checkpoint_state.read("sales")["rows"], retained_view);
+        assert_eq!(checkpoint_state.read("view")["rows"], retained_view);
         assert_eq!(
             checkpoint_state.delivery_request("protected 1", subscription::now()?)?,
             (pin.clone(), false)
@@ -564,10 +558,11 @@ async fn run_drain(suffix: usize) -> Outcome<()> {
                 checkpoint_state
                     .delivery_request(&format!("sub {slot} 1 0 status"), subscription::now()?,)?
                     .0["status"],
-                "Tail"
+                "Snapshot"
             );
         }
 
+        activate(&checkpoint_db, &mut checkpoint_state, 709).await?;
         let work_before_lost_append = store.wal_attempts();
         store.fail_wal_writes(true);
         let lost = change(&checkpoint_db, &mut checkpoint_state, &mut first_input, 8).await;
@@ -576,13 +571,10 @@ async fn run_drain(suffix: usize) -> Outcome<()> {
             "the first ordinary post-checkpoint D must be lost"
         );
         assert!(store.wal_attempts() > work_before_lost_append);
-        let close_after_loss = checkpoint_db
+        let _ = checkpoint_db
             .close_with_options(CloseOptions { flush_type: None })
             .await;
         store.fail_wal_writes(false);
-        if close_after_loss.is_err() {
-            assert!(store.wal_attempts() > work_before_lost_append);
-        }
         assert!(first_input.counters.work_spent() <= LIMITS.work);
 
         let retry_db = Db::builder(DIRECT, store.clone())
@@ -599,13 +591,16 @@ async fn run_drain(suffix: usize) -> Outcome<()> {
             &mut retry_engine.counters,
         )
         .await?;
-        assert!(before_retry.files <= 1, "the failed D must not be selected");
+        // Activation flushed the first fence and owner. Only the retry fence follows.
+        assert_eq!(checkpoint_verified.files, 1);
+        assert_eq!(before_retry.files, 1);
         assert_eq!(
-            before_retry.seq, 7,
+            before_retry.seq,
+            checkpoint_verified.seq + 1,
             "the selected source cut must not skip D"
         );
         let mut retry_state = State::restore_mode(&retry_db, &mut retry_engine, Some(5)).await?;
-        assert_eq!(retry_state.sequence.0, 7);
+        assert_eq!(retry_state.sequence.0, 8);
         assert_eq!(retry_state.direct_receipt(), Some(&prior_receipt));
         assert_eq!(retry_state.direct_floor()?, prior_receipt.sequence);
         assert!(!retry_state.pending());
@@ -613,7 +608,7 @@ async fn run_drain(suffix: usize) -> Outcome<()> {
             retained_delivery_sequences(&retry_state)?,
             retained_positions
         );
-        assert_eq!(retry_state.read("sales")["rows"], retained_view);
+        assert_eq!(retry_state.read("view")["rows"], retained_view);
         assert_eq!(
             retry_state.delivery_request("protected 1", subscription::now()?)?,
             (pin.clone(), false)
@@ -622,6 +617,7 @@ async fn run_drain(suffix: usize) -> Outcome<()> {
             assert!(retry_state.lag_three(slot, subscription::now()?)?);
         }
 
+        activate(&retry_db, &mut retry_state, 577).await?;
         change(&retry_db, &mut retry_state, &mut retry_engine, 8).await?;
         let current_receipt = retry_state
             .direct_receipt()
@@ -636,13 +632,15 @@ async fn run_drain(suffix: usize) -> Outcome<()> {
                 .checked_add(1)
                 .ok_or("direct cut overflow")?
         );
-        assert_eq!(retry_state.sequence.0, 8);
+        assert_eq!(retry_state.sequence.0, 9);
         assert_eq!(retry_state.direct_floor()?, 8);
         assert!(!retry_state.pending());
-        assert_ne!(retry_state.read("sales")["rows"], retained_view);
+        // D expires every subscription. Only the head and the separate copied pin remain.
+        assert_ne!(retry_state.read("view")["rows"], retained_view);
+        assert_eq!(retry_state.read("view"), checkpoint_state.read("view"));
         assert_eq!(
             retained_history_sequences(&retry_state)?,
-            BTreeSet::from([6, 7, 8, 9])
+            BTreeSet::from([9])
         );
         for slot in 0..3 {
             let status = retry_state
@@ -653,7 +651,7 @@ async fn run_drain(suffix: usize) -> Outcome<()> {
         }
         assert_eq!(
             retry_state.delivery_request("protected 1", subscription::now()?)?,
-            (pin, false),
+            (pin.clone(), false),
             "the copied pin remains available after all lagging slots expire"
         );
 
@@ -665,7 +663,7 @@ async fn run_drain(suffix: usize) -> Outcome<()> {
             &mut retry_engine.counters,
         )
         .await?;
-        assert_eq!(after_retry.seq, 8);
+        assert_eq!(after_retry.seq, before_retry.seq + 2);
         retry_db
             .close_with_options(CloseOptions { flush_type: None })
             .await?;
@@ -673,15 +671,13 @@ async fn run_drain(suffix: usize) -> Outcome<()> {
             .with_settings(crate::native::db::writer_settings(true, DIRECT))
             .build()
             .await?;
-        let persisted = State::restore_mode(&readback_db, &mut retry_engine, Some(5)).await?;
+        let mut persisted = State::restore_mode(&readback_db, &mut retry_engine, Some(5)).await?;
         assert_eq!(persisted.direct_receipt(), retry_state.direct_receipt());
+        assert_eq!(persisted.read("view"), retry_state.read("view"));
         assert_eq!(persisted.direct_floor()?, 8);
-        assert_eq!(persisted.sequence.0, 8);
+        assert_eq!(persisted.sequence.0, 9);
         assert!(!persisted.pending());
-        assert_eq!(
-            retained_history_sequences(&persisted)?,
-            BTreeSet::from([6, 7, 8, 9])
-        );
+        assert_eq!(retained_history_sequences(&persisted)?, BTreeSet::from([9]));
         for slot in 0..3 {
             assert_eq!(
                 persisted
