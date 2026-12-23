@@ -183,10 +183,12 @@ def execute(run, proof=None):
     proof = proof or Proof()
     with (patch.object(base, 'commit', return_value=11),
           patch.object(base, 'line', side_effect=lambda stream: stream.readline()),
-          patch('native_ms130_oracle.snapshot', return_value={'expected': 'bag'}),
-          patch('native_ms130_oracle.verify_view'),
+          patch('native_ms130_oracle.snapshot', side_effect=[{'expected': 'old'}, {'new': 'after-gap'}]),
+          patch('native_ms130_oracle.verify_view') as verify,
           patch.object(lineage.time, 'sleep')):
         result = lineage.exercise(run, base, proof, lineage.CASES[0], FakeSubscription)
+    if [call.kwargs['bag'] for call in verify.call_args_list] != [{'expected': 'old'}] * 2:
+        raise AssertionError('stale comparison crossed the gap')
     return proof, result
 
 

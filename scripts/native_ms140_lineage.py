@@ -88,8 +88,9 @@ def _active_installation(run, base, proof, subscription_type):
                                   ('verify 1', 'verified'),
                                   (f"activate 1 {state['cut']}", 'active')):
             base.equal(ask(command)['status'], expected)
+        old_bag = snapshot(run.sql, 1)
         verify_view(ask('view'), query=1, generation=1, plan='scan', cut=state['cut'],
-                    sequence=state['sequence'], bag=snapshot(run.sql, 1))
+                    sequence=state['sequence'], bag=old_bag)
         base.equal(ask('grant 0 1 1'), {'status': 'granted', 'revision': 1})
         sub.register(ask)
         sub.unit(ask, state, snapshot=True)
@@ -100,7 +101,7 @@ def _active_installation(run, base, proof, subscription_type):
     identity = {'installation': run.bucket.name, 'source': state['source'],
                 'slot': run.slot, 'boundary': boundary(state), 'generation': sub.generation}
     # Return the cursor and its exact installation identity in memory only. Never trace tokens.
-    return state, sub, old_cursor, identity
+    return state, sub, old_cursor, identity, old_bag
 
 
 def exercise(run, base, proof, case, subscription_type):
@@ -111,7 +112,7 @@ def exercise(run, base, proof, case, subscription_type):
         raise ValueError('lineage case requires the five-result CDC sales fixture')
 
     equal, require, record = base.equal, proof.require, proof.record
-    initial, sub, old_cursor, identity = _active_installation(run, base, proof, subscription_type)
+    initial, sub, old_cursor, identity, old_bag = _active_installation(run, base, proof, subscription_type)
     gap = _invalidate(run, base, initial, proof, equal, case)
 
     # The owner starts only after PostgreSQL has recorded the loss. The exact Rust
@@ -138,9 +139,9 @@ def exercise(run, base, proof, case, subscription_type):
     lifecycle = observed.pop('lifecycle')
     view = observed.pop('view')
     equal(lifecycle['status'], 'active')
-    from native_ms130_oracle import snapshot, verify_view
+    from native_ms130_oracle import verify_view
     verify_view(view, query=1, generation=1, plan='scan', cut=initial['cut'],
-                sequence=initial['sequence'], bag=snapshot(run.sql, 1))
+                sequence=initial['sequence'], bag=old_bag)
     epoch = proof.verify_inspection(observed, initial, run.count)
     record('ms140_lineage_old_head', boundary=boundary(initial), gap_commit=gap,
            owner_excluded=True, epoch=epoch, source_error=reason,
