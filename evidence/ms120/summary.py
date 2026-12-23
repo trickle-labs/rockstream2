@@ -63,8 +63,7 @@ def reduce_run(path):
     if elapsed <= 0:
         raise EvidenceError(f"{path}: nonpositive elapsed delta")
 
-    cycles = sorted((r for r in rows if r.get("event") == "lifecycle_cycle"),
-                    key=lambda r: r.get("cycle", -1))
+    cycles = [r for r in rows if r.get("event") == "lifecycle_cycle"]
     if [r.get("cycle") for r in cycles] != list(range(1, 7)):
         raise EvidenceError(f"{path}: expected six ordered cycles")
     if any(r.get("plan") != ("scan" if r["cycle"] % 2 else "indexed") for r in cycles):
@@ -74,8 +73,10 @@ def reduce_run(path):
     caught = [r for r in rows if r.get("event") == "lifecycle_caught_up"]
     if not offered or len(caught) != len(offered):
         raise EvidenceError(f"{path}: offered mutations lack exact catch-up observations")
-    if {r.get("cycle") for r in offered} != set(range(1, 7)):
-        raise EvidenceError(f"{path}: source mutations missing from a cycle")
+    expected = [(cycle, tx, 3-tx) for cycle in range(1, 7)
+                for tx in ([1] if cycle % 2 else [1, 2])]
+    if [(r.get("cycle"), r.get("transaction"), r.get("mutations")) for r in offered] != expected:
+        raise EvidenceError(f"{path}: wrong transaction or mutation schedule")
     unused = list(caught)
     catchup_ns = []
     for source in offered:
@@ -88,7 +89,12 @@ def reduce_run(path):
         delta = _positive(match.get("ns"), "catch-up timestamp") - _positive(source.get("ns"), "source timestamp")
         if delta < 0:
             raise EvidenceError(f"{path}: catch-up precedes offered mutation")
-        catchup_ns.append(delta)
+        # The automatic worker can catch up before the SQL oracle returns.
+        # Measure from the beginning of the write through observed verification.
+        elapsed_ns = _positive(match.get("elapsed_ns"), "write through verification")
+        if not elapsed_ns:
+            raise EvidenceError("empty write window")
+        catchup_ns.append(elapsed_ns)
     if unused:
         raise EvidenceError(f"{path}: catch-up without an offered mutation")
 
@@ -149,7 +155,7 @@ def reduce_run(path):
         "catchup_min_ns": min(catchup_ns), "catchup_max_ns": max(catchup_ns),
         "activation_pause_max_ns": max(r["activation_ns"] for r in cycles),
         "backfill_max_ns": max(r["backfill_ns"] for r in cycles),
-        "observed_catchup_mutations_per_second": mutations * 1_000_000_000 / sum(catchup_ns),
+        "mutations_per_write_window_second": mutations * 1_000_000_000 / sum(catchup_ns),
         "activation_mean_ns": statistics.fmean(activations),
         "activation_max_ns": max(activations), "verified_max_ns": max(verified),
         "reader_samples": len(reader_ns), "reader_mean_ns": statistics.fmean(reader_ns),
@@ -161,7 +167,7 @@ def reduce_run(path):
     }
 
 
-METRICS = ("activation_pause_max_ns", "backfill_max_ns", "observed_catchup_mutations_per_second",
+METRICS = ("activation_pause_max_ns", "backfill_max_ns", "mutations_per_write_window_second",
            "elapsed_ns", "offered_mutations_per_second", "catchup_min_ns", "catchup_max_ns",
            "activation_mean_ns", "activation_max_ns", "verified_max_ns", "reader_mean_ns",
            "reader_max_ns", "cpu_seconds", "peak_rss_bytes", "physical_peak_objects",

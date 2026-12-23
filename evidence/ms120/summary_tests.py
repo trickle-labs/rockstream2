@@ -23,13 +23,16 @@ def fixture(count=0, shift=0):
         rows.append(source)
         rows.extend([
             {"event": "lifecycle_caught_up", "cycle": cycle, "cut": cycle,
-             "tx": 1, "ns": source["ns"] + 10 + shift},
+             "tx": 1, "ns": source["ns"] + 10 + shift, "elapsed_ns": 15 + shift},
             {"event": "lifecycle_readers", "cycle": cycle,
              "samples": [{"query": "sales", "latency_ns": 5 + shift}]},
             {"event": "lifecycle_storage", "cycle": cycle,
              "tracked_peak_objects": 10 + shift, "tracked_peak_bytes": 100 + shift},
         ])
         if cycle in (2, 4, 6):
+            rows.extend([dict(source, cut=cycle + 10, transaction=2, mutations=1),
+                         {"event": "lifecycle_caught_up", "cycle": cycle, "cut": cycle + 10,
+                          "tx": 2, "ns": source["ns"] + 20 + shift, "elapsed_ns": 25 + shift}])
             rows.append({"event": "lifecycle_settled_debt", "cycle": cycle,
                          "objects": 5 + shift, "bytes": 50 + shift,
                          "reclaimed_previous_wal": ["w"]})
@@ -58,8 +61,8 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(result["groups"][0]["sample_size"], 2)
         self.assertEqual(result["groups"][0]["ranges"]["activation_max_ns"],
                          {"n": 2, "min": 30, "max": 40})
-        self.assertEqual(result["runs"][0]["offered_mutations"], 12)
-        self.assertEqual(result["runs"][0]["caught_up_transactions"], 6)
+        self.assertEqual(result["runs"][0]["offered_mutations"], 15)
+        self.assertEqual(result["runs"][0]["caught_up_transactions"], 9)
 
     def test_rejects_missing_exact_catchup(self):
         rows = fixture()
@@ -67,6 +70,14 @@ class SummaryTests(unittest.TestCase):
                                              and row.get("cycle") == 3)]
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "incomplete.jsonl"
+            self.write(path, rows)
+            with self.assertRaises(summary.EvidenceError):
+                summary.reduce_run(path)
+
+    def test_rejects_missing_pair_of_second_write_and_observation(self):
+        rows = [row for row in fixture() if row.get("cut") != 12]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "missing.jsonl"
             self.write(path, rows)
             with self.assertRaises(summary.EvidenceError):
                 summary.reduce_run(path)
