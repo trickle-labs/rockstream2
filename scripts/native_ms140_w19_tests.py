@@ -79,7 +79,7 @@ class FakeRun(PriorRun):
             self.subs[slot] = {'generation': generation, 'request': request, 'active': True}
             return {'status': 'registered', 'generation': generation,
                     'token': self.issue(slot, generation, len(self.history)-1, 0, True, 'h'),
-                    'binding': f'b{slot}-{generation}'}
+                    'binding': f'v1.orders-balances.b{slot}-{generation}'}
         if not sub['active'] or generation != sub['generation']:
             return {'error': 'denied'}
         info = self.tokens.get(words[6])
@@ -118,7 +118,7 @@ class FakeRun(PriorRun):
                     token=self.issue(slot, generation, position, offset+1, snapshot,
                                      'A' if kind == 'begin' else 'e' if kind == 'end'
                                      else chr(ord('A') + offset)), member=member,
-                    binding='wrong' if self.corrupt == 'wrong_binding' else f'b{slot}-{generation}',
+                    binding='wrong' if self.corrupt == 'wrong_binding' else f'v1.orders-balances.b{slot}-{generation}',
                     last=kind == 'rows')
 
 
@@ -150,12 +150,22 @@ class W19Tests(unittest.TestCase):
             w19.exercise(broken, base, proof)
 
 
-    def test_pending_mutation_does_not_advance_shared_request(self):
+    def test_register_rejects_wrong_schema_or_handle_before_opening_client(self):
         sub = w19.Subscription(0, 'credential', 'directory', lambda *args, **kwargs: None)
+        for binding, stage in [('v1.sales.tag', 'h'), ('v1.orders-balances.tag', 'e')]:
+            with self.assertRaisesRegex(AssertionError, 'registration failed'):
+                sub.register(lambda _: dict(status='registered', generation=1, token=stage+'1'*64, binding=binding))
+            self.assertIsNone(sub.client)
+
+    def test_pending_mutation_does_not_advance_shared_request(self):
+        events = []
+        sub = w19.Subscription(0, 'credential', 'directory', lambda *args, **kwargs: events.append(kwargs))
         sub.generation, sub.request = 3, 7
         self.assertEqual(sub.call(lambda command: {'status': 'pending'}, 'ack', 'cursor', mutation=True),
                          {'status': 'pending'})
         self.assertEqual(sub.request, 7)
+        self.assertTrue(events[-1]['pending'])
+        self.assertFalse(events[-1]['success'])
         self.assertEqual(sub.call(lambda command: {'status': 'acked'}, 'ack', 'cursor', mutation=True),
                          {'status': 'acked'})
         self.assertEqual(sub.request, 8)

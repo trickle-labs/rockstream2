@@ -5,7 +5,6 @@ import tempfile
 import time
 from pathlib import Path
 
-from native_ms140_app import Client
 from native_ms140_oracle import boundary, sales
 from native_ms140_w19 import Subscription as GroupSubscription
 
@@ -30,15 +29,8 @@ AFTER_RETRACT = {
 class ViewSubscription(GroupSubscription):
     """Keep W19's authenticated control flow, using the one-member app client."""
 
-    def register(self, ask):
-        value = self.call(ask, 'register', mutation=True)
-        if (type(value) is not dict or set(value) != {'status', 'generation', 'token', 'binding'}
-                or value['status'] != 'registered' or type(value['generation']) is not int
-                or value['generation'] != self.generation + 1
-                or any(type(value[key]) is not str or not value[key] for key in ('token', 'binding'))):
-            raise AssertionError('view registration failed')
-        self.generation, self.token, self.binding = value['generation'], value['token'], value['binding']
-        self.client = Client(self.directory, self.binding, MEMBERS)
+    def register(self, ask, query=8):
+        super().register(ask, f'v1.view.{query}.', MEMBERS)
 
     def unit(self, ask, state, expected, snapshot=False):
         token = self.token

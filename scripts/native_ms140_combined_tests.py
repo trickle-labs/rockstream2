@@ -207,7 +207,7 @@ class FakeRun(PriorRun):
             position = sub['position']
             return {'status': 'registered', 'generation': generation,
                     'token': self.issue(slot, generation, position, 0, True, 'h'),
-                    'binding': f'b{slot}-{generation}'}
+                    'binding': f'v1.view.8.b{slot}-{generation}'}
         if not sub['active'] or generation != sub['generation']:
             return {'error': 'denied'}
         if operation == 'cancel' and request == sub['request'] + 1:
@@ -246,7 +246,7 @@ class FakeRun(PriorRun):
                                      'A' if kind == 'begin' else 'e' if kind == 'end'
                                      else chr(ord('A') + offset)),
                  'member': 'view' if kind == 'rows' else None, 'last': kind == 'rows',
-                 'binding': f'b{slot}-{generation}'}
+                 'binding': f'v1.view.8.b{slot}-{generation}'}
         return value
 
     @contextmanager

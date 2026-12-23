@@ -1,5 +1,6 @@
 """Bounded group-delivery application exercise; requires the supervised fixture."""
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -48,23 +49,27 @@ class Subscription:
         command = f'app {self.slot} {self.credential} {self.generation} {request} {operation}'
         start = time.monotonic_ns()
         value = ask(command + (f' {token}' if token is not None else ''))
+        status = value.get('status') if type(value) is dict else None
+        confirmed = status in ('registered', 'acked', 'renewed', 'cancelled')
         self.record('ms140_app_control', slot=self.slot, operation=operation,
-                    latency_ns=time.monotonic_ns() - start, success='error' not in value)
-        if mutation and type(value) is dict and value.get('status') in (
-                'registered', 'acked', 'renewed', 'cancelled'):
+                    latency_ns=time.monotonic_ns() - start, pending=status == 'pending',
+                    success=confirmed if mutation else type(value) is dict and 'error' not in value)
+        if mutation and confirmed:
             self.request = request
         return value
 
-    def register(self, ask):
+    def register(self, ask, schema='v1.orders-balances.', members=MEMBERS):
         value = self.call(ask, 'register', mutation=True)
         if (type(value) is not dict or set(value) != {'status', 'generation', 'token', 'binding'}
                 or value['status'] != 'registered' or type(value['generation']) is not int
                 or value['generation'] != self.generation + 1
-                or any(type(value[k]) is not str or not value[k] for k in ('token', 'binding'))):
+                or any(type(value[k]) is not str or not value[k] for k in ('token', 'binding'))
+                or not re.fullmatch('h[0-9a-f]{64}', value['token'])
+                or not value['binding'].startswith(schema)):
             raise AssertionError('registration failed')
         self.generation, self.token, self.binding = value['generation'], value['token'], value['binding']
         self.registered = time.monotonic()
-        self.client = Client(self.directory, self.binding, MEMBERS)
+        self.client = Client(self.directory, self.binding, members)
 
     def pull(self, ask, token):
         return self.call(ask, 'pull', token)

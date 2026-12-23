@@ -109,7 +109,6 @@ class MatrixDriverTests(unittest.TestCase):
                                         drain_process=lambda *a, **k: None)
                 with patch.object(matrix, 'ViewSubscription') as subscription, patch.object(matrix.time, 'sleep'):
                     client = subscription.return_value
-                    client.binding = f'v1.view.{query}.fixture'
                     client.call.return_value = {'status': 'cancelled'}
                     matrix.exercise(run, base, proof, query, False)
                 self.assertEqual(run.ms140_target, 'view')
@@ -118,6 +117,7 @@ class MatrixDriverTests(unittest.TestCase):
                 self.assertEqual(run.generation, 2)
                 self.assertEqual([c[0] for c in client.method_calls],
                                  ['register', 'unit', 'ack', 'unit', 'ack', 'call', 'record', 'close'])
+                self.assertEqual(client.register.call_args.args[1], query)
                 self.assertEqual(client.unit.call_args_list[0].kwargs, {'snapshot': True})
                 self.assertNotEqual(*[c.args[2] for c in client.unit.call_args_list])
 
@@ -200,13 +200,13 @@ class DirectMatrixTests(unittest.TestCase):
                                         drain_process=lambda *a, **k: None)
                 with patch.object(matrix, 'ViewSubscription') as subscription, patch.object(matrix.time, 'sleep'), patch.object(base, 'commit', run.sql_commit):
                     client = subscription.return_value
-                    client.binding = f'v1.view.{query}.fixture'
                     client.call.return_value = {'status': 'cancelled'}
                     matrix.exercise(run, base, proof, query, True)
                 self.assertTrue(run.ms140_direct)
                 self.assertEqual(run.generation, 2)
                 self.assertEqual([c[0] for c in client.method_calls],
                                  ['register', 'unit', 'ack', 'unit', 'ack', 'call', 'record', 'close'])
+                self.assertEqual(client.register.call_args.args[1], query)
                 self.assertEqual(client.unit.call_args_list[0].kwargs, {'snapshot': True})
                 self.assertNotEqual(*[c.args[2] for c in client.unit.call_args_list])
 

@@ -130,9 +130,7 @@ def subscribe(ask, client, state, query, bag):
         raise AssertionError('protected SQL cut mismatch')
     if ask('grant 0 1 1') != {'status': 'granted', 'revision': 1}:
         raise AssertionError('missing view grant')
-    client.register(ask)
-    if not client.binding.startswith(f'v1.view.{query}.'):
-        raise AssertionError('subscription schema mismatch')
+    client.register(ask, query)
     client.unit(ask, state, bag, snapshot=True)
     client.ack(ask)
     return pin
