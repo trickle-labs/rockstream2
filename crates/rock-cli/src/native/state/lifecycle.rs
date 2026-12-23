@@ -29,6 +29,8 @@ pub(in crate::native) enum Reason {
     Operator,
     Timeout,
     Capacity,
+    // Preserve terminal provenance across subsequent delivery controls.
+    InputCapacity,
     Evaluation,
 }
 
@@ -171,8 +173,8 @@ impl Lifecycle {
         self.last.as_ref().is_some_and(|r| match r.phase {
             Phase::Active(_) => true,
             Phase::Cancelled(at, why) => {
-                why != Reason::Capacity
-                    || self.source_revision != self.revision
+                (why != Reason::InputCapacity
+                    && (why != Reason::Capacity || self.source_revision != self.revision))
                     || at.sequence <= since.max(r.start.sequence)
             }
             _ => false,
@@ -234,7 +236,9 @@ impl Lifecycle {
             return r.start.sequence < point.sequence
                 && match &r.phase {
                     Phase::Pending(b) => p.pending && !b.tail.is_empty(),
-                    Phase::Cancelled(at, Reason::Capacity) if p.pending => *at == point,
+                    Phase::Cancelled(at, Reason::Capacity | Reason::InputCapacity) if p.pending => {
+                        *at == point
+                    }
                     Phase::Cancelled(at, _) | Phase::Active(at) => {
                         !p.pending && at.sequence < point.sequence
                     }
@@ -586,6 +590,9 @@ impl State {
         };
         let (status, at, reason) = match &r.phase {
             Phase::Dropped => ("dropped", r.start, None),
+            Phase::Cancelled(at, Reason::InputCapacity) => {
+                ("cancelled", *at, Some(&Reason::Capacity))
+            }
             Phase::Cancelled(at, why) => ("cancelled", *at, Some(why)),
             Phase::Active(at) => ("active", *at, None),
             Phase::Pending(_) if l.scratch.as_ref().is_some_and(|s| s.verified.is_some()) => {
@@ -629,7 +636,14 @@ impl State {
                 s.verified = None;
             }
             if !b.fits(self.receipt.2.len()) {
-                l.cancel(next, Reason::Capacity)?;
+                l.cancel(
+                    next,
+                    if self.delivery.is_some() {
+                        Reason::InputCapacity
+                    } else {
+                        Reason::Capacity
+                    },
+                )?;
             } else {
                 b.tail.push(Delta {
                     parent,
@@ -777,8 +791,18 @@ impl State {
                 Phase::Dropped => return Err("drop without generation".into()),
             };
             // Capacity cancellation can consume the first transaction that did not fit.
-            let limit = if l.source_revision == l.revision
-                && matches!(r.phase, Phase::Cancelled(_, Reason::Capacity))
+            let inline = matches!(r.phase, Phase::Cancelled(_, Reason::InputCapacity));
+            if inline
+                && (!self.delivering()
+                    || at.sequence <= r.start.sequence
+                    || (l.before.pending && l.revision != l.source_revision))
+            {
+                return Err("invalid inline cancellation".into());
+            }
+            let limit = if inline
+                || !self.delivering()
+                    && l.source_revision == l.revision
+                    && matches!(r.phase, Phase::Cancelled(_, Reason::Capacity))
             {
                 TAIL + 1
             } else {
@@ -903,7 +927,9 @@ impl State {
                 && new.parent == old.parent
                 && new.start == old.start
                 && match new.phase {
-                    Phase::Cancelled(at, _) => at == self.boundary() && a.same_result(b),
+                    Phase::Cancelled(at, why) => {
+                        why != Reason::InputCapacity && at == self.boundary() && a.same_result(b)
+                    }
                     Phase::Active(at) => {
                         at == self.boundary() && (old.parent.is_none() || a.same_result(b))
                     }
@@ -969,7 +995,13 @@ impl State {
             return false;
         }
         match &new.phase {
-            Phase::Cancelled(at, Reason::Capacity) => *at == self.boundary(),
+            Phase::Cancelled(at, why) => {
+                *why == (if self.delivering() {
+                    Reason::InputCapacity
+                } else {
+                    Reason::Capacity
+                }) && *at == self.boundary()
+            }
             Phase::Pending(after) => {
                 after.extends(before)
                     && after.tail.split_last().is_some_and(|(last, prefix)| {
@@ -1159,10 +1191,14 @@ impl State {
 
     pub(super) fn cancel_in_source_batch(&mut self) -> Outcome<()> {
         let at = self.boundary();
-        self.lifecycle
-            .as_mut()
-            .ok_or("missing intent")?
-            .cancel(at, Reason::Capacity)
+        self.lifecycle.as_mut().ok_or("missing intent")?.cancel(
+            at,
+            if self.delivery.is_some() {
+                Reason::InputCapacity
+            } else {
+                Reason::Capacity
+            },
+        )
     }
 
     pub(in crate::native) fn abort_view(&mut self, why: Reason) -> Outcome<()> {

@@ -859,3 +859,56 @@ fn legacy_lifecycle_serialization_omits_delivery_revision() -> Outcome<()> {
     );
     Ok(())
 }
+
+#[test]
+fn delivery_after_inline_capacity_cancellation_keeps_the_fifth_input() -> Outcome<()> {
+    crate::native::subscription::test_key();
+    let (plan, schemas) = w1g_profile()?;
+    let mut e = engine(&plan, &schemas);
+    e.filtered = Some(JoinCountEngine::new(&plan, LIMITS).unwrap());
+    let mut s = State::new_overlap(BOOT.into(), 5);
+    s.init_application(ApplicationQuery::Left);
+    s.init_delivery("test")?;
+    s.apply(&mut e, &tx(1, vec![insert(Row::C(1, "North".into()))]))?;
+    build(&mut s, 1)?;
+    for lsn in 2..=6 {
+        s.apply_bound(
+            &mut e,
+            &tx(lsn, vec![insert(Row::O(i64::try_from(lsn)?, 1, 1))]),
+            BOOT,
+            1,
+        )?;
+    }
+    assert_eq!(s.status()["reason"], "capacity");
+    let mut prior = copied_head(&s)?;
+    prior.remember_sizes(prior.counts());
+    for index in 0..2 {
+        let (value, changed) = s.delivery_request(
+            &format!("sub {index} 0 1 register"),
+            crate::native::subscription::now()?,
+        )?;
+        assert!(changed);
+        assert_eq!(value["status"], "registered");
+        s.begin_delivery()?;
+        s.control_batch()?;
+        let (mut cold, sizes): (State, [usize; 3]) = serde_json::from_slice(&s.encode_head()?)?;
+        cold.verify_seal(sizes)?;
+        cold.remember_sizes(sizes);
+        cold.validate_recovered_head(sizes)?;
+        cold.check_selected_parent(&prior, "test", 1)?;
+        let Some(Phase::Cancelled(_, reason)) = cold
+            .lifecycle
+            .as_mut()
+            .unwrap()
+            .last
+            .as_mut()
+            .map(|r| &mut r.phase)
+        else {
+            panic!("missing capacity cancellation")
+        };
+        assert!(*reason == Reason::InputCapacity);
+        *reason = Reason::Capacity;
+        assert!(cold.validate_recovered_head(sizes).is_err());
+    }
+    Ok(())
+}
