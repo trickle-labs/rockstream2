@@ -196,6 +196,42 @@ can stall in a mandatory offline drain with compaction disabled. Stop at
 the deadline and preserve the store for investigation. Do not loop
 restarts, delete live objects or change formats to recover it.
 
+## Experimental MS-130 application SQL
+
+Use a fresh isolated `ms130-v1` installation under the same exclusive
+[online supervisor and bounds](#experimental-ms-120-online-view). Set
+`ROCKSTREAM_NATIVE_MS120=1`, `ROCKSTREAM_NATIVE_RESULTS=5` and one
+`ROCKSTREAM_NATIVE_SQL` definition on every invocation, including inspection
+and drain. For example, select customers and their orders with
+
+```sh
+export ROCKSTREAM_NATIVE_SQL='SELECT c.customer_id, c.region, o.amount FROM customers c LEFT OUTER JOIN orders o ON c.customer_id = o.customer_id;'
+```
+
+The [seven fixed queries](../planning/implementation-plan.md#application-sql-contract)
+are numbered 1–7 in display order. The bounded PostgreSQL parser accepts
+the specified syntax trees against the exact catalog. The input limit is
+512 bytes. Changed expressions, additional clauses, NOT IN and other
+subqueries are unsupported. Changing the definition requires a fresh
+installation. There is no import from earlier formats or migration on open.
+
+The five base groups remain active. The extra group uses the same
+`build`, `verify`, `activate`, read, cancel and drop controls as the
+online count. An active `view` reports the generation, physical plan,
+source cut and sequence, query number, PostgreSQL type names, scale and
+weighted rows. Each entry is a pair of a cell array and a positive
+multiplicity. Numeric cells are signed cents at scale 2. JSON null denotes
+SQL NULL. Row order is unspecified.
+
+The scan plan inspects the bounded images for affected keys. The indexed
+plan uses order IDs grouped by customer, or by amount for scalar extrema.
+Both keep all current rows, including unmatched orders. The last active
+update's `status.access` counts copied images, affected customer keys,
+logical probes and visited images. It excludes tree internals, staging
+of index changes, encoding and physical I/O. Lifecycle and recovery also
+pay for copying and validating complete state. These measurements carry
+no general locality or production performance guarantee.
+
 ## Experimental MS-110 recovery
 
 Use `ROCKSTREAM_NATIVE_MS110=1` only for a new isolated development

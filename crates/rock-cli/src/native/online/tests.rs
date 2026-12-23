@@ -302,9 +302,14 @@ async fn mismatched_pending_snapshot_is_rejected_even_if_activation_rows_match()
 #[tokio::test]
 async fn worst_case_control_burst_can_be_verified_and_hydrated_with_one_work_budget() -> Outcome<()>
 {
+    control_burst(PATH, None).await?;
+    control_burst("ms130-v1/test", Some(rock_sql::ApplicationQuery::Left)).await
+}
+
+async fn control_burst(path: &str, query: Option<rock_sql::ApplicationQuery>) -> Outcome<()> {
     let store = Arc::new(InMemory::new());
-    let db = Db::builder(PATH, store.clone())
-        .with_settings(crate::native::db::writer_settings(true, PATH))
+    let db = Db::builder(path, store.clone())
+        .with_settings(crate::native::db::writer_settings(true, path))
         .build()
         .await?;
     let (plan, schemas) = crate::w1g_profile()?;
@@ -316,7 +321,11 @@ async fn worst_case_control_burst_can_be_verified_and_hydrated_with_one_work_bud
     };
     let mut engine = make();
     let mut state = State::new_overlap(SOURCE.into(), 5);
-    state.init_lifecycle();
+    if let Some(q) = query {
+        state.init_application(q);
+    } else {
+        state.init_lifecycle();
+    }
     let mut changes = Vec::new();
     for id in 0..16 {
         let region = format!(
@@ -341,7 +350,7 @@ async fn worst_case_control_burst_can_be_verified_and_hydrated_with_one_work_bud
     let mut batch = state.apply(&mut engine, &seed)?;
     batch.put(
         b"owner",
-        recovery_tail::owner_value(PATH, 1, recovery_tail::Continuation::Normal, 1080),
+        recovery_tail::owner_value(path, 1, recovery_tail::Continuation::Normal, 1080),
     );
     append(&db, batch).await?;
     for (index, chunk) in changes[8..].chunks(8).enumerate() {
@@ -375,7 +384,7 @@ async fn worst_case_control_burst_can_be_verified_and_hydrated_with_one_work_bud
     recovered_engine.counters.charge_read_work(init_work)?;
     let verification = recovery_tail::verify_with_work(
         store.clone(),
-        PATH,
+        path,
         &db.manifest(),
         &mut recovered_engine.counters,
     )
@@ -385,6 +394,14 @@ async fn worst_case_control_burst_can_be_verified_and_hydrated_with_one_work_bud
         verification.as_ref().err(),
         recovered_engine.counters.work_spent()
     );
+    if let Ok(verified) = &verification {
+        verified.check_definition(query)?;
+        assert!(
+            verified
+                .check_definition(Some(rock_sql::ApplicationQuery::Anti))
+                .is_err()
+        );
+    }
     let hydration = if verification.is_ok() {
         Some(State::restore_mode(&db, &mut recovered_engine, Some(5)).await)
     } else {
@@ -406,3 +423,5 @@ async fn worst_case_control_burst_can_be_verified_and_hydrated_with_one_work_bud
     );
     Ok(())
 }
+
+mod application;

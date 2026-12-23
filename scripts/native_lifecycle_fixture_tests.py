@@ -53,6 +53,58 @@ class FixtureTests(unittest.TestCase):
                         raise RuntimeError("case failed")
                 self.assertEqual(dict(os.environ), original)
 
+    def test_snapshot_crash_waits_for_idle_after_observed_catchup(self):
+        proof = fixture.replacement
+        run, child = Mock(), Mock()
+        run.request = {"epoch": 1}
+        run.snapshot.return_value = {"cut": 10}
+        run.slot_status.return_value = {"positions": [None] * 3}
+        order = []
+        run.observe.side_effect = lambda *_: order.append("observed")
+        run.inspect.side_effect = lambda *_: order.append("inspect")
+
+        @contextmanager
+        def process(mode, fault, kill):
+            self.assertEqual((mode, fault, kill), ("resnapshot", "snapshot", True))
+            yield Mock(return_value={"ready": 10}), child
+            order.append("kill")
+
+        run.process = process
+        with (patch.object(proof, "gate"), patch.object(proof.base, "line", return_value="SEEDED {}"),
+              patch.object(proof, "record"), patch.object(proof, "verify_inspection", return_value=2),
+              patch.object(proof, "stop_at_idle", side_effect=lambda *_: order.append("idle")) as idle):
+            proof.replace(run, {}, concurrent=False)
+            self.assertEqual(order, ["observed", "idle", "kill", "inspect"])
+            idle.assert_called_once_with(child, run.bucket)
+
+    def test_recovery_quit_waits_for_stable_idle_after_update(self):
+        proof = fixture.replacement
+        run = Mock(case="tail67fence-two")
+        run.change.return_value = {"cut": 11}
+        order = []
+        @contextmanager
+        def process(mode):
+            yield Mock(side_effect=[{"ready": 10}, {}]), Mock()
+            order.append("quit")
+        run.process = process
+        run.observe.side_effect = lambda *_: order.append("observed")
+        idle = dict(wire_handler_iterations=0, operations_inflight=0, transport_failure_total=0, requests=5)
+        idle.update(operations={}, peak_count=0, peak_bytes=0, live_count=0, live_bytes=0, failed_deletes=0)
+        samples = iter([dict(idle, operations_inflight=1), idle, dict(idle, requests=6),
+                        dict(idle, requests=6), dict(idle, requests=6)])
+        run.bucket.stats.side_effect = lambda: next(samples, idle)
+        with (patch.object(proof, "assert_protected_references"), patch.object(proof.time, "sleep"),
+              patch.object(proof, "record", side_effect=lambda event, **_: order.append(event))):
+            proof.continue_after_physical_boundary(run, {"cut": 10}, inspect_after=False)
+            self.assertEqual(order, ["observed", "observed", "recovery_idle", "quit", "continuation_update_storage"])
+            run.bucket.stats.side_effect = [dict(idle, transport_failure_total=1)]
+            with self.assertRaisesRegex(AssertionError, "transport failure"):
+                proof.wait_for_recovery_idle(run.bucket)
+            with patch.object(proof.time, "monotonic", side_effect=[0, 0.5, 1.1]):
+                run.bucket.stats.side_effect = [dict(idle, wire_handler_iterations=1)]
+                with self.assertRaisesRegex(AssertionError, "idle proxy"):
+                    proof.wait_for_recovery_idle(run.bucket)
+
     def test_manual_stop_waits_for_worker_and_proxy(self):
         proof = fixture.replacement
         child, bucket = Mock(pid=42), Mock()

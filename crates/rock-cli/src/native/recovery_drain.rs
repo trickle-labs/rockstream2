@@ -217,9 +217,7 @@ pub(super) async fn drain(
     {
         return Err("unconfirmed drain".into());
     }
-    let work = path
-        .starts_with("ms120-v1/")
-        .then_some(&mut engine.counters);
+    let work = super::online_prefix(path).then_some(&mut engine.counters);
     recovery_tail::verify_drain_with_work(
         store.as_ref(),
         path,
@@ -260,7 +258,10 @@ async fn flush_owner(
         return Err("incomplete WAL replay".into());
     }
     let state = State::restore_mode(db, engine, mode).await?;
-    if state.binding_source().is_none() || state.online() != path.starts_with("ms120-v1/") {
+    if state.binding_source().is_none()
+        || state.online() != super::online_prefix(path)
+        || state.application_query() != super::application_query(&engine.schemas)?
+    {
         return Err("source format mismatch".into());
     }
     drop(state);
@@ -935,6 +936,7 @@ mod tests {
             };
             for n in [69, 70] {
                 let wrong = recovery_tail::Verified {
+                    query: None,
                     files: n,
                     seq: verified.seq,
                     epoch: verified.epoch,
@@ -946,6 +948,7 @@ mod tests {
                 assert_eq!(error.to_string(), "invalid drain range");
             }
             let wrong = recovery_tail::Verified {
+                query: None,
                 files: if count == 67 { 68 } else { 67 },
                 seq: verified.seq,
                 epoch: verified.epoch,

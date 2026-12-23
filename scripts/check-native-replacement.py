@@ -223,8 +223,11 @@ class Run(base.Run):
         )
         with tempfile.TemporaryDirectory(dir="/private/tmp") as scratch:
             env = {"HOME": scratch, "TMPDIR": scratch, "ROCKSTREAM_NATIVE_MS110": "1"}
-            if self.case == "lifecycle":
+            if self.case == "lifecycle" or self.case in {f"ms130-{i}" for i in range(1, 8)}:
                 env["ROCKSTREAM_NATIVE_MS120"] = "1"
+                if self.case.startswith("ms130-"):
+                    from native_ms130_oracle import SQL
+                    env["ROCKSTREAM_NATIVE_SQL"] = SQL[int(self.case[-1]) - 1]
                 del env["ROCKSTREAM_NATIVE_MS110"]
             elif self.case in ("ms105-twin0", "ms105-twin1", "ms105-unavailable",
                                 "ms106-group-positive", "ms106-group-negative"):
@@ -288,10 +291,12 @@ class Run(base.Run):
                             pass
                     # Darwin reports bytes; Linux reports KiB. This cumulative maximum
                     # conservatively includes workers that exited before this context.
-                    peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+                    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+                    peak = usage.ru_maxrss
                     if os.uname().sysname == "Linux":
                         peak *= 1024
-                    record("child_high_water", cumulative_peak_rss_bytes=peak)
+                    record("child_high_water", cumulative_peak_rss_bytes=peak,
+                           cumulative_child_cpu_seconds=usage.ru_utime + usage.ru_stime)
                     require(0 < peak <= 384 << 20, "child RSS over recovery limit")
                     require(
                         not deadline_hit.is_set() and time.monotonic() < self.deadline,
@@ -309,7 +314,7 @@ class Run(base.Run):
                 return result
 
             yield bounded_ask, child
-            if (self.case == "lifecycle" and kwargs.get("kill") and kwargs.get("fault") == "manual"
+            if ((self.case == "lifecycle" or self.case.startswith("ms130-")) and kwargs.get("kill") and kwargs.get("fault") == "manual"
                     and not kwargs.get("delayed")):
                 stop_at_idle(child, self.bucket)
         self.check_budget()
@@ -785,6 +790,8 @@ def replace(run, prior, concurrent=True):
         require(time.monotonic() - start <= 20, "resnapshot deadline")
         run.observe(ask, expected)
         record("caught_up", seconds=time.monotonic() - start, cut=expected["cut"])
+        # This crash tests the committed cut. Keep GC replies out of the kill window.
+        stop_at_idle(child, run.bucket)
     run.inspect(expected)
     return expected
 
@@ -1634,7 +1641,7 @@ def drain_process(
         )
         equal(operation_class_delta["manifest"]["PUT"]["requests"], 1)
         new_objects = {key: size for key, size in interrupted_inventory.items() if key not in before}
-        namespace = "ms120-v1" if run.case == "lifecycle" else "ms110-v3"
+        namespace = "ms130-v1" if run.case.startswith("ms130-") else "ms120-v1" if run.case == "lifecycle" else "ms110-v3"
         manifest_prefix = f"{namespace}/{run.bucket.name}/manifest/"
         before_manifest_ids = [
             int(Path(key).stem) for key in before if key.startswith(manifest_prefix)
@@ -2351,7 +2358,7 @@ def low577_recovery(run, source_revision, source_tree_sha256, binary_sha256, pg_
 
 
 def reference_keys(run, refs):
-    namespace = "ms120-v1" if run.case == "lifecycle" else "ms110-v3"
+    namespace = "ms130-v1" if run.case.startswith("ms130-") else "ms120-v1" if run.case == "lifecycle" else "ms110-v3"
     prefix = f"{namespace}/{run.bucket.name}/"
     required = set()
     for manifest in [refs["head"], *refs["protected"]]:
@@ -2592,7 +2599,7 @@ def seed_inventory(run, objects, byte_count, cutoff_ms, eligible_objects=None, e
         require(remaining - eligible_bytes <= newer_count * (2 << 20), "newer fixture payload capacity")
     else:
         require(remaining <= additions * (2 << 20), "physical fixture object payload capacity")
-    namespace = "ms120-v1" if run.case == "lifecycle" else "ms110-v3"
+    namespace = "ms130-v1" if run.case.startswith("ms130-") else "ms120-v1" if run.case == "lifecycle" else "ms110-v3"
     prefix = f"{namespace}/{run.bucket.name}/compacted/"
     ids = {Path(key).stem for key in before if key.startswith(prefix)}
     eligible, newer = [], None
@@ -2669,6 +2676,29 @@ def assert_writable_checkpoints(expected_refs, references):
             )
 
 
+def wait_for_recovery_idle(bucket):
+    # Allow one compactor poll after the observed update before normal quit.
+    # The independent post-exit drain still rejects every incomplete response.
+    deadline = time.monotonic() + 1
+    time.sleep(0.25)
+    prior = None
+    stable = 0
+    while time.monotonic() < deadline:
+        stats = bucket.stats()
+        require(not stats["transport_failure_total"], "transport failure before recovery quit")
+        if stats["operations_inflight"] or stats["wire_handler_iterations"]:
+            prior = None
+        else:
+            requests = stats["requests"]
+            stable = stable + 1 if requests == prior else 1
+            if stable == 3:
+                record("recovery_idle", requests=requests)
+                return
+            prior = requests
+        time.sleep(0.02)
+    raise AssertionError("recovery quit did not reach idle proxy")
+
+
 def continue_after_physical_boundary(
     run,
     current,
@@ -2722,6 +2752,8 @@ def continue_after_physical_boundary(
             )
             if expected_refs is not None:
                 assert_writable_checkpoints(expected_refs, updated_references)
+        if run.case in RECOVERY:
+            wait_for_recovery_idle(run.bucket)
     stats = run.bucket.stats()
     record(
         "continuation_update_storage",

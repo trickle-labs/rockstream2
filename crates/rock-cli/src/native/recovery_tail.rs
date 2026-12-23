@@ -521,6 +521,10 @@ fn charge_record(
                     if let Some(counters) = work.as_deref_mut() {
                         // Reverse up to 32 changes on 32 images and reconstruct up to 32 counts.
                         counters.charge_read_work(128 * MAX_HEAD_ENTRY_WORK + 32 * 32 * 32)?;
+                        if path.starts_with("ms130-v1/") {
+                            // Verification also deduplicates up to 32 projected keys.
+                            counters.charge_read_work(32 * MAX_HEAD_ENTRY_WORK)?;
+                        }
                     }
                 }
                 let entries = count_head_maps(value)?;
@@ -745,6 +749,7 @@ fn installation_suffix(path: &str, prefix: &str) -> bool {
 fn installation(path: &str) -> Outcome<&str> {
     path.strip_prefix("ms110-v3/")
         .or_else(|| path.strip_prefix("ms120-v1/"))
+        .or_else(|| path.strip_prefix("ms130-v1/"))
         .filter(|installation| !installation.is_empty() && !installation.contains('/'))
         .ok_or_else(|| "wrong store identity".into())
 }
@@ -752,7 +757,7 @@ fn installation(path: &str) -> Outcome<&str> {
 fn online_path(path: &str) -> Outcome<bool> {
     if installation_suffix(path, "ms110-v3/") {
         Ok(false)
-    } else if installation_suffix(path, "ms120-v1/") {
+    } else if installation_suffix(path, "ms120-v1/") || installation_suffix(path, "ms130-v1/") {
         Ok(true)
     } else {
         Err("wrong store identity".into())
@@ -783,7 +788,9 @@ fn decode_head(path: &str, row: &RowEntry) -> Outcome<([usize; 3], Box<State>)> 
     }
     let (state, sizes): (State, [usize; 3]) = canonical(value)?;
     let online_path = online_path(path)?;
-    if state.online() != online_path {
+    if state.online() != online_path
+        || state.application_query().is_some() != path.starts_with("ms130-v1/")
+    {
         return Err("store/head format mismatch".into());
     }
     if value.len() > state.head_limit() {
@@ -1047,12 +1054,25 @@ pub(super) async fn verify_drain_with_work(
 // Evidence only. Above 66, only maintenance may consume the verified suffix.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Verified {
+    pub query: Option<rock_sql::ApplicationQuery>,
     pub files: usize,
     pub seq: u64,
     pub epoch: u64,
     pub ownerless_fences: u64,
     pub continuation: Continuation,
     pub ready_tail: u64,
+}
+
+impl Verified {
+    pub(super) fn check_definition(
+        &self,
+        requested: Option<rock_sql::ApplicationQuery>,
+    ) -> Outcome<()> {
+        if self.query != requested {
+            return Err("incompatible application definition".into());
+        }
+        Ok(())
+    }
 }
 
 pub(super) async fn verify(
@@ -1273,6 +1293,7 @@ async fn verify_inner(
     }
     seq.checked_add(1).ok_or("WAL sequence exhausted")?;
     Ok(Verified {
+        query: previous.as_ref().and_then(|head| head.application_query()),
         files: files.len(),
         seq,
         epoch: epoch.0,
@@ -2083,6 +2104,7 @@ pub(super) mod tests {
                     assert_eq!(
                         result?,
                         Verified {
+                            query: None,
                             files: 1,
                             seq: physical,
                             epoch: if owner { 2 } else { 1 },
@@ -2224,6 +2246,7 @@ pub(super) mod tests {
             assert_eq!(
                 verify(store.clone(), PATH, &bumped).await?,
                 Verified {
+                    query: None,
                     files: n + 3,
                     seq: ordinary + 2,
                     epoch: bumped.writer_epoch(),
@@ -2241,6 +2264,7 @@ pub(super) mod tests {
             assert_eq!(
                 verify(store.clone(), PATH, &bumped).await?,
                 Verified {
+                    query: None,
                     files: n + 4,
                     seq: ordinary + 3,
                     epoch: bumped.writer_epoch(),
@@ -2308,6 +2332,7 @@ pub(super) mod tests {
         assert_eq!(
             verify(store.clone(), PATH, &manifest).await?,
             Verified {
+                query: None,
                 files: 1,
                 seq: 3,
                 epoch: manifest.writer_epoch(),

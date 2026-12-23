@@ -18,7 +18,9 @@ FETCH = 'cargo fetch --locked'
 NATIVE_REPLACEMENT_PYTHON = 'python3 -B scripts/native_replacement_tests.py'
 LIFECYCLE_PYTHON = [
     'python3 -B -m unittest discover -s scripts -p native_lifecycle*_tests.py',
+    'python3 -B -m unittest discover -s scripts -p native_ms130*_tests.py',
     'python3 -B -m unittest discover -s evidence/ms120 -p *_tests.py',
+    'python3 -B -m unittest discover -s evidence/ms130 -p test_summary.py',
 ]
 WORKSPACE_PYTHON = 'python3 -B -m unittest discover -s tests -p test_*.py'
 PROBE_PYTHON = 'python3 -B -m unittest discover -s probes/g0-2 -p test_*.py'

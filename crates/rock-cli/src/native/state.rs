@@ -422,7 +422,9 @@ impl Row {
 
 impl State {
     fn catalog_name(&self, name: &str) -> String {
-        if self.online() {
+        if let Some(q) = self.application_query() {
+            format!("{name}/application-v1/{}", q.id())
+        } else if self.online() {
             format!("{name}/region-count-v1")
         } else {
             name.to_owned()

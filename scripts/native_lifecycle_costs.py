@@ -11,6 +11,38 @@ SETTLED_OBJECT_LIMIT = 18  # Leave space for both cycles before the next collect
 SETTLED_BYTE_LIMIT = 13 * (1 << 20) // 4
 
 
+def settle(run, ask, proof, cycle, previous):
+    record, require = proof.record, proof.require
+    prior_wal = {key for key,size in previous.items() if "/wal/" in key and size}
+    started = time.monotonic_ns()
+    first = ask("maintain")  # Explicit flush followed by collection.
+    record("lifecycle_maintenance", cycle=cycle, stage="flush-collect",
+           cut=first.get("cut"), latency_ns=time.monotonic_ns() - started)
+    last = previous
+    # Collection requires a one-second minimum age. Poll only a fixed
+    # number of times and charge every remote request to its existing budget.
+    for attempt in range(9):
+        time.sleep(0.5)
+        collect_start = time.monotonic_ns()
+        stats = ask("collect")
+        last = run.bucket.inventory()
+        record("lifecycle_maintenance", cycle=cycle, stage="age-collect", attempt=attempt,
+               latency_ns=time.monotonic_ns() - collect_start,
+               live_objects=len(last), live_bytes=sum(last.values()),
+               wal_count=stats["wal"])
+        if len(last) < SETTLED_OBJECT_LIMIT and prior_wal - {key for key in last if "/wal/" in key}:
+            break
+    reclaimed = sorted(prior_wal - {key for key in last if "/wal/" in key})
+    require(reclaimed, "no previous WAL keys reclaimed after flush and age")
+    count, size = len(last), sum(last.values())
+    require(count < SETTLED_OBJECT_LIMIT and size < SETTLED_BYTE_LIMIT,
+            "settled object debt ceiling")
+    record("lifecycle_settled_debt", cycle=cycle, objects=count, bytes=size,
+           reclaimed_previous_wal=reclaimed,
+           ceiling_objects=SETTLED_OBJECT_LIMIT, ceiling_bytes=SETTLED_BYTE_LIMIT)
+    return last, {"objects": count, "bytes": size}
+
+
 def exercise(run, base, proof):
     """Run six automatic replacements while source and unrelated readers progress."""
     equal, record, require = base.equal, proof.record, proof.require
@@ -68,36 +100,6 @@ def exercise(run, base, proof):
                wal_count=stats["wal_count"], wal_bytes=stats["wal_bytes"],
                child_rss_available="reported by process supervisor at child exit")
         return objects
-
-    def settle(ask, cycle, previous):
-        prior_wal = {key for key,size in previous.items() if "/wal/" in key and size}
-        started = time.monotonic_ns()
-        first = ask("maintain")  # Explicit flush followed by collection.
-        record("lifecycle_maintenance", cycle=cycle, stage="flush-collect",
-               cut=first.get("cut"), latency_ns=time.monotonic_ns() - started)
-        last = previous
-        # Collection requires a one-second minimum age. Poll only a fixed
-        # number of times and charge every remote request to its existing budget.
-        for attempt in range(9):
-            time.sleep(0.5)
-            collect_start = time.monotonic_ns()
-            stats = ask("collect")
-            last = run.bucket.inventory()
-            record("lifecycle_maintenance", cycle=cycle, stage="age-collect", attempt=attempt,
-                   latency_ns=time.monotonic_ns() - collect_start,
-                   live_objects=len(last), live_bytes=sum(last.values()),
-                   wal_count=stats["wal"])
-            if len(last) < SETTLED_OBJECT_LIMIT and prior_wal - {key for key in last if "/wal/" in key}:
-                break
-        reclaimed = sorted(prior_wal - {key for key in last if "/wal/" in key})
-        require(reclaimed, "no previous WAL keys reclaimed after flush and age")
-        count, size = len(last), sum(last.values())
-        require(count < SETTLED_OBJECT_LIMIT and size < SETTLED_BYTE_LIMIT,
-                "settled object debt ceiling")
-        record("lifecycle_settled_debt", cycle=cycle, objects=count, bytes=size,
-               reclaimed_previous_wal=reclaimed,
-               ceiling_objects=SETTLED_OBJECT_LIMIT, ceiling_bytes=SETTLED_BYTE_LIMIT)
-        return last, {"objects": count, "bytes": size}
 
     run.check_budget(20)
     process_start = time.monotonic_ns()
@@ -200,7 +202,7 @@ def exercise(run, base, proof):
             previous_inventory = inventory("temporary", cycle)
 
             if cycle % 2 == 0:
-                previous_inventory, debt = settle(ask, cycle, previous_inventory)
+                previous_inventory, debt = settle(run, ask, proof, cycle, previous_inventory)
                 settled.append(debt)
 
         # A separate pin-expiry check observes the two-second deadline.

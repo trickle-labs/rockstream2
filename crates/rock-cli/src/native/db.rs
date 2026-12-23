@@ -63,7 +63,7 @@ async fn inventory(store: &dyn ObjectStore, path: &str) -> Outcome<Inventory> {
         {
             total.compactions = total.compactions.max(id.parse()?);
         }
-        if path.starts_with("ms110-v3/") || path.starts_with("ms120-v1/") {
+        if path.starts_with("ms110-v3/") || super::online_prefix(path) {
             if item.size > 2 << 20 {
                 return Err("oversize storage object".into());
             }
@@ -154,7 +154,7 @@ pub(super) fn settings(ms110: bool) -> Settings {
 
 pub(super) fn writer_settings(ms110: bool, path: &str) -> Settings {
     let mut writer = settings(ms110);
-    if path.starts_with("ms120-v1/") {
+    if super::online_prefix(path) {
         // Only stock writers can compact. Keep the other four L0 slots
         // available for recovery even when an activation is interrupted.
         writer.l0_max_ssts = ONLINE_L0;
@@ -244,7 +244,7 @@ fn writer_builder(
 ) -> Outcome<slatedb::DbBuilder<String>> {
     let mut settings = writer_settings(budget.is_some(), &path);
     let mut builder = Db::builder(path.clone(), writer.clone());
-    if path.starts_with("ms120-v1/") {
+    if super::online_prefix(&path) {
         budget.ok_or("missing online budget")?;
         let compactor = slatedb::CompactorBuilder::new(path, writer)
             .with_options(
@@ -313,10 +313,16 @@ async fn prepare(
     fresh: bool,
     overlap: bool,
     drain: bool,
+    query: Option<rock_sql::ApplicationQuery>,
     evaluation: Option<&mut super::counters::Counters>,
 ) -> Outcome<Prepared> {
-    let version = if super::online_profile()? {
-        "ms120-v1"
+    let online = super::online_profile()?;
+    let version = if online {
+        if query.is_some() {
+            "ms130-v1"
+        } else {
+            "ms120-v1"
+        }
     } else {
         match std::env::var("ROCKSTREAM_NATIVE_MS110") {
             Ok(value) if value == "1" => "ms110-v3",
@@ -325,11 +331,11 @@ async fn prepare(
             _ => return Err("invalid native format".into()),
         }
     };
-    if drain && !matches!(version, "ms110-v3" | "ms120-v1") {
+    if drain && !online && version != "ms110-v3" {
         return Err("drain requires MS-110".into());
     }
     let path = format!("{version}/{bucket}");
-    let budget = matches!(version, "ms110-v3" | "ms120-v1").then(|| Budget::new(&path));
+    let budget = (online || version == "ms110-v3").then(|| Budget::new(&path));
     let store = match &budget {
         Some(b) => recovery_dispatch::store(port, bucket, Arc::new(b.clone()))?,
         None => super::super::silo_store(port, bucket, 1)?,
@@ -379,7 +385,7 @@ async fn prepare(
             {
                 return Err("inconsistent metadata".into());
             }
-            if version == "ms120-v1" {
+            if online {
                 let mut active = jobs.recent_compactions().filter(|job| job.active());
                 if manifest.compacted().len() > 1
                     || manifest.compacted().iter().any(|r| r.id != 0)
@@ -394,6 +400,8 @@ async fn prepare(
             } else {
                 recovery_tail::verify(store.clone(), &path, &manifest).await?
             };
+            // A valid but different SQL definition must not spend a writer fence.
+            verified.check_definition(query)?;
             files = verified.files;
             continuation = verified.continuation;
             let normalized_tail =
@@ -407,7 +415,7 @@ async fn prepare(
             checkpoint_prune_id_needed = has_pending_checkpoint_prune(&manifest);
             // A Low stock retry can compact. Repeated optional owner-only drains
             // would consume the L0 slots reserved for mandatory transitions.
-            low_manifest_retry = stock_retry(drain && version != "ms120-v1", &verified, epoch_gap)?;
+            low_manifest_retry = stock_retry(drain && !online, &verified, epoch_gap)?;
             let low_recompute =
                 !drain && Budget::low_recomputes_tail(continuation, verified.ready_tail);
             let normal_recompute = !drain
@@ -806,6 +814,7 @@ pub(super) async fn drain(
     bucket: &str,
     engine: &mut super::Engine<'_>,
     mode: Option<u8>,
+    query: Option<rock_sql::ApplicationQuery>,
 ) -> Outcome<()> {
     let evaluation = if super::online_profile()? {
         let work = engine.init_work()?;
@@ -814,7 +823,7 @@ pub(super) async fn drain(
     } else {
         None
     };
-    let prepared = prepare(port, bucket, false, mode.is_some(), true, evaluation).await?;
+    let prepared = prepare(port, bucket, false, mode.is_some(), true, query, evaluation).await?;
     let (manifest, verified) = prepared.maintenance.ok_or("missing replay evidence")?;
     let ready_tail = prepared
         .budget
@@ -956,12 +965,12 @@ impl Authority {
         bucket: &str,
         fresh: bool,
         overlap: bool,
-        replacement: bool,
-        init_work: usize,
+        query: Option<rock_sql::ApplicationQuery>,
+        init_work: Option<usize>,
         counters: &mut super::counters::Counters,
     ) -> Outcome<Self> {
-        precharge_initial_engine(counters, init_work, replacement)?;
-        let evaluation = replacement.then_some(counters);
+        precharge_initial_engine(counters, init_work.unwrap_or(0), init_work.is_some())?;
+        let evaluation = init_work.map(|_| counters);
         let Prepared {
             path,
             store,
@@ -971,7 +980,7 @@ impl Authority {
             through,
             continuation,
             ..
-        } = prepare(port, bucket, fresh, overlap, false, evaluation).await?;
+        } = prepare(port, bucket, fresh, overlap, false, query, evaluation).await?;
         let epoch = expected.checked_add(1).ok_or("writer epoch exhausted")?;
         if let Some(budget) = &budget {
             budget.reserve_builder()?;
@@ -1078,7 +1087,7 @@ impl Authority {
             if let Some(budget) = &self.budget {
                 budget.reserve_sequence_rows(commit_rows)?;
             }
-            let expected = if self.path.starts_with("ms120-v1/") {
+            let expected = if super::online_prefix(&self.path) {
                 Some(
                     self.db
                         .snapshot()?
@@ -1146,7 +1155,7 @@ impl Authority {
     }
 
     pub async fn startup_collect(&self) -> Outcome<()> {
-        if self.path.starts_with("ms120-v1/") {
+        if super::online_prefix(&self.path) {
             wait_for_online_gc(&self.path, self.store.clone()).await?;
         }
         self.collect_idle().await
@@ -1154,7 +1163,7 @@ impl Authority {
 
     pub async fn collect(&self) -> Outcome<()> {
         // During service defer a busy pass instead of blocking readers.
-        if self.path.starts_with("ms120-v1/")
+        if super::online_prefix(&self.path)
             && !online_gc_ready(&self.path, self.store.clone()).await?
         {
             return self.check();
@@ -1228,7 +1237,7 @@ impl Authority {
         let mut total = inventory(self.store.as_ref(), &self.path).await?;
         // Online startup has already collected. Do not spend a second
         // control grant before the pending intent has been resolved.
-        if total.cost.pressure() && !self.path.starts_with("ms120-v1/") {
+        if total.cost.pressure() && !super::online_prefix(&self.path) {
             self.collect().await?;
             before = self.budget.as_ref().map(Budget::before_list).transpose()?;
             total = inventory(self.store.as_ref(), &self.path).await?;
@@ -1616,6 +1625,7 @@ mod tests {
         for k in 0..=3 {
             for g in 0..=3 {
                 let v = recovery_tail::Verified {
+                    query: None,
                     files: 1 + k as usize,
                     seq: 3,
                     epoch: 1 + k,

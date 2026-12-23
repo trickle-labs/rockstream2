@@ -64,6 +64,17 @@ The [MS-105 evidence table](docs/planning/implementation-plan.md#ms-105--continu
 | INV-06/09 | [Copied reads](crates/rock-cli/src/native/mod.rs) preserve generation, absence and rows until end or expiry. Only native collection releases unreachable objects. | W5 holds a copy through drop and recreation. [Repeated builds](scripts/native_lifecycle_costs.py) check pin expiry, sibling reads and old WAL removal. |
 | INV-07 | [Admission](crates/rock-cli/src/native/recovery_budget.rs) charges outstanding writes and a terminal WAL slot before extending the build. Refuse, durably cancel or stop on loss of authority. | Check exact limits and one-over refusals, [compaction at startup](crates/rock-cli/src/native/db/compaction_test.rs), [failed deletes, interrupted drains and first post-recovery update](scripts/native_lifecycle_pressure.py). |
 
+**MS-130 developer path.** [#741](https://github.com/trickle-labs/rockstream2/issues/741)
+extends the preceding lifecycle obligations to [seven fixed application queries](docs/reference/native.md#experimental-ms-130-application-sql).
+The following checks apply in addition to the existing ownership, physical
+admission and publication controls. No alternate publication protocol is involved.
+
+| Obligation | Guard and failure action | Distinguishing evidence |
+| --- | --- | --- |
+| INV-01/03/08 | [Binding](crates/rock-sql/src/lib.rs) rejects unrecognized definitions. [Apply](crates/rock-cli/src/native/view.rs) stages ordered changes privately. [Contributions](crates/rock-cli/src/native/view/application.rs) retract old support before adding final support. Refuse inconsistent images and multiplicity. | [Binding controls](crates/rock-sql/tests/application.rs), [independent raw bags](crates/rock-cli/src/native/view/histories.rs) and [original SQL](scripts/native_ms130_oracle.py) check types, duplicates, NULLs and signed extrema at complete cuts. |
+| PI-01, INV-02/04/05/06/09 | [Replay](crates/rock-cli/src/native/recovery_tail.rs) validates surviving results and [open and drain](crates/rock-cli/src/native/db.rs) reject the wrong definition before fencing. [Selection](crates/rock-cli/src/native/state/lifecycle.rs) requires exact images, cut, proof and plan. | [Cold lifecycle cases](crates/rock-cli/src/native/online/tests/application.rs) challenge lost support, wrong weights, stale inputs and duplicate receipts. [Process histories](scripts/check-native-ms130.py) and [paired comparisons](scripts/native_ms130_compare.py) require equal initial output and different correct subsequent results. |
+| INV-07 | [Preflight](crates/rock-cli/src/native/state/lifecycle/preflight.rs) bounds decoding. The existing aggregate lifecycle reservation covers affected scans, indexes, result vectors, scratch and copies. Refuse or cancel on capacity loss. | Inspect exact and excess limits, the [shared recovery budget test](crates/rock-cli/src/native/online/tests.rs), fixed updates with unrelated rows, independent sibling overflow and post-drop WAL settlement. |
+
 ## 3. Production architecture for deterministic verification
 
 - Keep semantic kernels and metadata transition functions pure where practical. Separate state transition decisions from side effects; keep one implementation of production semantics and one independently implemented oracle.

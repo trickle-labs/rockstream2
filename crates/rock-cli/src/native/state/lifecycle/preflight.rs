@@ -59,8 +59,15 @@ struct Binding {
 }
 
 #[derive(Deserialize)]
+struct Application {
+    #[serde(deserialize_with = "bounded_sequence::<_, _, ROWS>")]
+    rows: Vec<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
 struct Lifecycle {
     rows: Map32,
+    app: Option<Application>,
     #[serde(default, deserialize_with = "bounded_sequence::<_, _, ROWS>")]
     coverage: Vec<IgnoredAny>,
     #[serde(default)]
@@ -114,7 +121,11 @@ pub(in crate::native) fn preflight(bytes: &[u8]) -> Outcome<()> {
     let _ = state
         .overlap
         .map(|overlap| (overlap.r2, overlap.r3, overlap.r4, overlap.r5));
-    let _ = (lifecycle.rows, lifecycle.coverage);
+    let _ = (
+        lifecycle.rows,
+        lifecycle.coverage,
+        lifecycle.app.map(|a| a.rows),
+    );
     if let Some(Intent {
         phase: Phase::Pending(build),
     }) = lifecycle.last
@@ -141,6 +152,18 @@ mod tests {
             "binding": {"gaps": []},
             "lifecycle": {"rows": {}, "coverage": [], "last": null}
         }, [0, 0, 0]])
+    }
+
+    #[test]
+    fn application_rows_are_bounded_before_typed_decode() {
+        for size in [32, 33] {
+            let mut head = base();
+            head[0]["lifecycle"]["app"] = json!({"query":1, "rows":vec![0; size]});
+            assert_eq!(
+                preflight(&serde_json::to_vec(&head).unwrap()).is_ok(),
+                size == 32
+            );
+        }
     }
 
     fn names(n: usize) -> Value {

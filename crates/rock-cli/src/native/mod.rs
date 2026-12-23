@@ -255,6 +255,40 @@ fn inspection_result(
     }
 }
 
+fn online_prefix(path: &str) -> bool {
+    path.starts_with("ms120-v1/") || path.starts_with("ms130-v1/")
+}
+
+fn application_query(
+    schemas: &[rock_meta::RelationSchema; 2],
+) -> Outcome<Option<rock_sql::ApplicationQuery>> {
+    let Some(sql) = env::var_os("ROCKSTREAM_NATIVE_SQL") else {
+        return Ok(None);
+    };
+    if !online_profile()?
+        || env::var("ROCKSTREAM_NATIVE_RESULTS").as_deref() != Ok("5")
+        || sql.len() > 512
+    {
+        return Err("invalid application profile".into());
+    }
+    let relations = [
+        rock_sql::Relation {
+            name: "customers",
+            id: schemas[0].relation,
+            schema: &schemas[0].image,
+        },
+        rock_sql::Relation {
+            name: "orders",
+            id: schemas[1].relation,
+            schema: &schemas[1].image,
+        },
+    ];
+    Ok(Some(
+        rock_sql::bind_application(sql.to_str().ok_or("invalid application SQL")?, &relations)
+            .map_err(|_| "unsupported application SQL")?,
+    ))
+}
+
 fn online_profile() -> Outcome<bool> {
     match env::var("ROCKSTREAM_NATIVE_MS120") {
         Err(env::VarError::NotPresent) => Ok(false),
@@ -385,6 +419,7 @@ async fn start(
         .checked_add(Duration::from_secs(20))
         .ok_or("activation deadline")?;
     let (plan, schemas) = super::w1g_profile()?;
+    let query = application_query(&schemas)?;
     let new_engine = |limits| -> Outcome<Engine<'_>> {
         Ok(Engine {
             sales: JoinCountEngine::new(&plan, limits).map_err(|_| "W1-G plan")?,
@@ -411,14 +446,18 @@ async fn start(
             .charge_work(state::lifecycle::activation_work(fresh)?)?;
     }
     if drain {
-        bounded("drain", db::drain(port, bucket, &mut engine, overlap)).await?;
+        bounded(
+            "drain",
+            db::drain(port, bucket, &mut engine, overlap, query),
+        )
+        .await?;
         writeln!(io::stdout(), "{}", json!({"drained":true}))?;
         return Ok(());
     }
     let initial_engine_work = if replacement.is_some() || online {
-        engine.init_work()?
+        Some(engine.init_work()?)
     } else {
-        0
+        None
     };
     let authority = bounded(
         "Authority::open",
@@ -427,7 +466,7 @@ async fn start(
             bucket,
             fresh,
             overlap.is_some(),
-            replacement.is_some() || online,
+            query,
             initial_engine_work,
             &mut engine.counters,
         ),
@@ -443,7 +482,9 @@ async fn start(
             Some(mode) => State::new_overlap(id, mode),
             None => State::new(id),
         };
-        if online_profile()? {
+        if let Some(q) = query {
+            state.init_application(q);
+        } else if online {
             state.init_lifecycle();
         }
         let batch = state.apply(&mut engine, &tx)?;
@@ -484,7 +525,8 @@ async fn start(
                 bounded("State::restore", State::restore(&authority.db, &mut engine)).await?
             }
         };
-        if state.online() != online_profile()?
+        if state.application_query() != query
+            || state.online() != online
             || authority.ms110() != state.binding_source().is_some()
         {
             return Err("source format mismatch".into());
