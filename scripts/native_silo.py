@@ -398,6 +398,9 @@ class Bucket:
         self.compactions_capture = None
         self.compactions_capture_incomplete = False
         self.operations_inflight = 0
+        self.marker = None
+        self.marker_puts = []
+        self.stop_observer = None
         self.error = None
         self.start()
 
@@ -425,6 +428,8 @@ class Bucket:
         expect(self.active(), 0, "outstanding Silo requests")
         observed = self.inventory(cleanup=True)
         self.reconcile_unresolved(observed)
+        if self.stop_observer is not None:
+            self.stop_observer(observed, self.stats(allow_error=True))
         expect(observed, self.inventory_snapshot(), "Silo LIST vs successful mutations")
         if self.error:
             raise self.error
@@ -570,6 +575,9 @@ class Bucket:
                     counters["success" if 200 <= status < 300 else "failed"] += 1
                     by_class["response_bytes"] += len(data)
                     by_class["success" if 200 <= status < 300 else "failed"] += 1
+                if method == "PUT" and self.marker is not None:
+                    self.marker_puts.append((key, self.marker in body,
+                                             None if result is None else result[0]))
 
     def transport_failure(self, kind, method, path=None, status=None):
         with self.lock:
@@ -723,8 +731,8 @@ class Bucket:
                     c["sst_deleted"] += "/compacted/" in target
                     c["fences_deleted"] += "/wal/" in target and size == 0
 
-    def stats(self):
-        if self.error:
+    def stats(self, allow_error=False):
+        if self.error and not allow_error:
             raise self.error
         with self.lock:
             wal = [n for key, n in self.objects.items() if "/wal/" in key]
