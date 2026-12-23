@@ -1,6 +1,7 @@
 """Bounded MS-140 lifecycle and delivery transition exercises."""
 import json
 import tempfile
+import time
 from pathlib import Path
 
 from native_ms140_combined import W1_SQL, ViewSubscription, _view
@@ -54,13 +55,16 @@ def _inspect(run, base, proof, state):
     return view, lifecycle
 
 
-def _prepare(run, ask, state, equal, require):
-    equal(ask(), {'ready': state['cut']})
+def _prepare(run, ask, equal, require):
+    ready = ask()
+    state = run.snapshot()
+    equal(ready, {'ready': state['cut']})
     run.observe(ask, state)
     _control(ask, f"build 1 0 {state['cut']}", 'pending', require)
     _control(ask, 'verify 1', 'verified', require)
     _control(ask, f"activate 1 {state['cut']}", 'active', require)
     _check_view(ask, state, 1, 'scan', equal)
+    return state
 
 
 def replacement_drop(run, base, proof):
@@ -70,19 +74,17 @@ def replacement_drop(run, base, proof):
         client = None
         try:
             with run.process('init', fault='manual', kill=True) as (ask, _):
-                state = run.snapshot()
-                _prepare(run, ask, state, equal, require)
+                state = _prepare(run, ask, equal, require)
                 pin = _pin(run, ask, state, equal)
                 client = _subscription(run, ask, proof, state, directory)
-                old_cursor = client.token
+                reuse_after = time.monotonic() + 5.1
                 old_boundary = boundary(state)
 
                 _control(ask, f"build 2 1 {state['cut']}", 'pending', require)
                 _control(ask, 'verify 2', 'verified', require)
                 _control(ask, f"activate 2 {state['cut']}", 'active', require)
-                replaced = run.snapshot()
-                equal(replaced, state)
-                _check_view(ask, replaced, 2, 'indexed', equal)
+                run.observe(ask, state)
+                _check_view(ask, state, 2, 'indexed', equal)
                 equal(ask('protected 1'), pin)
 
                 changed = run.change(state,
@@ -123,6 +125,7 @@ def replacement_drop(run, base, proof):
 
                 client.close()
                 Path(client.directory, 'application.sqlite3').unlink()
+                time.sleep(max(0, reuse_after - time.monotonic()))
                 client.register(ask)
                 require(client.generation == 2, 'slot generation did not increase on recreation')
                 denied = client.pull(ask, old_cursor)
@@ -150,8 +153,7 @@ def cancel_cold(run, base, proof):
         client = None
         try:
             with run.process('init', fault='manual', kill=True) as (ask, _):
-                initial = run.snapshot()
-                _prepare(run, ask, initial, equal, require)
+                initial = _prepare(run, ask, equal, require)
                 client = _subscription(run, ask, proof, initial, directory)
                 _control(ask, f"build 2 1 {initial['cut']}", 'pending', require)
                 step = ask('step 2')
@@ -202,9 +204,8 @@ def cancel_cold(run, base, proof):
                 _control(ask, f"build 3 1 {next_state['cut']}", 'pending', require)
                 _control(ask, 'verify 3', 'verified', require)
                 _control(ask, f"activate 3 {next_state['cut']}", 'active', require)
-                after_replace = run.snapshot()
-                equal(after_replace, next_state)
-                _check_view(ask, after_replace, 3, 'indexed', equal)
+                run.observe(ask, next_state)
+                _check_view(ask, next_state, 3, 'indexed', equal)
                 later = run.change(next_state,
                     'UPDATE orders SET amount=23 WHERE order_id=102;', [('O', 102)])
                 run.observe(ask, later)
