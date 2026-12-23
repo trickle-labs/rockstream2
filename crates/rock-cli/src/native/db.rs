@@ -283,24 +283,7 @@ async fn prepare(
             epoch_gap = writer_epoch_gap(manifest.writer_epoch(), verified.epoch)?;
             ownerless_fences = verified.ownerless_fences;
             checkpoint_prune_id_needed = has_pending_checkpoint_prune(&manifest);
-            low_manifest_retry = !drain
-                && Budget::low_manifest_retry(
-                    verified.files,
-                    ownerless_fences,
-                    epoch_gap,
-                    continuation,
-                    verified.ready_tail,
-                );
-            if !drain
-                && continuation == recovery_tail::Continuation::Low
-                && verified.files <= 2
-                && (1..=super::recovery_budget::LOW_READY_TAIL).contains(&verified.ready_tail)
-                && ownerless_fences
-                    .checked_add(epoch_gap)
-                    .is_none_or(|total| total > 2)
-            {
-                return Err("Low retry exhausted".into());
-            }
+            low_manifest_retry = stock_retry(drain, &verified, epoch_gap)?;
             let low_recompute =
                 !drain && Budget::low_recomputes_tail(continuation, verified.ready_tail);
             let normal_recompute = !drain
@@ -618,6 +601,27 @@ fn writer_epoch_gap(manifest_epoch: u64, verified_epoch: u64) -> Outcome<u64> {
 
 fn identifier_reserve_failure(reason: &str) -> String {
     format!("{reason}; cleanup cannot replenish monotonic identifier headroom")
+}
+
+// The suffix may also contain data and lifecycle WALs. Count failed
+// opens from the proven trailing fences and manifest epoch gap alone.
+fn stock_retry(drain: bool, v: &recovery_tail::Verified, gap: u64) -> Outcome<bool> {
+    if v.continuation != recovery_tail::Continuation::Low
+        || !(1..=super::recovery_budget::LOW_READY_TAIL).contains(&v.ready_tail)
+    {
+        return Ok(false);
+    }
+    if v.ownerless_fences.checked_add(gap).is_none_or(|n| n > 2) {
+        return Err("Low retry exhausted".into());
+    }
+    Ok(!drain
+        && Budget::low_manifest_retry(
+            v.files,
+            v.ownerless_fences,
+            gap,
+            v.continuation,
+            v.ready_tail,
+        ))
 }
 
 fn requires_drain(
@@ -1382,6 +1386,28 @@ mod tests {
         assert!(drain_retry(0, 2, Low, 950));
         assert_eq!(drain_failure_count(0, 1, Low, 950), 1);
         assert_eq!(drain_failure_count(0, 2, Low, 950), 2);
+    }
+
+    #[test]
+    fn low_exhaustion_cannot_fall_through_with_pending_data() {
+        for k in 0..=3 {
+            for g in 0..=3 {
+                let v = recovery_tail::Verified {
+                    files: 1 + k as usize,
+                    seq: 3,
+                    epoch: 1 + k,
+                    ownerless_fences: k,
+                    continuation: recovery_tail::Continuation::Low,
+                    ready_tail: 136,
+                };
+                if k + g > 2 {
+                    assert!(stock_retry(false, &v, g).is_err());
+                    assert!(stock_retry(true, &v, g).is_err());
+                } else {
+                    assert_eq!(stock_retry(false, &v, g).unwrap(), k + g > 0);
+                }
+            }
+        }
     }
 
     #[test]

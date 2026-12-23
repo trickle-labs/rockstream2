@@ -516,7 +516,9 @@ async fn start(
     .await?;
     bounded("authority.activate", authority.activate()).await?;
     online::recover(&authority, &mut state).await?;
-    bounded("authority.collect", authority.collect()).await?;
+    if !state.pending() {
+        bounded("authority.collect", authority.collect()).await?;
+    }
     if let Some(request) = replacement
         && !state.selected(&request)?
     {
@@ -561,6 +563,7 @@ async fn start(
     if Instant::now() >= deadline {
         return Err("activation deadline".into());
     }
+    online::expire(&authority, &mut state).await?;
     if inspection.is_none() {
         let mut source = match source {
             Some(seed) => seed,
@@ -569,6 +572,7 @@ async fn start(
                     .await?
             }
         };
+        online::expire(&authority, &mut state).await?;
         if authority.ms110() {
             source.require_mapping(state.mapping_version())?;
         }
@@ -670,6 +674,7 @@ async fn serve(
         }
     };
     let mut reader = Pin::None;
+    online::expire(authority, state).await?;
     let mut lag = source.retention()?;
     let mut maintenance = None;
     let mut monitored = Instant::now();
@@ -681,6 +686,7 @@ async fn serve(
             bounded("initial WAL admission", authority.admit()).await?;
         }
     }
+    online::expire(authority, state).await?;
     source.ack(state.cut, Some(deadline))?;
     #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
     if state.replacement_seed() {
@@ -706,6 +712,7 @@ async fn serve(
     let (outbox, replies) = mpsc::sync_channel(1);
     // Slow clients cannot hold the writer or an expired snapshot.
     if authority.ms110() {
+        online::expire(authority, state).await?;
         ready_write(
             io::stdout(),
             format!("{}\n", json!({"ready":state.cut})).as_bytes(),
@@ -870,6 +877,7 @@ async fn serve(
                     && (state.failed == Some(tx.lsn) || (!r3_failed && state.r3_failed())),
             );
             authority.check()?;
+            online::expire(authority, state).await?;
             source.ack(state.cut, None)?;
             if prior != state.cut
                 && let Some(socket) = &trace

@@ -1184,7 +1184,8 @@ impl Budget {
         let Some(total) = ownerless_fences.checked_add(manifest_gaps) else {
             return false;
         };
-        files <= 2
+        // The 63–68 file recovery schedules have separate stock/drain rules.
+        files <= 62
             && (1..=LOW_MANIFEST_ONLY_GAPS).contains(&total)
             && continuation == super::recovery_tail::Continuation::Low
             && (1..=LOW_READY_TAIL).contains(&ready_tail)

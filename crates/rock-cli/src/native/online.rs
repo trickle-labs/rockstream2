@@ -46,10 +46,15 @@ async fn step(a: &Authority, s: &mut State, drain: bool) -> Outcome<()> {
     Ok(())
 }
 
-pub(super) async fn tick(a: &Authority, s: &mut State) -> Outcome<()> {
+pub(super) async fn expire(a: &Authority, s: &mut State) -> Outcome<()> {
     if s.expired() {
-        return cancel(a, s, Reason::Timeout).await;
+        cancel(a, s, Reason::Timeout).await?;
     }
+    Ok(())
+}
+
+pub(super) async fn tick(a: &Authority, s: &mut State) -> Outcome<()> {
+    expire(a, s).await?;
     #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
     if std::env::var_os("ROCKSTREAM_NATIVE_FAULT").is_some() {
         return Ok(());
