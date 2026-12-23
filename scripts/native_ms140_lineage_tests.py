@@ -251,6 +251,40 @@ class LineageTests(unittest.TestCase):
             lineage.successor(run, base, Proof(), prior, FakeSubscription)
         self.assertEqual(len(run.processes), 1)
 
+    def test_successor_requires_a_new_snapshot_and_rejects_the_old_cursor(self):
+        run = FakeRun()
+        state = run.state()
+        state['source'] = 'pg:fixture:new'
+        proof = Proof()
+        proof.images = lambda sql: state['lineage']['images']
+        prior = {'identity': {'generation': 1, 'source': 'pg:fixture:old', 'installation': 'old'},
+                 'images': proof.images(None), 'old_cursor': 'old', 'case': 'idle_timeout'}
+        following = dict(run.state(), cut=11, sequence=2, sales={'rows': [['North', 2, '3700']]})
+        following['lineage']['images'][2] = {'O': [102, 1, 2700]}
+        calls = []
+
+        class NewSubscription(FakeSubscription):
+            def unit(self, ask, value, snapshot=False):
+                calls.append(('unit', snapshot, value['cut']))
+                self.token = 'new'
+
+            def pull(self, ask, token):
+                calls.append(('pull', token))
+                return {'error': 'invalid cursor'} if token == 'old' else {'status': 'current'}
+
+            def mutate(self, ask, action):
+                calls.append(action)
+                return {'status': 'cancelled'}
+
+        run.snapshot = lambda: state
+        run.observe = lambda ask, value: calls.append(('observe', value['cut']))
+        run.change = lambda *args: following
+        with patch.object(base, 'commit', return_value=11):
+            lineage.successor(run, base, proof, prior, NewSubscription)
+        self.assertEqual(calls, [('observe', 10), ('unit', True, 10), ('pull', 'old'),
+                                 ('pull', 'new'), ('observe', 11), ('unit', False, 11), 'cancel'])
+        self.assertEqual(proof.events[-1][0], 'ms140_lineage_rebootstrap')
+
     def test_checkpoint_lag_requires_reported_wal_loss(self):
         run = FakeRun()
         def sql(statement):

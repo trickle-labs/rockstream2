@@ -149,8 +149,8 @@ def exercise(run, base, proof, case, subscription_type):
     epoch = proof.verify_inspection(observed, initial, run.count)
     record('ms140_lineage_old_head', boundary=boundary(initial), gap_commit=gap,
            owner_excluded=True, elapsed_ns=elapsed, epoch=epoch, source_error=reason,
-           confirmed=lost['confirmed'], subscriber_generation=sub.generation,
-           acknowledged_boundary=boundary(initial))
+           confirmed=lost['confirmed'], pre_loss_subscriber_generation=sub.generation,
+           pre_loss_acknowledged_boundary=boundary(initial))
     return {'old_cursor': old_cursor, 'identity': identity, 'images': proof.images(run.sql),
             'case': case}
 
