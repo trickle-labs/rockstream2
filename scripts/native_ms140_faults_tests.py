@@ -392,6 +392,10 @@ class Proof:
         if actual != expected or count != 5:
             raise AssertionError('cold inspection differs from the selected source state')
 
+    def stop_at_idle(self, child, bucket, *, held_wal):
+        self.require(held_wal and bucket.active() == 1, 'incorrect stalled WAL count')
+        self.record('ms140_held_stop')
+
     def drain_process(self, run, **kwargs):
         self.drain_calls += 1
         if kwargs != {'expected_files': 0, 'expected_continuation': 'Low',
@@ -424,6 +428,7 @@ class FaultScheduleTests(unittest.TestCase):
         else:
             self.assertLess(fault_end, run.trace.index('process-init-end'))
             self.assertEqual(len(events(proof, 'ms140_fault_remote_held')), 1)
+        self.assertEqual(len(events(proof, 'ms140_held_stop')), 1)
         first_drain = run.trace.index('drain')
         inspect = run.trace.index('worker-inspect-stale')
         second_drain = run.trace.index('drain', first_drain + 1)

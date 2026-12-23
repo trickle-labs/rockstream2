@@ -100,7 +100,9 @@ class Controls(unittest.TestCase):
                         key='private', marker=True, selected=True, action='lose',
                         outcome='ambiguous', upstream_status=200)
         events = [dict(event='ms140_fault_negative', state_unchanged=True), hit,
-                  dict(event='ms140_exit'), dict(event='drain', failures={}, transport_failure_events=[], failed_deletes=0),
+                  dict(event='ms140_fault_remote_held', operation='register', upstream=200),
+                  dict(event='ms140_held_stop', handlers=1, operations=1, before=10, requests=10),
+                  dict(event='ms140_exit', code=-9), dict(event='drain', failures={}, transport_failure_events=[], failed_deletes=0),
                   resolved, dict(event='ms140_fault_cold_worker', source_disabled=True, local_state_shared=False, elapsed_ns=1),
                   dict(event='drain_result', files=0, continuation='Low', ready_tail=709),
                   dict(event='ms140_fault_offline_drain', continuation='Low', before_tail=896, after_tail=709, drain_calls=1),
@@ -109,7 +111,7 @@ class Controls(unittest.TestCase):
         rows[-1:-1] = events
         check = lambda r: report.reduce_case(r, 'faults', 'register-lost', PINS)['status']
         self.assertEqual(check(rows), 'observed')
-        for event in ('ms140_fault_negative', 'ms140_fault_cold_worker', 'drain_result',
+        for event in ('ms140_held_stop', 'ms140_fault_remote_held', 'ms140_fault_negative', 'ms140_fault_cold_worker', 'drain_result',
                       'ms140_fault_offline_drain', 'ms140_fault_resume', 'ms140_fault_applied'):
             with self.subTest(event=event):
                 self.assertEqual(check([r for r in rows if r['event'] != event]), 'incomplete')

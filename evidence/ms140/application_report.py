@@ -28,7 +28,7 @@ OBSERVATIONS = ('ms140_limits_handoff', 'ms140_limits_accepted', 'ms140_limits_r
     'ms140_client_frame', 'ms140_client_bags', 'ms140_group_replay_denied', 'ms140_group_additive',
     'ms140_group_expiry', 'ms140_signed_page', 'ms140_protected', 'ms140_expired', 'ms140_snapshot_restarts',
     'ms140_sql_view', 'ms140_sql_continued', 'ms140_direct_replay', 'ms140_combined_applied', 'ms140_combined_fault_hit',
-    'ms140_combined_recovered', 'ms140_combined_complete', 'ms140_fault_hit', 'ms140_fault_resolved',
+    'ms140_combined_recovered', 'ms140_combined_complete', 'ms140_fault_hit', 'ms140_held_stop', 'ms140_fault_remote_held', 'ms140_fault_resolved',
     'ms140_fault_cold_worker', 'ms140_fault_retry', 'ms140_expiry_renewal_won', 'ms140_expiry_renewal_lost',
     'ms140_transition_auto_started', 'ms140_transition_auto_verified', 'ms140_transition_auto_active',
     'ms140_transition_auto_update', 'ms140_transition_lag_pending', 'ms140_transition_lag_cancelled',
@@ -380,7 +380,19 @@ def reduce_case(rows, campaign, expected, pins):
                     if expected == 'expiry-renew-replay' else ('ms140_fault_hit', 'ms140_fault_resolved', 'ms140_fault_cold_worker', 'ms140_fault_retry'))
         cold, offline, drained, hit, resolved = (one(e) for e in ('ms140_fault_cold_worker',
             'ms140_fault_offline_drain', 'drain_result', 'ms140_fault_hit', 'ms140_fault_resolved'))
-        sequence = ('ms140_fault_hit', 'ms140_exit', 'drain', 'ms140_fault_resolved',
+        held = one('ms140_held_stop')
+        before_exit = () if expected == 'register-dropped' else ('ms140_fault_remote_held',)
+        if before_exit:
+            remote = one('ms140_fault_remote_held')
+            need(remote.get('operation') == hit.get('operation') and remote.get('upstream') == 200,
+                 'missing held remote response')
+        else:
+            need(not all_of('ms140_fault_remote_held'), 'dropped write reached storage')
+        need(held.get('handlers') == held.get('operations') == 1
+             and type(held.get('before')) is int and held['before'] == held.get('requests')
+             and next((r.get('code') for r in all_of('ms140_exit')), None) == -9,
+             'kill did not isolate the held WAL')
+        sequence = ('ms140_fault_hit', *before_exit, 'ms140_held_stop', 'ms140_exit', 'drain', 'ms140_fault_resolved',
                     'ms140_fault_cold_worker', 'drain_result', 'ms140_fault_offline_drain', 'ms140_fault_resume')
         positions = [next((i for i, r in enumerate(rows) if r['event'] == e), -1) for e in sequence]
         need(all(i >= 0 for i in positions) and positions == sorted(positions), 'fault recovery ordering invalid')
@@ -503,7 +515,7 @@ def reduce_case(rows, campaign, expected, pins):
                    'stale_cursor_rejected', 'healthy_subscriber_after_cancel', 'pin_released',
                    'manual_progress_commands', 'automatic_polls', 'active_slots', 'fault_unset',
                    'source_cut_held', 'response_elapsed_ms', 'responsive_continued', 'only_disconnected_expired',
-                   'same_postgres_system', 'old_cursor_refused', 'old_key_survived', 'gap_commit_in_seed',
+                   'handlers', 'operations', 'requests', 'upstream', 'same_postgres_system', 'old_cursor_refused', 'old_key_survived', 'gap_commit_in_seed',
                    'pre_loss_acknowledged_boundary', 'unacknowledged_boundary', 'gap_commit', 'initial', 'following',
                    'changes', 'bytes', 'max_frame_bytes', 'confirmed', 'attempted', 'parent', 'seed', 'a', 'b',
                    'pinned', 'lag', 'duplicate', 'slot', 'frames_before_revocation', 'last', 'earliest', 'mapping')

@@ -146,8 +146,10 @@ def verify_inspection(value, expected, count):
     return epoch
 
 
-def stop_at_idle(child, bucket, *, sql_gate=False):
-    # Freeze only manual crash cases. Intentional in-flight faults must keep their timing.
+def stop_at_idle(child, bucket, *, sql_gate=False, held_wal=False):
+    # One intentionally stalled WAL stays in flight across the crash. Require
+    # two quiet samples on both sides of the stop for all other traffic.
+    target = int(held_wal)
     deadline = time.monotonic() + 1
     signalled = stopped = False
     waiting = resumed = False
@@ -168,7 +170,7 @@ def stop_at_idle(child, bucket, *, sql_gate=False):
             handlers, operations = stats["wire_handler_iterations"], stats["operations_inflight"]
             # A manual SQL crash can catch a maintenance connection before
             # send. Let that worker finish once, still inside the same second.
-            if sql_gate and stopped and not resumed and handlers == 1 and not operations:
+            if (sql_gate or held_wal) and stopped and not resumed and handlers == target + 1 and operations == target:
                 if waiting and stats["requests"] == before:
                     record("manual_resume", requests=before, handlers=handlers)
                     child.send_signal(signal.SIGCONT)
@@ -178,9 +180,15 @@ def stop_at_idle(child, bucket, *, sql_gate=False):
             else:
                 waiting = False
             # A stopped client cannot finish sending a partially written request.
-            quiet = None if handlers or operations else stats["requests"]
+            quiet = stats["requests"] if handlers == operations == target else None
             if quiet is not None and idle_at == quiet:
                 if stopped:
+                    if held_wal:
+                        require(before == quiet and bucket.fault == "stall" and bucket.hit.is_set()
+                                and not bucket.discard.is_set(), "stalled WAL changed during freeze")
+                        record("ms140_held_stop", requests=quiet, before=before, handlers=handlers,
+                               operations=operations)
+                        return
                     record("manual_stop", requests=quiet, before=before)
                     return
                 before = quiet

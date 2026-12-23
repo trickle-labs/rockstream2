@@ -137,6 +137,28 @@ class FixtureTests(unittest.TestCase):
                     proof.stop_at_idle(child, bucket)
             record.assert_called_with("manual_timeout", signalled=True, stopped=True, handlers=1, operations=0)
 
+    def test_freeze_at_one_stalled_wal_excludes_unrelated_reads(self):
+        proof = fixture.replacement
+        held = dict(wire_handler_iterations=1, operations_inflight=1, transport_failure_total=0, requests=7)
+        stopped = (proof.signal.SIGSTOP << 8) | 0x7f
+        for changed in (False, True):
+            child, bucket = Mock(pid=42), Mock(fault='stall')
+            bucket.hit.is_set.return_value = True
+            bucket.discard.is_set.return_value = False
+            after = dict(held, requests=8) if changed else held
+            bucket.stats.side_effect = [dict(held, operations_inflight=2, wire_handler_iterations=2),
+                                        held, held, after, after]
+            with (patch.object(os, "waitpid", return_value=(42, stopped)),
+                  patch.object(proof.time, "sleep"), patch.object(proof, "record") as record):
+                if changed:
+                    with self.assertRaisesRegex(AssertionError, "stalled WAL changed"):
+                        proof.stop_at_idle(child, bucket, held_wal=True)
+                    record.assert_not_called()
+                else:
+                    proof.stop_at_idle(child, bucket, held_wal=True)
+                    record.assert_called_once_with("ms140_held_stop", requests=7, before=7, handlers=1, operations=1)
+                child.send_signal.assert_called_once_with(proof.signal.SIGSTOP)
+
     def test_sql_stop_releases_one_empty_connection_within_original_deadline(self):
         proof = fixture.replacement
         idle = dict(wire_handler_iterations=0, operations_inflight=0, transport_failure_total=0, requests=3)

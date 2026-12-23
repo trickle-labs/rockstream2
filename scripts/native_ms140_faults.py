@@ -441,6 +441,9 @@ def exercise(run, base, proof, case):
                              and not select.select([child.stdout], [], [], 0.15)[0],
                              'control reply escaped before post-commit kill')
                     _record(proof, 'ms140_fault_remote_held', operation=operation, upstream=200)
+                proof.stop_at_idle(child, run.bucket, held_wal=True)
+                _require(proof, run.bucket.active() == 1 and not select.select([child.stdout], [], [], 0)[0],
+                         'lost WAL stall or premature control reply while freezing owner')
 
             _resolve_control(run, proof, operation, sub, event_start, resolution)
             selected_state = initial if live is None else live
