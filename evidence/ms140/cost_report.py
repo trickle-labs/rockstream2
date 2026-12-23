@@ -174,6 +174,46 @@ def reclamation_evidence(rows, mutations, need):
     return result, merged
 
 
+def mutation_byte_time(mutations, final_inventory):
+    """Bound proxy-observed object byte-nanoseconds across mutation intervals."""
+    if not mutations or not inventory(final_inventory):
+        return None
+    keys = {}
+    for m in mutations:
+        if (type(m) is not dict or not nonnegative_int(m.get('started_ns'))
+                or not nonnegative_int(m.get('ended_ns')) or m['ended_ns'] < m['started_ns']
+                or type(m.get('keys')) is not list or type(m.get('before')) is not dict
+                or type(m.get('after')) is not dict or not all(type(k) is str for k in m['keys'])
+                or len(m['keys']) != len(set(m['keys']))):
+            return None
+        for key in m['keys']:
+            if type(key) is not str or key not in m['before'] or key not in m['after']:
+                return None
+            before, after = m['before'][key], m['after'][key]
+            if any(v is not None and not nonnegative_int(v) for v in (before, after)):
+                return None
+            keys.setdefault(key, []).append((m['started_ns'], m['ended_ns'], before or 0, after or 0))
+    start = min(m['started_ns'] for m in mutations)
+    end = max(m['ended_ns'] for m in mutations)
+    lower = upper = 0
+    for key, changes in keys.items():
+        changes.sort()
+        cursor, value = start, 0
+        for a, b, before, after in changes:
+            if a < cursor or before != value:
+                return None
+            lower += value * (a - cursor) + min(before, after) * (b - a)
+            upper += value * (a - cursor) + max(before, after) * (b - a)
+            cursor, value = b, after
+        if value != final_inventory.get(key, 0):
+            return None
+        lower += value * (end - cursor)
+        upper += value * (end - cursor)
+    if any(key not in keys and size for key, size in final_inventory.items()):
+        return None
+    return {'duration_ns': end - start, 'lower_byte_ns': lower, 'upper_byte_ns': upper}
+
+
 def process_cpu(value):
     if type(value) is not str:
         return None
@@ -384,6 +424,11 @@ def reduce_case(rows, expected):
     first_update = (following[0]['ns'] - recovery['ns'] if len(following) == 1
                     and nonnegative_int(following[0].get('ns')) and nonnegative_int(recovery.get('ns'))
                     and following[0]['ns'] >= recovery['ns'] else None)
+    wire = [r for r in rows if r['event'] == 'ms140_wire']
+    wire_valid = bool(wire) and all(nonnegative_int(r.get('sent')) and nonnegative_int(r.get('received')) for r in wire)
+    queues = [r.get('stats', {}).get('peak_queued') for r in rows if r['event'] == 'observed' and type(r.get('stats')) is dict]
+    maintenance = [r for r in rows if r['event'] == 'lifecycle_maintenance' and r.get('stage') == 'age-collect']
+    wait_polls = len({(r['cycle'], r['attempt']) for r in maintenance if r.get('cycle') in (1, 2, 3) and type(r.get('attempt')) is int and 0 <= r['attempt'] < 9})
     observed_mutations = [r.get('mutations') for r in transactions]
     misses = values(rows, 'ms140_economics_transaction', 'schedule_miss_ns')
     return {'point': expected, 'status': 'incomplete' if issues else 'observed', 'issues': issues,
@@ -391,6 +436,10 @@ def reduce_case(rows, expected):
             'logical_mutations_in_observed_transactions': sum(observed_mutations) if all(nonnegative_int(n) for n in observed_mutations) else None,
             'schedule_miss_count': sum(n > 0 for n in misses) if misses is not None else None,
             'drain_elapsed_ns': drain_times,
+            'worker_command_wire_bytes': {'sent': sum(r['sent'] for r in wire), 'received': sum(r['received'] for r in wire)} if wire_valid else None,
+            'sampled_cdc_peak_queued': max(queues) if queues and all(nonnegative_int(v) for v in queues) else None,
+            'measured_drain_poll_wait_lower_bound_ns': wait_polls * 500_000_000,
+            'proxy_mutation_interval_storage_byte_time': mutation_byte_time(mutations, closes[-1].get('inventory')) if closes else None,
             'measurement_through_final_drain_ns': span,
             'published_transactions_per_second_through_drain': len(transactions) * 1e9 / span if span else None,
             'proxy_peak_objects': max((v['peak_count'] for v in proxy_stats if nonnegative_int(v.get('peak_count'))), default=None),

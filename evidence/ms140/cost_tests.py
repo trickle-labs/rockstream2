@@ -214,6 +214,27 @@ class Tests(unittest.TestCase):
         next(r for r in rows if r['event'] == 'ms140_economics_measure' and 'object_counters' in r)['object_counters']['peak_count'] = 9999
         self.assertNotEqual(report.reduce_case(rows, 'absent-0')['status'], 'observed')
 
+    def test_mutation_byte_time_bounds(self):
+        def mutation(a, b, before, after):
+            return {'started_ns': a, 'ended_ns': b, 'keys': ['private'],
+                    'before': {'private': before}, 'after': {'private': after}}
+        mutations = [mutation(1, 3, None, 2), mutation(5, 7, 2, 4)]
+        self.assertEqual(report.mutation_byte_time(mutations, {'private': 4}),
+                         {'duration_ns': 6, 'lower_byte_ns': 8, 'upper_byte_ns': 16})
+        mutations[1]['started_ns'] = 2
+        self.assertIsNone(report.mutation_byte_time(mutations, {'private': 4}))
+        mutations[1]['started_ns'] = 5
+        self.assertIsNone(report.mutation_byte_time(mutations, {'private': 3}))
+
+    def test_wire_and_queue_attribution(self):
+        rows = fixture('absent-0', 'one')
+        rows.append({'event': 'observed', 'stats': {'peak_queued': 2}})
+        rows += [{'event': 'lifecycle_maintenance', 'stage': 'age-collect', 'cycle': 1, 'attempt': 0}] * 2
+        result = report.reduce_case(rows, 'absent-0')
+        self.assertEqual(result['worker_command_wire_bytes'], {'sent': 1, 'received': 1})
+        self.assertEqual(result['sampled_cdc_peak_queued'], 2)
+        self.assertEqual(result['measured_drain_poll_wait_lower_bound_ns'], 500_000_000)
+
     def test_cpu_and_mutations(self):
         rows = fixture('absent-0', 'one')
         sample = next(r for r in rows if r['event'] == 'ms140_economics_measure')
