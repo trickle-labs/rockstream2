@@ -519,8 +519,8 @@ fn charge_record(
                     }
                     super::state::lifecycle::preflight::preflight(value)?;
                     if let Some(counters) = work.as_deref_mut() {
-                        // Even superseded active heads reconstruct at most 32 regional counts.
-                        counters.charge_read_work(32 * MAX_HEAD_ENTRY_WORK + 32 * 32 * 32)?;
+                        // Reverse up to 32 changes on 32 images and reconstruct up to 32 counts.
+                        counters.charge_read_work(128 * MAX_HEAD_ENTRY_WORK + 32 * 32 * 32)?;
                     }
                 }
                 let entries = count_head_maps(value)?;
@@ -562,7 +562,8 @@ async fn selected(
     work: &mut Option<&mut Counters>,
 ) -> Outcome<Selected> {
     let mut versions = Versions::default();
-    let limit = if online_path(path)? {
+    let online = online_path(path)?;
+    let limit = if online {
         ONLINE_VERSIONS
     } else {
         MAX_VERSIONS
@@ -575,6 +576,8 @@ async fn selected(
     let mut heads = BTreeMap::new();
     let mut head_space = 1usize << 20;
     let mut latest_data = 0u64;
+    // One additional u64 per owner version, at most 64 KiB of recovery scratch.
+    let mut owners = Vec::new();
     let mut previous = None;
     let mut previous_bytes = 0;
     let mut batch = Vec::new();
@@ -601,6 +604,12 @@ async fn selected(
                     return Err("invalid selected sequence".into());
                 }
                 if row.key == b"owner"[..] {
+                    if online {
+                        if owners.len() == ONLINE_VERSIONS {
+                            return Err("online owner capacity".into());
+                        }
+                        owners.push(row.seq);
+                    }
                     let (epoch, continuation, ready_tail) = owner(path, &row)?;
                     if row.seq == newest.0 || row.seq.cmp(&newest.0) != epoch.cmp(&newest.1) {
                         return Err("conflicting selected owner".into());
@@ -655,6 +664,25 @@ async fn selected(
     }
     for row in heads.into_values() {
         let (_, head) = decode_head(path, &row)?;
+        let source = head.source_revision().ok_or("missing online revision")?;
+        // The latest data alone cannot rule out a write hidden by a later flush.
+        if let Some(counters) = work.as_deref_mut() {
+            let comparison = owners
+                .len()
+                .checked_add(versions.0.len())
+                .and_then(|n| n.checked_mul(32))
+                .ok_or("selected comparison work")?;
+            counters.charge_read_work(comparison)?;
+        }
+        if row.seq != 1 && owners.contains(&row.seq)
+            || source < row.seq
+                && versions
+                    .0
+                    .keys()
+                    .any(|(key, seq)| *seq > source && *seq <= row.seq && key != b"0head")
+        {
+            return Err("mixed selected control".into());
+        }
         if let Some(prior) = previous.as_ref() {
             if let Some(counters) = work.as_deref_mut() {
                 counters.charge_read_work(head_match_work(
@@ -1607,7 +1635,7 @@ pub(super) mod tests {
         let required = 2 * head_preflight_work(bytes.len())?
             + head_recovery_work(bytes.len(), count_head_maps(bytes)?)?
             + version_entry_work(row.key.len(), 0)?
-            + 139_360;
+            + 459_136;
         for short in [0, 1] {
             let mut counters = Counters::default();
             counters.begin_work();

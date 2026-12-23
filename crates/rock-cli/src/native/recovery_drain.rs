@@ -1199,7 +1199,7 @@ mod tests {
                 .await?;
             let mut state = State::new(BOOT.into());
             state.init_lifecycle();
-            let seed = state.apply(
+            let mut seed = state.apply(
                 &mut kernel,
                 &crate::native::Tx {
                     lsn: crate::native::SourceEnd(1),
@@ -1219,15 +1219,8 @@ mod tests {
                     ],
                 },
             )?;
-            flush_durable(&db, seed).await?;
-            assert_eq!(db.manifest().l0().len(), 1);
-
             let first_epoch = db.manifest().writer_epoch();
-            let build = Control::Build(1, 0, state.cut);
-            assert!(matches!(state.decide(build, first_epoch), Decision::Start));
-            state.select(build, first_epoch)?;
-            let mut head = state.control_batch()?;
-            head.put(
+            seed.put(
                 b"owner",
                 recovery_tail::owner_value(
                     path,
@@ -1236,6 +1229,13 @@ mod tests {
                     super::super::super::recovery_budget::LOW_DRAIN_TAIL,
                 ),
             );
+            flush_durable(&db, seed).await?;
+            assert_eq!(db.manifest().l0().len(), 1);
+
+            let build = Control::Build(1, 0, state.cut);
+            assert!(matches!(state.decide(build, first_epoch), Decision::Start));
+            state.select(build, first_epoch)?;
+            let head = state.control_batch()?;
             flush_durable(&db, head).await?;
             assert_eq!(db.manifest().l0().len(), 2);
             db.close_with_options(CloseOptions { flush_type: None })

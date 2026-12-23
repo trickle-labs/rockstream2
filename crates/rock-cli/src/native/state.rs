@@ -1013,25 +1013,38 @@ impl State {
         Self::restore_mode_for_request(db, engine, Some(mode), Some(request)).await
     }
 
-    fn verify(&self, engine: &mut Engine<'_>) -> Outcome<()> {
-        // Check the receipt against the final image, including repeated updates.
-        engine.counters.recovery(self.images.len(), 0)?;
-        let mut prior = self.images.clone();
+    // Reverse the complete receipt before applying the committed row limit.
+    fn verify_receipt(&self, mut prior: BTreeMap<[u8; 9], Row>) -> Outcome<()> {
         for change in self.receipt.2.iter().rev() {
-            if let Some(row) = &change.new {
-                engine.counters.recovery(1, 0)?;
-                if prior.remove(&row.key()).as_ref() != Some(row) {
-                    return Err("receipt postimage".into());
-                }
+            if let Some(row) = &change.new
+                && prior.remove(&row.key()).as_ref() != Some(row)
+            {
+                return Err("receipt postimage".into());
             }
             if let Some(row) = &change.old {
-                engine.counters.recovery(1, 0)?;
                 restore_receipt_preimage(&mut prior, row)?;
             }
         }
-        if prior.len() > MAX_ROWS || (self.sequence.0 == 1 && !prior.is_empty()) {
+        let limit = if self.online() {
+            lifecycle::ROWS
+        } else {
+            MAX_ROWS
+        };
+        if prior.len() > limit || (self.sequence.0 == 1 && !prior.is_empty()) {
             return Err("receipt parent".into());
         }
+        Ok(())
+    }
+
+    fn verify(&self, engine: &mut Engine<'_>) -> Outcome<()> {
+        engine.counters.recovery(self.images.len(), 0)?;
+        for change in &self.receipt.2 {
+            engine.counters.recovery(
+                usize::from(change.new.is_some()) + usize::from(change.old.is_some()),
+                0,
+            )?;
+        }
+        self.verify_receipt(self.images.clone())?;
         // Rebuild in bounded chunks. Replaying one row at a time repeatedly
         // probes a growing arrangement, while one full batch has quadratic
         // cross-input work and can exceed the per-kernel reserve.

@@ -179,6 +179,67 @@ async fn pending_build() -> Outcome<(Db, Arc<InMemory>, State)> {
 }
 
 #[tokio::test]
+async fn retained_sst_checks_survive_a_later_source_commit() -> Outcome<()> {
+    for (extra, changed_start, expected) in [
+        (false, false, None),
+        (false, true, Some("discontinuous selected head")),
+        (true, false, Some("mixed selected control")),
+    ] {
+        let (db, store, state) = pending_build().await?;
+        let mut batch = state.control_batch()?;
+        if extra {
+            let row = Row::O(2, 2, -1);
+            batch.put(row.key(), serde_json::to_vec(&row)?);
+        }
+        append(&db, batch).await?;
+        db.flush_with_options(FlushOptions {
+            flush_type: FlushType::MemTable,
+        })
+        .await?;
+        let (plan, schemas) = crate::w1g_profile()?;
+        let mut hot = Engine {
+            sales: JoinCountEngine::new(&plan, MS110_LIMITS).unwrap(),
+            filtered: None,
+            schemas,
+            counters: Default::default(),
+        };
+        let mut state = State::restore_mode(&db, &mut hot, None).await?;
+        for xid in [2, 3] {
+            let row = Row::O(1, 1, 2);
+            let tx = Tx {
+                lsn: SourceEnd(u64::from(xid)),
+                xid,
+                bytes: 0,
+                changes: vec![Change {
+                    old: Some(row.clone()),
+                    new: Some(row),
+                    note: None,
+                }],
+            };
+            append(&db, state.apply_bound(&mut hot, &tx, SOURCE, 1)?).await?;
+        }
+        assert!(state.run_step(1, true)?);
+        state.select(Control::Activate(1, SourceEnd(3)), 1)?;
+        let mut value = serde_json::to_value(&state)?;
+        if changed_start {
+            value["lifecycle"]["last"]["start"] = json!({"sequence":2,"end":2,"xid":2});
+        }
+        let selected: State = serde_json::from_value(value)?;
+        let mut batch = WriteBatch::new();
+        batch.put(b"0head", serde_json::to_vec(&(selected, [3usize, 1, 2]))?);
+        append(&db, batch).await?;
+        db.flush_with_options(FlushOptions {
+            flush_type: FlushType::MemTable,
+        })
+        .await?;
+        let result = recovery_tail::verify(store, PATH, &db.manifest()).await;
+        db.close().await?;
+        assert_eq!(result.err().map(|e| e.to_string()).as_deref(), expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn recovery_rejects_wrong_activation_even_after_drop() -> Outcome<()> {
     let (db, store, mut state) = pending_build().await?;
     append(&db, state.control_batch()?).await?;

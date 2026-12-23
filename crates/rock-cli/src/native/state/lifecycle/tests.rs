@@ -136,6 +136,80 @@ fn recovery_rejects_build_start_inconsistent_with_source_snapshot() -> Outcome<(
 }
 
 #[test]
+fn compacted_terminals_preserve_the_original_build_request() -> Outcome<()> {
+    let (plan, schemas) = w1g_profile()?;
+    let mut hot = engine(&plan, &schemas);
+    let mut state = seed(&mut hot)?;
+    build(&mut state, 3)?;
+    let pending = copied_head(&state)?;
+    state.apply_bound(&mut hot, &tx(42, vec![insert(Row::O(8, 99, 25))]), BOOT, 1)?;
+    assert!(state.run_step(3, true)?);
+    state.select(Control::Activate(1, state.cut), 3)?;
+    let mut cold = copied_head(&state)?;
+    cold.validate_recovered_head(cold.counts())?;
+    cold.check_selected_parent(&pending, "test", 3)?;
+    let at = cold.boundary();
+    cold.lifecycle
+        .as_mut()
+        .unwrap()
+        .last
+        .as_mut()
+        .unwrap()
+        .start = at;
+    assert!(cold.validate_recovered_head(cold.counts()).is_err());
+    Ok(())
+}
+
+#[test]
+fn compacted_gap_keeps_the_pending_snapshot_and_request() -> Outcome<()> {
+    let (plan, schemas) = w1g_profile()?;
+    let mut hot = engine(&plan, &schemas);
+    let mut state = seed(&mut hot)?;
+    build(&mut state, 3)?;
+    let pending = copied_head(&state)?;
+    for lsn in [42, 43] {
+        state.apply_bound(
+            &mut hot,
+            &tx(lsn, vec![insert(Row::O(lsn as i64, 99, 25))]),
+            BOOT,
+            1,
+        )?;
+    }
+    let mut next = copied_head(&state)?;
+    next.validate_recovered_head(next.counts())?;
+    next.check_selected_parent(&pending, "test", 3)?;
+    let Some(Intent {
+        phase: Phase::Pending(b),
+        ..
+    }) = next.lifecycle.as_mut().and_then(|l| l.last.as_mut())
+    else {
+        panic!("expected pending")
+    };
+    b.started_ms -= 1;
+    next.validate_recovered_head(next.counts())?;
+    assert!(next.check_selected_parent(&pending, "test", 3).is_err());
+    assert!(state.run_step(3, true)?);
+    state.select(Control::Activate(1, state.cut), 3)?;
+    let mut cold = copied_head(&state)?;
+    cold.validate_recovered_head(cold.counts())?;
+    cold.check_selected_parent(&pending, "test", 3)?;
+    cold.lifecycle
+        .as_mut()
+        .unwrap()
+        .last
+        .as_mut()
+        .unwrap()
+        .start = Boundary {
+        sequence: 2,
+        end: SourceEnd(42),
+        xid: 41,
+    };
+    cold.validate_recovered_head(cold.counts())?;
+    assert!(cold.check_selected_parent(&pending, "test", 3).is_err());
+    Ok(())
+}
+
+#[test]
 fn recovery_rejects_empty_mutation_before_final_receipt() -> Outcome<()> {
     let (plan, schemas) = w1g_profile()?;
     let mut hot = engine(&plan, &schemas);
@@ -359,6 +433,59 @@ fn cancellation_drop_and_recreate_use_terminal_results_and_monotone_generations(
     let selected = Control::Activate(3, state.cut);
     state.select(selected, 1)?;
     assert_eq!(state.view()["generation"], json!(3));
+    state.check_selected_parent(&before_recreate, "test", 1)?;
+    let l = state.lifecycle.as_mut().unwrap();
+    l.last.as_mut().unwrap().id = Operation(1);
+    l.before.operation = Operation(1);
+    state.validate_recovered_head(state.counts())?;
+    assert!(
+        state
+            .check_selected_parent(&before_recreate, "test", 1)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn retained_receipt_cannot_reconstruct_a_33_row_parent() -> Outcome<()> {
+    let (plan, schemas) = w1g_profile()?;
+    let mut hot = engine(&plan, &schemas);
+    let mut state = State::new(BOOT.into());
+    state.init_lifecycle();
+    state.apply(
+        &mut hot,
+        &tx(
+            1,
+            (1..=32).map(|id| insert(Row::C(id, "N".into()))).collect(),
+        ),
+    )?;
+    let row = Row::C(32, "N".into());
+    state.apply_bound(
+        &mut hot,
+        &tx(
+            2,
+            vec![Change {
+                old: Some(row.clone()),
+                new: Some(row),
+                note: None,
+            }],
+        ),
+        BOOT,
+        1,
+    )?;
+    let mut cold = copied_head(&state)?;
+    cold.validate_recovered_head(cold.counts())?;
+    cold.receipt.2 = vec![Change {
+        old: Some(Row::C(33, "N".into())),
+        new: None,
+        note: None,
+    }];
+    assert_eq!(
+        cold.validate_recovered_head(cold.counts())
+            .unwrap_err()
+            .to_string(),
+        "receipt parent"
+    );
     Ok(())
 }
 
