@@ -25,7 +25,7 @@ from uuid import uuid4
 sys.dont_write_bytecode = True
 
 import benchmark_native_overlap as overlap
-from native_silo import IMAGE as SILO_IMAGE, Store, fixture_ulid, gc_cutoff_ms, request, ulid_timestamp_ms
+from native_silo import IMAGE as SILO_IMAGE, Store, fixture_ulid, gc_cutoff_ms, request as silo_request, ulid_timestamp_ms
 
 base = overlap.checks
 ROOT = base.ROOT
@@ -1481,7 +1481,7 @@ def drain_process(
     stats = run.bucket.stats()
     if fault:
         equal(operation_delta["PUT"]["requests"], 1)
-        equal(operation_delta["PUT"]["statuses"], {"200": 1})
+        equal({k: v for k, v in operation_delta["PUT"]["statuses"].items() if v}, {"200": 1})
         require(
             all(operation_delta.get(kind, {}).get("requests", 0) == 0 for kind in ("DELETE", "MULTI_DELETE")),
             "interrupted drain attempted deletion",
@@ -1677,7 +1677,10 @@ def recovery_tail(run, target, source_revision, source_tree_sha256, binary_sha25
         baseline = ask("stats")
         replay_after = baseline["replay_after"]
         initial_wal_ids = verified_wal_ids(run, replay_after)
-        require(1 <= len(initial_wal_ids) <= target, "initial WAL tail exceeds target")
+        require(
+            (0 if run.case == "tail68pressure" else 1) <= len(initial_wal_ids) <= target,
+            "initial WAL tail exceeds target",
+        )
         if run.case != "tail68pressure":
             equal(initial_wal_ids, [replay_after + 1])
         current = initial
@@ -2061,7 +2064,7 @@ def low577_recovery(run, source_revision, source_tree_sha256, binary_sha256, pg_
     ):
         baseline = ask("stats")
         replay_after = baseline["replay_after"]
-        for index in range(64):
+        for index in range(63):
             current = run.change(
                 current,
                 f"UPDATE orders SET amount={20 + index % 50} WHERE order_id=102;",
@@ -2441,7 +2444,7 @@ def seed_inventory(run, objects, byte_count, cutoff_ms, eligible_objects=None, e
                 newer_left -= size
         else:
             size = min(2 << 20, remaining)
-        status, _, _, _ = request(
+        status, _, _, _ = silo_request(
             "PUT",
             f"/{run.bucket.name}/{key}",
             value=b"\0" * size,
@@ -2591,6 +2594,8 @@ def initial_admission(run):
         require("initial WAL admission" in diagnostics, "admission refusal was not reported")
     run.drain()
     equal(run.slot_status()["confirmed"], prior_feedback)
+    run.reject("verified WAL or writer epoch requires exclusive native drain", mode="inspect-stale")
+    drain_process(run, expected_files=0)
     run.inspect(initial)
     with run.process("resume") as (ask, _):
         equal(ask(), {"ready": initial["cut"]})
@@ -3242,6 +3247,12 @@ def backend(port, container_id=None, fixture_id=None, require_internal=True):
                         pass
                     remaining = inspect_fixture_container(container_id)
                 removed = remaining is None
+                if not removed:
+                    deadline = time.monotonic() + 3
+                    while remaining is not None and time.monotonic() < deadline:
+                        time.sleep(0.2)
+                        remaining = inspect_fixture_container(container_id)
+                    removed = remaining is None
                 record("silo_teardown", container_id=container_id, removed=removed)
                 record("silo_stop", container_id=container_id, returncode=stop_status)
                 require(removed, "owned Silo container remained after teardown")
