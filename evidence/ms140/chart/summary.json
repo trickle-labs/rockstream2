@@ -1,0 +1,155 @@
+{
+  "candidate": {
+    "config_digest": "sha256:68f27ec779a37f6268ef1fecb3d53842bad758956470ac85ad9bb84a7a184b76",
+    "image": "rockstream2:ms140-292cdd65-feqyi",
+    "index_digest": "sha256:5f0c3c96b72c460779acb6b032a5900932649190161d0649a2bdd01ce1511cf3",
+    "manifest_digest": "sha256:3be413f9264dbd67597d6f24f060a3445930d32ec808a19234c8ca8db7d0d364",
+    "revision": "292cdd6537d19c4e1ce00edc18e48dba5fe0eb45"
+  },
+  "coverage": {
+    "internal_silo_requests": "G2 fixture API-method calls and operator GETs are counted separately; Rockstream-to-Silo requests are unmetered, while kubelet image pulls, probe scheduling, and failed init retries are not counted",
+    "not_claimed": [
+      "G3a full qualification",
+      "cross-Pod or cross-home fencing",
+      "live stale-writer fencing",
+      "provider qualification",
+      "multi-node behavior",
+      "production readiness"
+    ],
+    "scope": "one task-owned k3d server, one chart Pod at a time, one Silo PVC, G2 W1-G restart/recovery plus same-Pod owner checks"
+  },
+  "final_inventory": {
+    "bytes": 4712,
+    "objects": 18,
+    "sha256": "88ed4096e4534ebd83cbc7cc420a08611ded28c91b549a3c10916391bf6db54a"
+  },
+  "host_home_isolated": true,
+  "initial_inventory": {
+    "bytes": 1353,
+    "objects": 9,
+    "sha256": "34365dfea42eddb24260d5776cdf5c2edb87b1ca123d977a0ea59eda59f1de28"
+  },
+  "limits": {
+    "bucket_bootstrap_memory": "64Mi",
+    "cleanup_reserve_seconds": 240,
+    "combined_command_log_bytes": 16777216,
+    "command_output_bytes_each": 1048576,
+    "driver_phase_timeout_seconds": 125,
+    "driver_prebuild_jobs": 2,
+    "driver_prebuild_timeout_seconds": 180,
+    "k3d_server_memory": "2g",
+    "loopback_port_forwards": 12,
+    "operator_cli_invocations_total": 200,
+    "operator_cli_work_invocations": 136,
+    "progress_selects": 4,
+    "replacement_pod_poll_interval_seconds": 2,
+    "reserved_cleanup_log_bytes": 2097152,
+    "reserved_safety_and_cleanup_invocations": 64,
+    "rockstream_memory": "512Mi",
+    "silo_inventory_gets": 5,
+    "silo_inventory_objects": 32,
+    "silo_inventory_response_bytes": 1048576,
+    "silo_memory": "256Mi",
+    "silo_pvc": "1Gi",
+    "stop_pod_absence_max_seconds": 124,
+    "stop_pod_absence_poll_attempts": 18,
+    "stop_pod_absence_poll_interval_seconds": 2,
+    "stop_pod_list_timeout_seconds": 5,
+    "stop_watch_event_limit": 64,
+    "stop_watch_timeout_seconds": 3,
+    "task_password_bytes": 43,
+    "task_seconds": 900,
+    "token_file_bytes": 4096,
+    "w1g_driver_api_calls_by_phase": {
+      "recover": 34,
+      "winner": 12,
+      "write": 40
+    },
+    "w1g_driver_connection_attempts": 4,
+    "w1g_driver_phases": 3,
+    "w1g_fixture_driver_api_calls": 86,
+    "work_command_log_bytes": 14680064,
+    "work_seconds": 660
+  },
+  "observed_limits": {
+    "combined_command_log_bytes": 53298,
+    "loopback_port_forwards": 12,
+    "operator_cli_invocations": 89,
+    "progress_selects": 4,
+    "reserved_safety_cleanup_invocations": 14,
+    "silo_inventory_gets": 5,
+    "w1g_driver_phases": [
+      "write",
+      "recover",
+      "winner"
+    ],
+    "w1g_fixture_driver_api_calls": 86,
+    "work_cli_invocations": 75
+  },
+  "operator_controls": {
+    "chart_init": "successful init has one PUT and only on 409 one location GET; kubelet retries after failure are outside the operator request cap",
+    "deletion": "no S3 object or bucket DELETE, no Helm uninstall, no kubectl delete, no force-delete; exact task k3d cluster deletion only after owner exit 0 and Pod absence",
+    "driver": "existing frozen G2 W1-G chart fixture: write/recover/winner; no fixture redesign",
+    "inventory": "five bounded S3 ListObjectsV2 GETs via task-only loopback port-forwards",
+    "progress": "four read-only SELECT * FROM rockstream_progress() via task-only PGPASSFILE using the exact 43-byte mounted task password",
+    "stop_proof": "scale replicas to zero; allow at most 18 Pod-list polls at 2 seconds each, each with a 5-second timeout (124 seconds total maximum); replay exact pre-scale resourceVersion watch and independently check selected Pod list empty"
+  },
+  "phases": [
+    "write",
+    "recover",
+    "winner"
+  ],
+  "predecessor_graceful_exit_zero": true,
+  "predecessor_uid": "470e4884-9aef-4957-a396-ce7bbfcc791d",
+  "progress_core": {
+    "final": [
+      "4",
+      "4",
+      "4",
+      3
+    ],
+    "initial": [
+      "0",
+      "0",
+      "0",
+      2
+    ]
+  },
+  "replacement_uid": "f92ceeac-3bb3-4d26-9279-061ca253c8b2",
+  "resources": {
+    "cluster": "deleted",
+    "namespace": "ms140-3485e4a57ad76bf8",
+    "release": "ms140-3485e4a57ad76bf8"
+  },
+  "result": "passed",
+  "run_id": "3485e4a57ad76bf8",
+  "same_home_active_contender_rejected": true,
+  "same_home_stopped_predecessor_contender_rejected": true,
+  "stopped_predecessor_inventory_unchanged": {
+    "bytes": 1353,
+    "objects": 9,
+    "sha256": "34365dfea42eddb24260d5776cdf5c2edb87b1ca123d977a0ea59eda59f1de28"
+  },
+  "termination_evidence": [
+    {
+      "container_id": "containerd://e964212a76361c9a9f935a89a421baf9b43148c869688dc660a30ca932344c00",
+      "exit_code": 0,
+      "finished_at": "2026-12-23T22:52:11Z",
+      "node": "k3d-ms140-3485e4a57ad76bf8-server-0",
+      "pod_uid": "470e4884-9aef-4957-a396-ce7bbfcc791d",
+      "reason": "Completed",
+      "restart_count": 0,
+      "watch_events": 5
+    },
+    {
+      "container_id": "containerd://d2fd1ba7f3ed862e3edb972e7747479b8a5553f52d4528013c58e31c5b744ba2",
+      "exit_code": 0,
+      "finished_at": "2026-12-23T22:52:27Z",
+      "node": "k3d-ms140-3485e4a57ad76bf8-server-0",
+      "pod_uid": "f92ceeac-3bb3-4d26-9279-061ca253c8b2",
+      "reason": "Completed",
+      "restart_count": 0,
+      "watch_events": 5
+    }
+  ]
+}

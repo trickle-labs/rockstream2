@@ -1,0 +1,10 @@
+{
+  "container_id": "containerd://f4f127149a8249b80d3707f7a14afeffe610d85ac00971fa8277a223bcb01885",
+  "exit_code": 0,
+  "finished_at": "2026-12-23T23:43:07Z",
+  "node": "k3d-ms140-9a26d49c4ab35354-server-0",
+  "pod_uid": "71100112-6e94-4935-935a-241f9d129d7d",
+  "reason": "Completed",
+  "restart_count": 0,
+  "watch_events": 5
+}

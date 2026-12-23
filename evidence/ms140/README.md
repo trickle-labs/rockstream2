@@ -1,4 +1,6 @@
-# MS-140 sales retention experiment
+# MS-140 resumable application
+
+Start with the [integrated G3a matrix](application.md), [delivery costs](economics.md) and [G2 chart smoke](chart/README.md). The rest of this page records the first, narrower sales experiment.
 
 [Tracking issue](https://github.com/trickle-labs/rockstream2/issues/745) ·
 [Approved design and gate matrix](../../docs/planning/ms140.md) ·

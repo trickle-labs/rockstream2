@@ -1,0 +1,38 @@
+# G3a entry smoke on the G2 chart
+
+The [merged-source run](run-5/summary.json) covers the [established development smoke](../../g3a/k3d-silo-single-owner-smoke-2026-12-15.md) with the G2 W1-G driver. It exercises sequential single-owner replacement on the candidate. The [native application](../application.md) uses its own object-native authority and process fixtures. This smoke contributes no native subscription or CDC results.
+
+## Configuration and controls
+
+The operator used Docker Engine 29.10.1 on Docker Desktop, linux/arm64, one k3d 5.9.0 server running K3s v1.35.5+k3s1, Helm 4.3.3, kubectl 1.36.1 and psql 18.7. For [run 4](summary.json), clean image and chart source was `292cdd6537d19c4e1ce00edc18e48dba5fe0eb45`, Git tree `21304d1da1837a874fa2f1a299ea5be80c95f14c`. A local build took 133.73 seconds. The summary pins the index, arm64 manifest and configuration independently. The operator script at local harness revision `7c1831c82d8e2e2eef4e8c55c4aba451745047bf` (script Git blob `7edf778daa6567726e8fcdc7f431c7f6a4ae33c5`) pins the Silo and curl digests and checks the candidate revision label. The [chart](../../../deploy/helm/rockstream/values.yaml) selected the test-only Silo backend, loopback port 9000, a fresh bucket and a retained 1 GiB Silo PVC. Rockstream local state was disposable. No external endpoint or provider was qualified. The Azure endpoint configuration was unused. The run used the same named Kubernetes configuration as the earlier smoke. No independent Kubernetes conformance suite was run.
+
+For the offline plan run `python3 -B scripts/ms140_chart_smoke.py` and for the harness controls run `python3 -B -m unittest discover -s scripts -p 'ms140_chart_smoke_tests.py'`. To reproduce under reviewed isolation, build the clean candidate archive with `docker build --platform linux/arm64 --label org.opencontainers.image.revision="$REV" -t "rockstream2:$TAG" -` on stdin. Record fresh image identities. Use an isolated source checkout, a local Unix Docker endpoint and a new private results directory. Check the plan with the same arguments before adding `--run`.
+
+```sh
+python3 -B scripts/ms140_chart_smoke.py --candidate-tag "$TAG" \
+  --candidate-revision "$REV" --candidate-digest "$INDEX" \
+  --candidate-manifest-digest "$MANIFEST" --candidate-config-digest "$CONFIG" \
+  --source-checkout "$CHECKOUT" --docker-socket "$SOCKET" --results-dir "$NEW_DIR"
+```
+
+## What happened
+
+### Run 4
+
+The same-HOME contender failed during normal serving and while the predecessor was stopped. The inventory stayed at nine objects and 1,353 bytes across the pause. No replacement or retirement was requested while termination was uncertain. After resuming, the operator scaled to zero and required the exact [predecessor exit](scale-down-terminal.json) and an empty Pod list before starting the replacement. The new Pod recovered W1-G and applied the next update. The progress tuple advanced from (0,0,0,2) to (4,4,4,3). The final inventory was 18 objects and 4,712 bytes. This inventory is unrelated to native settlement. Both termination watches preserved five events by count and observed Completed, exit 0, no restarts. The operator verified [replacement exit](cleanup-terminal.json), deleted the task cluster and separately checked for remaining task containers and networks. None remained.
+
+The 900-second limit included 240 seconds for safety and cleanup. Observed 75 work and 14 safety and cleanup commands, 53,298 logged bytes, twelve loopback forwards, five inventory GETs and four progress SELECTs. The 86 API calls are source-derived from the completed write, recover and winner phases. These counts exclude internal Silo traffic, kubelet retries and provider operations. The summary records limits, not an independent timer or a PVC identity attestation. The separate local regression `owner_generation_uses_root_fence_and_rejects_stale_generation` checks the root generation on LocalDurableStore. There was no concurrent cross-Pod or cross-HOME live stale writer. The run supports the bounded entry smoke under verified predecessor exclusion only.
+
+The [first attempt](https://github.com/trickle-labs/rockstream2/pull/748#issuecomment-8010816720) stopped on an image identity mismatch. The operator [recovered termination evidence](https://github.com/trickle-labs/rockstream2/pull/748#issuecomment-8011244029) via the exact historical watch after CRI garbage collection. Attempt 2 was an offline plan. [Attempt 3](https://github.com/trickle-labs/rockstream2/pull/748#issuecomment-8011467479) stopped on progress authentication. The harness now writes the exact generated password bytes and covers port-forward cleanup on setup failures. Of the first four attempts only [attempt 4](https://github.com/trickle-labs/rockstream2/pull/748#issuecomment-8012124708) supplied the complete lifecycle result. The sanitized summary SHA-256 is `322cbee1ad092e5a51b73d32230fa2ee49b28bdb7114ccf5f0cce7f5c3764670`.
+
+Run 4's historical `host_home_isolated` field overstates coverage. Git preflight and the k3d version probe could inherit the operator environment. The command output check happened after capture and the port-forward startup read lacked a byte bound. Logging and inventory setup exceptions could also leave a forward running. Run 4 completed without those exceptions. Its records establish observed recovery and teardown only.
+
+### Run 5 on the merged application
+
+The [operator](../../../scripts/ms140_chart_smoke.py) at `9218c0cd1e12f65d2ca5a8efc2ea85cec1dca211` adds the [offline controls](../../../scripts/ms140_chart_smoke_tests.py) and changes no product code. It isolates preflight before invoking tools, reads both pipes incrementally with a combined 1 MiB limit and gives the first forward readiness marker 15 seconds and 1 MiB. It stops the owned process group on timeout, excess output and forward setup exceptions. The three-second reap check covers the leader. Cargo uses the existing offline toolchain and cache. The independently reproduced offline plan had SHA-256 `9459d741a6a5d8a64f42bd45fc34febcd7f90e5244b1d75ee3c65967eb827ca6`.
+
+Image and chart source was [the verified application merge](https://github.com/trickle-labs/rockstream2/pull/748#issuecomment-8013176762), `cf812ef43903317a3f98ee645bbfd634ddee99c0`, tree `8fa746a1824374e2ebce348d785e8791d3cb662b`. The local arm64 build took 85.68 seconds within 600 seconds. Supply `git archive "$REV" Dockerfile .dockerignore Cargo.toml Cargo.lock rust-toolchain.toml crates fixtures` to the build above. The archive was 7,147,520 bytes with SHA-256 `99f43b0087d966ee5ab9d7d8f37f7be61e6c3d4eee2b76608fea14e86e515948`.
+
+The [summary](run-5/summary.json) records the new image identities and the same successful lifecycle under the same deployment limits. The active and paused contenders both failed. The initial and paused inventories matched exactly within this run at 9 objects and 1,353 bytes. Each installation has its own inventory digest. After [confirmed predecessor termination](run-5/scale-down-terminal.json), the replacement recovered and advanced the progress tuple from (0,0,0,2) to (4,4,4,3). Final inventory was 18 objects and 4,712 bytes. Both watches recorded five events, Completed, exit 0 and no restart. After [replacement termination](run-5/cleanup-terminal.json) and cluster deletion, a separate check found no task container, network, named volume, Rockstream process or kubectl forward.
+
+The run used 76 work and 13 safety and cleanup commands, 53,368 logged bytes, twelve forwards, five inventory GETs and four SELECTs. The same 86 driver calls and scope limits apply. The sanitized summary SHA-256 is `37ce3be4e663e6e5e3dfddcaa00297c2f99bb47cc9ee8e5d9a8e1c8ebaa9a6cd`.
