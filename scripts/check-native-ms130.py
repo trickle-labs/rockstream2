@@ -44,14 +44,16 @@ def exercise(run, base, proof, query, history):
         verify_view(observed, query=query, generation=generation, plan=plan,
                     cut=state['cut'], sequence=state['sequence'], bag=bag)
         record('ms130_view', query=query, cut=state['cut'], sequence=state['sequence'],
-               latency_ns=time.monotonic_ns()-start, value=observed)
+               latency_ns=time.monotonic_ns()-start, value=observed,
+               access=ask('status').get('access'))
         return observed
 
     def control(ask, command, expected):
         start = time.monotonic_ns()
-        equal(ask(command)['status'], expected)
+        result = ask(command)
+        equal(result['status'], expected)
         record('ms130_control', query=query, command=command, status=expected,
-               latency_ns=time.monotonic_ns()-start)
+               latency_ns=time.monotonic_ns()-start, result=result)
 
     def advance(ask, prior, sql, keys):
         start = time.monotonic_ns()
@@ -90,6 +92,9 @@ def exercise(run, base, proof, query, history):
         control(ask, 'verify 2', 'verified')
         control(ask, f"activate 2 {latest['cut']}", 'active')
         current_view = view(ask, latest, 2, 'indexed')
+        if query in (3, 4, 5):
+            latest = advance(ask, latest, 'DELETE FROM orders WHERE order_id=101;', [('O', 101)])
+            current_view = view(ask, latest, 2, 'indexed')
         hidden_key = 9 if query in (1, 2) else 1
         if history == 'present':
             hidden = advance(ask, latest, f'INSERT INTO orders VALUES (107,{hidden_key},20);', [('O', 107)])
@@ -104,6 +109,7 @@ def exercise(run, base, proof, query, history):
         observed = json.loads(base.line(child.stdout))
         equal(child.wait(timeout=20), 0)
         equal(child.stdout.read(1), '')
+    proof.require(time.monotonic_ns()-cold <= 20_000_000_000, 'cold inspection deadline')
     run.drain()
     value = observed.pop('view')
     status = observed.pop('lifecycle')
@@ -111,7 +117,8 @@ def exercise(run, base, proof, query, history):
     equal(status['status'], 'active')
     verify_view(value, query=query, generation=2, plan='indexed', cut=latest['cut'],
                 sequence=latest['sequence'], bag=snapshot(run.sql, query))
-    record('ms130_cold', query=query, latency_ns=time.monotonic_ns()-cold)
+    record('ms130_cold', query=query, latency_ns=time.monotonic_ns()-cold,
+           status=status, view=value, inspection=observed)
     _, drained = proof.drain_process(run, expected_files=0, expected_continuation='Low',
                                      expected_ready_tail=896, allow_prior_expiring=True)
     equal(drained['continuation'], 'Low')
@@ -121,6 +128,8 @@ def exercise(run, base, proof, query, history):
         run.observe(ask, latest)
         if query in (1, 2):
             change, keys = "INSERT INTO customers VALUES (9,'North');", [('C', 9)]
+        elif query in (3, 4, 5):
+            change, keys = 'DELETE FROM orders WHERE order_id=102;', [('O', 102)]
         else:
             change = 'DELETE FROM orders WHERE order_id=101; DELETE FROM orders WHERE order_id=102;'
             keys = [('O', 101), ('O', 102)]
@@ -137,6 +146,26 @@ def exercise(run, base, proof, query, history):
         before = view(ask, next_state, 2, 'indexed')
         record('ms130_distinguished_endpoint', query=query, history=history, cut=next_state['cut'],
                sequence=next_state['sequence'], rows=before['rows'])
+        def exercise_cut(prior, sql, keys):
+            state = advance(ask, prior, sql, keys)
+            view(ask, state, 2, 'indexed')
+            return state
+
+        if query in (1, 2):
+            # A customer with no orders, two equal matches, then the last deletion.
+            next_state = exercise_cut(next_state, "INSERT INTO customers VALUES (3,'West');", [('C', 3)])
+            for oid in (109, 110):
+                next_state = exercise_cut(next_state, f'INSERT INTO orders VALUES ({oid},3,4);', [('O', oid)])
+            for oid in (109, 110):
+                next_state = exercise_cut(next_state, f'DELETE FROM orders WHERE order_id={oid};', [('O', oid)])
+            next_state = exercise_cut(next_state,
+                "DELETE FROM customers WHERE customer_id=3; UPDATE orders SET customer_id=1 WHERE order_id=104;",
+                [('C', 3), ('O', 104)])
+        if query in (6, 7):
+            ids = [103, 104, 106] + ([107] if history == 'present' else [])
+            next_state = exercise_cut(next_state, ''.join(f'DELETE FROM orders WHERE order_id={i};' for i in ids),
+                                      [('O', i) for i in ids])
+            next_state = exercise_cut(next_state, 'DELETE FROM orders WHERE order_id=105;', [('O', 105)])
         failure = run.change(next_state, 'INSERT INTO orders VALUES (108,1,110);', [('O', 108)], freeze=True)
         run.observe(ask, failure)
         view(ask, failure, 2, 'indexed')

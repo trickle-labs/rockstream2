@@ -1,6 +1,6 @@
 use super::*;
 use rock_sql::ApplicationQuery;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 type Bag = BTreeMap<String, i64>;
@@ -292,11 +292,11 @@ fn exercise_history(query: ApplicationQuery, history: &[Vec<Change>]) -> Outcome
     for plan in [Plan::Scan, Plan::Indexed] {
         let mut view = View::application(plan, query);
         let mut images = BTreeMap::new();
-        check_cut(&view, &query, &images)?;
+        check_cut(&view, query, &images)?;
         for changes in history {
             view.apply(changes)?;
             apply_raw(&mut images, changes);
-            check_cut(&view, &query, &images)?;
+            check_cut(&view, query, &images)?;
         }
     }
     Ok(())
@@ -355,10 +355,10 @@ fn edge_limit_skew_and_failed_batches_preserve_each_result() -> Outcome<()> {
         for plan in [Plan::Scan, Plan::Indexed] {
             let mut view = View::application(plan, query);
             let mut images = BTreeMap::new();
-            check_cut(&view, &query, &images)?;
+            check_cut(&view, query, &images)?;
             view.apply(&seed)?;
             apply_raw(&mut images, &seed);
-            check_cut(&view, &query, &images)?;
+            check_cut(&view, query, &images)?;
 
             let before = observed(view.application_rows());
             let too_many = (100..133)
@@ -366,7 +366,7 @@ fn edge_limit_skew_and_failed_batches_preserve_each_result() -> Outcome<()> {
                 .collect::<Vec<_>>();
             assert!(view.apply(&too_many).is_err());
             assert_eq!(observed(view.application_rows()), before);
-            check_cut(&view, &query, &images)?;
+            check_cut(&view, query, &images)?;
 
             let partially_valid = [
                 change(
@@ -380,7 +380,7 @@ fn edge_limit_skew_and_failed_batches_preserve_each_result() -> Outcome<()> {
             ];
             assert!(view.apply(&partially_valid).is_err());
             assert_eq!(observed(view.application_rows()), before);
-            check_cut(&view, &query, &images)?;
+            check_cut(&view, query, &images)?;
 
             let retry = [
                 change(
@@ -394,7 +394,7 @@ fn edge_limit_skew_and_failed_batches_preserve_each_result() -> Outcome<()> {
             ];
             view.apply(&retry)?;
             apply_raw(&mut images, &retry);
-            check_cut(&view, &query, &images)?;
+            check_cut(&view, query, &images)?;
         }
     }
     Ok(())
@@ -472,5 +472,37 @@ fn semantic_negative_controls_distinguish_null_moves_support_and_successors() ->
         &raw_bag(ApplicationQuery::Scalar, &images),
         vec![Value::Null, Value::Null]
     ));
+    Ok(())
+}
+
+#[test]
+fn fixed_update_separates_bucket_visits_from_whole_image_copies() -> Outcome<()> {
+    for query in queries() {
+        for plan in [Plan::Scan, Plan::Indexed] {
+            for (matches, unrelated) in [(1, 0), (1, 8), (1, 30), (31, 0)] {
+                let mut view = View::application(plan, query);
+                let mut seed = vec![change(None, Some(Row::C(1, "West".into())))];
+                for id in 1..=matches + unrelated {
+                    let key = if id <= matches { 1 } else { id };
+                    seed.push(change(None, Some(Row::O(id, key, 200))));
+                }
+                view.apply(&seed)?;
+                view.apply(&[change(Some(Row::O(1, 1, 200)), Some(Row::O(1, 1, 100)))])?;
+                let rows = usize::try_from(matches + unrelated + 1)?;
+                let expected = match plan {
+                    Plan::Scan => 2 * rows,
+                    Plan::Indexed if query == ApplicationQuery::Scalar => 0,
+                    Plan::Indexed => 2 * usize::try_from(matches)?,
+                };
+                assert_eq!(view.access.copied_images, rows);
+                assert_eq!(view.access.visits, expected);
+                assert_eq!(view.access.affected_keys, 1);
+                eprintln!(
+                    "access {}",
+                    json!({"query":query.id(),"plan":plan,"matches":matches,"unrelated":unrelated,"cost":view.access})
+                );
+            }
+        }
+    }
     Ok(())
 }

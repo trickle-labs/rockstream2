@@ -1,7 +1,8 @@
 //! MS-120. The writer discards scratch on any uncertain outcome.
 use super::*;
 pub(in crate::native) mod preflight;
-use crate::native::view::{Plan, View};
+use crate::native::view::{Application, Plan, View};
+use rock_sql::ApplicationQuery;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -107,6 +108,8 @@ pub(super) struct Lifecycle {
     last: Option<Intent>,
     #[serde(deserialize_with = "bounded_result_map")]
     rows: BTreeMap<String, i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    app: Option<Application>,
     #[serde(skip)]
     live: Option<View>,
     #[serde(skip)]
@@ -127,6 +130,16 @@ struct Parent {
 }
 
 impl Lifecycle {
+    fn query(&self) -> Option<ApplicationQuery> {
+        self.app.as_ref().map(|a| a.query)
+    }
+    fn same_result(&self, other: &Self) -> bool {
+        self.rows == other.rows && self.app == other.app
+    }
+    fn empty_result(&self) -> bool {
+        self.rows.is_empty() && self.app.as_ref().is_none_or(Application::is_empty)
+    }
+
     fn parent(&self) -> Parent {
         Parent {
             revision: self.revision,
@@ -317,7 +330,10 @@ impl State {
             .lifecycle
             .as_ref()
             .ok_or("missing previous lifecycle")?;
-        if l.before.revision < prev.revision || l.source_revision < prev.source_revision {
+        if l.query() != prev.query()
+            || l.before.revision < prev.revision
+            || l.source_revision < prev.source_revision
+        {
             return Err("regressing selected head".into());
         }
         let valid = if l.before.revision == prev.revision {
@@ -349,7 +365,7 @@ impl State {
         }
         if let Some(live) = &l.live {
             live.verify(&self.images)?;
-            if live.counts() != &l.rows {
+            if live.counts() != &l.rows || live.app != l.app {
                 return Err("wrong live rows".into());
             }
         }
@@ -471,6 +487,15 @@ impl State {
     pub(in crate::native) fn init_lifecycle(&mut self) {
         self.lifecycle = Some(Lifecycle::default());
     }
+    pub(in crate::native) fn init_application(&mut self, query: ApplicationQuery) {
+        self.lifecycle = Some(Lifecycle {
+            app: Some(Application::absent(query)),
+            ..Default::default()
+        });
+    }
+    pub(in crate::native) fn application_query(&self) -> Option<ApplicationQuery> {
+        self.lifecycle.as_ref().and_then(Lifecycle::query)
+    }
     pub(in crate::native) fn online(&self) -> bool {
         self.lifecycle.is_some()
     }
@@ -507,6 +532,11 @@ impl State {
         let Some(a) = l.active() else {
             return json!({"error":"absent"});
         };
+        if let Some(app) = &l.app {
+            return json!({"generation":a.generation, "plan":a.plan, "cut":self.cut,
+                "sequence":self.sequence, "query":app.query.id(), "types":app.query.output_types(),
+                "scale":2, "rows":app.cells()});
+        }
         json!({"generation":a.generation,"plan":a.plan,"cut":self.cut,"sequence":self.sequence,"rows":l.rows})
     }
 
@@ -533,10 +563,15 @@ impl State {
         };
         let s = l.scratch.as_ref();
         let b = l.pending();
-        json!({"activation_work":l.work,"status":status,"operation":r.id,"parent":r.parent,"active":l.active(),
+        let mut value = json!({"activation_work":l.work,"status":status,"operation":r.id,"parent":r.parent,"active":l.active(),
             "start":r.start,"at":at,"reason":reason,"copied":s.map_or(0,|s|s.copied),
             "applied":s.map_or(0,|s|s.applied),"retained":b.map_or(0,|b|b.tail.len()),
-            "started_ms":b.map(|b|b.started_ms)})
+            "started_ms":b.map(|b|b.started_ms)});
+        if let Some(app) = &l.app {
+            value["query"] = json!(app.query.id());
+            value["access"] = json!(l.live.as_ref().map(|v| v.access));
+        }
+        value
     }
     pub(super) fn advance_view(&mut self, parent: SourceEnd) -> Outcome<()> {
         let next = self.boundary();
@@ -551,6 +586,7 @@ impl State {
         if let Some(live) = &mut l.live {
             live.apply(&self.receipt.2)?;
             l.rows.clone_from(live.counts());
+            l.app.clone_from(&live.app);
         }
         if let Some(Intent {
             phase: Phase::Pending(b),
@@ -579,7 +615,7 @@ impl State {
             return Ok(());
         };
         if let Some(active) = l.active() {
-            let mut view = View::new(active.plan);
+            let mut view = View::bound(active.plan, l.query());
             view.apply(&inserts(self.images.values().cloned()))?;
             l.live = Some(view);
         }
@@ -597,7 +633,11 @@ impl State {
                     .collect(),
             )?;
             if l.active().is_some() {
-                View::verify_counts(l.coverage.iter(), &l.rows)?;
+                if let Some(app) = &l.app {
+                    app.verify(l.coverage.iter())?;
+                } else {
+                    View::verify_counts(l.coverage.iter(), &l.rows)?;
+                }
             }
         }
         Ok(())
@@ -668,7 +708,8 @@ impl State {
             || l.coverage.windows(2).any(|w| w[0].key() >= w[1].key())
             || sizes.into_iter().any(|n| n > ROWS)
             || l.rows.len() > ROWS
-            || (l.active().is_none() && !l.rows.is_empty())
+            || (l.active().is_none() && !l.empty_result())
+            || (l.app.is_some() && (!l.rows.is_empty() || self.overlap.is_none()))
             || self.overlap.as_ref().is_some_and(|o| {
                 o.mode != 5
                     || [o.r2.len(), o.r3.len(), o.r4.len(), o.r5.len()]
@@ -735,7 +776,8 @@ impl Boundary {
 }
 impl State {
     fn same_source(&self, prior: &Self, a: &Lifecycle, b: &Lifecycle) -> bool {
-        b.source_revision == a.source_revision
+        a.query() == b.query()
+            && b.source_revision == a.source_revision
             && b.coverage == a.coverage
             && self.boundary() == prior.boundary()
             && self.receipt == prior.receipt
@@ -813,9 +855,9 @@ impl State {
                 && new.parent == old.parent
                 && new.start == old.start
                 && match new.phase {
-                    Phase::Cancelled(at, _) => at == self.boundary() && a.rows == b.rows,
+                    Phase::Cancelled(at, _) => at == self.boundary() && a.same_result(b),
                     Phase::Active(at) => {
-                        at == self.boundary() && (old.parent.is_none() || a.rows == b.rows)
+                        at == self.boundary() && (old.parent.is_none() || a.same_result(b))
                     }
                     _ => false,
                 };
@@ -827,9 +869,9 @@ impl State {
                 Phase::Pending(build) => {
                     build.tail.is_empty()
                         && build.snapshot.len() == self.wal_sizes[0]
-                        && a.rows == b.rows
+                        && a.same_result(b)
                 }
-                Phase::Dropped => new.parent.is_some() && b.rows.is_empty(),
+                Phase::Dropped => new.parent.is_some() && b.empty_result(),
                 _ => false,
             }
     }
@@ -838,7 +880,8 @@ impl State {
         let (Some(a), Some(b)) = (&prior.lifecycle, &self.lifecycle) else {
             return self.online() == prior.online();
         };
-        if b.before != a.parent()
+        if a.query() != b.query()
+            || b.before != a.parent()
             || b.source_revision != b.revision
             || !replay(
                 &a.coverage,
@@ -989,8 +1032,9 @@ impl State {
             return Err("no pending intent".into());
         };
 
+        let query = l.query();
         let s = l.scratch.get_or_insert_with(|| Scratch {
-            view: View::new(r.target().plan),
+            view: View::bound(r.target().plan, query),
             copied: 0,
             applied: 0,
             verified: None,
@@ -1015,11 +1059,12 @@ impl State {
             } else {
                 s.view.verify(&self.images)?;
                 if let Some(live) = &l.live
-                    && live.counts() != s.view.counts()
+                    && (live.counts() != s.view.counts() || live.app != s.view.app)
                 {
                     return Err("unequal views".into());
                 }
-                if s.view.plan() != r.target().plan
+                if s.view.query() != query
+                    || s.view.plan() != r.target().plan
                     || s.applied != b.tail.len()
                     || s.copied != b.snapshot.len()
                 {
@@ -1072,6 +1117,9 @@ impl State {
                 let phase = if matches!(cmd, Control::Drop(..)) {
                     l.live = None;
                     l.rows.clear();
+                    if let Some(app) = &mut l.app {
+                        app.clear();
+                    }
                     Phase::Dropped
                 } else {
                     Phase::Pending(Build {
@@ -1088,19 +1136,24 @@ impl State {
                 });
             }
             Control::Activate(..) => {
+                let query = l.query();
                 let r = l.last.as_mut().ok_or("missing intent")?;
                 let candidate = l.scratch.take().ok_or("missing candidate")?.view;
                 candidate.verify(&self.images)?;
-                if candidate.plan() != r.target().plan
+                if candidate.query() != query
+                    || candidate.plan() != r.target().plan
                     || l.live.as_ref().is_some_and(|live| {
                         live.verify(&self.images).is_err()
                             || live.counts() != candidate.counts()
+                            || live.app != candidate.app
                             || live.counts() != &l.rows
+                            || live.app != l.app
                     })
                 {
                     return Err("invalid candidate".into());
                 }
                 l.rows.clone_from(candidate.counts());
+                l.app.clone_from(&candidate.app);
                 l.live = Some(candidate);
                 r.phase = Phase::Active(at);
             }
@@ -1150,6 +1203,14 @@ const APPLY_WORK: usize = 2048 * (33 * 32 + 3 * 12 * 64 + 512);
 const VERIFY_WORK: usize = 128 * (33 * 32 + 3 * 12 * 64 + 512) + 1024 * 32;
 const _: () = {
     use crate::native::{LIMITS, MS110_LIMITS};
+    // MS-130 replaces one map per copy. A vector edit moves up to 32
+    // 64-byte slots and compares up to six 48-byte keys. Stage at most
+    // 64 changes to the key set, 64 image and 192 index edits, 320 probes,
+    // 64 contributions, and 128 image/index copies. Charge scans separately.
+    let edit = 32 * 64 + 6 * 48 + 512;
+    let tree = 33 * 32 + 3 * 12 * 64 + 512;
+    assert!((64 + 64 + 192 + 320 + 128) * tree + 64 * edit + 2 * 64 * 32 * 32 <= APPLY_WORK);
+    assert!((64 + 32) * tree + 32 * edit + 32 * 32 * 32 <= VERIFY_WORK);
     assert!(STATE_ROWS + 2 * MS110_LIMITS.state_rows <= LIMITS.state_rows);
     assert!(RESULT_ROWS + 2 * MS110_LIMITS.output_rows <= LIMITS.output_rows);
     assert!(MAP_BYTES + 2 * MS110_LIMITS.bytes <= LIMITS.bytes);

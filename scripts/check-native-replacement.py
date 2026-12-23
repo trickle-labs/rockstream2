@@ -291,10 +291,12 @@ class Run(base.Run):
                             pass
                     # Darwin reports bytes; Linux reports KiB. This cumulative maximum
                     # conservatively includes workers that exited before this context.
-                    peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+                    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+                    peak = usage.ru_maxrss
                     if os.uname().sysname == "Linux":
                         peak *= 1024
-                    record("child_high_water", cumulative_peak_rss_bytes=peak)
+                    record("child_high_water", cumulative_peak_rss_bytes=peak,
+                           cumulative_child_cpu_seconds=usage.ru_utime + usage.ru_stime)
                     require(0 < peak <= 384 << 20, "child RSS over recovery limit")
                     require(
                         not deadline_hit.is_set() and time.monotonic() < self.deadline,

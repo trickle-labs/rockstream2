@@ -1,11 +1,19 @@
-//! Bounded physical state for MS-106's second query, regional `COUNT(*)`.
+//! Bounded physical state for the online regional count and MS-130 application SQL.
 //!
+//! MS-130 uses the same image staging and one sorted result vector in place
+//! of the count map. See the compound reservation in state/lifecycle.rs.
 //! A view owns complete customer and order images, including orders without a
 //! matching customer. `Indexed` adds a customer-keyed order access path;
 //! `Scan` finds the orders of changed customers by a bounded source scan.
 //! Both plans use the same checked endpoint arithmetic.
 //!
-//! Resource envelope per call:
+//! Application SQL touches at most 64 old/new customer keys. Scan visits
+//! at most 2 × 64 × 32 images, Indexed probes at most 128 buckets and
+//! visits at most 64 order IDs. Scalar indexes by amount instead and
+//! probes both ends, skipping only zero. Up to 64 signed contributions
+//! move at most 32 result slots apiece. The regional count envelope follows.
+//!
+//! Resource envelope per regional count call:
 //! - at most 32 current source rows and 32 ordered changes;
 //! - at most 64 source rows in the private candidate while changes are staged;
 //! - customer regions are at most 32 UTF-8 bytes, and borrowed change notes are
@@ -41,7 +49,9 @@
 //! reservation. No call performs work proportional to more than the fixed
 //! 32-row fixture and its 32-change turn.
 
+mod application;
 use super::{Change, Outcome, Row};
+pub(super) use application::Application;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -51,7 +61,7 @@ const MAX_TRANSIENT_ROWS: usize = MAX_CURRENT_ROWS + MAX_CHANGES;
 const MAX_NOTE_BYTES: usize = 16 * 1024;
 
 type Images = BTreeMap<[u8; 9], Row>;
-type OrdersByCustomer = BTreeMap<i64, BTreeSet<i64>>;
+type OrderIndex = BTreeMap<i64, BTreeSet<i64>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -64,17 +74,37 @@ pub(super) enum Plan {
 pub(super) struct View {
     plan: Plan,
     images: Images,
-    orders_by_customer: Option<OrdersByCustomer>,
+    order_index: Option<OrderIndex>,
     counts: BTreeMap<String, i64>,
+    pub(super) app: Option<Application>,
+    pub(super) access: Access,
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize)]
+pub(super) struct Access {
+    copied_images: usize,
+    affected_keys: usize,
+    probes: usize,
+    visits: usize,
 }
 
 impl View {
+    fn bucket(&self, customer: i64, amount: i64) -> i64 {
+        if self.query() == Some(rock_sql::ApplicationQuery::Scalar) {
+            amount
+        } else {
+            customer
+        }
+    }
+
     pub(super) fn new(plan: Plan) -> Self {
         Self {
             plan,
             images: BTreeMap::new(),
-            orders_by_customer: (plan == Plan::Indexed).then(BTreeMap::new),
+            order_index: (plan == Plan::Indexed).then(BTreeMap::new),
             counts: BTreeMap::new(),
+            app: None,
+            access: Access::default(),
         }
     }
 
@@ -89,7 +119,7 @@ impl View {
             return Err("view current image limit".into());
         }
         if !matches!(
-            (&self.orders_by_customer, self.plan),
+            (&self.order_index, self.plan),
             (None, Plan::Scan) | (Some(_), Plan::Indexed)
         ) {
             return Err("view plan index shape".into());
@@ -129,8 +159,12 @@ impl View {
                     Row::C(id, _) => {
                         changed_customers.insert(*id);
                     }
-                    Row::O(id, _, _) => {
-                        changed_orders.insert(*id);
+                    Row::O(id, key, _) => {
+                        if self.app.is_some() {
+                            changed_customers.insert(*key);
+                        } else {
+                            changed_orders.insert(*id);
+                        }
                     }
                 }
             }
@@ -139,8 +173,12 @@ impl View {
                 if candidate.images.remove(&old.key()).as_ref() != Some(old) {
                     return Err("view old image mismatch".into());
                 }
-                if let Row::O(id, customer_id, _) = old {
-                    remove_index_entry(&mut candidate.orders_by_customer, *customer_id, *id)?;
+                if let Row::O(id, customer_id, amount) = old {
+                    remove_index_entry(
+                        &mut candidate.order_index,
+                        self.bucket(*customer_id, *amount),
+                        *id,
+                    )?;
                 }
             }
             if let Some(new) = &change.new {
@@ -150,8 +188,12 @@ impl View {
                 if candidate.images.insert(new.key(), new.clone()).is_some() {
                     return Err("view duplicate image".into());
                 }
-                if let Row::O(id, customer_id, _) = new {
-                    insert_index_entry(&mut candidate.orders_by_customer, *customer_id, *id)?;
+                if let Row::O(id, customer_id, amount) = new {
+                    insert_index_entry(
+                        &mut candidate.order_index,
+                        self.bucket(*customer_id, *amount),
+                        *id,
+                    )?;
                 }
             }
         }
@@ -160,6 +202,19 @@ impl View {
             return Err("view current image limit".into());
         }
 
+        if let Some(mut app) = candidate.app.take() {
+            let mut access = Access {
+                copied_images: self.images.len(),
+                affected_keys: changed_customers.len(),
+                ..Access::default()
+            };
+            app.endpoint(self, &changed_customers, -1, &mut access)?;
+            app.endpoint(&candidate, &changed_customers, 1, &mut access)?;
+            candidate.access = access;
+            candidate.app = Some(app);
+            *self = candidate;
+            return Ok(());
+        }
         let mut affected_orders = changed_orders;
         affected_orders.retain(|id| {
             self.images.contains_key(&order_key(*id))
@@ -176,12 +231,12 @@ impl View {
             }
             Plan::Indexed => {
                 collect_indexed_orders(
-                    self.orders_by_customer.as_ref(),
+                    self.order_index.as_ref(),
                     &changed_customers,
                     &mut affected_orders,
                 );
                 collect_indexed_orders(
-                    candidate.orders_by_customer.as_ref(),
+                    candidate.order_index.as_ref(),
                     &changed_customers,
                     &mut affected_orders,
                 );
@@ -226,21 +281,28 @@ impl View {
             return Err("view verification image limit".into());
         }
 
-        let mut expected_index = OrdersByCustomer::new();
+        let mut expected_index = OrderIndex::new();
         for (key, row) in images {
             row.validate()?;
             if key != &row.key() {
                 return Err("view noncanonical image key".into());
             }
-            if let Row::O(id, customer_id, _) = row {
-                expected_index.entry(*customer_id).or_default().insert(*id);
+            if let Row::O(id, customer_id, amount) = row {
+                expected_index
+                    .entry(self.bucket(*customer_id, *amount))
+                    .or_default()
+                    .insert(*id);
             }
         }
         if &self.images != images {
             return Err("view canonical images differ".into());
         }
-        Self::verify_counts(images.values(), &self.counts)?;
-        match (&self.orders_by_customer, self.plan) {
+        if let Some(app) = &self.app {
+            app.verify(images.values())?;
+        } else {
+            Self::verify_counts(images.values(), &self.counts)?;
+        }
+        match (&self.order_index, self.plan) {
             (Some(index), Plan::Indexed) if *index == expected_index => {}
             (None, Plan::Scan) => {}
             _ => return Err("view order index differs from reconstruction".into()),
@@ -299,7 +361,7 @@ fn order_key(id: i64) -> [u8; 9] {
 }
 
 fn insert_index_entry(
-    index: &mut Option<OrdersByCustomer>,
+    index: &mut Option<OrderIndex>,
     customer_id: i64,
     order_id: i64,
 ) -> Outcome<()> {
@@ -312,7 +374,7 @@ fn insert_index_entry(
 }
 
 fn remove_index_entry(
-    index: &mut Option<OrdersByCustomer>,
+    index: &mut Option<OrderIndex>,
     customer_id: i64,
     order_id: i64,
 ) -> Outcome<()> {
@@ -341,7 +403,7 @@ fn collect_customer_orders(images: &Images, customers: &BTreeSet<i64>, orders: &
 }
 
 fn collect_indexed_orders(
-    index: Option<&OrdersByCustomer>,
+    index: Option<&OrderIndex>,
     customers: &BTreeSet<i64>,
     orders: &mut BTreeSet<i64>,
 ) {
@@ -501,7 +563,7 @@ mod tests {
         let mut view = View::new(Plan::Indexed);
         view.apply(&[change(None, Some(order))])?;
         view.verify(&source)?;
-        view.orders_by_customer.as_mut().unwrap().clear();
+        view.order_index.as_mut().unwrap().clear();
         assert!(view.verify(&source).is_err());
         Ok(())
     }
@@ -575,3 +637,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod histories;

@@ -2168,14 +2168,14 @@ impl Budget {
             ledger.ready_tail = ready_tail;
             ledger.ordinary_ids = ordinary_ids;
             ledger.startup_complete = false;
-            ledger.work = if ledger.prefix.starts_with("ms120-v1/") {
+            ledger.work = if super::online_prefix(&ledger.prefix) {
                 // Budget each partial startup even before the head is readable.
                 let cost = if maintenance { DRAIN_WORK } else { OPEN_WORK };
                 Pool::new(cost.objects, cost.bytes)
             } else {
                 Pool::new(RECOVERY_WORK_PUTS, 3 * MIB)
             };
-            ledger.control = if ledger.prefix.starts_with("ms120-v1/") {
+            ledger.control = if super::online_prefix(&ledger.prefix) {
                 if maintenance {
                     Pool::new(0, 0)
                 } else {
@@ -2300,7 +2300,7 @@ impl Budget {
         {
             return Err("storage pressure".into());
         }
-        let online = ledger.prefix.starts_with("ms120-v1/");
+        let online = super::online_prefix(&ledger.prefix);
         if online && effective.pressure() && replay.is_none() {
             return Err("storage pressure".into());
         }
