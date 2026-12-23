@@ -54,7 +54,7 @@ class Tests(unittest.TestCase):
             def unit(self, ask, state, snapshot=False): calls.append(('unit', state['cut'], snapshot))
             def ack(self, ask): calls.append('ack')
             def mutate(self, ask, operation): return {'status': 'cancelled'}
-        proof = SimpleNamespace(record=lambda *a, **k: None,
+        proof = SimpleNamespace(require=self.assertTrue, record=lambda *a, **k: None,
                                 verify_inspection=lambda value, expected, count: base.equal(value, expected),
                                 drain_process=lambda *a, **k: None)
         with patch.object(cdc._driver, 'Subscription', Subscription):

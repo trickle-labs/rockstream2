@@ -486,7 +486,7 @@ def successor(run, base, proof, prior, subscription_type):
                  reason=prior['case'], same_postgres_system=False, old_cursor_refused=True,
                  same_images=True,
                  initial=boundary(state), following=boundary(following),
-                 gap_commit_in_seed=True, sql_query=1, inspect_elapsed_ns=inspect_elapsed,
+                 sql_query=1, inspect_elapsed_ns=inspect_elapsed,
                  protection=lifecycle['protection'])
 
 def schedule(subscription_type):

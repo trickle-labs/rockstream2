@@ -14,6 +14,20 @@ import native_ms140_sql as matrix
 
 
 class OracleTests(unittest.TestCase):
+    def test_inspection_reply_and_exit_share_twenty_seconds(self):
+        from contextlib import nullcontext
+        for extra in (0, 1):
+            child = SimpleNamespace(stdout=io.StringIO('{}\n'), wait=lambda timeout: self.assertEqual(timeout, 5) or 0)
+            run = SimpleNamespace(worker=lambda mode: nullcontext(child), drain=lambda: None)
+            proof = SimpleNamespace(require=self.assertTrue, record=lambda *a, **k: None)
+            times = [0, 15_000_000_000, 20_000_000_000 + extra]
+            with patch.object(matrix.time, 'monotonic_ns', side_effect=times):
+                if extra:
+                    with self.assertRaisesRegex(AssertionError, 'cold inspection deadline'):
+                        matrix.cold_inspection(run, base, proof)
+                else:
+                    self.assertEqual(matrix.cold_inspection(run, base, proof), {})
+
     def test_numeric_scale_rounding_and_sign(self):
         self.assertEqual(matrix.average(201, 2), '1.00500000000000000000')
         self.assertEqual(matrix.average(-201, 2), '-1.00500000000000000000')

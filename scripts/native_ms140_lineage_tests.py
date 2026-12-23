@@ -611,6 +611,7 @@ class LineageTests(unittest.TestCase):
         self.assertEqual([call.kwargs['query'] for call in verify.call_args_list], [1, 1, 1])
         event = proof.events[-1]
         self.assertEqual(event[0], 'ms140_lineage_rebootstrap')
+        self.assertNotIn('gap_commit_in_seed', event[1])
         self.assertEqual(event[1]['mode'], 'foreign-postgres')
         self.assertLessEqual(event[1]['inspect_elapsed_ns'], 20_000_000_000)
         self.assertEqual(event[1]['protection'], {'pin_cut': 12, 'cuts': [13],

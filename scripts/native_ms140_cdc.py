@@ -5,6 +5,7 @@ import time
 from pathlib import Path
 from native_lifecycle_fixture import replacement
 from native_ms130_oracle import SQL, snapshot, verify_view
+from native_ms140_supervisor import cold_inspection
 from native_ms140_oracle import boundary, sales
 
 _spec = importlib.util.spec_from_file_location('ms140_sales', Path(__file__).with_name('check-native-ms140.py'))
@@ -324,13 +325,7 @@ def rejected_input(run, base, proof, case):
                             expected_ready_tail=896, allow_prior_expiring=True)
         time.sleep(1.2)
     equal(run.slot_status()['confirmed'], state['cut'])
-    started = time.monotonic_ns()
-    with run.worker('inspect-stale') as child:
-        observed = json.loads(base.line(child.stdout))
-        equal(child.wait(timeout=20), 0)
-        equal(child.stdout.read(1), '')
-    proof.require(time.monotonic_ns() - started <= 20_000_000_000, 'cold inspection deadline')
-    run.drain()
+    observed = cold_inspection(run, base, proof)
     equal(observed.pop('view'), {'error': 'absent'})
     equal(observed.pop('lifecycle')['status'], 'absent')
     proof.verify_inspection(observed, state, run.count)
@@ -387,11 +382,7 @@ def exercise(run, base, proof, case):
         mapped = advance(ask, state, 'ALTER TABLE orders ADD COLUMN note text COLLATE "C";'
                          "UPDATE orders SET amount=3,note=repeat('x',32) WHERE order_id=102;")
         equal(ask('protect 1'), pin)
-    with run.worker('inspect-stale') as child:
-        observed = json.loads(base.line(child.stdout))
-        equal(child.wait(timeout=20), 0)
-        equal(child.stdout.read(1), '')
-    run.drain()
+    observed = cold_inspection(run, base, proof)
     value, lifecycle = observed.pop('view'), observed.pop('lifecycle')
     proof.verify_inspection(observed, mapped, run.count)
     equal(lifecycle['status'], 'active')

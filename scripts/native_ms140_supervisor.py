@@ -3,7 +3,23 @@
 Only the supervisor has the owner callable. Each application receives a bound
 channel. There is no untrusted SQL, command string or caller-selected principal.
 """
+import json
 import time
+
+
+def cold_inspection(run, base, proof):
+    start = time.monotonic_ns()
+    with run.worker('inspect-stale') as child:
+        observed = json.loads(base.line(child.stdout))
+        remaining = 20_000_000_000 - (time.monotonic_ns() - start)
+        proof.require(remaining > 0, 'cold inspection deadline')
+        base.equal(child.wait(timeout=remaining / 1_000_000_000), 0)
+        base.equal(child.stdout.read(1), '')
+    elapsed = time.monotonic_ns() - start
+    proof.require(0 <= elapsed <= 20_000_000_000, 'cold inspection deadline')
+    proof.record('ms140_inspection_time', elapsed_ns=elapsed)
+    run.drain()
+    return observed
 
 
 class Channel:

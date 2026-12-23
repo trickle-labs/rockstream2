@@ -5,6 +5,7 @@ from contextlib import closing
 from tempfile import TemporaryDirectory
 
 from native_ms140_combined import ViewSubscription
+from native_ms140_supervisor import cold_inspection
 from native_ms140_oracle import boundary
 from collections import Counter
 from pathlib import Path
@@ -192,13 +193,7 @@ def exercise_cdc(run, base, proof, query_id, client):
         state = change(ask, state, base.B + 'INSERT INTO orders VALUES (103,2,7);', [('C', 1), ('O', 102), ('O', 104), ('O', 103)])
         state = change(ask, state, "INSERT INTO customers VALUES (0,'Zero'); INSERT INTO orders VALUES (105,0,0); INSERT INTO orders VALUES (106,1,10);", [('C', 0), ('O', 105), ('O', 106)])
         pin = subscribe(ask, client, state, query_id, snapshot(run.sql, query_id, state['lineage']['images']))
-    start = time.monotonic_ns()
-    with run.worker('inspect-stale') as child:
-        observed = json.loads(base.line(child.stdout))
-        equal(child.wait(timeout=20), 0)
-        equal(child.stdout.read(1), '')
-    proof.require(time.monotonic_ns() - start <= 20_000_000_000, 'cold inspection deadline')
-    run.drain()
+    observed = cold_inspection(run, base, proof)
     observed_view, lifecycle = observed.pop('view'), observed.pop('lifecycle')
     proof.verify_inspection(observed, state, run.count)
     equal(lifecycle['status'], 'active')
@@ -299,11 +294,7 @@ def exercise_direct(run, base, proof, query, client):
                               row('insert','orders',106,customer_id=1,amount=1000)],
                         "INSERT INTO customers VALUES (0,'Zero'); INSERT INTO orders VALUES (105,0,0); INSERT INTO orders VALUES (106,1,10);")
         pin = subscribe(ask, client, current, query, check(ask, current))
-    with run.worker('inspect-stale') as child:
-        observed = json.loads(base.line(child.stdout))
-        equal(child.wait(timeout=20), 0)
-        equal(child.stdout.read(1), '')
-    run.drain()
+    observed = cold_inspection(run, base, proof)
     equal(observed['cut'], current['cut'])
     equal(observed['sequence'], current['sequence'])
     expected_images = Counter(json.dumps(x, sort_keys=True) for x in current['lineage']['images'])
