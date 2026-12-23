@@ -413,10 +413,13 @@ fn view_replacement_keeps_old_frames_and_drop_seals_only_the_old_generation() ->
         ask(&mut s, "sub 0 0 1 register", false)?["error"],
         "inactive"
     );
+    let empty = recover(&s)?;
     select(&mut s, Build(1, 0, SourceEnd(1)))?;
     assert!(s.run_step(1, true)?);
     select(&mut s, Activate(1, SourceEnd(1)))?;
     let pin = ask(&mut s, "protect 1", true)?;
+    let initial_pin = recover(&s)?;
+    assert!(initial_pin.delivery_follows(&empty, "gap"));
     let reg = ask(&mut s, "sub 0 0 1 register", true)?;
     let start = format!("sub 0 1 0 pull {}", reg["token"].as_str().unwrap());
     let first = ask(&mut s, &start, false)?;
@@ -452,6 +455,9 @@ fn view_replacement_keeps_old_frames_and_drop_seals_only_the_old_generation() ->
     assert!(s.run_step(1, true)?);
     select(&mut s, Activate(4, SourceEnd(1)))?;
     assert_eq!(ask(&mut recover(&s)?, "protected 1", false)?, pin);
+    ask(&mut s, "release 1", true)?;
+    ask(&mut s, "protect 2", true)?;
+    assert!(recover(&s)?.delivery_follows(&initial_pin, "gap"));
     Ok(())
 }
 
@@ -520,5 +526,18 @@ fn additive_mapping_protects_prior_pages_and_pending_build() -> Outcome<()> {
             .to_string(),
         "delivery note limit"
     );
+    Ok(())
+}
+
+#[test]
+fn inactive_view_controls_before_first_build() -> Outcome<()> {
+    let (plan, _) = crate::w1g_profile()?;
+    let (mut state, _) = start_target(&plan, Target::View)?;
+    let ms = subscription::now()?;
+    command(&mut state, "grant 0 1 1", ms, true)?;
+    for operation in ["renew", "cancel", "ack partial"] {
+        let cmd = format!("sub 0 0 1 {operation}");
+        assert_eq!(command(&mut state, &cmd, ms, false)?["error"], "inactive");
+    }
     Ok(())
 }

@@ -80,8 +80,14 @@ impl Pin {
                 && self.created >= a.ms
                 && self.releases >= old.releases
                 && self.copy.as_ref().is_none_or(|v| {
-                    a.head()
-                        .is_ok_and(|w| v.delivery_sequence > w.delivery_sequence || v == w)
+                    a.history.last().is_none_or(|w| {
+                        v.logical >= w.logical
+                            && (v.delivery_sequence > w.delivery_sequence
+                                || v == w
+                                || (v.logical > w.logical
+                                    && v.delivery_sequence == w.delivery_sequence
+                                    && v.cut == w.cut))
+                    })
                 });
         }
         (old.copy.is_none() || old.expired(b.ms))

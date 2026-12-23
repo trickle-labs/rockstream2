@@ -152,6 +152,10 @@ fn snapshot_fits(values: &[Value]) -> bool {
 }
 
 impl Pin {
+    fn after_publication(&mut self, state: &State, r3_failed: bool) {
+        self.expire(state.failed == Some(state.cut) || (!r3_failed && state.r3_failed()));
+    }
+
     fn expire(&mut self, force: bool) {
         if matches!(self, Pin::Held(start, ..) if force || start.elapsed() >= Duration::from_secs(2))
         {
@@ -912,9 +916,10 @@ async fn serve(
             }
             Ok(cmd) if state.direct_mode() && cmd.starts_with("direct ") => {
                 let prior = state.cut;
+                let r3_failed = state.r3_failed();
                 let reply = direct::request(authority, state, engine, &mut turns, &cmd).await?;
                 if prior != state.cut {
-                    reader.expire(true);
+                    reader.after_publication(state, r3_failed);
                     online::expire(authority, state).await?;
                 }
                 outbox.try_send(reply)?;
@@ -1057,10 +1062,9 @@ async fn serve(
             {
                 bounded("authority.flush", authority.flush()).await?;
             }
-            reader.expire(
-                prior != state.cut
-                    && (state.failed == Some(tx.lsn) || (!r3_failed && state.r3_failed())),
-            );
+            if prior != state.cut {
+                reader.after_publication(state, r3_failed);
+            }
             authority.check()?;
             online::expire(authority, state).await?;
             state.check_delivery_time()?;

@@ -31,10 +31,10 @@ pub(super) struct Output {
 #[serde(rename_all = "snake_case")]
 enum Rows {
     Sales(#[serde(deserialize_with = "bounded_sales")] Vec<SaleRow>),
+    #[serde(deserialize_with = "decode_group")]
     Group {
-        #[serde(deserialize_with = "bounded_orders")]
         orders: Vec<OrderRow>,
-        #[serde(deserialize_with = "bounded_balances")]
+        #[serde(skip_serializing)]
         balances: Vec<BalanceRow>,
     },
     View(Application),
@@ -54,11 +54,21 @@ where
     super::super::bounded_sequence::<_, OrderRow, MAX_POSITION_ROWS>(deserializer)
 }
 
-fn bounded_balances<'de, D>(deserializer: D) -> Result<Vec<BalanceRow>, D::Error>
+// Persist each order once. Hydrate its deterministic aggregate once per
+// position under the same combined row reservation used at publication.
+fn decode_group<'de, D>(deserializer: D) -> Result<(Vec<OrderRow>, Vec<BalanceRow>), D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    super::super::bounded_sequence::<_, BalanceRow, MAX_POSITION_ROWS>(deserializer)
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Group {
+        #[serde(deserialize_with = "bounded_orders")]
+        orders: Vec<OrderRow>,
+    }
+    let Group { orders } = Group::deserialize(deserializer)?;
+    let totals = balances(&orders).map_err(serde::de::Error::custom)?;
+    Ok((orders, totals))
 }
 
 impl Output {
@@ -263,8 +273,14 @@ fn canonical_i128(value: &str) -> bool {
 }
 
 fn balances(orders: &[OrderRow]) -> Outcome<Vec<BalanceRow>> {
+    let remaining = MAX_POSITION_ROWS
+        .checked_sub(orders.len())
+        .ok_or("group row capacity")?;
     let mut totals = BTreeMap::<i64, i128>::new();
     for (_, customer, cents) in orders {
+        if totals.len() == remaining && !totals.contains_key(customer) {
+            return Err("group row capacity".into());
+        }
         let total = totals.entry(*customer).or_default();
         *total = total
             .checked_add(i128::from(*cents))
@@ -474,6 +490,25 @@ mod tests {
         assert_eq!(balances.1, json!([]));
         assert!(balances.2);
         assert!(after.page(Some(&before), 3)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn aggregate_rows_are_bounded_during_cold_decode() -> Outcome<()> {
+        let orders: Vec<_> = (0..16).map(|id| (id, id, 1)).collect();
+        let output = output(Rows::Group {
+            balances: balances(&orders)?,
+            orders,
+        });
+        let encoded = serde_json::to_vec(&output)?;
+        assert_eq!(serde_json::from_slice::<Output>(&encoded)?, output);
+        let excess: Vec<_> = (0..17).map(|id| (id, id.min(15), 1)).collect();
+        assert!(balances(&excess).is_err());
+        let bad = json!({"rows":{"group":{"orders":excess}}});
+        assert!(serde_json::from_value::<Output>(bad).is_err());
+        let mut forged = serde_json::to_value(&output)?;
+        forged["rows"]["group"]["balances"] = json!([[1, "2"]]);
+        assert!(serde_json::from_value::<Output>(forged).is_err());
         Ok(())
     }
 

@@ -466,7 +466,13 @@ mod tests {
             Check::Apply(prepared) => prepared,
             _ => panic!("direct transaction must be admitted"),
         };
+        let mut pin = crate::native::Pin::None;
+        let before = state.read("sales");
+        assert_eq!(pin.read(&state, "begin")["ok"], true);
+        let r3_failed = state.r3_failed();
         let Applied::Commit(batch, receipt) = state.apply_direct(&mut engine, prepared)?;
+        pin.after_publication(&state, r3_failed);
+        assert_eq!(pin.read(&state, "sales"), before);
         assert!(!batch.is_empty());
         assert_eq!(receipt.parent, SourceEnd(1));
         assert_eq!(receipt.cut, SourceEnd(2));

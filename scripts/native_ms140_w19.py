@@ -105,7 +105,7 @@ def stage_in_child(directory, binding, frames):
     code = ("import json,sys; from native_ms140_app import Client; "
             "d,b,f=json.load(sys.stdin); c=Client(d,b,('orders','balances')); "
             "[c.frame(x) for x in f]; c.close()")
-    result = subprocess.run([sys.executable, '-c', code], input=json.dumps([directory, binding, frames]),
+    result = subprocess.run([sys.executable, '-B', '-c', code], input=json.dumps([directory, binding, frames]),
                             text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             timeout=10, cwd=str(Path(__file__).parent), check=False)
     if result.returncode:

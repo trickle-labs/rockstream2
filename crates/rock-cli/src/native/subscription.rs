@@ -95,7 +95,7 @@ fn supervised_ms(origin: u64, elapsed: u64, wall: u64) -> Outcome<u64> {
 fn expiry_cannot_reverse_across_a_cold_clock_step() -> Outcome<()> {
     // Even a small backwards wall-clock adjustment cannot move a lease backwards.
     let t = 1_800_000_000_000;
-    for duration in [60_000, 120_000] {
+    for duration in [20_000, 60_000, 120_000] {
         let expired = supervised_ms(t, duration, t + duration)?;
         assert!(supervised_ms(t, duration + 1, expired - 1000).is_err());
         assert!(supervised_ms(t, duration + 1, expired - 50)? > expired);
@@ -248,15 +248,29 @@ impl Turns {
         if s.pending() {
             return Ok(());
         }
+        let mut acknowledged = [false; 3];
         for (index, held) in self.ready.iter_mut().enumerate() {
             if let Some(ack) = held.take() {
                 let result = request(a, s, &ack).await?;
-                if result["status"] == "acked" && s.lag_three(index, now()?)? {
-                    // Snapshot acknowledgement freed no lag. Allow one bounded response window.
-                    self.grace[index] = Some(Instant::now() + Duration::from_secs(2));
-                } else if result["status"] != "acked" && result["error"].is_null() {
+                acknowledged[index] = result["status"] == "acked";
+                if !acknowledged[index] && result["error"].is_null() {
                     return Err("unresolved delivery control".into());
                 }
+            }
+        }
+        // Another durable acknowledgement may block this owner for longer than
+        // the response window. No subscriber can pull until all writes return.
+        self.start_grace(acknowledged, Instant::now())
+    }
+
+    fn start_grace(&mut self, acknowledged: [bool; 3], settled: Instant) -> Outcome<()> {
+        for (grant, done) in self.grace.iter_mut().zip(acknowledged) {
+            if done {
+                *grant = Some(
+                    settled
+                        .checked_add(Duration::from_secs(2))
+                        .ok_or("delivery clock overflow")?,
+                );
             }
         }
         Ok(())
@@ -283,4 +297,15 @@ impl Turns {
         }
         Ok(true)
     }
+}
+
+#[test]
+fn later_commit_does_not_consume_first_subscribers_response_window() -> Outcome<()> {
+    let mut turns = Turns::default();
+    let first = Instant::now();
+    let last = first.checked_add(Duration::from_secs(3)).unwrap();
+    turns.start_grace([true, true, false], last)?;
+    let until = last.checked_add(Duration::from_secs(2));
+    assert_eq!(turns.grace, [until, until, None]);
+    Ok(())
 }

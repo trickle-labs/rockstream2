@@ -186,6 +186,10 @@ fn check_input(
     state.check_direct(generation, sequence, digest, payload.len(), &mutations)
 }
 
+fn fields(command: &str) -> impl Iterator<Item = &str> {
+    command.splitn(5, ' ')
+}
+
 pub(super) async fn request(
     authority: &Authority,
     state: &mut State,
@@ -196,7 +200,7 @@ pub(super) async fn request(
     if command.len() > MAX_FRAME {
         return Ok(error("direct frame capacity"));
     }
-    let mut parts = command.splitn(4, ' ');
+    let mut parts = fields(command);
     if parts.next() != Some("direct") {
         return Ok(error("invalid direct command"));
     }
@@ -298,6 +302,21 @@ pub(super) async fn request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_write_frames_keep_sequence_separate_from_json() {
+        let mut parts = fields("direct write g1.test 2 [1, 2]").skip(3);
+        assert_eq!(parts.next().and_then(|s| s.parse::<u64>().ok()), Some(2));
+        assert_eq!(parts.next(), Some("[1, 2]"));
+        for invalid in ["direct write g1.test", "direct write g1.test x []"] {
+            assert!(
+                fields(invalid)
+                    .nth(3)
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .is_none()
+            );
+        }
+    }
 
     #[test]
     fn tokens_bind_installation_and_generation() -> Outcome<()> {

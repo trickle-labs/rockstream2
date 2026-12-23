@@ -253,7 +253,9 @@ impl State {
         if self.pending() && matches!(action, Action::Register | Action::Renew) {
             return reject("build pending");
         }
-        if self.target_sealed() && action == Action::Register {
+        if (self.target_sealed() && action == Action::Register)
+            || (old.status == Status::Vacant && action != Action::Register)
+        {
             return reject("inactive");
         }
         let upper = d.head()?.delivery_sequence;

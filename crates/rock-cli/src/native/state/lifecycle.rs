@@ -414,6 +414,9 @@ struct Scratch {
 }
 
 fn clock() -> Option<u64> {
+    if crate::native::subscription::enabled() {
+        return crate::native::subscription::now().ok();
+    }
     u64::try_from(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
