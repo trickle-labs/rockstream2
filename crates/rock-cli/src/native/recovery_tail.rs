@@ -222,7 +222,7 @@ fn count_head_maps(bytes: &[u8]) -> Outcome<usize> {
 }
 
 fn head_recovery_work(bytes: usize, entries: usize) -> Outcome<usize> {
-    if bytes > MAX_OVERLAP_HEAD {
+    if bytes > MAX_OVERLAP_HEAD || entries > MAX_HEAD_MAP_ITEMS {
         return Err("oversized WAL head".into());
     }
     // At most 12 byte units cover the post-count phases: parse plus UTF-8 and
@@ -234,7 +234,6 @@ fn head_recovery_work(bytes: usize, entries: usize) -> Outcome<usize> {
         .checked_mul(12)
         .and_then(|n| {
             entries
-                .min(MAX_HEAD_MAP_ITEMS)
                 .checked_mul(MAX_HEAD_ENTRY_WORK)
                 .and_then(|m| n.checked_add(m))
         })
@@ -650,6 +649,13 @@ fn canonical<T: serde::de::DeserializeOwned + serde::Serialize>(bytes: &[u8]) ->
 fn installation_suffix(path: &str, prefix: &str) -> bool {
     path.strip_prefix(prefix)
         .is_some_and(|installation| !installation.is_empty() && !installation.contains('/'))
+}
+
+fn installation(path: &str) -> Outcome<&str> {
+    path.strip_prefix("ms110-v3/")
+        .or_else(|| path.strip_prefix("ms120-v1/"))
+        .filter(|installation| !installation.is_empty() && !installation.contains('/'))
+        .ok_or_else(|| "wrong store identity".into())
 }
 
 fn online_path(path: &str) -> Outcome<bool> {
@@ -1133,13 +1139,7 @@ async fn verify_inner(
                 }
                 // Selection is the first input after the owner-only activation
                 // flush. A quarantined orders group never mutates its P keys.
-                let installation = path
-                    .strip_prefix(if head.online() {
-                        "ms120-v1/"
-                    } else {
-                        "ms110-v3/"
-                    })
-                    .ok_or("invalid installation")?;
+                let installation = installation(path)?;
                 if head.replacement_seed()
                     && let Some(previous_head) = batch.iter().find(|row| row.key == b"0head"[..])
                 {
@@ -1409,6 +1409,12 @@ pub(super) mod tests {
         assert!(version_tree_work(9)? < version_tree_work(10)?);
         assert!(version_tree_work(69)? < version_tree_work(70)?);
         assert!(version_tree_work(70)? < version_tree_work(MAX_VERSIONS - 1)?);
+        assert_eq!(head_map_limit(PATH)?, 4 * MAX_ROWS);
+        assert_eq!(head_map_limit("ms120-v1/test")?, 5 * MAX_ROWS);
+        check_head_map_count(PATH, 4 * MAX_ROWS)?;
+        assert!(check_head_map_count(PATH, 4 * MAX_ROWS + 1).is_err());
+        check_head_map_count("ms120-v1/test", 5 * MAX_ROWS)?;
+        assert!(check_head_map_count("ms120-v1/test", 5 * MAX_ROWS + 1).is_err());
         assert_eq!(
             version_tree_work(MAX_VERSIONS - 1)?,
             8 * 12 * 48 + 9 + 7 * 12 * (8 + 16)
