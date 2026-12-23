@@ -840,21 +840,26 @@ def settlement(run):
                 require(required and required <= physical, "lost protected table")
                 if phase == "settled":
                     equal(head["checkpoints"], [])
-                    if sorted(required) != sorted(physical):
-                        # A compaction that completed during this cycle can leave
-                        # SSTs younger than SlateDB's 1-second min_age_ms grace.
-                        time.sleep(1.2)
-                        equal(ask("collect")["cut"], seed["cut"])
-                        refs = ask("references")
-                        inventory = run.bucket.inventory()
-                        head = refs["head"]
-                        equal(head["checkpoints"], [])
-                        required = set()
-                        for manifest in [head, *refs["protected"]]:
-                            views = manifest["l0"] + [v for r in manifest["compacted"] for v in r["sst_views"]]
-                            required.update(prefix + "compacted/" + v["sst"]["id"] + ".sst" for v in views)
-                        physical = {k for k in inventory if "/compacted/" in k}
-                    equal(sorted(required), sorted(physical))
+                    extra = physical - required
+                    gc_info = refs["gc"]
+                    cutoff = gc_cutoff_ms(gc_info, int(time.time() * 1000)) or 0
+                    wm = gc_info["compaction_low_watermark_ms"]
+                    min_age = gc_info["min_age_ms"]
+                    eligible_debt = sorted(
+                        k for k in extra if ulid_timestamp_ms(Path(k).stem) < cutoff
+                    )
+                    if extra:
+                        record(
+                            "watermark_protected_ssts",
+                            cycle=cycle,
+                            extra={k: ulid_timestamp_ms(Path(k).stem) for k in sorted(extra)},
+                            cutoff_ms=cutoff,
+                            compaction_low_watermark_ms=wm,
+                            newest_l0_ms=gc_info["newest_l0_ms"],
+                            min_age_ms=min_age,
+                            eligible_debt=eligible_debt,
+                        )
+                    equal(eligible_debt, [])
     run.inspect(seed)
 
 
