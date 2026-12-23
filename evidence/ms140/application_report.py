@@ -1,0 +1,238 @@
+"""Reduce private application campaign traces without disclosing identifiers or diagnostics."""
+import argparse
+from collections import Counter
+import json
+from pathlib import Path
+import re
+
+LIMIT = 256 << 20
+IMAGE = 'pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329'
+SCHEDULES = {
+    'application': ['sales', 'w19', 'additive', 'frozen', 'renamed', 'identity', 'generated', 'note-over'],
+    'combined': [f'{h}-{v}' for h in ('A', 'B') for v in ('drop', 'lose')],
+    'sql': [f'{mode}-{q}' for q in range(1, 11) for mode in ('cdc', 'direct')],
+    'faults': ['register-lost', 'register-dropped', 'ack-snapshot-lost', 'ack-live-lost', 'expiry-renew-replay', 'cancel-live-lost'],
+    'transitions': ['replacement-drop', 'cancel-cold'],
+}
+OBSERVATIONS = ('oracle', 'observed', 'feedback', 'ms140_applied', 'ms140_group_applied',
+    'ms140_sql_view', 'ms140_direct_replay', 'ms140_combined_applied', 'ms140_combined_fault_hit',
+    'ms140_combined_recovered', 'ms140_combined_complete', 'ms140_fault_hit', 'ms140_fault_resolved',
+    'ms140_fault_cold_worker', 'ms140_fault_retry', 'ms140_expiry_renewal_won', 'ms140_expiry_renewal_lost',
+    'ms140_transition_drop', 'ms140_transition_recreated', 'ms140_transition_backfill_interrupted',
+    'ms140_transition_cold_cancelled', 'ms140_rejection', 'ms140_before_image_absent', 'ms140_cold')
+
+
+def load(path):
+    with path.open('rb') as source:
+        data = source.read(LIMIT + 1)
+    if len(data) > LIMIT:
+        raise ValueError('input too large')
+    rows = []
+    for line in data.decode('utf-8').splitlines():
+        if line.startswith(('scenario ', 'inventory ', 'exit ')):
+            continue
+        row = json.loads(line)
+        if type(row) is not dict or type(row.get('event')) is not str:
+            raise ValueError('invalid record')
+        rows.append(row)
+    return rows
+
+
+def reduce_case(rows, campaign, expected, pins):
+    issues = []
+    def need(ok, message):
+        if not ok and message not in issues:
+            issues.append(message)
+    def all_of(name):
+        return [r for r in rows if r['event'] == name]
+    def one(name):
+        found = all_of(name)
+        return found[0] if len(found) == 1 else {}
+    start, pin, case, complete, cleanup = (one(e) for e in ('fixture_start', 'fixture_pin', 'ms140_case', 'ms140_case_complete', 'cleanup_verified'))
+    need(case.get('case') == expected and case.get('campaign') == campaign, 'case identity missing or mismatched')
+    need(complete.get('case') == expected and complete.get('campaign') == campaign, 'case completion missing or mismatched')
+    need(bool(start) and start.get('case') == 'ms140' and start.get('count') == 5
+         and start.get('revision') == pins[0] and start.get('binary_sha256') == pins[2] and start.get('image') == IMAGE, 'fixture start mismatch')
+    need(tuple(pin.get(k) for k in ('source_revision', 'source_tree_sha256', 'binary_sha256', 'postgresql_settings_sha256')) == pins
+         and pin.get('postgresql_version') == '180007' and pin.get('silo_image') == IMAGE
+         and (pin.get('max_requests'), pin.get('max_seconds'), pin.get('object_ceiling'), pin.get('byte_ceiling')) == (8192, 180, 768, 48 << 20)
+         and pin.get('starting_inventory') == {}, 'fixture pin or bounds mismatch')
+    fid = start.get('fixture_id')
+    need(type(fid) is str and bool(fid) and fid == pin.get('silo', {}).get('fixture_id') == cleanup.get('fixture_id'), 'cleanup identity missing or mismatched')
+    events = [r['event'] for r in rows]
+    ordered = ('fixture_start', 'fixture_pin', 'ms140_case', 'cleanup_verified', 'ms140_case_complete')
+    need(all(events.count(e) == 1 for e in ordered) and [events.index(e) for e in ordered] == sorted(events.index(e) for e in ordered) if all(events.count(e) == 1 for e in ordered) else False, 'case or cleanup ordering invalid')
+    need(not all_of('failure') and not all_of('reconciliation_required'), 'failure or reconciliation recorded')
+    teardown = ('silo_teardown', 'silo_stop', 'silo_network_teardown', 'cleanup_verified')
+    need(all(events.count(e) == 1 for e in teardown) and [events.index(e) for e in teardown] == sorted(events.index(e) for e in teardown) if all(events.count(e) == 1 for e in teardown) else False, 'teardown ordering invalid')
+    need(one('silo_teardown').get('removed') is True and one('silo_stop').get('returncode') == 0
+         and one('silo_network_teardown').get('removed') is True, 'teardown incomplete')
+    opened = one('ms140_store_open')
+    inv = opened.get('inventory')
+    need(inv == {}, 'initial inventory missing or nonempty')
+    inv = dict(inv) if type(inv) is dict else {}
+    closes = all_of('ms140_store_close')
+    need(bool(closes), 'store close missing')
+    mutations = []
+    for close in closes:
+        need(close.get('truncated') is False and type(close.get('mutations')) is list, 'mutation trace missing or truncated')
+        for m in close.get('mutations', []):
+            mutations.append(m)
+            if not isinstance(m, dict):
+                need(False, 'invalid mutation'); continue
+            keys, before, after = m.get('keys'), m.get('before'), m.get('after')
+            valid = (type(keys) is list and bool(keys) and len(keys) == len(set(keys)) and all(type(k) is str for k in keys)
+                     and type(before) is dict and type(after) is dict and set(keys) == set(before) == set(after)
+                     and all(v is None or (type(v) is int and v >= 0) for v in list(before.values()) + list(after.values()))
+                     and m.get('method') in ('PUT', 'DELETE', 'MULTI_DELETE') and type(m.get('started_ns')) is int
+                     and type(m.get('ended_ns')) is int and 0 <= m['started_ns'] <= m['ended_ns'])
+            if not valid:
+                need(False, 'invalid mutation'); continue
+            outcome = (m.get('outcome'), m.get('delivery'), m.get('status'))
+            status = m.get('status')
+            success = outcome[0] == 'response' and outcome[1] == 'delivered' and type(status) is int and 200 <= status < 300
+            conflict = outcome == ('response', 'delivered', 412) and m['method'] == 'PUT'
+            lost = outcome[0] == 'ambiguous' and outcome[1] in ('failed', 'unobserved') and type(status) is int and 200 <= status < 300
+            dropped = outcome == ('not_sent', 'unobserved', None)
+            need(success or conflict or lost or dropped, 'unexpected mutation outcome')
+            need(not (conflict or dropped) or before == after, 'failed mutation changed inventory')
+            if success or lost:
+                need(all(after[k] is not None for k in keys) if m['method'] == 'PUT'
+                     else all(after[k] is None for k in keys), 'mutation result inconsistent with method')
+            for key in keys:
+                need(inv.get(key) == before[key], 'mutation before inventory mismatch')
+                if after[key] is None:
+                    inv.pop(key, None)
+                else:
+                    inv[key] = after[key]
+        actual, stats = close.get('inventory'), close.get('stats')
+        need(type(actual) is dict and inv == actual, 'close inventory mismatch')
+        if type(actual) is dict and type(stats) is dict and all(type(v) is int and v >= 0 for v in actual.values()):
+            need(stats.get('live_count') == len(actual) and stats.get('live_bytes') == sum(actual.values())
+                 and type(stats.get('peak_count')) is int and stats['peak_count'] < 768
+                 and type(stats.get('peak_bytes')) is int and stats['peak_bytes'] < 48 << 20
+                 and stats.get('operations_inflight') == stats.get('wire_handler_iterations') == 0
+                 and stats.get('failed_deletes') == stats.get('containment_stops') == stats.get('transport_failure_total') == 0, 'close accounting mismatch')
+            budget = stats.get('request_budget', {})
+            need(type(budget) is dict and all(type(budget.get(k)) is int and 0 <= budget[k] <= bound
+                 for k, bound in (('total', 8192), ('product', 8072), ('control', 120), ('cleanup', 32), ('refused', 0))), 'request budget mismatch')
+        else:
+            need(False, 'invalid close inventory')
+    need(all(r.get('failures') == {} and r.get('transport_failure_events') == []
+             and r.get('failed_deletes') == 0 for r in all_of('drain')), 'drain failure or missing accounting')
+    need(len(all_of('ms140_pending_mutations')) <= 1, 'repeated pending mutation trace')
+    pending = one('ms140_pending_mutations')
+    if pending:
+        all_mutations = pending.get('mutations')
+        need(pending.get('truncated') is False and type(all_mutations) is list and all_mutations[:len(mutations)] == mutations, 'pending mutation trace mismatch')
+        if type(all_mutations) is list:
+            mutations = all_mutations
+        need(False, 'pending mutations have no final close inventory')
+    outcomes = Counter()
+    for m in mutations:
+        if type(m) is dict:
+            status = m.get('status'); outcome = m.get('outcome')
+            label = 'lost' if outcome == 'ambiguous' else 'dropped' if outcome == 'not_sent' else 'conditional_412' if status == 412 else 'success' if outcome == 'response' and type(status) is int and 200 <= status < 300 else 'other'
+            outcomes[label] += 1
+    if campaign == 'application':
+        required = {'sales': ('ms140_cold', 'ms140_partial', 'ms140_expired', 'ms140_obsolete'),
+                    'w19': ('ms140_group_applied', 'ms140_snapshot_restarts', 'ms140_group_expiry'),
+                    'additive': ('ms140_applied', 'drain_result'), 'frozen': ('ms140_applied', 'drain_result'),
+                    'renamed': ('ms140_rejection',), 'identity': ('ms140_rejection', 'ms140_before_image_absent'),
+                    'generated': ('ms140_rejection',), 'note-over': ('ms140_rejection',)}.get(expected, ())
+    elif campaign == 'combined':
+        required = ('ms140_combined_fault_hit', 'ms140_combined_recovered', 'ms140_combined_complete')
+        hit, recovered, done = (one(e) for e in required)
+        history, resolution = expected.split('-') if expected != 'unexpected' else ('', '')
+        committed = resolution == 'lose'
+        need(all(r.get('history') == history and r.get('committed') is committed for r in (hit, recovered, done))
+             and hit.get('expected_resolution') == resolution and recovered.get('complete_child_selected') is committed
+             and recovered.get('prepublication_invisible') is (not committed) and done.get('old_pin_released') is True,
+             'combined fault or recovery mismatch')
+    elif campaign == 'sql':
+        required = ('ms140_sql_view',)
+        mode, query = expected.split('-') if expected != 'unexpected' else ('', '0')
+        views = all_of('ms140_sql_view')
+        need(bool(views) and all(v.get('query') == int(query) and v.get('direct') is (mode == 'direct') for v in views), 'SQL observations mismatch')
+    elif campaign == 'faults':
+        required = (('ms140_expiry_renewal_won', 'ms140_expiry_renewal_lost', 'ms140_fault_cold_worker')
+                    if expected == 'expiry-renew-replay' else ('ms140_fault_hit', 'ms140_fault_resolved', 'ms140_fault_cold_worker', 'ms140_fault_retry'))
+        for cold in all_of('ms140_fault_cold_worker'):
+            need(all(cold.get(k) is True for k in ('source_disabled', 'predecessor_excluded', 'drain_verified'))
+                 and cold.get('local_state_shared') is False, 'cold boundary mismatch')
+        if expected != 'expiry-renew-replay':
+            action = 'drop' if expected == 'register-dropped' else 'lose'
+            resolved = one('ms140_fault_resolved')
+            need(one('ms140_fault_hit').get('action') == action and resolved.get('action') == action
+                 and resolved.get('outcome') == ('not_sent' if action == 'drop' else 'ambiguous')
+                 and resolved.get('upstream_status') == (None if action == 'drop' else 200), 'fault resolution mismatch')
+    else:
+        required = (('ms140_transition_drop', 'ms140_transition_recreated', 'ms140_transition_pin_observation')
+                    if expected == 'replacement-drop' else ('ms140_transition_backfill_interrupted', 'ms140_transition_cold_cancelled'))
+    need(all(all_of(e) for e in required), 'case-specific observation missing')
+    counts = Counter(events)
+    observations = {e: counts[e] for e in OBSERVATIONS if counts[e]}
+    cold = one('ms140_cold')
+    cold_inspection = cold.get('inspection', {})
+    cold_sequence = cold_inspection.get('sequence') if type(cold_inspection) is dict else None
+    details = []
+    safe_fields = ('boundary', 'before_move', 'moved', 'retracted', 'pin_boundary', 'replay', 'resnapshot',
+                   'sequence', 'cut', 'generation', 'query', 'direct', 'committed', 'prepublication_invisible',
+                   'complete_child_selected', 'old_pin_released', 'source_disabled', 'predecessor_excluded',
+                   'drain_verified', 'local_state_shared', 'elapsed_ns', 'old_generation_denied', 'pending_ack',
+                   'stale_cursor_rejected', 'healthy_subscriber_after_cancel', 'pin_released')
+    def safe(value):
+        return (type(value) is bool or (type(value) is int and 0 <= value < 1 << 64)
+                or (type(value) is list and len(value) <= 3 and all(type(v) is int and 0 <= v < 1 << 64 for v in value)))
+    for row in rows:
+        if row['event'] in OBSERVATIONS:
+            selected = {k: row[k] for k in safe_fields if k in row and safe(row[k])}
+            if selected:
+                details.append({'event': row['event'], **selected})
+    return {'case': expected, 'status': 'incomplete' if issues else 'observed', 'issues': issues,
+            'event_counts': observations, 'observations': details, 'cold_sequence': cold_sequence if type(cold_sequence) is int and cold_sequence >= 0 else None,
+            'object_mutations': {k: outcomes[k] for k in ('success', 'conditional_412', 'lost', 'dropped', 'other')},
+            'close_inventories': len(closes), 'final_objects': len(inv), 'final_bytes': sum(inv.values()) if all(type(v) is int and v >= 0 for v in inv.values()) else None,
+            'pending_coverage': bool(pending), 'failure_recorded': bool(all_of('failure')), 'cleanup_verified': bool(cleanup)}
+
+
+def reduce_campaign(rows, campaign, pins):
+    cases = []
+    for row in rows:
+        if row['event'] == 'fixture_start':
+            cases.append([])
+        if cases:
+            cases[-1].append(row)
+    reports, ids = [], set()
+    for i, case in enumerate(cases):
+        expected = SCHEDULES[campaign][i] if i < len(SCHEDULES[campaign]) else 'unexpected'
+        report = reduce_case(case, campaign, expected, pins)
+        fixture_id = case[0].get('fixture_id')
+        if type(fixture_id) is not str or fixture_id in ids:
+            report['issues'].append('fixture identity reused or missing'); report['status'] = 'incomplete'
+        if type(fixture_id) is str:
+            ids.add(fixture_id)
+        reports.append(report)
+    return {'campaign': campaign, 'campaign_complete': len(reports) == len(SCHEDULES[campaign]) and all(r['status'] == 'observed' for r in reports),
+            'missing_cases': SCHEDULES[campaign][len(reports):], 'unexpected_fixtures': max(0, len(reports) - len(SCHEDULES[campaign])),
+            'cases': reports, 'scope': 'bounded observations; no qualification inferred'}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('private_log', type=Path)
+    parser.add_argument('--campaign', choices=SCHEDULES, required=True)
+    for name in ('revision', 'tree', 'binary', 'postgresql-settings'):
+        parser.add_argument('--' + name, required=True)
+    args = parser.parse_args()
+    pins = (args.revision, args.tree, args.binary, args.postgresql_settings)
+    if not re.fullmatch(r'[0-9a-f]{40}', pins[0]) or any(not re.fullmatch(r'[0-9a-f]{64}', p) for p in pins[1:]):
+        raise SystemExit('invalid expected pins')
+    try:
+        print(json.dumps(reduce_campaign(load(args.private_log), args.campaign, pins), sort_keys=True, allow_nan=False))
+    except (OSError, UnicodeError, ValueError, TypeError, KeyError):
+        raise SystemExit('invalid or unreadable private evidence') from None
+
+
+if __name__ == '__main__':
+    main()
