@@ -52,6 +52,7 @@ def _inspect(run, base, proof, state):
     proof.verify_inspection(observed, state, run.count)
     proof.drain_process(run, expected_files=0, expected_continuation='Low',
                         expected_ready_tail=896, allow_prior_expiring=True)
+    time.sleep(1.2)  # Let the prior writer's superseded objects reach minimum age.
     return view, lifecycle
 
 
@@ -113,11 +114,32 @@ def replacement_drop(run, base, proof):
                 run.observe(ask, changed)
                 equal(ask('protected 1'), pin)
                 equal(client.pull(ask, client.token), {'status': 'end'})
-                blocked = ask(f"build 4 0 {changed['cut']}")
-                equal(blocked, {'status': 'rejected'})
+                ask('maintain')
+                time.sleep(2.3)
+                ask('collect')
+                stats = ask('stats')
+                inventory = run.bucket.inventory()
+                equal(stats['cut'], changed['cut'])
+                equal(stats['delivery_live'], 1)
+                equal((stats['objects'], stats['bytes']), (len(inventory), sum(inventory.values())))
+                require(len(inventory) < 18 and sum(inventory.values()) < 13 * (1 << 20) // 4
+                        and stats['wal'] <= 56 and not run.bucket.active(),
+                        'insufficient admission margin for retirement control')
+                count = len(run.bucket.mutation_events)
+                command = f"build 4 0 {changed['cut']}"
+                equal(ask(command), {'status': 'rejected'})
+                equal(len(run.bucket.mutation_events), count)
+                equal(ask('status')['operation'], 3)
+                equal(ask('status')['status'], 'dropped')
                 old_cursor = client.token
                 equal(client.call(ask, 'cancel', mutation=True), {'status': 'cancelled'})
-                _control(ask, f"build 4 0 {changed['cut']}", 'pending', require)
+                equal(ask('stats')['delivery_live'], 0)
+                equal(ask('protected 1'), pin)
+                _control(ask, command, 'pending', require)
+                require(all(m['method'] == 'PUT' for m in run.bucket.mutation_events[count:]),
+                        'reclamation confounded admission comparison')
+                record('ms140_retirement_control', objects=len(inventory), wal=stats['wal'],
+                       before=1, after=0, cut=changed['cut'])
                 _control(ask, 'verify 4', 'verified', require)
                 _control(ask, f"activate 4 {changed['cut']}", 'active', require)
                 _check_view(ask, changed, 4, 'scan', equal)

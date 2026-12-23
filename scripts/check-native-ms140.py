@@ -137,6 +137,9 @@ def exercise(run, base, proof):
         error(ask(f'app 0 {slow.credential} 2 0 pull {slow.token}'))
         forged = slow.token[:-1] + ('A' if slow.token[-1] != 'A' else 'B')
         error(slow.pull(ask, forged))
+        wrong_tag = slow.token[:-1] + ('1' if slow.token[-1] == '0' else '0')
+        error(slow.pull(ask, wrong_tag))
+        record('ms140_invalid_tag_rejected')
         begin = slow.pull(ask, slow.token)
         slow.client.frame(begin, boundary(s), True)
         first = change(ask, s, a, keys)
@@ -282,6 +285,17 @@ def schedule(campaign):
         import native_ms140_sql as matrix
         return [(f'{"direct" if direct else "cdc"}-{q}', matrix.exercise, (q, direct))
                 for q in range(1, 11) for direct in (False, True)]
+    if campaign == 'paired':
+        import runpy
+        from native_ms130_oracle import SQL
+        replay = runpy.run_path(str(Path(__file__).with_name('check-native-ms130.py')))['exercise']
+
+        def paired(run, base, proof, query, history):
+            run.ms140_sql = SQL[query - 1]
+            replay(run, base, proof, query, history)
+
+        return [(f'{q}-{history}', paired, (q, history))
+                for q in range(1, 8) for history in ('present', 'absent')]
     if campaign == 'faults':
         import native_ms140_faults as faults
         return [(case, faults.exercise, (case,)) for case in faults.CASES]
@@ -310,7 +324,7 @@ if __name__ == '__main__':
     parser.add_argument('--binary-sha256', required=True)
     parser.add_argument('--source-revision', required=True)
     parser.add_argument('--source-tree-sha256', required=True)
-    parser.add_argument('--campaign', choices=('application', 'sql', 'economics', 'combined', 'faults', 'transitions'), required=True)
+    parser.add_argument('--campaign', choices=('application', 'sql', 'economics', 'combined', 'faults', 'transitions', 'paired'), required=True)
     args = parser.parse_args()
     campaign_deadline = time.monotonic() + 45 * 60
     if time.monotonic() + 675 >= campaign_deadline:

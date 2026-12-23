@@ -13,6 +13,7 @@ class FakeRun(PriorRun):
     def __init__(self):
         super().__init__(1)
         self.ms140_credentials = ['secret0', 'secret1', 'secret2']
+        self.mapping = 1
         self.history = [self.state()]
         self.grants = [0, 0, 0]
         self.revisions = [0, 0, 0]
@@ -22,6 +23,7 @@ class FakeRun(PriorRun):
 
     def state(self):
         state = super().state()
+        state['lineage']['mapping'] = self.mapping
         state['lineage']['receipt'] = [self.cut, 0 if self.sequence == 1 else self.sequence, []]
         return state
 
@@ -33,8 +35,11 @@ class FakeRun(PriorRun):
             totals[customer] = totals.get(customer, 0) + amount
         return json.dumps([orders, [[key, str(value)] for key, value in totals.items()]])
 
-    def change(self, prior, statement, keys, freeze=False):
-        state = super().change(prior, statement, keys, freeze)
+    def change(self, prior, statement, keys, freeze=False, mapping=1):
+        ddl = 'ALTER TABLE orders ADD COLUMN note text COLLATE "C";'
+        assert statement.startswith(ddl) == (mapping != self.mapping)
+        state = super().change(prior, statement.removeprefix(ddl), keys, freeze)
+        self.mapping = state['lineage']['mapping'] = mapping
         self.history.append(state)
         return state
 
@@ -123,6 +128,9 @@ class W19Tests(unittest.TestCase):
         w19.exercise(run, base, proof)
         wait.assert_called_once()
         self.assertEqual(run.ms140_target, 'group')
+        self.assertEqual(run.mapping, 2)
+        self.assertEqual([v['frames_before_revocation'] for n, v in records
+                          if n == ('ms140_group_replay_denied',)], [0, 2])
         self.assertEqual(len([r for r in records if r[0] == ('ms140_group_applied',)]), 18)
         self.assertNotIn('secret', repr(records))
         broken = FakeRun()

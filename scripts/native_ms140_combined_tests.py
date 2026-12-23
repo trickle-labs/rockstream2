@@ -39,7 +39,7 @@ class FakeBucket:
             raise AssertionError('WAL PUT fault did not fire')
 
     def active(self):
-        return int(self.hit and self.fault == 'stall')
+        return int(self.hit and (self.fault == 'stall' or self.actions == ['lose']))
 
     def release(self, action):
         if not self.hit or action not in ('drop', 'lose'):
@@ -131,6 +131,8 @@ class FakeRun(PriorRun):
     def ask(self, command=None):
         if command is None:
             return {'ready': self.head['cut']}
+        if command == 'stats':
+            return {'delivery_live': sum(int(s['active']) for s in self.subs.values())}
         if command == 'view':
             return self.view()
         if command.startswith('build '):
@@ -205,6 +207,9 @@ class FakeRun(PriorRun):
                     'binding': f'b{slot}-{generation}'}
         if not sub['active'] or generation != sub['generation']:
             return {'error': 'denied'}
+        if operation == 'cancel' and request == sub['request'] + 1:
+            sub['active'] = False
+            return {'status': 'cancelled'}
         token = words[6] if len(words) > 6 else None
         info = self.tokens.get(token)
         if info is None or info[:2] != (slot, generation):
@@ -244,7 +249,7 @@ class FakeRun(PriorRun):
         self.processes.append((mode, fault, kill, delayed))
         from unittest.mock import patch
         with patch.object(driver.select, "select", return_value=([], [], [])):
-            yield self.ask, SimpleNamespace(stdin=io.StringIO(), stdout=io.StringIO())
+            yield self.ask, SimpleNamespace(poll=lambda: None, stdin=io.StringIO(), stdout=io.StringIO())
 
     @contextmanager
     def worker(self, mode):
@@ -295,6 +300,7 @@ class CombinedTests(unittest.TestCase):
                     recovered = [values for event, values in records
                                  if event == 'ms140_combined_recovered']
                     self.assertEqual(len(recovered), 1)
+                    self.assertEqual(sum(k == 'ms140_combined_remote_held' for k, _ in records), int(committed))
                     self.assertEqual(recovered[0]['prepublication_invisible'], not committed)
                     self.assertEqual(recovered[0]['complete_child_selected'], committed)
                     self.assertEqual(run.subs[0]['acked'], len(run.deliveries) - 1)

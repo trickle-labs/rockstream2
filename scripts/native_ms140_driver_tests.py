@@ -136,6 +136,8 @@ class CampaignTests(unittest.TestCase):
         sql = driver.schedule('sql')
         self.assertEqual([args for _, _, args in sql],
                          [(i, direct) for i in range(1, 11) for direct in (False, True)])
+        self.assertEqual([args for _, _, args in driver.schedule('paired')],
+                         [(q, h) for q in range(1, 8) for h in ('present', 'absent')])
         econom = driver.schedule('economics')
         self.assertEqual(len(econom), 24)
         self.assertEqual(len(set(name for name, _, _ in econom)), 24)

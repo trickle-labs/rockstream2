@@ -78,6 +78,9 @@ class Subscription:
             if (value.get('sequence'), value.get('cut'), value.get('xid'), value.get('snapshot')) != (*boundary(state), snapshot):
                 raise AssertionError('wrong group boundary')
             end = self.client.frame(value)
+            self.record('ms140_client_frame', slot=self.slot, **{
+                k: value[k] for k in ('kind', 'snapshot', 'sequence', 'cut', 'xid',
+                                      'ordinal', 'member', 'last', 'rows')})
             frames.append(value)
             token = value['token']
             if index == stop_after:
@@ -85,6 +88,9 @@ class Subscription:
             if end is not None:
                 if tuple(self.client.bag(member) for member in MEMBERS) != expected:
                     raise AssertionError('client group differs from independent bags')
+                self.record('ms140_client_bags', slot=self.slot, boundary=boundary(state),
+                            bags={m: [[*row, n] for row, n in sorted(self.client.bag(m).items())]
+                                  for m in MEMBERS})
                 self.token = end
                 self.record('ms140_group_applied', slot=self.slot, boundary=boundary(state))
                 return frames
@@ -127,8 +133,8 @@ def exercise(run, base, proof):
             result = ask(f'grant {slot} {revisions[slot]} {mask}')
             if result != {'status': 'granted', 'revision': revisions[slot]}:
                 raise AssertionError('grant failed')
-        def change(ask, prior, statement, keys):
-            state = run.change(prior, statement, keys)
+        def change(ask, prior, statement, keys, mapping=1):
+            state = run.change(prior, statement, keys, mapping=mapping)
             run.observe(ask, state)
             return state, bags(run, state)
         try:
@@ -171,17 +177,25 @@ def exercise(run, base, proof):
                 clients[0].client = Client(clients[0].directory, clients[0].binding, MEMBERS)
                 if clients[0].client.cursor != clients[0].token:
                     raise AssertionError('partial envelope advanced cursor')
-                grant(ask, 1, 0)
-                denied(clients[1].pull(ask, clients[1].token))
-                partial2 = clients[2].unit(ask, first, first_bags, stop_after=1)
-                grant(ask, 2, 0)
-                denied(clients[2].pull(ask, partial2[-1]['token']))
-                if clients[2].client.cursor != clients[2].token:
-                    raise AssertionError('revocation committed partial envelope')
-            clients[2].close()
+                interrupted = {}
+                for slot in (1, 2):
+                    interrupted[slot] = clients[slot].unit(ask, first, first_bags, stop_after=1)
+                    clients[slot].close()
             with run.process(fault='manual') as (ask, _):
                 base.equal(ask(), {'ready': first['cut']})
                 run.observe(ask, first)
+                for slot in (1, 2):
+                    client = clients[slot]
+                    client.client = Client(client.directory, client.binding, MEMBERS)
+                    token = client.token
+                    if slot == 2:
+                        replay = client.unit(ask, first, first_bags, stop_after=1)
+                        base.equal(replay, interrupted[slot])
+                        token = replay[-1]['token']
+                    grant(ask, slot, 0)
+                    denied(client.pull(ask, token))
+                    base.equal(client.client.cursor, client.token)
+                    record('ms140_group_replay_denied', slot=slot, frames_before_revocation=0 if slot == 1 else 2)
                 previous_token = clients[0].token
                 frames = clients[0].unit(ask, first, first_bags)
                 balance_pages = [f for f in frames if f['kind'] == 'rows' and f['member'] == 'balances']
@@ -205,14 +219,17 @@ def exercise(run, base, proof):
                     clients[slot].unit(ask, first, first_bags, snapshot=True)
                     clients[slot].ack(ask)
                 second, second_bags = change(ask, first,
-                    'UPDATE orders SET amount=11 WHERE order_id=111;', [('O', 111)])
+                    'ALTER TABLE orders ADD COLUMN note text COLLATE "C";'
+                    'UPDATE orders SET amount=11 WHERE order_id=111;', [('O', 111)], mapping=2)
+                base.equal(second['lineage']['mapping'], 2)
+                record('ms140_group_additive', boundary=boundary(second), mapping=2)
                 for client in clients:
                     client.unit(ask, second, second_bags)
                     client.ack(ask)
                 last = second
                 for amount in (12, 13, 14, 15):
                     last, expected = change(ask, last,
-                        f'UPDATE orders SET amount={amount} WHERE order_id=111;', [('O', 111)])
+                        f'UPDATE orders SET amount={amount} WHERE order_id=111;', [('O', 111)], mapping=2)
                     for client in clients[1:]:
                         client.unit(ask, last, expected)
                         client.ack(ask)

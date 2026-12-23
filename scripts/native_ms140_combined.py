@@ -49,10 +49,16 @@ class ViewSubscription(GroupSubscription):
             if (value.get('sequence'), value.get('cut'), value.get('xid'), value.get('snapshot')) != (*boundary(state), snapshot):
                 raise AssertionError('wrong view boundary')
             end = self.client.frame(value)
+            self.record('ms140_client_frame', slot=self.slot, **{
+                k: value[k] for k in ('kind', 'snapshot', 'sequence', 'cut', 'xid',
+                                      'ordinal', 'member', 'last', 'rows')})
             token = value['token']
             if end is not None:
                 if self.client.bag('view') != expected:
                     raise AssertionError('client view differs from independent W1-G bags')
+                self.record('ms140_client_bags', slot=self.slot, boundary=boundary(state),
+                            bags={m: [[*row, n] for row, n in sorted(self.client.bag(m).items())]
+                                  for m in MEMBERS})
                 self.token = end
                 self.record('ms140_combined_applied', slot=self.slot,
                             boundary=boundary(state), snapshot=snapshot)
@@ -116,6 +122,7 @@ def exercise(run, base, proof, history, committed):
                 equal(ask(f"build 2 1 {common['cut']}")['status'], 'pending')
                 equal(ask('verify 2')['status'], 'verified')
                 equal(ask(f"activate 2 {common['cut']}")['status'], 'active')
+                equal(ask(f"activate 1 {common['cut']}")['status'], 'rejected')
                 _view(ask, common, common_bag, 2, 'indexed')
                 equal(ask('protected 1'), pin)
 
@@ -135,11 +142,22 @@ def exercise(run, base, proof, history, committed):
                 print('view', file=child.stdin, flush=True)
                 require(not select.select([child.stdout], [], [], 0.15)[0], 'read released during uncertain publication')
                 equal(run.slot_status()['confirmed'], common['cut'])
+                before = run.bucket.stats()
+                if committed:
+                    # The proxy reports upstream 200 but withholds the reply until death.
+                    run.bucket.release('lose')
+                    require(run.bucket.active() > 0 and child.poll() is None,
+                            'post-commit kill did not precede confirmation')
+                    equal(run.slot_status()['confirmed'], common['cut'])
+                    require(not select.select([child.stdout], [], [], 0.15)[0],
+                            'read released before confirmation')
+                    record('ms140_combined_remote_held', history=history, upstream=200,
+                           confirmed=common['cut'], cut=moved['cut'])
                 record('ms140_combined_fault_hit', history=history, committed=committed,
                        boundary=boundary(moved), expected_resolution='lose' if committed else 'drop')
 
-            before = run.bucket.stats()
-            run.bucket.release('lose' if committed else 'drop')
+            if not committed:
+                run.bucket.release('drop')
             after = run.bucket.stats()
             equal(after['wal_count'], before['wal_count'] + int(committed))
             added = after['wal_bytes'] - before['wal_bytes']
@@ -205,8 +223,10 @@ def exercise(run, base, proof, history, committed):
                 equal(ask('protected 1'), pin)
                 equal(ask('release 1'), {'status': 'released', 'id': 1})
                 equal(ask('protected 1'), {'error': 'RS_SNAPSHOT_EXPIRED'})
+                equal(client.call(ask, 'cancel', mutation=True), {'status': 'cancelled'})
+                equal(ask('stats')['delivery_live'], 0)
                 record('ms140_combined_complete', history=history, committed=committed,
                        before_move=boundary(common), moved=boundary(moved),
-                       retracted=boundary(final), old_pin_released=True)
+                       retracted=boundary(final), old_pin_released=True, subscriber_cancelled=True)
         finally:
             client.close()

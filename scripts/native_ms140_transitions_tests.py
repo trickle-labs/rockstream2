@@ -2,6 +2,7 @@
 import io
 import json
 import unittest
+from unittest.mock import patch
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -14,6 +15,8 @@ import native_ms140_transitions as transitions
 class FakeRun(CombinedRun):
     def __init__(self):
         super().__init__()
+        self.bucket.mutation_events = []
+        self.bucket.inventory = lambda: {'wal': 1}
         self.operation = 0
         self.phase = 'absent'
         self.parent = 0
@@ -31,6 +34,12 @@ class FakeRun(CombinedRun):
                 'parent': self.parent, 'active': active}
 
     def ask(self, command=None):
+        if command in ('maintain', 'collect'):
+            return {}
+        if command == 'stats':
+            return dict(objects=len(self.bucket.inventory()), bytes=sum(self.bucket.inventory().values()),
+                        wal=1, delivery_live=sum(int(s['active']) for s in self.subs.values()),
+                        cut=self.head['cut'])
         if command == 'status':
             return self.lifecycle()
         if command == 'view' and self.dropped:
@@ -113,6 +122,9 @@ class FakeRun(CombinedRun):
 
 
 class TransitionTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(transitions.time, 'sleep'))
+
     def proof(self, events):
         def verify_inspection(actual, expected, count):
             base.equal(actual, expected)
@@ -125,6 +137,12 @@ class TransitionTests(unittest.TestCase):
         return SimpleNamespace(record=lambda event, **values: events.append((event, values)),
                                require=require, verify_inspection=verify_inspection,
                                drain_process=lambda run, **kw: events.append(("offline-drain",kw)))
+
+    def test_capacity_refusal_cannot_pass_as_retirement(self):
+        run = FakeRun()
+        run.bucket.inventory = lambda: {str(i): 1 for i in range(27)}
+        with self.assertRaisesRegex(AssertionError, 'insufficient admission margin'):
+            transitions.exercise(run, base, self.proof([]), 'replacement-drop')
 
     def test_replacement_drop_end_and_recreate(self):
         run, events = FakeRun(), []
