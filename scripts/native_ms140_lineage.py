@@ -183,6 +183,7 @@ def _same_system_rebootstrap(run, base, proof, subscription_type, gap, gap_image
     with os.fdopen(fd, 'wb') as key:
         key.write(os.urandom(32))
     new_key_identity = _key_identity(new_key)
+    run.ms140_additional_key_files.append((new_key, new_key_identity[:2]))
     close_summary = {}
     rebootstrap_event = {}
     success = False
@@ -193,6 +194,12 @@ def _same_system_rebootstrap(run, base, proof, subscription_type, gap, gap_image
     store = Store(old_bucket.upstream, old_bucket.attestation)
     try:
         with store.bucket(predecessor=old_bucket) as successor_bucket:
+            run.ms140_successor_bucket = successor_bucket
+            run.ms140_successor_closed = False
+            proof.record('ms140_store_open', installation='successor',
+                         store=successor_bucket.name, predecessor=old_name,
+                         inventory=successor_bucket.inventory_snapshot(),
+                         stats=successor_bucket.stats())
             if successor_bucket.name == old_name:
                 raise AssertionError('rebootstrap reused the predecessor bucket')
             proof.require(successor_bucket.request_budget is old_bucket.request_budget,
@@ -222,7 +229,7 @@ def _same_system_rebootstrap(run, base, proof, subscription_type, gap, gap_image
                 close_summary.update(inventory=dict(inventory), stats=stats,
                                      request_budget=budget, mutations=len(mutation_slice))
                 proof.record('ms140_store_close', installation='successor',
-                             inventory=dict(inventory), stats=stats,
+                             store=successor_bucket.name, inventory=dict(inventory), stats=stats,
                              marker_puts=successor_bucket.marker_puts,
                              mutations=mutation_slice, truncated=successor_bucket.mutation_truncated,
                              request_budget=budget,
@@ -289,10 +296,14 @@ def _same_system_rebootstrap(run, base, proof, subscription_type, gap, gap_image
             if fresh_sub.client.boundary != boundary(following) or fresh_sub.client.pending is not None:
                 raise AssertionError('same-system successor did not acknowledge its tail')
 
+            inspect_started = time.monotonic_ns()
             with run.worker('inspect-stale') as child:
                 observed = json.loads(base.line(child.stdout))
                 base.equal(child.wait(timeout=20), 0)
                 base.equal(child.stdout.read(1), '')
+            inspect_elapsed = time.monotonic_ns() - inspect_started
+            proof.require(0 <= inspect_elapsed <= 20_000_000_000,
+                          'same-system inspection exceeded 20 seconds')
             run.drain()
             lifecycle = observed.pop('lifecycle')
             view = observed.pop('view')
@@ -317,6 +328,7 @@ def _same_system_rebootstrap(run, base, proof, subscription_type, gap, gap_image
                 sql_query=1,
                 sql_seed_rows=len(seed_bag),
                 sql_following_rows=len(following_bag),
+                inspect_elapsed_ns=inspect_elapsed,
                 protection=lifecycle['protection'],
                 old_store=old_name,
                 new_store=successor_bucket.name,
@@ -324,6 +336,7 @@ def _same_system_rebootstrap(run, base, proof, subscription_type, gap, gap_image
                 new_key_survived_through_close=True,
             )
         success = True
+        run.ms140_successor_closed = 'inventory' in close_summary
     finally:
         run.bucket = old_fields['bucket']
         run.previous = old_fields['previous']
@@ -339,7 +352,6 @@ def _same_system_rebootstrap(run, base, proof, subscription_type, gap, gap_image
     proof.require(_key_identity(old_key_path) == old_key_identity,
                   'predecessor key did not survive rebootstrap')
     proof.record('ms140_lineage_rebootstrap', mode='same-postgres-new-store', **rebootstrap_event)
-    new_key.unlink()
 
 
 def exercise(run, base, proof, case, subscription_type):
@@ -452,10 +464,14 @@ def successor(run, base, proof, prior, subscription_type):
                     sequence=following['sequence'], bag=following_bag)
         sub.unit(ask, following)
         sub.ack(ask)
+    inspect_started = time.monotonic_ns()
     with run.worker('inspect-stale') as child:
         observed = json.loads(base.line(child.stdout))
         base.equal(child.wait(timeout=20), 0)
         base.equal(child.stdout.read(1), '')
+    inspect_elapsed = time.monotonic_ns() - inspect_started
+    proof.require(0 <= inspect_elapsed <= 20_000_000_000,
+                  'foreign-system inspection exceeded 20 seconds')
     run.drain()
     lifecycle = observed.pop('lifecycle')
     view = observed.pop('view')
@@ -469,7 +485,8 @@ def successor(run, base, proof, prior, subscription_type):
                  reason=prior['case'], same_postgres_system=False, old_cursor_refused=True,
                  same_images=True,
                  initial=boundary(state), following=boundary(following),
-                 gap_commit_in_seed=True, sql_query=1, protection=lifecycle['protection'])
+                 gap_commit_in_seed=True, sql_query=1, inspect_elapsed_ns=inspect_elapsed,
+                 protection=lifecycle['protection'])
 
 def schedule(subscription_type):
     cases = []

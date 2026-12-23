@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
+import native_lifecycle_fixture as lifecycle_fixture
 from native_lifecycle_fixture import base
 import native_ms140_lineage as lineage
 from native_ms130_oracle import raw_bag
@@ -73,7 +74,7 @@ class FakeBucket:
     def inventory_snapshot(self):
         return dict(self.inventory_map)
 
-    def stats(self):
+    def stats(self, allow_error=False):
         return {'peak_count': self.peak_count, 'peak_bytes': self.peak_bytes,
                 'request_budget': self.request_budget.stats()}
 
@@ -169,6 +170,9 @@ class FakeRun:
         info = self.key_path.lstat()
         self.ms140_key = self.key_path
         self.ms140_key_identity = info.st_dev, info.st_ino
+        self.ms140_additional_key_files = []
+        self.sql_calls = []
+        self.slot_active = False
         self.ms140_credentials = ['credential0', 'credential1', 'credential2']
         self.ms140_target = 'sales'
         self.ms140_direct = False
@@ -283,11 +287,13 @@ class FakeRun:
         return context()
 
     def sql(self, statement):
+        self.sql_calls.append(statement)
         if "FROM pg_replication_slots WHERE slot_name='wfslot'" in statement:
             value = {'name': 'wfslot', 'database': 'postgres', 'plugin': 'pgoutput',
                      'slot_type': 'logical', 'temporary': False, 'two_phase': False,
-                     'failover': False, 'synced': False, 'active': False, 'active_pid': None,
-                     'inactive': True, 'since': 'inactive-time',
+                     'failover': False, 'synced': False, 'active': self.slot_active,
+                     'active_pid': 100 if self.slot_active else None,
+                     'inactive': not self.slot_active, 'since': 'inactive-time',
                      'reason': self.slot_reason,
                      'status': 'lost' if self.slot_reason == 'wal_removed' else 'reserved',
                      'confirmed': self.confirmed, 'insert': self.insert}
@@ -397,12 +403,12 @@ def _commit(run, _sql, dml):
     return run.db_cut
 
 
-def execute(run, proof=None, case='idle_timeout'):
+def execute(run, proof=None, case='idle_timeout', store=FakeStore):
     proof = proof or Proof(run)
     with (patch.object(base, 'commit', side_effect=lambda sql, dml: _commit(run, sql, dml)),
           patch.object(lineage, 'snapshot', side_effect=lambda sql, query: _sql_bag(run)),
           patch.object(lineage, 'verify_view') as verify,
-          patch.object(lineage, 'Store', FakeStore),
+          patch.object(lineage, 'Store', store),
           patch.object(lineage.time, 'sleep')):
         result = lineage.exercise(run, base, proof, case, FakeSubscription)
     if not verify.call_args_list or any(call.kwargs['query'] != 1 for call in verify.call_args_list):
@@ -435,6 +441,11 @@ class LineageTests(unittest.TestCase):
         self.assertEqual(result['system_identity'], '111:1')
         self.assertEqual(run.db_cut, 13)  # A, the gap commit, then the successor tail.
         self.assertEqual(run.slot_exists, True)  # The fresh install recreated wfslot.
+        successor_key = Path(run.temp.name) / 'key-successor'
+        self.assertTrue(successor_key.is_file())  # Fixture teardown still owns this key.
+        self.assertIn((successor_key, (successor_key.stat().st_dev, successor_key.stat().st_ino)),
+                      run.ms140_additional_key_files)
+        self.assertTrue(run.ms140_successor_closed)
         close = next(values for name, values in proof.events
                      if name == 'ms140_store_close' and values.get('installation') == 'successor')
         self.assertIn('request_budget', close)
@@ -448,6 +459,7 @@ class LineageTests(unittest.TestCase):
         self.assertTrue(new['same_postgres_system'] and new['gap_commit_in_seed'])
         self.assertEqual(new['gap_commit'], 12)
         self.assertEqual(new['following'], (2, 13, 2))
+        self.assertLessEqual(new['inspect_elapsed_ns'], 20_000_000_000)
         self.assertTrue(new['old_cursor_refused'] and new['old_key_survived'])
         self.assertEqual(new['protection'], {'pin_cut': 12, 'cuts': [13],
                                              'acknowledged': [13, None, None]})
@@ -469,6 +481,49 @@ class LineageTests(unittest.TestCase):
         self.assertEqual(rebuilt['system_identity'], '111:1')
         self.assertTrue(rebuilt['gap_commit_in_seed'] and rebuilt['old_cursor_refused'])
         self.assertEqual(result['identity']['source'].split(':')[2], '111')
+
+    def test_failed_successor_close_keeps_identity_and_pending_mutations(self):
+        class FailCloseBucket(FakeBucket):
+            def stop(self):
+                if self.name == 'successor-installation':
+                    raise OSError('successor close LIST failed')
+                super().stop()
+
+        class FailCloseStore(FakeStore):
+            @contextmanager
+            def bucket(self, request_limit=8192, cleanup_reserve=32, *, predecessor=None):
+                if predecessor is None:
+                    raise AssertionError('same-source rebuild needs a predecessor')
+                predecessor.stop()
+                successor = FailCloseBucket('successor-installation', predecessor.request_budget,
+                                            predecessor)
+                try:
+                    yield successor
+                finally:
+                    successor.stop()
+
+        run = FakeRun()
+        self.addCleanup(run.temp.cleanup)
+        predecessor = run.bucket
+        proof = Proof(run)
+        with self.assertRaisesRegex(OSError, 'successor close LIST failed'):
+            execute(run, proof, store=FailCloseStore)
+        successor = run.ms140_successor_bucket
+        self.assertIs(run.bucket, predecessor)
+        self.assertEqual(successor.name, 'successor-installation')
+        self.assertFalse(run.ms140_successor_closed)
+        self.assertTrue(successor.mutation_events)
+        opens = [values for name, values in proof.events
+                 if name == 'ms140_store_open' and values['installation'] == 'successor']
+        self.assertEqual(opens[0]['store'], successor.name)
+        with patch.object(lifecycle_fixture.replacement, 'record') as record:
+            lifecycle_fixture.record_pending_ms140(run)
+        pending = [(call.kwargs['installation'], call.kwargs['store'], call.kwargs)
+                   for call in record.call_args_list if call.args[0] == 'ms140_pending_mutations']
+        self.assertEqual([item[0] for item in pending], ['predecessor', 'successor'])
+        successor_pending = pending[1][2]
+        self.assertEqual(successor_pending['mutations'], successor.mutation_events)
+        self.assertEqual(successor_pending['stats']['peak_count'], successor.peak_count)
 
     def test_missing_idle_timeout_fault_stops_before_owner_rejection(self):
         run = FakeRun(invalidate=False)
@@ -508,13 +563,17 @@ class LineageTests(unittest.TestCase):
         self.assertEqual(run.rejections, [
             'replication slot invalid: idle_timeout (last committed cut 11)'])
 
-    def test_wal_loss_disposal_requires_the_exact_inactive_slot(self):
+    def test_slot_disposal_refuses_active_slot_without_dropping_it(self):
         run = FakeRun()
         self.addCleanup(run.temp.cleanup)
+        run.last_drain_reconciled = True
+        run.slot_reason = 'idle_timeout'
+        run.slot_active = True
         proof = Proof(run)
-        with patch.object(base, 'commit', return_value=11):
-            self.assertEqual(lineage._invalidate(run, base, run.state(), proof,
-                                                 base.equal, 'wal_removed'), (11, 10))
+        with self.assertRaises(AssertionError):
+            lineage._dispose_fixture_slot(run, base, proof, 'idle_timeout', 10, '111:1')
+        self.assertTrue(run.slot_exists)
+        self.assertNotIn("SELECT pg_drop_replication_slot('wfslot')", run.sql_calls)
 
     def test_foreign_successor_rebuilds_sql_and_rejects_the_old_cursor(self):
         run = FakeRun(bucket_name='foreign-successor', system='222')
@@ -534,6 +593,7 @@ class LineageTests(unittest.TestCase):
         event = proof.events[-1]
         self.assertEqual(event[0], 'ms140_lineage_rebootstrap')
         self.assertEqual(event[1]['mode'], 'foreign-postgres')
+        self.assertLessEqual(event[1]['inspect_elapsed_ns'], 20_000_000_000)
         self.assertEqual(event[1]['protection'], {'pin_cut': 12, 'cuts': [13],
                                                   'acknowledged': [13, None, None]})
         self.assertEqual(sum(name == 'ms140_applied' for name, _ in proof.events), 2)

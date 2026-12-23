@@ -133,6 +133,44 @@ def healthy(port):
     return result.returncode == 0 and result.stdout == "200"
 
 
+def remove_key_material(key_dir, expected_files):
+    """Remove only the private fixture key files whose custody was recorded."""
+    directory = key_dir.lstat()
+    if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.getuid()
+            or stat.S_IMODE(directory.st_mode) != 0o700):
+        raise RuntimeError("key custody lost")
+    expected_files = [(Path(path), identity) for path, identity in expected_files]
+    expected_paths = [path for path, _ in expected_files]
+    if (len(set(expected_paths)) != len(expected_paths)
+            or any(path.parent != key_dir for path in expected_paths)
+            or set(key_dir.iterdir()) != set(expected_paths)):
+        raise RuntimeError("key custody lost")
+    for path, identity in expected_files:
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_size != 32 or (info.st_dev, info.st_ino) != identity):
+            raise RuntimeError("key custody lost")
+    for path in expected_paths:
+        path.unlink()
+    key_dir.rmdir()
+
+
+def record_pending_ms140(run):
+    """Retain diagnostics from every store that has not completed shutdown."""
+    stores = [("predecessor", run.bucket)]
+    successor = getattr(run, "ms140_successor_bucket", None)
+    if successor is not None and not getattr(run, "ms140_successor_closed", False):
+        stores.append(("successor", successor))
+    for installation, bucket in stores:
+        replacement.record(
+            "ms140_pending_mutations", installation=installation, store=bucket.name,
+            inventory=bucket.inventory_snapshot(), stats=bucket.stats(allow_error=True),
+            marker_puts=list(bucket.marker_puts), mutations=list(bucket.mutation_events),
+            truncated=bucket.mutation_truncated,
+        )
+
+
 def interrupted(error):
     while error is not None:
         if isinstance(error, (InterruptedError, KeyboardInterrupt, SystemExit)):
@@ -287,6 +325,7 @@ def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case, *, 
                     if case == "ms140":
                         key_dir = Path(tempfile.mkdtemp(dir="/private/tmp", prefix="ms140-key-"))
                         run.ms140_key = key_dir / "key"
+                        run.ms140_additional_key_files = []
                         fd = os.open(run.ms140_key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                         with os.fdopen(fd, "wb") as key:
                             key.write(os.urandom(32))
@@ -316,8 +355,7 @@ def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case, *, 
             replacement.record("failure", kind=type(error).__name__,
                                locations=[(Path(f.filename).name, f.lineno, f.name) for f in frames])
             if guarded and run is not None:
-                replacement.record("ms140_pending_mutations", mutations=run.bucket.mutation_events,
-                                   truncated=run.bucket.mutation_truncated)
+                record_pending_ms140(run)
             if launch_pending or interrupted(error):
                 raise
             raise RuntimeError("fixture or case failed; raw diagnostics suppressed") from None
@@ -340,9 +378,10 @@ def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case, *, 
                     if key_dir is not None:
                         replacement.record("key_custody", directory=str(key_dir))
                     raise
-                replacement.record("cleanup_verified", fixture_id=fixture_id)
                 if key_dir is not None:
-                    (key_dir / "key").unlink()
-                    for path in run.ms140_principal_files:
-                        path.unlink()
-                    key_dir.rmdir()
+                    expected_keys = [(run.ms140_key, run.ms140_key_identity)]
+                    expected_keys.extend(zip(run.ms140_principal_files,
+                                             run.ms140_principal_identities))
+                    expected_keys.extend(run.ms140_additional_key_files)
+                    remove_key_material(key_dir, expected_keys)
+                replacement.record("cleanup_verified", fixture_id=fixture_id)

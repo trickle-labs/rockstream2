@@ -379,6 +379,102 @@ class FixtureTests(unittest.TestCase):
                 fixture.cleanup("token", "container", "network")
             docker.assert_called_once_with("rm", "--force", cid)
 
+    def test_key_cleanup_validates_every_expected_file_before_unlinking(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            key_dir = Path(tmp) / "keys"
+            key_dir.mkdir(mode=0o700)
+            paths = [key_dir / "key", key_dir / "key-successor"]
+            expected = []
+            for path in paths:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as key:
+                    key.write(b"k" * 32)
+                info = path.lstat()
+                expected.append((path, (info.st_dev, info.st_ino)))
+            paths[1].chmod(0o640)
+            with self.assertRaisesRegex(RuntimeError, "key custody"):
+                fixture.remove_key_material(key_dir, expected)
+            self.assertTrue(all(path.exists() for path in paths))
+            paths[1].chmod(0o600)
+            extra = key_dir / "unexpected"
+            extra.write_bytes(b"unowned")
+            with self.assertRaisesRegex(RuntimeError, "key custody"):
+                fixture.remove_key_material(key_dir, expected)
+            self.assertTrue(all(path.exists() for path in paths))
+            extra.unlink()
+            fixture.remove_key_material(key_dir, expected)
+            self.assertFalse(key_dir.exists())
+
+    def test_ms140_cleanup_removes_successor_key_after_silo_cleanup(self):
+        @contextmanager
+        def backend(*args, **kwargs):
+            self.assertEqual(kwargs, {"require_internal": False, "preserve_on_failure": True})
+            yield "store"
+
+        @contextmanager
+        def scenario(binary, store, case, bounded):
+            self.assertEqual((store, case, bounded), ("store", "ms140", True))
+            yield "raw", None
+
+        class Bucket:
+            trace_mutations = False
+            marker_puts = []
+            mutation_events = []
+            mutation_truncated = False
+
+            @staticmethod
+            def inventory():
+                return {}
+
+            @staticmethod
+            def stats():
+                return {}
+
+        class Run:
+            bucket = Bucket()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / "binary"
+            binary.write_bytes(b"fixture")
+            digest = hashlib.sha256(b"fixture").hexdigest()
+            key_dir = root / "keys"
+            key_dir.mkdir(mode=0o700)
+            container = {"NetworkSettings": {"Ports": {"9000/tcp": [
+                {"HostIp": "127.0.0.1", "HostPort": "1234"}]}}}
+            saw_keys_during_silo_cleanup = []
+
+            def cleanup(*_args):
+                self.assertTrue((key_dir / "key").is_file())
+                self.assertTrue((key_dir / "key-successor").is_file())
+                self.assertEqual(len(list(key_dir.iterdir())), 5)
+                saw_keys_during_silo_cleanup.append(True)
+
+            with (patch.object(fixture, "lock_fixture", unlocked),
+                  patch.object(fixture, "local_endpoint", unlocked),
+                  patch.object(fixture.replacement, "source_pin", return_value=("a" * 40, "b" * 64)),
+                  patch.object(fixture, "ids", return_value=[]),
+                  patch.object(fixture, "docker", side_effect=["image", "network", "c" * 64]),
+                  patch.object(fixture.replacement, "inspect_fixture_container", return_value=container),
+                  patch.object(fixture.replacement, "backend", backend),
+                  patch.object(fixture, "healthy", return_value=True),
+                  patch.object(fixture.base, "scenario", scenario),
+                  patch.object(fixture.replacement, "Run", return_value=Run()),
+                  patch.object(fixture.tempfile, "mkdtemp", return_value=str(key_dir)),
+                  patch.object(fixture.replacement, "record_fixture_pin"),
+                  patch.object(fixture, "check_daemon"),
+                  patch.object(fixture, "cleanup", side_effect=cleanup)):
+                with fixture.fixture("a" * 40, "b" * 64, binary, digest, 5, "ms140") as (run, _, _):
+                    successor = key_dir / "key-successor"
+                    fd = os.open(successor, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    with os.fdopen(fd, "wb") as key:
+                        key.write(b"s" * 32)
+                    info = successor.lstat()
+                    run.ms140_additional_key_files.append((successor, (info.st_dev, info.st_ino)))
+                    self.assertTrue(successor.is_file())
+            self.assertEqual(saw_keys_during_silo_cleanup, [True])
+            self.assertFalse(key_dir.exists())
+
     def test_lock_rejects_symlink(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "lock"
