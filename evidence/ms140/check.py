@@ -263,13 +263,15 @@ def verify(rows):
     require(drained['files'] == 0 and drained['continuation'] == 'Low' and drained['ready_tail'] == 709
             and drained['next_wal'] == drained['replay_after'] + 1, 'offline drain mismatch')
     expired = one(rows, 'ms140_expired')
-    require(expired['last'] == expected[4][0] and expired['current'] == expected[8][0] and expired['slot'] == 0, 'expiry mismatch')
+    require(type(expired['elapsed_ms']) is int and 0 <= expired['elapsed_ms'] < 60_000
+            and expired['last'] == expected[4][0] and expired['current'] == expected[8][0] and expired['slot'] == 0, 'expiry mismatch')
     require(one(rows, 'ms140_cold_survivor')['boundary'] == expected[8][0], 'survivor missing')
     settled = one(rows, 'lifecycle_settled_debt')
     require(settled['objects'] == 15 and settled['objects'] < settled['ceiling_objects'] == 18
             and settled['bytes'] == 22680 and settled['bytes'] < settled['ceiling_bytes'], 'settlement mismatch')
     comp = one(rows, 'ms140_compaction')
-    require(set(comp['runs']) & set(comp['completed']) and set(comp['required']) <= set(comp['inventory'])
+    require(set(comp['runs']) & set(comp['completed']) and len(set(comp['required'])) == 9
+            and set(comp['required']) <= set(comp['inventory'])
             and len(comp['inventory']) == settled['objects'] and sum(comp['inventory'].values()) == settled['bytes']
             and all(type(v) is int and v >= 0 for v in comp['highwaters'].values()), 'missing compaction protection')
     build = one(rows, 'ms140_after_settlement')['view']

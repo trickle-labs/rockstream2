@@ -71,6 +71,14 @@ class EvidenceTests(unittest.TestCase):
         rows = self.altered(); rows.append({'event': 'failure'})
         with self.assertRaises(check.EvidenceError): check.verify(rows)
 
+    def test_age_timeout_and_lost_protection(self):
+        for event, field, value in [('ms140_expired', 'elapsed_ms', 60_000),
+                                    ('ms140_compaction', 'required', [])]:
+            with self.subTest(event=event):
+                rows = self.altered()
+                next(r for r in rows if r['event'] == event)[field] = value
+                with self.assertRaises(check.EvidenceError): check.verify(rows)
+
     def test_no_raw_locations_or_credentials(self):
         text = (HERE / 'sales-1.jsonl').read_text().lower()
         for value in ('/private/', '/users/', '127.0.0.1', 'localhost', 'password', 'credential', 'docker_host', 'ms140-v1/'):
