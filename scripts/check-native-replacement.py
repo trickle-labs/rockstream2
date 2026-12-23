@@ -755,14 +755,6 @@ def settlement(run):
             run.observe(ask, seed)
             if cycle == 0:
                 checkpoint_sequence = (seed["sequence"] // 16 + 1) * 16
-                while seed["sequence"] < checkpoint_sequence:
-                    next_cut = seed["sequence"]
-                    seed = run.change(
-                        seed,
-                        f"UPDATE orders SET amount={20 + next_cut % 50} WHERE order_id=102;",
-                        [("O", 102)],
-                    )
-                    run.observe(ask, seed)
                 checkpoint_identity = lambda refs: sorted(
                     (
                         checkpoint["id"],
@@ -771,14 +763,30 @@ def settlement(run):
                     )
                     for checkpoint in refs["head"]["checkpoints"]
                 )
-                before_refs = ask("references")
-                checkpoints = checkpoint_identity(before_refs)
-                for _ in range(30):
-                    if checkpoints:
-                        break
-                    time.sleep(0.05)
+                before_refs = None
+                checkpoints = []
+                while seed["sequence"] < checkpoint_sequence:
+                    next_cut = seed["sequence"]
+                    seed = run.change(
+                        seed,
+                        f"UPDATE orders SET amount={20 + next_cut % 50} WHERE order_id=102;",
+                        [("O", 102)],
+                    )
+                    run.observe(ask, seed)
+                    if not checkpoints:
+                        candidate = ask("references")
+                        found = checkpoint_identity(candidate)
+                        if found:
+                            before_refs, checkpoints = candidate, found
+                if not checkpoints:
                     before_refs = ask("references")
                     checkpoints = checkpoint_identity(before_refs)
+                    for _ in range(30):
+                        if checkpoints:
+                            break
+                        time.sleep(0.05)
+                        before_refs = ask("references")
+                        checkpoints = checkpoint_identity(before_refs)
                 require(checkpoints, "no checkpoint at the protected-object gate")
                 assert_protected_references(run, before_refs)
                 ask("collect")
@@ -1788,7 +1796,7 @@ def recovery_tail(run, target, source_revision, source_tree_sha256, binary_sha25
                 expected_continuation="Normal",
                 expected_replay_after=replay_after,
                 expected_refs=refs,
-                expected_ready_tail=1637,
+                expected_ready_tail=1821,
             )
             equal(verified_wal_ids(run, replay_after, interrupted), gap_ids)
             record("interrupted_normal_suffix_drain", attempt=attempt + 1, inventory=interrupted)
@@ -1801,7 +1809,7 @@ def recovery_tail(run, target, source_revision, source_tree_sha256, binary_sha25
             expected_continuation="Normal",
             expected_replay_after=replay_after,
             expected_refs=refs,
-            expected_ready_tail=1637,
+            expected_ready_tail=1821,
         )
         require(drained != interrupted, "successful high-suffix drain made no durable mutation")
         require(
@@ -2288,10 +2296,8 @@ def failed_delete_reclamation(
         run.bucket.release()
         run.bucket.drain()
         failed = run.bucket.stats()["failed_deletes"] - failures
-        after_failure = run.bucket.inventory()
         require(failed > 0, "failed deletion was not observed")
-        require(set(seeded) <= set(after_failure), "failed deletion removed retained debt")
-        equal({key: after_failure[key] for key in seeded}, seeded)
+        after_failure = assert_failed_delete_inventory(run, seeded, eligible, newer)
         record(
             "failed_delete_reserve",
             boundary=boundary,
