@@ -320,24 +320,28 @@ class Handler(BaseHTTPRequestHandler):
 
     def forward(self):
         b = self.server.bucket
+        tracing = getattr(b, "trace_mutations", False)
+
+        def incomplete(body=b""):
+            if tracing:
+                event = b.mutation_start(self.command, self.path, body, incomplete=True)
+                b.mutation_end(event, None)
+
         try:
             if not getattr(self, "_product_charged", False) and not b.request_budget.product_request():
                 raise AssertionError("Silo product request budget")
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 <= length <= 2**21 or "Transfer-Encoding" in self.headers:
-                event = b.mutation_start(self.command, self.path, b"", incomplete=True)
-                b.mutation_end(event, None)
+                incomplete()
                 raise AssertionError("unexpected request size or encoding")
             try:
                 body = self.rfile.read(length)
             except OSError:
-                event = b.mutation_start(self.command, self.path, b"", incomplete=True)
-                b.mutation_end(event, None)
+                incomplete()
                 b.transport_failure("incomplete_request", self.command, self.path)
                 return
             if len(body) != length:  # death during upload, nothing forwarded
-                event = b.mutation_start(self.command, self.path, body, incomplete=True)
-                b.mutation_end(event, None)
+                incomplete(body)
                 b.transport_failure("incomplete_request", self.command, self.path)
                 return
             response = b.exchange(self.command, self.path, dict(self.headers), body, True)
@@ -357,10 +361,10 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
             self.wire_finished = True
-            if b.trace_mutations:
+            if tracing:
                 b.mutation_delivery(True)
         except OSError:
-            if b.trace_mutations:
+            if tracing:
                 b.mutation_delivery(False)
             b.transport_failure("delivery_failure", self.command, self.path, status)
 
