@@ -214,6 +214,7 @@ def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case):
         launch_pending = False
         reconcile = False
         key_dir = None
+        run = None
         stage = "image"
         try:
             docker("image", "inspect", "--format", "{{.Id}}", replacement.SILO_IMAGE)
@@ -258,9 +259,18 @@ def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case):
                 with base.scenario(binary, store, case, bounded=True) as (raw, _):
                     run = replacement.Run(raw, count, case)
                     if case == "ms140":
-                        run.bucket.stop_observer = lambda inventory, stats: replacement.record(
-                            "ms140_store_close", inventory=inventory, stats=stats,
-                            marker_puts=run.bucket.marker_puts)
+                        run.bucket.trace_mutations = True
+                        initial = run.bucket.inventory()
+                        replacement.require(not initial, "MS-140 fixture bucket is not empty")
+                        replacement.record("ms140_store_open", inventory=initial, stats=run.bucket.stats())
+                        recorded = [0]
+                        def record_close(inventory, stats):
+                            replacement.record("ms140_store_close", inventory=inventory, stats=stats,
+                                               marker_puts=run.bucket.marker_puts,
+                                               mutations=run.bucket.mutation_events[recorded[0]:],
+                                               truncated=run.bucket.mutation_truncated)
+                            recorded[0] = len(run.bucket.mutation_events)
+                        run.bucket.stop_observer = record_close
                     replacement.record_fixture_pin(run, case, revision, tree_sha256, binary_sha256, PG_SETTINGS)
                     if case == "ms140":
                         key_dir = Path(tempfile.mkdtemp(dir="/private/tmp", prefix="ms140-key-"))
@@ -278,6 +288,9 @@ def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case):
             frames = traceback.extract_tb(error.__traceback__, limit=-12)
             replacement.record("failure", kind=type(error).__name__,
                                locations=[(Path(f.filename).name, f.lineno, f.name) for f in frames])
+            if case == "ms140" and run is not None:
+                replacement.record("ms140_pending_mutations", mutations=run.bucket.mutation_events,
+                                   truncated=run.bucket.mutation_truncated)
             if launch_pending or interrupted(error):
                 raise
             raise RuntimeError("fixture or case failed; raw diagnostics suppressed") from None

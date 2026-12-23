@@ -32,7 +32,8 @@ class FixtureTests(unittest.TestCase):
                 binary = Path(tmp) / 'binary'
                 binary.write_bytes(b'fixture')
                 digest = hashlib.sha256(b'fixture').hexdigest()
-                run = SimpleNamespace(bucket=SimpleNamespace(marker_puts=[]))
+                run = SimpleNamespace(bucket=SimpleNamespace(marker_puts=[], mutation_events=[], mutation_truncated=False,
+                                                             inventory=lambda: {}, stats=lambda: {}))
                 mkdtemp = tempfile.mkdtemp
                 with (patch.object(fixture.tempfile, 'mkdtemp',
                                    side_effect=lambda **k: mkdtemp(dir=tmp, prefix=k['prefix'])),
