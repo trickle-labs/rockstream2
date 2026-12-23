@@ -5,9 +5,280 @@ use crate::native::{
     recovery_tail::Continuation,
     state::direct::{Applied, Check, Mutation},
 };
+use async_trait::async_trait;
+use bytes::Bytes;
+use futures_util::{TryStreamExt, stream::BoxStream};
+use object_store::{
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+    Result as StoreResult, path::Path,
+};
 use slatedb::config::CloseOptions;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+};
 
 const DIRECT: &str = "ms140-v2/direct-test";
+
+type Prefix = BTreeMap<String, Bytes>;
+
+struct CheckpointCapture {
+    manifest: String,
+    candidate: Bytes,
+    created_tables: BTreeSet<String>,
+    prefix: Prefix,
+}
+
+struct CheckpointStore {
+    inner: Arc<InMemory>,
+    checkpoint_armed: AtomicBool,
+    checkpoint_failed: AtomicBool,
+    baseline: Mutex<BTreeSet<String>>,
+    captured: Mutex<Option<CheckpointCapture>>,
+    wal_failed: AtomicBool,
+    wal_attempts: AtomicUsize,
+}
+
+impl CheckpointStore {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(InMemory::new()),
+            checkpoint_armed: AtomicBool::new(false),
+            checkpoint_failed: AtomicBool::new(false),
+            baseline: Mutex::new(BTreeSet::new()),
+            captured: Mutex::new(None),
+            wal_failed: AtomicBool::new(false),
+            wal_attempts: AtomicUsize::new(0),
+        }
+    }
+
+    async fn snapshot(&self) -> Outcome<Prefix> {
+        let mut paths = self.inner.list(None);
+        let mut objects = BTreeMap::new();
+        while let Some(meta) = paths.try_next().await? {
+            let bytes = self.inner.get(&meta.location).await?.bytes().await?;
+            objects.insert(meta.location.to_string(), bytes);
+        }
+        Ok(objects)
+    }
+
+    async fn arm_checkpoint_failure(&self) -> Outcome<()> {
+        let prefix = self.snapshot().await?;
+        *self.baseline.lock().unwrap() = prefix.keys().cloned().collect();
+        self.checkpoint_failed.store(false, Ordering::SeqCst);
+        self.checkpoint_armed.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn fail_checkpoint_selection(&self, path: &Path, candidate: Bytes) -> Outcome<bool> {
+        if !self.checkpoint_armed.load(Ordering::SeqCst) || !is_manifest(path) {
+            return Ok(false);
+        }
+        if self.checkpoint_failed.load(Ordering::SeqCst) {
+            return Ok(true);
+        }
+        let prefix = self.snapshot().await?;
+        let baseline = self.baseline.lock().unwrap().clone();
+        let created_tables = prefix
+            .keys()
+            .filter(|object| {
+                object.ends_with(".sst") && !is_wal_key(object) && !baseline.contains(*object)
+            })
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        if created_tables.is_empty() {
+            return Ok(false);
+        }
+        *self.captured.lock().unwrap() = Some(CheckpointCapture {
+            manifest: path.to_string(),
+            candidate,
+            created_tables,
+            prefix,
+        });
+        self.checkpoint_failed.store(true, Ordering::SeqCst);
+        Ok(true)
+    }
+
+    fn disarm_checkpoint_failure(&self) {
+        self.checkpoint_armed.store(false, Ordering::SeqCst);
+        self.checkpoint_failed.store(false, Ordering::SeqCst);
+    }
+
+    fn take_checkpoint_capture(&self) -> Option<CheckpointCapture> {
+        self.captured.lock().unwrap().take()
+    }
+
+    fn fail_wal_writes(&self, fail: bool) {
+        self.wal_failed.store(fail, Ordering::SeqCst);
+    }
+
+    fn wal_attempts(&self) -> usize {
+        self.wal_attempts.load(Ordering::SeqCst)
+    }
+}
+
+fn is_manifest(path: &Path) -> bool {
+    path.as_ref().contains("/manifest/") && path.as_ref().ends_with(".manifest")
+}
+
+fn is_wal_key(path: &str) -> bool {
+    path.split('/').any(|part| part == "wal")
+}
+
+fn injected_store_failure(reason: &'static str) -> object_store::Error {
+    object_store::Error::Generic {
+        store: "ms140-checkpoint-test",
+        source: Box::new(std::io::Error::other(reason)),
+    }
+}
+
+impl fmt::Debug for CheckpointStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CheckpointStore")
+    }
+}
+
+impl fmt::Display for CheckpointStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("checkpoint-probed-in-memory")
+    }
+}
+
+#[async_trait]
+impl ObjectStore for CheckpointStore {
+    async fn put_opts(
+        &self,
+        path: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> StoreResult<PutResult> {
+        if self.checkpoint_armed.load(Ordering::SeqCst) && is_manifest(path) {
+            let mut candidate = Vec::new();
+            for bytes in &payload {
+                candidate.extend_from_slice(bytes);
+            }
+            if self
+                .fail_checkpoint_selection(path, Bytes::from(candidate))
+                .await
+                .map_err(|_| injected_store_failure("checkpoint prefix capture failed"))?
+            {
+                return Err(injected_store_failure(
+                    "checkpoint manifest selection interrupted",
+                ));
+            }
+        }
+        if self.wal_failed.load(Ordering::SeqCst) && is_wal_key(path.as_ref()) {
+            self.wal_attempts.fetch_add(1, Ordering::SeqCst);
+            return Err(injected_store_failure(
+                "first post-checkpoint WAL append lost",
+            ));
+        }
+        self.inner.put_opts(path, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        path: &Path,
+        opts: PutMultipartOptions,
+    ) -> StoreResult<Box<dyn MultipartUpload>> {
+        if self.checkpoint_armed.load(Ordering::SeqCst) && is_manifest(path) {
+            if self
+                .fail_checkpoint_selection(path, Bytes::new())
+                .await
+                .map_err(|_| injected_store_failure("checkpoint prefix capture failed"))?
+            {
+                return Err(injected_store_failure(
+                    "checkpoint manifest selection interrupted",
+                ));
+            }
+        }
+        if self.wal_failed.load(Ordering::SeqCst) && is_wal_key(path.as_ref()) {
+            self.wal_attempts.fetch_add(1, Ordering::SeqCst);
+            return Err(injected_store_failure(
+                "first post-checkpoint WAL append lost",
+            ));
+        }
+        self.inner.put_multipart_opts(path, opts).await
+    }
+
+    async fn get_opts(&self, path: &Path, opts: GetOptions) -> StoreResult<GetResult> {
+        self.inner.get_opts(path, opts).await
+    }
+
+    fn delete_stream(
+        &self,
+        paths: BoxStream<'static, StoreResult<Path>>,
+    ) -> BoxStream<'static, StoreResult<Path>> {
+        self.inner.delete_stream(paths)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StoreResult<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StoreResult<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> StoreResult<()> {
+        self.inner.copy_opts(from, to, opts).await
+    }
+
+    async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> StoreResult<()> {
+        self.inner.rename_opts(from, to, opts).await
+    }
+}
+
+fn start_cold_ledger(engine: &mut Engine<'_>) -> Outcome<()> {
+    engine.counters.begin_work();
+    engine.counters.charge_work(subscription::TURN_WORK)?;
+    engine
+        .counters
+        .charge_work(lifecycle::activation_work(false)?)?;
+    let init = engine.init_work()?;
+    engine.counters.charge_work(init)?;
+    Ok(())
+}
+
+fn terminal_drain_budget(files: usize) -> Outcome<Budget> {
+    let writer = Budget::new(DIRECT).activate_stage(
+        Cost::default(),
+        0,
+        true,
+        u64::MAX,
+        files,
+        false,
+        Continuation::Normal,
+    )?;
+    writer.attach_ids(
+        IdHighwater::new(0, 0, 0, 0, 0, 0, 0),
+        IdDemand::terminal_drain(),
+    )?;
+    Ok(writer)
+}
+
+fn retained_history_sequences(state: &State) -> Outcome<BTreeSet<u64>> {
+    let head = serde_json::to_value(state)?;
+    let history = head
+        .get("delivery")
+        .and_then(|delivery| delivery.get("history"))
+        .and_then(Value::as_array)
+        .ok_or("missing retained delivery history")?;
+    history
+        .iter()
+        .map(|position| {
+            position
+                .get("delivery_sequence")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "invalid retained delivery position".into())
+        })
+        .collect()
+}
 
 async fn change(db: &Db, s: &mut State, engine: &mut Engine<'_>, sequence: u64) -> Outcome<()> {
     let mut rows = Vec::new();
@@ -64,13 +335,13 @@ async fn direct_view_cold_drain_uses_one_ledger() -> Outcome<()> {
         return Ok(());
     };
     let suffix = suffix.to_str().unwrap().parse::<usize>()?;
-    tokio::time::timeout(std::time::Duration::from_secs(20), run_drain(suffix)).await?
+    tokio::time::timeout(std::time::Duration::from_secs(60), run_drain(suffix)).await?
 }
 
 async fn run_drain(suffix: usize) -> Outcome<()> {
     subscription::test_key();
     subscription::test_view_target();
-    let store = Arc::new(InMemory::new());
+    let store = Arc::new(CheckpointStore::new());
     let db = Db::builder(DIRECT, store.clone())
         .with_settings(crate::native::db::writer_settings(true, DIRECT))
         .build()
@@ -149,36 +420,87 @@ async fn run_drain(suffix: usize) -> Outcome<()> {
         assert_eq!(suffix, 8);
         lifecycle_control(&db, &mut state, Control::Cancel(2)).await?;
     }
-    let manifest = db.manifest();
+    let mut manifest = db.manifest();
+    let retained_positions = retained_delivery_sequences(&state)?;
+    let retained_view = state.read("sales")["rows"].clone();
+    let prior_receipt = state
+        .direct_receipt()
+        .cloned()
+        .ok_or("missing pre-drain direct receipt")?;
     db.close_with_options(CloseOptions { flush_type: None })
         .await?;
     let mut cold = make();
-    cold.counters.begin_work();
-    cold.counters.charge_work(subscription::TURN_WORK)?;
-    cold.counters
-        .charge_work(lifecycle::activation_work(false)?)?;
-    let init = cold.init_work()?;
-    cold.counters.charge_work(init)?;
-    let verified =
+    start_cold_ledger(&mut cold)?;
+    let mut verified =
         recovery_tail::verify_with_work(store.clone(), DIRECT, &manifest, &mut cold.counters)
             .await?;
     assert_eq!(verified.files, suffix);
+
+    if suffix == 8 {
+        store.arm_checkpoint_failure().await?;
+        let failed_budget = terminal_drain_budget(verified.files)?;
+        let interrupted = recovery_drain::drain(
+            store.clone(),
+            DIRECT,
+            crate::native::db::settings(true),
+            &manifest,
+            &verified,
+            896,
+            failed_budget,
+            &mut cold,
+            Some(5),
+        )
+        .await;
+        assert!(
+            interrupted.is_err(),
+            "the checkpoint manifest PUT must fail"
+        );
+        assert!(cold.counters.work_spent() <= LIMITS.work);
+        let captured = store
+            .take_checkpoint_capture()
+            .ok_or("missing prefix capture at checkpoint selection")?;
+        assert!(!captured.candidate.is_empty());
+        assert!(
+            !captured.created_tables.is_empty()
+                && captured
+                    .created_tables
+                    .iter()
+                    .all(|path| captured.prefix.contains_key(path)),
+            "the captured prefix must include the newly flushed table objects"
+        );
+        assert!(
+            !captured.prefix.contains_key(&captured.manifest),
+            "the failed candidate manifest must not exist in the captured prefix"
+        );
+        store.disarm_checkpoint_failure();
+
+        let selected = slatedb::admin::Admin::builder(DIRECT, store.clone())
+            .build()
+            .read_manifest(None)
+            .await?
+            .ok_or("missing selected manifest after interrupted checkpoint")?;
+        assert_eq!(selected.last_l0_seq(), manifest.last_l0_seq());
+        assert_eq!(
+            selected.replay_after_wal_id(),
+            manifest.replay_after_wal_id()
+        );
+        assert_eq!(selected.next_wal_sst_id(), manifest.next_wal_sst_id());
+        manifest = selected;
+
+        // A new cold process verifies the still-selected full suffix before
+        // retrying the checkpoint. Its ledger includes verification and drain.
+        cold = make();
+        start_cold_ledger(&mut cold)?;
+        verified =
+            recovery_tail::verify_with_work(store.clone(), DIRECT, &manifest, &mut cold.counters)
+                .await?;
+        assert_eq!(verified.files, 8);
+    }
+
     let before = cold.counters.work_spent();
-    let writer = Budget::new(DIRECT).activate_stage(
-        Cost::default(),
-        0,
-        true,
-        u64::MAX,
-        verified.files,
-        false,
-        Continuation::Normal,
-    )?;
-    writer.attach_ids(
-        IdHighwater::new(0, 0, 0, 0, 0, 0, 0),
-        IdDemand::terminal_drain(),
-    )?;
+    let writer = terminal_drain_budget(verified.files)?;
     recovery_drain::drain(
-        store,
+        store.clone(),
         DIRECT,
         crate::native::db::settings(true),
         &manifest,
@@ -201,5 +523,188 @@ async fn run_drain(suffix: usize) -> Outcome<()> {
     assert!(cold.counters.charge_work(left + 1).is_err());
     cold.counters.charge_work(left)?;
     assert_eq!(cold.counters.work_spent(), LIMITS.work);
+
+    if suffix == 8 {
+        let checkpoint_db = Db::builder(DIRECT, store.clone())
+            .with_settings(crate::native::db::writer_settings(true, DIRECT))
+            .build()
+            .await?;
+        let checkpoint_manifest = checkpoint_db.manifest();
+        let mut first_input = make();
+        start_cold_ledger(&mut first_input)?;
+        let checkpoint_verified = recovery_tail::verify_with_work(
+            store.clone(),
+            DIRECT,
+            &checkpoint_manifest,
+            &mut first_input.counters,
+        )
+        .await?;
+        assert_eq!(checkpoint_verified.seq, 7);
+        let mut checkpoint_state =
+            State::restore_mode(&checkpoint_db, &mut first_input, Some(5)).await?;
+        assert_eq!(checkpoint_state.direct_receipt(), Some(&prior_receipt));
+        assert_eq!(checkpoint_state.direct_floor()?, prior_receipt.sequence);
+        assert!(!checkpoint_state.pending());
+        assert_eq!(
+            retained_delivery_sequences(&checkpoint_state)?,
+            retained_positions
+        );
+        assert_eq!(
+            retained_history_sequences(&checkpoint_state)?,
+            BTreeSet::from([5, 6, 7, 8])
+        );
+        assert_eq!(checkpoint_state.read("sales")["rows"], retained_view);
+        assert_eq!(
+            checkpoint_state.delivery_request("protected 1", subscription::now()?)?,
+            (pin.clone(), false)
+        );
+        for slot in 0..3 {
+            assert!(checkpoint_state.lag_three(slot, subscription::now()?)?);
+            assert_eq!(
+                checkpoint_state
+                    .delivery_request(&format!("sub {slot} 1 0 status"), subscription::now()?,)?
+                    .0["status"],
+                "Tail"
+            );
+        }
+
+        let work_before_lost_append = store.wal_attempts();
+        store.fail_wal_writes(true);
+        let lost = change(&checkpoint_db, &mut checkpoint_state, &mut first_input, 8).await;
+        assert!(
+            lost.is_err(),
+            "the first ordinary post-checkpoint D must be lost"
+        );
+        assert!(store.wal_attempts() > work_before_lost_append);
+        let close_after_loss = checkpoint_db
+            .close_with_options(CloseOptions { flush_type: None })
+            .await;
+        store.fail_wal_writes(false);
+        if close_after_loss.is_err() {
+            assert!(store.wal_attempts() > work_before_lost_append);
+        }
+        assert!(first_input.counters.work_spent() <= LIMITS.work);
+
+        let retry_db = Db::builder(DIRECT, store.clone())
+            .with_settings(crate::native::db::writer_settings(true, DIRECT))
+            .build()
+            .await?;
+        let retry_manifest = retry_db.manifest();
+        let mut retry_engine = make();
+        start_cold_ledger(&mut retry_engine)?;
+        let before_retry = recovery_tail::verify_with_work(
+            store.clone(),
+            DIRECT,
+            &retry_manifest,
+            &mut retry_engine.counters,
+        )
+        .await?;
+        assert!(before_retry.files <= 1, "the failed D must not be selected");
+        assert_eq!(
+            before_retry.seq, 7,
+            "the selected source cut must not skip D"
+        );
+        let mut retry_state = State::restore_mode(&retry_db, &mut retry_engine, Some(5)).await?;
+        assert_eq!(retry_state.sequence.0, 7);
+        assert_eq!(retry_state.direct_receipt(), Some(&prior_receipt));
+        assert_eq!(retry_state.direct_floor()?, prior_receipt.sequence);
+        assert!(!retry_state.pending());
+        assert_eq!(
+            retained_delivery_sequences(&retry_state)?,
+            retained_positions
+        );
+        assert_eq!(retry_state.read("sales")["rows"], retained_view);
+        assert_eq!(
+            retry_state.delivery_request("protected 1", subscription::now()?)?,
+            (pin.clone(), false)
+        );
+        for slot in 0..3 {
+            assert!(retry_state.lag_three(slot, subscription::now()?)?);
+        }
+
+        change(&retry_db, &mut retry_state, &mut retry_engine, 8).await?;
+        let current_receipt = retry_state
+            .direct_receipt()
+            .ok_or("missing retried direct receipt")?;
+        assert_eq!(current_receipt.sequence, 8);
+        assert_eq!(current_receipt.parent, prior_receipt.cut);
+        assert_eq!(
+            current_receipt.cut.0,
+            prior_receipt
+                .cut
+                .0
+                .checked_add(1)
+                .ok_or("direct cut overflow")?
+        );
+        assert_eq!(retry_state.sequence.0, 8);
+        assert_eq!(retry_state.direct_floor()?, 8);
+        assert!(!retry_state.pending());
+        assert_ne!(retry_state.read("sales")["rows"], retained_view);
+        assert_eq!(
+            retained_history_sequences(&retry_state)?,
+            BTreeSet::from([6, 7, 8, 9])
+        );
+        for slot in 0..3 {
+            let status = retry_state
+                .delivery_request(&format!("sub {slot} 1 0 status"), subscription::now()?)?
+                .0;
+            assert_eq!(status["error"], "RS_CURSOR_EXPIRED");
+            assert!(!retry_state.lag_three(slot, subscription::now()?)?);
+        }
+        assert_eq!(
+            retry_state.delivery_request("protected 1", subscription::now()?)?,
+            (pin, false),
+            "the copied pin remains available after all lagging slots expire"
+        );
+
+        let selected_after_retry = retry_db.manifest();
+        let after_retry = recovery_tail::verify_with_work(
+            store.clone(),
+            DIRECT,
+            &selected_after_retry,
+            &mut retry_engine.counters,
+        )
+        .await?;
+        assert_eq!(after_retry.seq, 8);
+        retry_db
+            .close_with_options(CloseOptions { flush_type: None })
+            .await?;
+        let readback_db = Db::builder(DIRECT, store.clone())
+            .with_settings(crate::native::db::writer_settings(true, DIRECT))
+            .build()
+            .await?;
+        let persisted = State::restore_mode(&readback_db, &mut retry_engine, Some(5)).await?;
+        assert_eq!(persisted.direct_receipt(), retry_state.direct_receipt());
+        assert_eq!(persisted.direct_floor()?, 8);
+        assert_eq!(persisted.sequence.0, 8);
+        assert!(!persisted.pending());
+        assert_eq!(
+            retained_history_sequences(&persisted)?,
+            BTreeSet::from([6, 7, 8, 9])
+        );
+        for slot in 0..3 {
+            assert_eq!(
+                persisted
+                    .delivery_request(&format!("sub {slot} 1 0 status"), subscription::now()?,)?
+                    .0["error"],
+                "RS_CURSOR_EXPIRED"
+            );
+        }
+        assert_eq!(
+            persisted.delivery_request("protected 1", subscription::now()?)?,
+            (pin, false)
+        );
+        let spent = retry_engine.counters.work_spent();
+        let remaining = LIMITS
+            .work
+            .checked_sub(spent)
+            .ok_or("retry and readback exceeded the shared work ledger")?;
+        assert!(retry_engine.counters.charge_work(remaining + 1).is_err());
+        retry_engine.counters.charge_work(remaining)?;
+        assert_eq!(retry_engine.counters.work_spent(), LIMITS.work);
+        readback_db
+            .close_with_options(CloseOptions { flush_type: None })
+            .await?;
+    }
     Ok(())
 }
