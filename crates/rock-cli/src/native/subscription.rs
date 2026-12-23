@@ -323,3 +323,8 @@ fn later_commit_does_not_consume_first_subscribers_response_window() -> Outcome<
     assert!(!turns.responding(last + Duration::from_secs(2)));
     Ok(())
 }
+
+#[cfg(test)]
+pub(super) fn test_view_target() {
+    TARGET.set(Target::View).unwrap();
+}

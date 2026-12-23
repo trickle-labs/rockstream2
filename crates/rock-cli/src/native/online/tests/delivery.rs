@@ -434,3 +434,5 @@ async fn delivery_bounds_survive_controls_versions_expiry_and_cold_hydration() -
     db.close().await?;
     Ok(())
 }
+
+mod drain;
