@@ -312,11 +312,13 @@ class Controls(unittest.TestCase):
         lineage = [r for r in lineage if r['event'] != 'ms140_applied' or 'boundary' in r]
         index = next(i for i, r in enumerate(lineage) if r['event'] == 'ms140_store_close')
         new, last = (copy.deepcopy(lineage[index]) for _ in range(2))
-        new.update(installation='successor', prior_count=1, prior_bytes=3)
+        new.update(installation='successor', store='private-new', prior_count=1, prior_bytes=3)
         last['mutations'] = []
         new['stats']['request_budget'].update(total=2, product=2)
         last['stats']['request_budget'].update(total=3, product=2, control=1)
-        lineage[index+1:index+1] = [new, last]
+        opened = dict(event='ms140_store_open', installation='successor', store='private-new',
+                      predecessor='private-old', inventory={})
+        lineage[index+1:index+1] = [opened, new, last]
         observe = lambda r: report.reduce_case(r, 'lineage', 'idle_timeout', PINS)
         self.assertEqual(observe(lineage)['observed_highs'], dict(peak_count=2, peak_bytes=6, requests=3))
         self.assertEqual(observe(lineage)['final_objects'], 2)
@@ -330,8 +332,9 @@ class Controls(unittest.TestCase):
         for key, value in [('peak_count', 767), ('peak_bytes', (48 << 20) - 3),
                            ('request_budget', dict(total=0, control=0, product=0, cleanup=0, refused=0))]:
             broken = copy.deepcopy(lineage)
-            broken[index+1]['stats'][key] = value
+            broken[lineage.index(new)]['stats'][key] = value
             self.assertEqual(observe(broken)['status'], 'incomplete')
+        self.assertEqual(observe([r for r in lineage if r is not opened])['status'], 'incomplete')
         self.assertEqual(observe([r for r in lineage if r is not last])['status'], 'incomplete')
         direct = check('direct', 'direct-pin-cold', [
             *[r for i in range(1, 5) for r in (

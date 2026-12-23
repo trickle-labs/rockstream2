@@ -92,12 +92,14 @@ def reduce_case(rows, campaign, expected, pins):
     need(all(events.count(e) == 1 for e in teardown) and [events.index(e) for e in teardown] == sorted(events.index(e) for e in teardown) if all(events.count(e) == 1 for e in teardown) else False, 'teardown ordering invalid')
     need(one('silo_teardown').get('removed') is True and one('silo_stop').get('returncode') == 0
          and one('silo_network_teardown').get('removed') is True, 'teardown incomplete')
-    opened = one('ms140_store_open')
-    inv = opened.get('inventory')
-    need(inv == {}, 'initial inventory missing or nonempty')
+    openings = all_of('ms140_store_open')
+    need(openings and openings[0].get('inventory') == {} and 'installation' not in openings[0],
+         'initial inventory missing or nonempty')
     stocks = {'initial': {}, 'successor': {}}
     switched = False
     same_source = campaign == 'lineage' and not expected.endswith('-new-source')
+    need(len(openings) == 1 + int(same_source), 'unexpected installation count')
+    successor = openings[1] if len(openings) == 2 else {}
     closes = all_of('ms140_store_close')
     need(bool(closes), 'store close missing')
     mutations = []
@@ -106,7 +108,9 @@ def reduce_case(rows, campaign, expected, pins):
     for close in closes:
         installation = close.get('installation', 'initial')
         if installation == 'successor':
-            need(same_source and bool(stocks['initial']), 'unexpected successor inventory')
+            need(same_source and bool(stocks['initial']) and successor.get('installation') == 'successor'
+                 and successor.get('inventory') == {} and close.get('store') == successor.get('store')
+                 and rows.index(successor) < rows.index(close), 'unexpected successor inventory')
             switched = True
         elif installation != 'initial':
             need(False, 'unknown installation')
@@ -360,7 +364,8 @@ def reduce_case(rows, campaign, expected, pins):
                  and boot.get('mode') == 'same-postgres-new-store' and boot.get('same_postgres_system') is True
                  and boot.get('old_key_survived') is True and boot.get('gap_commit_in_seed') is True
                  and bool(boot.get('new_store')) and bool(boot.get('old_store'))
-                 and head.get('old_store') == boot.get('old_store') != boot.get('new_store'),
+                 and successor.get('store') == boot.get('new_store')
+                 and successor.get('predecessor') == head.get('old_store') == boot.get('old_store') != boot.get('new_store'),
                  'missing same-system rebootstrap')
     elif campaign == 'direct':
         required = ('ms140_direct_receipt', 'ms140_direct_results', 'ms140_direct_protection',

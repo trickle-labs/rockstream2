@@ -32,7 +32,8 @@ class FixtureTests(unittest.TestCase):
                 binary.write_bytes(b'fixture')
                 digest = hashlib.sha256(b'fixture').hexdigest()
                 run = SimpleNamespace(bucket=SimpleNamespace(marker_puts=[], mutation_events=[], mutation_truncated=False,
-                                                             inventory=lambda: {}, stats=lambda: {}))
+                                                             name='mock', inventory=lambda: {}, inventory_snapshot=lambda: {},
+                                                             stats=lambda **kwargs: {}))
                 mkdtemp = tempfile.mkdtemp
                 with ExitStack() as stack:
                     for mock in (
