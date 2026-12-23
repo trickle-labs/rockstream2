@@ -214,7 +214,11 @@ class Run(base.Run):
                     except ProcessLookupError:
                         pass
                     except PermissionError:
-                        if child.poll() is None:
+                        # macOS returns EPERM when signaling a process group whose
+                        # leader has already entered zombie/exit before wait() reaps it.
+                        try:
+                            child.wait(timeout=1)
+                        except subprocess.TimeoutExpired:
                             raise
 
                 def expire_group():
