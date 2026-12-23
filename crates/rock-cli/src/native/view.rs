@@ -7,13 +7,15 @@
 //! `Scan` finds the orders of changed customers by a bounded source scan.
 //! Both plans use the same checked endpoint arithmetic.
 //!
-//! Application SQL touches at most 64 old/new customer keys. Scan visits
-//! at most 2 × 64 × 32 images, Indexed probes at most 128 buckets and
-//! visits at most 64 order IDs. Scalar indexes by amount instead and
-//! probes both ends, skipping only zero. Up to 64 signed contributions
-//! move at most 32 result slots apiece. The regional count envelope follows.
+//! Application SQL touches at most 64 old/new customer keys. Scan visits at
+//! most 2 × 64 × 32 images for key-local queries; NOT IN is capped at 256
+//! image visits including global status and customer refresh. Indexed updates
+//! use the customer-to-order index and visit at most 64 order IDs; NOT IN adds
+//! bounded index probes and at most 64 image visits when global state changes.
+//! Scalar indexes by amount instead and probes both ends, skipping only zero.
+//! Regional aggregates update checked per-region totals from changed customers.
 //!
-//! Resource envelope per regional count call:
+//! Resource envelope per application-view call:
 //! - at most 32 current source rows and 32 ordered changes;
 //! - at most 64 source rows in the private candidate while changes are staged;
 //! - customer regions are at most 32 UTF-8 bytes, and borrowed change notes are
@@ -22,16 +24,15 @@
 //!   64 candidate order-index entries, 32 changed customer IDs and 64 affected
 //!   order IDs. The candidate count map can transiently hold 64 entries while
 //!   the old map holds 32; regional deltas hold at most 64 entries;
-//! - `Scan` inspects at most 64 old/final source rows to find orders of changed
-//!   customers. `Indexed` performs at most 64 customer-key probes and visits
-//!   at most 64 indexed order IDs. Both then inspect at most 64 affected order
-//!   IDs and 128 old/new order endpoints (plus a customer lookup for each
-//!   matching endpoint). A conservative apply ceiling is 2,048 ordered
+//! - Key-local `Scan` visits at most 2 × 64 × 32 image entries; `Indexed`
+//!   visits at most 64 matching order IDs and performs at most 256 customer
+//!   and index lookups. NOT IN scans at most 256 image entries in the scan
+//!   plan; the indexed plan scans at most 64 customer entries when global
+//!   empty/NULL status changes. A conservative apply ceiling is 2,048 ordered
 //!   map/set operations; each structure has at most 64 entries and region keys
 //!   compare at most 32 bytes, so key comparison work is at most 4 MiB per
-//!   call. Verification
-//!   reconstructs the index in at most 32 inserts and checks at most 32×32 =
-//!   1,024 customer/order pairs, plus fewer than 128 map/set operations.
+//!   call. Verification checks at most 32×32 = 1,024 customer/order pairs and
+//!   reconstructs at most 32 index entries and 32 regional totals.
 //!
 //! Variable payload retained by one image map is at most 32×40 = 1,280 bytes
 //! (8-byte customer ID plus a 32-byte region, or three 8-byte order fields).
@@ -208,6 +209,13 @@ impl View {
                 affected_keys: changed_customers.len(),
                 ..Access::default()
             };
+            app.include_not_in_global_changes(
+                self,
+                &candidate,
+                &mut changed_customers,
+                &mut access,
+            )?;
+            access.affected_keys = changed_customers.len();
             app.endpoint(self, &changed_customers, -1, &mut access)?;
             app.endpoint(&candidate, &changed_customers, 1, &mut access)?;
             candidate.access = access;
