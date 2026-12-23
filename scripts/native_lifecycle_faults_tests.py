@@ -122,6 +122,18 @@ class FakeRun:
 
 
 class FaultTests(unittest.TestCase):
+    def test_interrupted_replacement_requires_indexed_generation(self):
+        run = FakeRun(faults.REPLACE, "active")
+        run.phase = "active"
+        state = dict(run.status(), operation=2, parent={"generation": 1, "plan": "scan"})
+        def check():
+            return faults.check_status(state, faults.REPLACE, run.initial, run.current,
+                                       self.assertEqual, self.assertTrue)
+        with self.assertRaises(AssertionError):
+            check()
+        state["active"] = {"generation": 2, "plan": "indexed"}
+        self.assertEqual(check(), "active")
+
     def test_missing_gate_is_not_counted_as_a_fault(self):
         run = FakeRun("before-build", "absent")
         run.gate = "HIT another-site"

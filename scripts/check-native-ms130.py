@@ -195,7 +195,7 @@ if __name__ == '__main__':
     parser.add_argument('--source-tree-sha256', required=True)
     parser.add_argument('--query', type=int, choices=range(1, 8), required=True)
     parser.add_argument('--history', choices=('present', 'absent'), default='present')
-    parser.add_argument('--site', choices=('w5', *sorted(native_lifecycle_faults.SITES)), default='w5')
+    parser.add_argument('--site', choices=('w5', native_lifecycle_faults.REPLACE, *sorted(native_lifecycle_faults.SITES)), default='w5')
     args = parser.parse_args()
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(sig, lifecycle.interrupted)
