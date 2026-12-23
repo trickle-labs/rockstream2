@@ -90,6 +90,9 @@ def exercise(run, base, proof, arm):
 
     measure('start', 0)
     previous_debt = None
+    previous_unreferenced = None
+    previous_eligible = None
+    previous_pending = None
     def sample(ask, phase, window, index=None):
         stats = ask('stats')
         require(all(type(stats.get(key)) is int and stats[key] >= 0 for key in DELIVERY_STATS),
@@ -258,6 +261,41 @@ def exercise(run, base, proof, arm):
             before = run.bucket.inventory()
             after, debt = settle(run, ask, proof, window, before)
             sample(ask, 'settled', window)
+            refs = ask('references')
+            highwaters = proof.check_id_highwater_sample(refs)
+            required = proof.reference_keys(run, refs)
+            inventory = run.bucket.inventory()
+            require(required <= inventory.keys(), 'protected references missing after settlement')
+            require(len(inventory) < 18 and sum(inventory.values()) < 13 * (1 << 20) // 4,
+                    'settled inventory ceiling')
+            require(not run.bucket.mutation_truncated, 'mutation trace truncated')
+            pending = {key for event in run.bucket.mutation_events
+                       if event['method'] in ('DELETE', 'MULTI_DELETE')
+                       for key in event['keys'] if key in inventory}
+            unreferenced = {key: size for key, size in inventory.items() if key not in required}
+            gc = refs['gc']
+            cutoff = proof.gc_cutoff_ms(gc, int(time.time() * 1000))
+            eligible = {key: size for key, size in unreferenced.items()
+                        if '/compacted/' in key and cutoff is not None
+                        and proof.ulid_timestamp_ms(Path(key).stem) < cutoff}
+            debt_now = (len(unreferenced), sum(unreferenced.values()))
+            eligible_now = None if cutoff is None else (len(eligible), sum(eligible.values()))
+            pending_now = (len(pending), sum(inventory[key] for key in pending))
+            record('ms140_economics_references', window=window, highwaters=highwaters,
+                   protected=sorted(required), inventory=inventory, l0=refs['head']['l0'],
+                   compacted=refs['head']['compacted'], gc=gc, delete_attempts_still_present=sorted(pending),
+                   pending_delete_queue='unavailable', unreferenced=unreferenced, eligible_ssts=eligible if cutoff is not None else None,
+                   cutoff_ms=cutoff)
+            require(previous_unreferenced is None or
+                    (debt_now[0] <= previous_unreferenced[0] and debt_now[1] <= previous_unreferenced[1]),
+                    'unexplained settled debt growth')
+            require(previous_eligible is None or eligible_now is None or
+                    (eligible_now[0] <= previous_eligible[0] and eligible_now[1] <= previous_eligible[1]),
+                    'eligible settled debt growth')
+            require(previous_pending is None or
+                    (pending_now[0] <= previous_pending[0] and pending_now[1] <= previous_pending[1]),
+                    'pending deletion growth')
+            previous_unreferenced, previous_eligible, previous_pending = debt_now, eligible_now, pending_now
             measure('drain_end', window)
             record('ms140_economics_debt', window=window, objects=len(after), bytes=sum(after.values()),
                    object_delta=None if previous_debt is None else len(after)-previous_debt[0],

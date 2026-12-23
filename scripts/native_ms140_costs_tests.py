@@ -12,6 +12,8 @@ class FakeRun(EarlierRun):
     def __init__(self):
         super().__init__()
         self.held = {}
+        self.bucket.mutation_truncated = False
+        self.bucket.mutation_events = []
 
     def sql(self, statement):
         if statement == 'SHOW track_commit_timestamp': return 'off'
@@ -21,6 +23,7 @@ class FakeRun(EarlierRun):
         pass
 
     def ask(self, command=None):
+        if command == 'references': return {'head': {'l0': [], 'compacted': []}, 'gc': {}}
         if command == 'stats': return {key: 0 for key in costs.DELIVERY_STATS}
         if command and command.startswith('protect '):
             number = int(command.split()[1])
@@ -112,6 +115,12 @@ class FakeSubscription:
         return {'status': 'renewed' if operation == 'renew' else 'cancelled'}
 
 
+def fake_proof(record, require, **kwargs):
+    return SimpleNamespace(record=record, require=require, check_id_highwater_sample=lambda refs: {},
+                           reference_keys=lambda run, refs: set(), gc_cutoff_ms=lambda gc, now: None,
+                           ulid_timestamp_ms=lambda key: 0, **kwargs)
+
+
 class CostsTests(unittest.TestCase):
     def test_schedule_has_three_interleaved_repetitions(self):
         schedule = costs.schedule()
@@ -140,9 +149,9 @@ class CostsTests(unittest.TestCase):
                     now[0] += round(seconds * 1_000_000_000)
                 def require(condition, message):
                     if not condition: raise AssertionError(message)
-                proof = SimpleNamespace(record=lambda name, **values: events.append((name, values)),
-                                        require=require, verify_inspection=lambda *args: None,
-                                        drain_process=lambda *args, **kw: None)
+                proof = fake_proof(record=lambda name, **values: events.append((name, values)),
+                                   require=require, verify_inspection=lambda *args: None,
+                                   drain_process=lambda *args, **kw: None)
                 def settle(run, ask, proof, cycle, before):
                     return {}, {'objects': 0, 'bytes': 0}
                 with (patch.object(costs, 'Subscription', FakeSubscription),
@@ -171,7 +180,7 @@ class CostsTests(unittest.TestCase):
         now = [1_000_000_000]
         def require(condition, message):
             if not condition: raise AssertionError(message)
-        proof = SimpleNamespace(record=lambda *args, **kw: None, require=require)
+        proof = fake_proof(record=lambda *args, **kw: None, require=require)
         def sleep(seconds):
             now[0] += round(seconds * 1_000_000_000)
         with (patch.object(costs, 'settle', return_value=({}, {'objects': 0, 'bytes': 0})),
@@ -193,7 +202,7 @@ class CostsTests(unittest.TestCase):
         def sleep(seconds): now[0] += round(seconds * 1_000_000_000)
         def require(condition, message):
             if not condition: raise AssertionError(message)
-        proof = SimpleNamespace(record=lambda name, **values: events.append((name, values)), require=require)
+        proof = fake_proof(record=lambda name, **values: events.append((name, values)), require=require)
         with (patch.object(costs, 'settle', return_value=({}, {})),
               patch.object(costs.time, 'monotonic_ns', side_effect=lambda: now[0]),
               patch.object(costs.time, 'time_ns', return_value=2_000_000_000),
@@ -212,6 +221,69 @@ class CostsTests(unittest.TestCase):
         self.assertIsNone(result['silo_cgroup'])
         self.assertEqual(ps.call_count, 1)
         self.assertEqual(ps.call_args.args[0][-1], '123')
+
+    def test_unexplained_object_or_byte_growth_stops_before_next_window(self):
+        for inventories in ([{'a': 1}, {'a': 1, 'b': 1}],
+                            [{'a': 1}, {'a': 2}]):
+            with self.subTest(inventories=inventories):
+                run = FakeRun()
+                events, now = [], [1_000_000_000]
+                def require(condition, message):
+                    if not condition: raise AssertionError(message)
+                proof = fake_proof(record=lambda name, **values: events.append((name, values)), require=require)
+                def settle(run, ask, proof, cycle, before):
+                    value = inventories[cycle - 1]
+                    run.bucket.inventory = lambda: value
+                    return value, {'objects': len(value), 'bytes': sum(value.values())}
+                def sleep(seconds): now[0] += round(seconds * 1_000_000_000)
+                with (patch.object(costs, 'settle', settle),
+                      patch.object(costs.time, 'monotonic_ns', side_effect=lambda: now[0]),
+                      patch.object(costs.time, 'sleep', side_effect=sleep)):
+                    with self.assertRaisesRegex(AssertionError, 'unexplained settled debt growth'):
+                        costs.exercise(run, base, proof, 'zero')
+                self.assertEqual(len([1 for name, _ in events if name == 'ms140_economics_transaction']), 8)
+                self.assertNotIn('ms140_economics_complete', [name for name, _ in events])
+
+    def test_required_reference_growth_is_explained_and_missing_reference_fails(self):
+        for missing in (False, True):
+            with self.subTest(missing=missing):
+                run = FakeRun()
+                events, now = [], [1_000_000_000]
+                def require(condition, message):
+                    if not condition: raise AssertionError(message)
+                proof = fake_proof(record=lambda name, **values: events.append((name, values)), require=require)
+                proof.reference_keys = lambda run, refs: {'required'}
+                def settle(run, ask, proof, cycle, before):
+                    value = {} if missing else {'required': cycle, 'unreferenced': 1}
+                    run.bucket.inventory = lambda: value
+                    return value, {'objects': len(value), 'bytes': sum(value.values())}
+                def sleep(seconds): now[0] += round(seconds * 1_000_000_000)
+                with (patch.object(costs, 'settle', settle),
+                      patch.object(costs.time, 'monotonic_ns', side_effect=lambda: now[0]),
+                      patch.object(costs.time, 'sleep', side_effect=sleep)):
+                    if missing:
+                        with self.assertRaisesRegex(AssertionError, 'protected references missing'):
+                            costs.exercise(run, base, proof, 'zero')
+                    else:
+                        costs.exercise(run, base, proof, 'zero')
+                        self.assertEqual(len([1 for name, _ in events if name == 'ms140_economics_references']), 3)
+
+    def test_pending_deletion_growth_stops_with_equal_inventory(self):
+        run, now = FakeRun(), [1_000_000_000]
+        def require(condition, message):
+            if not condition: raise AssertionError(message)
+        proof = fake_proof(record=lambda *a, **kw: None, require=require)
+        def settle(run, ask, proof, cycle, before):
+            value = {'a': 1, 'b': 1}
+            run.bucket.inventory = lambda: value
+            run.bucket.mutation_events = [{'method': 'DELETE', 'keys': ['a']}] if cycle > 1 else []
+            return value, {'objects': 2, 'bytes': 2}
+        def sleep(seconds): now[0] += round(seconds * 1_000_000_000)
+        with (patch.object(costs, 'settle', settle),
+              patch.object(costs.time, 'monotonic_ns', side_effect=lambda: now[0]),
+              patch.object(costs.time, 'sleep', side_effect=sleep)):
+            with self.assertRaisesRegex(AssertionError, 'pending deletion growth'):
+                costs.exercise(run, base, proof, 'zero')
 
     def test_unknown_arm_refused(self):
         with self.assertRaises(ValueError):
