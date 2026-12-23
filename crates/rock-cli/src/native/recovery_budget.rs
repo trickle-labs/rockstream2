@@ -2972,6 +2972,27 @@ mod tests {
     }
 
     #[test]
+    fn low_709_only_funds_twenty_one_wal_dispatches() -> Outcome<()> {
+        let rows = super::super::recovery_tail::MAX_BATCH_ROWS;
+        let current = IdDemand::low_for_tail(rows, 709)?;
+        let successor = IdDemand::low_successor_for_tail(rows, 392, false)?;
+        let mut ledger = IdLedger::admitted(
+            id_highwater_with_headroom(current.plus(successor)?),
+            current,
+        )?;
+        ledger
+            .reserve_successor(successor)
+            .ok_or("successor reserve")?;
+        for _ in 0..21 {
+            ledger.take(IdCounter::WalId, 1).ok_or("Low/709 WAL")?;
+        }
+        let before = ledger.remaining;
+        assert!(ledger.take(IdCounter::WalId, 1).is_none());
+        assert_eq!(ledger.remaining, before);
+        Ok(())
+    }
+
+    #[test]
     fn low_successor_reserve_is_enforced_in_every_identifier_domain() -> Outcome<()> {
         let rows = super::super::recovery_tail::MAX_BATCH_ROWS;
         let current = IdDemand::low_for_tail(rows, LOW_STOCK_ADMISSION_TAIL)?;

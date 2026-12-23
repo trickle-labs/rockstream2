@@ -152,12 +152,28 @@ def process_sample(run):
     return result
 
 
+RECOVERY_WINDOW = 3
+
+
+def recovery_budget(window):
+    # Low/709 funds 21 WAL IDs. Fence, owner, B ack, cancel, then data/ack pairs
+    # and one renewal plus protect/release in each remaining settlement.
+    remaining = 4 - window
+    writes = 4 + 2 * (remaining * 4 - 2) + 3 * remaining
+    if not 1 <= window <= 3 or writes > 21:
+        raise ValueError('unfunded Low/709 recovery schedule')
+    return writes
+
+
 def exercise(run, base, proof, arm):
     """Run one fresh fixture; the caller interleaves arms and owns campaign bounds."""
     if arm not in ARMS:
         raise ValueError('unknown economics arm')
     equal, require, record = base.equal, proof.require, proof.record
     count = {'one': 1, 'three': 3, 'slow': 1, 'recovery': 1, 'expiry': 1}.get(arm, 0)
+    if arm == 'recovery':
+        record('ms140_economics_reservation', window=RECOVERY_WINDOW,
+               wal_ids=recovery_budget(RECOVERY_WINDOW), available=21)
     clients = [Subscription(i, run.ms140_credentials[i], record) for i in range(count)]
     start = time.monotonic_ns()
     usage = resource.getrusage(resource.RUSAGE_SELF)
@@ -261,7 +277,7 @@ def exercise(run, base, proof, arm):
                        commit_to_read_ns=None if commit_ns is None else read_wall-commit_ns)
                 if held is not None:
                     equal(ask(f'protected {hold_id}'), held)
-                if arm == 'recovery' and window == 1 and index == 1:
+                if arm == 'recovery' and window == RECOVERY_WINDOW and index == 1:
                     measure('recovery_start', window)
                     stack.close()
                     cold = time.monotonic_ns()

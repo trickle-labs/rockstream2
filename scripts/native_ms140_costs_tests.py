@@ -129,6 +129,13 @@ def fake_proof(record, require, **kwargs):
 
 
 class MetadataTests(unittest.TestCase):
+    def test_recovery_reserves_every_post_drain_write(self):
+        with self.assertRaises(ValueError):
+            costs.recovery_budget(1)
+        with self.assertRaises(ValueError):
+            costs.recovery_budget(2)
+        self.assertEqual(costs.recovery_budget(3), 11)
+
     def test_only_exact_floor_suffix_and_current_revision(self):
         refs = FakeRun().ask('references')
         refs['highwaters'] = {'compactions_revision': 7}
@@ -255,6 +262,8 @@ class CostsTests(unittest.TestCase):
                                  3 if arm == 'expiry' else 0)
                 self.assertEqual(len([1 for name, _ in events if name == 'ms140_economics_recovery']),
                                  1 if arm == 'recovery' else 0)
+                if arm == 'recovery':
+                    self.assertEqual([v['window'] for v in measures if v['phase'] == 'recovery_start'], [3])
                 self.assertFalse(run.held)
 
     def test_expiry_replays_with_real_subscription_helper(self):
