@@ -646,30 +646,52 @@ async fn serve(
         }
     }
     authority.check()?;
-    ready_write(
-        io::stdout(),
-        format!("{}\n", json!({"ready":state.cut})).as_bytes(),
-        deadline,
-    )?;
     let (requests, inbox) = mpsc::sync_channel(1);
     let (outbox, replies) = mpsc::sync_channel(1);
     // Slow clients cannot hold the writer or an expired snapshot.
-    thread::spawn(move || {
-        let mut input = io::stdin().lock();
-        let mut output = io::stdout().lock();
-        while let Ok(cmd) = command(&mut input) {
-            if requests.send(cmd).is_err() {
-                break;
+    if authority.ms110() {
+        ready_write(
+            io::stdout(),
+            format!("{}\n", json!({"ready":state.cut})).as_bytes(),
+            deadline,
+        )?;
+        thread::spawn(move || {
+            let mut input = io::stdin().lock();
+            let mut output = io::stdout().lock();
+            while let Ok(cmd) = command(&mut input) {
+                if requests.send(cmd).is_err() {
+                    break;
+                }
+                let Ok(response) = replies.recv() else { break };
+                if writeln!(output, "{response}")
+                    .and_then(|_| output.flush())
+                    .is_err()
+                {
+                    break;
+                }
             }
-            let Ok(response) = replies.recv() else { break };
-            if writeln!(output, "{response}")
-                .and_then(|_| output.flush())
-                .is_err()
-            {
-                break;
+        });
+    } else {
+        // MS-105 keeps READY delivery on the I/O thread so a full stdout pipe
+        // cannot block the CDC progress loop.
+        thread::spawn(move || {
+            let mut input = io::stdin().lock();
+            let mut output = io::stdout().lock();
+            while let Ok(response) = replies.recv() {
+                if writeln!(output, "{response}")
+                    .and_then(|_| output.flush())
+                    .is_err()
+                {
+                    break;
+                }
+                let Ok(cmd) = command(&mut input) else { break };
+                if requests.send(cmd).is_err() {
+                    break;
+                }
             }
-        }
-    });
+        });
+        outbox.try_send(json!({"ready":state.cut}))?;
+    }
 
     loop {
         authority.check()?;
