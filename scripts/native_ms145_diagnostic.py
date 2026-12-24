@@ -52,6 +52,7 @@ WINDOW_OFFSETS = {
     3: (26, 27, 33, 34),
 }
 MAX_SCHEDULE_LATENESS_NS = 100_000_000
+BOUNDARY_PREP_NS = 750_000_000
 RECOVERY_DEADLINE_OFFSET_S = 33
 COLD_INSPECT_DEADLINE_NS = 20_000_000_000
 CAMPAIGN_TIMEOUT_S = 45 * 60
@@ -704,32 +705,34 @@ def exercise(run, base, proof, arm, pair):
 
                 sample_telemetry(ask, 'warmup', 0)
                 measure('warmup_end', 0)
-                origin_ns = time.monotonic_ns()
-                record(
-                    'ms145_warmup',
-                    arm=arm,
-                    pair=pair,
-                    elapsed_ns=origin_ns - start_ns,
-                    origin_ns=origin_ns,
-                    cut=state['cut'],
-                    seed_images=len(state['lineage']['images']),
-                    init_ready_ns=init_ready_ns,
-                    scan_build_ns=scan_build_ns,
-                    indexed_replace_ns=indexed_replace_ns,
-                    initial_snapshot_ns=initial_snapshot_ns,
-                    initial_sales=serialize_bag(initial_sales),
-                    initial_q4=serialize_bag(initial_q4),
-                )
 
                 previous_target_offset_s = None
                 previous_offer_ns = None
                 recovery_completed_ns = None
+                origin_ns = None
 
                 for window in (1, 2, 3):
                     initial_inventory = run.bucket.inventory()
                     offset = len(run.bucket.mutation_events)
                     window_start_ns = time.monotonic_ns()
                     measure('work_start', window, segment=1 if window == 3 else None)
+                    if origin_ns is None:
+                        origin_ns = time.monotonic_ns()
+                        record(
+                            'ms145_warmup',
+                            arm=arm,
+                            pair=pair,
+                            elapsed_ns=origin_ns - start_ns,
+                            origin_ns=origin_ns,
+                            cut=state['cut'],
+                            seed_images=len(state['lineage']['images']),
+                            init_ready_ns=init_ready_ns,
+                            scan_build_ns=scan_build_ns,
+                            indexed_replace_ns=indexed_replace_ns,
+                            initial_snapshot_ns=initial_snapshot_ns,
+                            initial_sales=serialize_bag(initial_sales),
+                            initial_q4=serialize_bag(initial_q4),
+                        )
 
                     for index, (label, sql_dml, keys, mutations) in enumerate(WINDOW_TRANSACTIONS[window]):
                         target_offset_s = WINDOW_OFFSETS[window][index]
@@ -917,10 +920,10 @@ def exercise(run, base, proof, arm, pair):
                                 d1_headroom_ns=d1_deadline_ns - recovery_completed_ns,
                                 post_drain_wal_ids=POST_DRAIN_WAL_IDS,
                             )
-                            sample_telemetry(ask, 'transaction', window, index)
+                            sample_telemetry(ask, 'post_recovery_ack', window, index)
                             measure('recovery_end', window)
                             measure('idle_start', window)
-                            _sleep_until(d1_deadline_ns)
+                            _sleep_until(d1_deadline_ns - BOUNDARY_PREP_NS)
                             measure('idle_end', window)
                             measure('work_start', window, segment=2)
                             continue
@@ -1075,7 +1078,7 @@ def exercise(run, base, proof, arm, pair):
                     if window < 3:
                         next_window_target_ns = origin_ns + WINDOW_OFFSETS[window + 1][0] * 1_000_000_000
                         measure('idle_start', window)
-                        _sleep_until(next_window_target_ns)
+                        _sleep_until(next_window_target_ns - BOUNDARY_PREP_NS)
                         measure('idle_end', window)
 
                 require(merged, 'no settled compaction with prior L0 disappearance')

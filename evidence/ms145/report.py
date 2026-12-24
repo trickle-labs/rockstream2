@@ -703,7 +703,7 @@ def reduce_fixture(rows, expected_arm, expected_pair):
         for r in tx_telemetry
         if type(r.get('status_access')) is dict and nonnegative_int(r['status_access'].get('affected_keys'))
     ]
-    need(len(copied_images_samples) >= 12, 'status_access telemetry missing')
+    need(len(tx_telemetry) == 12 and len(copied_images_samples) == 12, 'status_access telemetry missing or duplicated')
 
     # Matched PostgreSQL 18.7 persistent-connection comparator checks.
     comp_matched_tx = comparator.get('matched_10', {}).get('tx_ms', {}).get('median') if type(comparator.get('matched_10')) is dict else None

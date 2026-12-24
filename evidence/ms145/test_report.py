@@ -308,7 +308,17 @@ def _build_fixture_rows(
                         d1_headroom_ns=2_000_000_000,
                         post_drain_wal_ids=post_drain_wal_ids,
                     )
-                emit_telemetry('transaction', window, index, head_bytes, images)
+                emit(
+                    'ms145_telemetry',
+                    arm=arm, pair=pair, phase='post_recovery_ack', window=window, index=index,
+                    activation_work=activation_work, lifecycle_status='active', lifecycle_operation=2,
+                    status_access={'copied_images': 0, 'affected_keys': 28 if arm == 'large' else 2, 'probes': 99, 'visits': 99},
+                    head_serialized_bytes=head_bytes, source_map_accesses=10,
+                    recovery_source_rows=0, recovery_result_rows=0,
+                    last_compacted='01K00000000000000000000001',
+                    delivery_record_bytes=1024, delivery_versions=2,
+                    delivery_history_bytes=512, delivery_metadata_bytes=256, delivery_live=1,
+                )
                 emit_measure('recovery_end', window, d_put=15, d_get=60, d_list=12, d_put_b=12_000)
                 emit_measure('idle_start', window)
                 emit_measure('idle_end', window, d_put=0, d_get=10, d_list=2, d_put_b=0)
