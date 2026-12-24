@@ -1,0 +1,4289 @@
+{
+  "campaign_complete": true,
+  "campaign_issues": [],
+  "classification": {
+    "checks": {
+      "activation_work_ge_70m": false,
+      "activation_work_lt_65m": true,
+      "activation_work_rise": false,
+      "cold_compute_rise": false,
+      "cold_flat": false,
+      "cold_rise": false,
+      "head_and_put_flat": false,
+      "head_rise": true,
+      "put_rise": true,
+      "warm_flat_all": true,
+      "warm_flat_h3": true,
+      "warm_material_rise": false
+    },
+    "next_action": "Commission one bounded state-locality + 0head/cold-hydration milestone under ADR 0024 to remove the 32-row cold/head wall, explicitly documenting via the U / V screen that fixed remote commit/poll/settlement work still dominates warm cost.",
+    "reasons": [
+      "All 3 pairs show warm commit->read, commit->client, and work-phase proxy requests within <10% (or <=10 ms), while head_serialized_bytes (>=35%), work PUT bytes (>=15%), cold compute (>=25%), or activation_work (>=25% or >=70M) rose materially."
+    ],
+    "verdict": "H3"
+  },
+  "fixtures": [
+    {
+      "arm": "small",
+      "case": "small-0",
+      "compaction_and_l0_removal_observed": true,
+      "issues": [],
+      "metrics": {
+        "activation_work": 22408623,
+        "affected_keys_median": 2.0,
+        "age_wait_ms": 1205.688792,
+        "commit_to_client_matched_ms": 265.12199999999996,
+        "commit_to_client_ms": 265.9785,
+        "commit_to_read_matched_ms": 253.84550000000002,
+        "commit_to_read_ms": 254.675,
+        "copied_images_max": 6,
+        "copied_images_median": 5.0,
+        "drain_proxy_requests": 2310,
+        "drain_put_bytes": 38839,
+        "first_cold_update_client_ms": 271.529,
+        "first_cold_update_ms": 259.1,
+        "head_serialized_bytes": 27149,
+        "idle_proxy_bytes": 219491,
+        "idle_proxy_requests": 547,
+        "indexed_replace_ms": 26.324125,
+        "init_ready_ms": 1346.160209,
+        "initial_snapshot_ms": 40.755125,
+        "inspect_plus_resume_ms": 985.436333,
+        "inspect_stale_ms": 182.014125,
+        "low_709_wal_ids_used": 10,
+        "max_schedule_miss_ms": 9.54175,
+        "offline_drain_ms": 195.11525,
+        "pg_distinguishing_recompute_ms": 0.28300000000000003,
+        "pg_distinguishing_tx_ms": 0.08399999999999999,
+        "pg_matched_recompute_ms": 0.312,
+        "pg_matched_tx_ms": 0.1585,
+        "probes_median": 14.0,
+        "proxy_peak_bytes": 36547,
+        "proxy_peak_objects": 34,
+        "recovery_proxy_requests": 372,
+        "recovery_put_bytes": 27654,
+        "resume_ms": 803.422208,
+        "scan_build_ms": 27.313875,
+        "settled_bytes_max": 17106,
+        "settled_objects_max": 10,
+        "total_ex_age_wait_ms": 1180.551583,
+        "total_proxy_requests": 4293,
+        "total_put_bytes": 186616,
+        "visits_median": 6.0,
+        "warmup_proxy_requests": 116,
+        "work_get_requests": 631,
+        "work_list_requests": 148,
+        "work_proxy_requests": 860,
+        "work_put_bytes": 85771,
+        "work_put_requests": 49,
+        "work_worker_cpu_s": 0.5800000000000001,
+        "worker_exit_cpu_seconds": 2.509,
+        "worker_exit_peak_rss_bytes": 35799040
+      },
+      "pair": 0,
+      "phases": {
+        "close": {
+          "elapsed_ms": 173.908833,
+          "proxy": {
+            "operations": {
+              "DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "GET": {
+                "request_bytes": 0,
+                "requests": 10,
+                "response_bytes": 2248
+              },
+              "HEAD": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "LIST": {
+                "request_bytes": 0,
+                "requests": 1,
+                "response_bytes": 3022
+              },
+              "MULTI_DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "PUT": {
+                "request_bytes": 6810,
+                "requests": 4,
+                "response_bytes": 0
+              }
+            },
+            "put_request_bytes": 6810,
+            "request_bytes": 6810,
+            "requests": 15,
+            "response_bytes": 5270
+          }
+        },
+        "drain": {
+          "elapsed_ms": 16601.016333,
+          "proxy": {
+            "operations": {
+              "DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "GET": {
+                "request_bytes": 0,
+                "requests": 1698,
+                "response_bytes": 581827
+              },
+              "HEAD": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "LIST": {
+                "request_bytes": 0,
+                "requests": 533,
+                "response_bytes": 603547
+              },
+              "MULTI_DELETE": {
+                "request_bytes": 7672,
+                "requests": 43,
+                "response_bytes": 9951
+              },
+              "PUT": {
+                "request_bytes": 38839,
+                "requests": 36,
+                "response_bytes": 0
+              }
+            },
+            "put_request_bytes": 38839,
+            "request_bytes": 46511,
+            "requests": 2310,
+            "response_bytes": 1195325
+          }
+        },
+        "idle": {
+          "elapsed_ms": 8483.594708,
+          "proxy": {
+            "operations": {
+              "DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "GET": {
+                "request_bytes": 0,
+                "requests": 452,
+                "response_bytes": 134334
+              },
+              "HEAD": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "LIST": {
+                "request_bytes": 0,
+                "requests": 75,
+                "response_bytes": 77977
+              },
+              "MULTI_DELETE": {
+                "request_bytes": 2914,
+                "requests": 16,
+                "response_bytes": 3762
+              },
+              "PUT": {
+                "request_bytes": 504,
+                "requests": 4,
+                "response_bytes": 0
+              }
+            },
+            "put_request_bytes": 504,
+            "request_bytes": 3418,
+            "requests": 547,
+            "response_bytes": 216073
+          }
+        },
+        "recovery": {
+          "elapsed_ms": 2768.501416,
+          "proxy": {
+            "operations": {
+              "DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "GET": {
+                "request_bytes": 0,
+                "requests": 244,
+                "response_bytes": 153837
+              },
+              "HEAD": {
+                "request_bytes": 0,
+                "requests": 30,
+                "response_bytes": 0
+              },
+              "LIST": {
+                "request_bytes": 0,
+                "requests": 47,
+                "response_bytes": 117815
+              },
+              "MULTI_DELETE": {
+                "request_bytes": 3018,
+                "requests": 17,
+                "response_bytes": 3919
+              },
+              "PUT": {
+                "request_bytes": 27654,
+                "requests": 34,
+                "response_bytes": 0
+              }
+            },
+            "put_request_bytes": 27654,
+            "request_bytes": 30672,
+            "requests": 372,
+            "response_bytes": 275571
+          }
+        },
+        "warmup": {
+          "elapsed_ms": 1609.609,
+          "proxy": {
+            "operations": {
+              "DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "GET": {
+                "request_bytes": 0,
+                "requests": 65,
+                "response_bytes": 35855
+              },
+              "HEAD": {
+                "request_bytes": 0,
+                "requests": 9,
+                "response_bytes": 0
+              },
+              "LIST": {
+                "request_bytes": 0,
+                "requests": 23,
+                "response_bytes": 52030
+              },
+              "MULTI_DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "PUT": {
+                "request_bytes": 27038,
+                "requests": 19,
+                "response_bytes": 0
+              }
+            },
+            "put_request_bytes": 27038,
+            "request_bytes": 27038,
+            "requests": 116,
+            "response_bytes": 87885
+          }
+        },
+        "work": {
+          "elapsed_ms": 11410.346666,
+          "proxy": {
+            "operations": {
+              "DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "GET": {
+                "request_bytes": 0,
+                "requests": 631,
+                "response_bytes": 197464
+              },
+              "HEAD": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "LIST": {
+                "request_bytes": 0,
+                "requests": 148,
+                "response_bytes": 316505
+              },
+              "MULTI_DELETE": {
+                "request_bytes": 5580,
+                "requests": 32,
+                "response_bytes": 7276
+              },
+              "PUT": {
+                "request_bytes": 85771,
+                "requests": 49,
+                "response_bytes": 0
+              }
+            },
+            "put_request_bytes": 85771,
+            "request_bytes": 91351,
+            "requests": 860,
+            "response_bytes": 521245
+          }
+        }
+      },
+      "postgres_comparator": {
+        "connection_mode": "persistent_psql_unix_socket",
+        "distinguishing_2": {
+          "recompute_ms": {
+            "count": 2,
+            "max": 0.285,
+            "median": 0.28300000000000003,
+            "min": 0.281,
+            "values": [
+              0.285,
+              0.281
+            ]
+          },
+          "tx_ms": {
+            "count": 2,
+            "max": 0.089,
+            "median": 0.08399999999999999,
+            "min": 0.079,
+            "values": [
+              0.089,
+              0.079
+            ]
+          }
+        },
+        "guarantees": "query_only_no_pi01_durability_or_delivery",
+        "index_created": "orders_customer_id_idx",
+        "matched_10": {
+          "recompute_ms": {
+            "count": 10,
+            "max": 0.876,
+            "median": 0.312,
+            "min": 0.29,
+            "values": [
+              0.751,
+              0.876,
+              0.443,
+              0.358,
+              0.3,
+              0.324,
+              0.292,
+              0.295,
+              0.292,
+              0.29
+            ]
+          },
+          "tx_ms": {
+            "count": 10,
+            "max": 0.556,
+            "median": 0.1585,
+            "min": 0.129,
+            "values": [
+              0.556,
+              0.183,
+              0.29,
+              0.209,
+              0.159,
+              0.146,
+              0.129,
+              0.158,
+              0.131,
+              0.138
+            ]
+          }
+        },
+        "warm_cache_bias": true
+      },
+      "provenance": {
+        "binary_sha256": "26437ac98bb1def3cbc408851a9f24a0fbf56e7cd9a7c477b5c3a4237f67d5ea",
+        "docker_daemon_id": "d603234e-2e51-44cc-a405-055c0683ea8d",
+        "postgresql_settings_sha256": "5c07ee5cf774cbd4a27ee152c00d361ae10d163b9804ddbdc5671640b7178086",
+        "postgresql_version": "180007",
+        "silo_image": "pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329",
+        "source_revision": "7767dade37771383e0fa06ca4a34ff68bbf2d831",
+        "source_tree_sha256": "aa54e92753f433ceda39b44f37a478a7541414fb929a5f9a40d3d87059452100"
+      },
+      "reclamation_windows": [
+        {
+          "compacted_files": 1,
+          "eligible_objects": 0,
+          "l0_files": 1,
+          "reclaimed_wal": 7,
+          "settled_bytes": 14950,
+          "settled_objects": 9,
+          "unreferenced_bytes": 0,
+          "unreferenced_objects": 0,
+          "window": 1,
+          "written_wal": 8
+        },
+        {
+          "compacted_files": 1,
+          "eligible_objects": 0,
+          "l0_files": 1,
+          "reclaimed_wal": 9,
+          "settled_bytes": 9789,
+          "settled_objects": 7,
+          "unreferenced_bytes": 0,
+          "unreferenced_objects": 0,
+          "window": 2,
+          "written_wal": 9
+        },
+        {
+          "compacted_files": 1,
+          "eligible_objects": 0,
+          "l0_files": 2,
+          "reclaimed_wal": 9,
+          "settled_bytes": 17106,
+          "settled_objects": 10,
+          "unreferenced_bytes": 0,
+          "unreferenced_objects": 0,
+          "window": 3,
+          "written_wal": 10
+        }
+      ],
+      "status": "observed"
+    },
+    {
+      "arm": "large",
+      "case": "large-0",
+      "compaction_and_l0_removal_observed": true,
+      "issues": [],
+      "metrics": {
+        "activation_work": 27035530,
+        "affected_keys_median": 2.0,
+        "age_wait_ms": 1210.032875,
+        "commit_to_client_matched_ms": 266.17449999999997,
+        "commit_to_client_ms": 261.6775,
+        "commit_to_read_matched_ms": 251.1365,
+        "commit_to_read_ms": 249.6515,
+        "copied_images_max": 32,
+        "copied_images_median": 31.0,
+        "drain_proxy_requests": 2334,
+        "drain_put_bytes": 53828,
+        "first_cold_update_client_ms": 259.781,
+        "first_cold_update_ms": 249.702,
+        "head_serialized_bytes": 41827,
+        "idle_proxy_bytes": 202861,
+        "idle_proxy_requests": 508,
+        "indexed_replace_ms": 31.017083,
+        "init_ready_ms": 427.998792,
+        "initial_snapshot_ms": 46.143125,
+        "inspect_plus_resume_ms": 971.790541,
+        "inspect_stale_ms": 172.676875,
+        "low_709_wal_ids_used": 10,
+        "max_schedule_miss_ms": 10.026292,
+        "offline_drain_ms": 192.612709,
+        "pg_distinguishing_recompute_ms": 0.36,
+        "pg_distinguishing_tx_ms": 0.1125,
+        "pg_matched_recompute_ms": 0.3895,
+        "pg_matched_tx_ms": 0.1765,
+        "probes_median": 14.0,
+        "proxy_peak_bytes": 73983,
+        "proxy_peak_objects": 34,
+        "recovery_proxy_requests": 388,
+        "recovery_put_bytes": 33029,
+        "resume_ms": 799.113666,
+        "scan_build_ms": 29.348208,
+        "settled_bytes_max": 26231,
+        "settled_objects_max": 10,
+        "total_ex_age_wait_ms": 1164.40325,
+        "total_proxy_requests": 4272,
+        "total_put_bytes": 282644,
+        "visits_median": 6.0,
+        "warmup_proxy_requests": 108,
+        "work_get_requests": 623,
+        "work_list_requests": 146,
+        "work_proxy_requests": 850,
+        "work_put_bytes": 124270,
+        "work_put_requests": 49,
+        "work_worker_cpu_s": 0.62,
+        "worker_exit_cpu_seconds": 2.738,
+        "worker_exit_peak_rss_bytes": 36028416
+      },
+      "pair": 0,
+      "phases": {
+        "close": {
+          "elapsed_ms": 159.101917,
+          "proxy": {
+            "operations": {
+              "DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "GET": {
+                "request_bytes": 0,
+                "requests": 10,
+                "response_bytes": 2248
+              },
+              "HEAD": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "LIST": {
+                "request_bytes": 0,
+                "requests": 1,
+                "response_bytes": 3022
+              },
+              "MULTI_DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "PUT": {
+                "request_bytes": 9252,
+                "requests": 4,
+                "response_bytes": 0
+              }
+            },
+            "put_request_bytes": 9252,
+            "request_bytes": 9252,
+            "requests": 15,
+            "response_bytes": 5270
+          }
+        },
+        "drain": {
+          "elapsed_ms": 17015.265542,
+          "proxy": {
+            "operations": {
+              "DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "GET": {
+                "request_bytes": 0,
+                "requests": 1713,
+                "response_bytes": 620572
+              },
+              "HEAD": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "LIST": {
+                "request_bytes": 0,
+                "requests": 543,
+                "response_bytes": 613341
+              },
+              "MULTI_DELETE": {
+                "request_bytes": 7672,
+                "requests": 43,
+                "response_bytes": 9951
+              },
+              "PUT": {
+                "request_bytes": 53828,
+                "requests": 35,
+                "response_bytes": 0
+              }
+            },
+            "put_request_bytes": 53828,
+            "request_bytes": 61500,
+            "requests": 2334,
+            "response_bytes": 1243864
+          }
+        },
+        "idle": {
+          "elapsed_ms": 8037.666625,
+          "proxy": {
+            "operations": {
+              "DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "GET": {
+                "request_bytes": 0,
+                "requests": 421,
+                "response_bytes": 124989
+              },
+              "HEAD": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "LIST": {
+                "request_bytes": 0,
+                "requests": 67,
+                "response_bytes": 70692
+              },
+              "MULTI_DELETE": {
+                "request_bytes": 2914,
+                "requests": 16,
+                "response_bytes": 3762
+              },
+              "PUT": {
+                "request_bytes": 504,
+                "requests": 4,
+                "response_bytes": 0
+              }
+            },
+            "put_request_bytes": 504,
+            "request_bytes": 3418,
+            "requests": 508,
+            "response_bytes": 199443
+          }
+        },
+        "recovery": {
+          "elapsed_ms": 2701.05525,
+          "proxy": {
+            "operations": {
+              "DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "GET": {
+                "request_bytes": 0,
+                "requests": 254,
+                "response_bytes": 210071
+              },
+              "HEAD": {
+                "request_bytes": 0,
+                "requests": 30,
+                "response_bytes": 0
+              },
+              "LIST": {
+                "request_bytes": 0,
+                "requests": 53,
+                "response_bytes": 125768
+              },
+              "MULTI_DELETE": {
+                "request_bytes": 3018,
+                "requests": 17,
+                "response_bytes": 3919
+              },
+              "PUT": {
+                "request_bytes": 33029,
+                "requests": 34,
+                "response_bytes": 0
+              }
+            },
+            "put_request_bytes": 33029,
+            "request_bytes": 36047,
+            "requests": 388,
+            "response_bytes": 339758
+          }
+        },
+        "warmup": {
+          "elapsed_ms": 624.646209,
+          "proxy": {
+            "operations": {
+              "DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "GET": {
+                "request_bytes": 0,
+                "requests": 57,
+                "response_bytes": 31367
+              },
+              "HEAD": {
+                "request_bytes": 0,
+                "requests": 9,
+                "response_bytes": 0
+              },
+              "LIST": {
+                "request_bytes": 0,
+                "requests": 23,
+                "response_bytes": 52030
+              },
+              "MULTI_DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "PUT": {
+                "request_bytes": 61761,
+                "requests": 19,
+                "response_bytes": 0
+              }
+            },
+            "put_request_bytes": 61761,
+            "request_bytes": 61761,
+            "requests": 108,
+            "response_bytes": 83397
+          }
+        },
+        "work": {
+          "elapsed_ms": 11379.148583,
+          "proxy": {
+            "operations": {
+              "DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "GET": {
+                "request_bytes": 0,
+                "requests": 623,
+                "response_bytes": 204150
+              },
+              "HEAD": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "LIST": {
+                "request_bytes": 0,
+                "requests": 146,
+                "response_bytes": 316378
+              },
+              "MULTI_DELETE": {
+                "request_bytes": 5580,
+                "requests": 32,
+                "response_bytes": 7276
+              },
+              "PUT": {
+                "request_bytes": 124270,
+                "requests": 49,
+                "response_bytes": 0
+              }
+            },
+            "put_request_bytes": 124270,
+            "request_bytes": 129850,
+            "requests": 850,
+            "response_bytes": 527804
+          }
+        }
+      },
+      "postgres_comparator": {
+        "connection_mode": "persistent_psql_unix_socket",
+        "distinguishing_2": {
+          "recompute_ms": {
+            "count": 2,
+            "max": 0.4,
+            "median": 0.36,
+            "min": 0.32,
+            "values": [
+              0.4,
+              0.32
+            ]
+          },
+          "tx_ms": {
+            "count": 2,
+            "max": 0.115,
+            "median": 0.1125,
+            "min": 0.11,
+            "values": [
+              0.115,
+              0.11
+            ]
+          }
+        },
+        "guarantees": "query_only_no_pi01_durability_or_delivery",
+        "index_created": "orders_customer_id_idx",
+        "matched_10": {
+          "recompute_ms": {
+            "count": 10,
+            "max": 0.839,
+            "median": 0.3895,
+            "min": 0.287,
+            "values": [
+              0.664,
+              0.371,
+              0.839,
+              0.317,
+              0.392,
+              0.452,
+              0.387,
+              0.306,
+              0.287,
+              0.59
+            ]
+          },
+          "tx_ms": {
+            "count": 10,
+            "max": 0.446,
+            "median": 0.1765,
+            "min": 0.153,
+            "values": [
+              0.446,
+              0.203,
+              0.339,
+              0.177,
+              0.2,
+              0.161,
+              0.176,
+              0.172,
+              0.153,
+              0.175
+            ]
+          }
+        },
+        "warm_cache_bias": true
+      },
+      "provenance": {
+        "binary_sha256": "26437ac98bb1def3cbc408851a9f24a0fbf56e7cd9a7c477b5c3a4237f67d5ea",
+        "docker_daemon_id": "d603234e-2e51-44cc-a405-055c0683ea8d",
+        "postgresql_settings_sha256": "5c07ee5cf774cbd4a27ee152c00d361ae10d163b9804ddbdc5671640b7178086",
+        "postgresql_version": "180007",
+        "silo_image": "pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329",
+        "source_revision": "7767dade37771383e0fa06ca4a34ff68bbf2d831",
+        "source_tree_sha256": "aa54e92753f433ceda39b44f37a478a7541414fb929a5f9a40d3d87059452100"
+      },
+      "reclamation_windows": [
+        {
+          "compacted_files": 1,
+          "eligible_objects": 0,
+          "l0_files": 1,
+          "reclaimed_wal": 7,
+          "settled_bytes": 22711,
+          "settled_objects": 9,
+          "unreferenced_bytes": 0,
+          "unreferenced_objects": 0,
+          "window": 1,
+          "written_wal": 8
+        },
+        {
+          "compacted_files": 1,
+          "eligible_objects": 0,
+          "l0_files": 1,
+          "reclaimed_wal": 9,
+          "settled_bytes": 15190,
+          "settled_objects": 7,
+          "unreferenced_bytes": 0,
+          "unreferenced_objects": 0,
+          "window": 2,
+          "written_wal": 9
+        },
+        {
+          "compacted_files": 1,
+          "eligible_objects": 0,
+          "l0_files": 2,
+          "reclaimed_wal": 9,
+          "settled_bytes": 26231,
+          "settled_objects": 10,
+          "unreferenced_bytes": 0,
+          "unreferenced_objects": 0,
+          "window": 3,
+          "written_wal": 10
+        }
+      ],
+      "status": "observed"
+    },
+    {
+      "arm": "large",
+      "case": "large-1",
+      "compaction_and_l0_removal_observed": true,
+      "issues": [],
+      "metrics": {
+        "activation_work": 27035576,
+        "affected_keys_median": 2.0,
+        "age_wait_ms": 1209.132125,
+        "commit_to_client_matched_ms": 269.169,
+        "commit_to_client_ms": 267.937,
+        "commit_to_read_matched_ms": 256.9275,
+        "commit_to_read_ms": 256.9275,
+        "copied_images_max": 32,
+        "copied_images_median": 31.0,
+        "drain_proxy_requests": 2363,
+        "drain_put_bytes": 53832,
+        "first_cold_update_client_ms": 268.116,
+        "first_cold_update_ms": 257.453,
+        "head_serialized_bytes": 41821,
+        "idle_proxy_bytes": 211939,
+        "idle_proxy_requests": 522,
+        "indexed_replace_ms": 28.129333,
+        "init_ready_ms": 423.877917,
+        "initial_snapshot_ms": 42.925958,
+        "inspect_plus_resume_ms": 1262.249709,
+        "inspect_stale_ms": 172.395917,
+        "low_709_wal_ids_used": 10,
+        "max_schedule_miss_ms": 10.039958,
+        "offline_drain_ms": 194.2895,
+        "pg_distinguishing_recompute_ms": 0.321,
+        "pg_distinguishing_tx_ms": 0.093,
+        "pg_matched_recompute_ms": 0.352,
+        "pg_matched_tx_ms": 0.16649999999999998,
+        "probes_median": 14.0,
+        "proxy_peak_bytes": 73997,
+        "proxy_peak_objects": 34,
+        "recovery_proxy_requests": 393,
+        "recovery_put_bytes": 33037,
+        "resume_ms": 1089.853792,
+        "scan_build_ms": 30.904333,
+        "settled_bytes_max": 26230,
+        "settled_objects_max": 10,
+        "total_ex_age_wait_ms": 1456.539209,
+        "total_proxy_requests": 4271,
+        "total_put_bytes": 282676,
+        "visits_median": 6.0,
+        "warmup_proxy_requests": 108,
+        "work_get_requests": 605,
+        "work_list_requests": 139,
+        "work_proxy_requests": 819,
+        "work_put_bytes": 124779,
+        "work_put_requests": 48,
+        "work_worker_cpu_s": 0.5700000000000002,
+        "worker_exit_cpu_seconds": 2.55,
+        "worker_exit_peak_rss_bytes": 36044800
+      },
+      "pair": 1,
+      "phases": {
+        "close": {
+          "elapsed_ms": 156.279792,
+          "proxy": {
+            "operations": {
+              "DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "GET": {
+                "request_bytes": 0,
+                "requests": 4,
+                "response_bytes": 559
+              },
+              "HEAD": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "LIST": {
+                "request_bytes": 0,
+                "requests": 1,
+                "response_bytes": 3022
+              },
+              "MULTI_DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "PUT": {
+                "request_bytes": 9260,
+                "requests": 4,
+                "response_bytes": 0
+              }
+            },
+            "put_request_bytes": 9260,
+            "request_bytes": 9260,
+            "requests": 9,
+            "response_bytes": 3581
+          }
+        },
+        "drain": {
+          "elapsed_ms": 16696.588042,
+          "proxy": {
+            "operations": {
+              "DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "GET": {
+                "request_bytes": 0,
+                "requests": 1724,
+                "response_bytes": 624986
+              },
+              "HEAD": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "LIST": {
+                "request_bytes": 0,
+                "requests": 547,
+                "response_bytes": 619976
+              },
+              "MULTI_DELETE": {
+                "request_bytes": 9590,
+                "requests": 54,
+                "response_bytes": 12452
+              },
+              "PUT": {
+                "request_bytes": 53832,
+                "requests": 38,
+                "response_bytes": 0
+              }
+            },
+            "put_request_bytes": 53832,
+            "request_bytes": 63422,
+            "requests": 2363,
+            "response_bytes": 1257414
+          }
+        },
+        "idle": {
+          "elapsed_ms": 8311.875416,
+          "proxy": {
+            "operations": {
+              "DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "GET": {
+                "request_bytes": 0,
+                "requests": 435,
+                "response_bytes": 128786
+              },
+              "HEAD": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "LIST": {
+                "request_bytes": 0,
+                "requests": 75,
+                "response_bytes": 78967
+              },
+              "MULTI_DELETE": {
+                "request_bytes": 1826,
+                "requests": 10,
+                "response_bytes": 2356
+              },
+              "PUT": {
+                "request_bytes": 4,
+                "requests": 2,
+                "response_bytes": 0
+              }
+            },
+            "put_request_bytes": 4,
+            "request_bytes": 1830,
+            "requests": 522,
+            "response_bytes": 210109
+          }
+        },
+        "recovery": {
+          "elapsed_ms": 2967.042541,
+          "proxy": {
+            "operations": {
+              "DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "GET": {
+                "request_bytes": 0,
+                "requests": 264,
+                "response_bytes": 213720
+              },
+              "HEAD": {
+                "request_bytes": 0,
+                "requests": 30,
+                "response_bytes": 0
+              },
+              "LIST": {
+                "request_bytes": 0,
+                "requests": 48,
+                "response_bytes": 120949
+              },
+              "MULTI_DELETE": {
+                "request_bytes": 3018,
+                "requests": 17,
+                "response_bytes": 3919
+              },
+              "PUT": {
+                "request_bytes": 33037,
+                "requests": 34,
+                "response_bytes": 0
+              }
+            },
+            "put_request_bytes": 33037,
+            "request_bytes": 36055,
+            "requests": 393,
+            "response_bytes": 338588
+          }
+        },
+        "warmup": {
+          "elapsed_ms": 607.564041,
+          "proxy": {
+            "operations": {
+              "DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "GET": {
+                "request_bytes": 0,
+                "requests": 57,
+                "response_bytes": 31367
+              },
+              "HEAD": {
+                "request_bytes": 0,
+                "requests": 9,
+                "response_bytes": 0
+              },
+              "LIST": {
+                "request_bytes": 0,
+                "requests": 23,
+                "response_bytes": 52030
+              },
+              "MULTI_DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "PUT": {
+                "request_bytes": 61764,
+                "requests": 19,
+                "response_bytes": 0
+              }
+            },
+            "put_request_bytes": 61764,
+            "request_bytes": 61764,
+            "requests": 108,
+            "response_bytes": 83397
+          }
+        },
+        "work": {
+          "elapsed_ms": 11336.846458,
+          "proxy": {
+            "operations": {
+              "DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "GET": {
+                "request_bytes": 0,
+                "requests": 605,
+                "response_bytes": 196936
+              },
+              "HEAD": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "LIST": {
+                "request_bytes": 0,
+                "requests": 139,
+                "response_bytes": 308103
+              },
+              "MULTI_DELETE": {
+                "request_bytes": 4750,
+                "requests": 27,
+                "response_bytes": 6181
+              },
+              "PUT": {
+                "request_bytes": 124779,
+                "requests": 48,
+                "response_bytes": 0
+              }
+            },
+            "put_request_bytes": 124779,
+            "request_bytes": 129529,
+            "requests": 819,
+            "response_bytes": 511220
+          }
+        }
+      },
+      "postgres_comparator": {
+        "connection_mode": "persistent_psql_unix_socket",
+        "distinguishing_2": {
+          "recompute_ms": {
+            "count": 2,
+            "max": 0.335,
+            "median": 0.321,
+            "min": 0.307,
+            "values": [
+              0.335,
+              0.307
+            ]
+          },
+          "tx_ms": {
+            "count": 2,
+            "max": 0.105,
+            "median": 0.093,
+            "min": 0.081,
+            "values": [
+              0.105,
+              0.081
+            ]
+          }
+        },
+        "guarantees": "query_only_no_pi01_durability_or_delivery",
+        "index_created": "orders_customer_id_idx",
+        "matched_10": {
+          "recompute_ms": {
+            "count": 10,
+            "max": 0.707,
+            "median": 0.352,
+            "min": 0.306,
+            "values": [
+              0.707,
+              0.374,
+              0.35,
+              0.38,
+              0.322,
+              0.317,
+              0.484,
+              0.354,
+              0.322,
+              0.306
+            ]
+          },
+          "tx_ms": {
+            "count": 10,
+            "max": 0.61,
+            "median": 0.16649999999999998,
+            "min": 0.13,
+            "values": [
+              0.61,
+              0.161,
+              0.224,
+              0.149,
+              0.145,
+              0.13,
+              0.316,
+              0.201,
+              0.172,
+              0.149
+            ]
+          }
+        },
+        "warm_cache_bias": true
+      },
+      "provenance": {
+        "binary_sha256": "26437ac98bb1def3cbc408851a9f24a0fbf56e7cd9a7c477b5c3a4237f67d5ea",
+        "docker_daemon_id": "d603234e-2e51-44cc-a405-055c0683ea8d",
+        "postgresql_settings_sha256": "5c07ee5cf774cbd4a27ee152c00d361ae10d163b9804ddbdc5671640b7178086",
+        "postgresql_version": "180007",
+        "silo_image": "pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329",
+        "source_revision": "7767dade37771383e0fa06ca4a34ff68bbf2d831",
+        "source_tree_sha256": "aa54e92753f433ceda39b44f37a478a7541414fb929a5f9a40d3d87059452100"
+      },
+      "reclamation_windows": [
+        {
+          "compacted_files": 1,
+          "eligible_objects": 0,
+          "l0_files": 1,
+          "reclaimed_wal": 7,
+          "settled_bytes": 22725,
+          "settled_objects": 9,
+          "unreferenced_bytes": 0,
+          "unreferenced_objects": 0,
+          "window": 1,
+          "written_wal": 8
+        },
+        {
+          "compacted_files": 1,
+          "eligible_objects": 0,
+          "l0_files": 1,
+          "reclaimed_wal": 9,
+          "settled_bytes": 15184,
+          "settled_objects": 7,
+          "unreferenced_bytes": 0,
+          "unreferenced_objects": 0,
+          "window": 2,
+          "written_wal": 9
+        },
+        {
+          "compacted_files": 1,
+          "eligible_objects": 0,
+          "l0_files": 2,
+          "reclaimed_wal": 9,
+          "settled_bytes": 26230,
+          "settled_objects": 10,
+          "unreferenced_bytes": 0,
+          "unreferenced_objects": 0,
+          "window": 3,
+          "written_wal": 10
+        }
+      ],
+      "status": "observed"
+    },
+    {
+      "arm": "small",
+      "case": "small-1",
+      "compaction_and_l0_removal_observed": true,
+      "issues": [],
+      "metrics": {
+        "activation_work": 22408939,
+        "affected_keys_median": 2.0,
+        "age_wait_ms": 1210.018208,
+        "commit_to_client_matched_ms": 258.938,
+        "commit_to_client_ms": 258.938,
+        "commit_to_read_matched_ms": 248.4615,
+        "commit_to_read_ms": 248.4615,
+        "copied_images_max": 6,
+        "copied_images_median": 5.0,
+        "drain_proxy_requests": 2333,
+        "drain_put_bytes": 38882,
+        "first_cold_update_client_ms": 248.856,
+        "first_cold_update_ms": 238.697,
+        "head_serialized_bytes": 27160,
+        "idle_proxy_bytes": 225390,
+        "idle_proxy_requests": 553,
+        "indexed_replace_ms": 28.432208,
+        "init_ready_ms": 425.08375,
+        "initial_snapshot_ms": 39.202333,
+        "inspect_plus_resume_ms": 970.070625,
+        "inspect_stale_ms": 174.843,
+        "low_709_wal_ids_used": 10,
+        "max_schedule_miss_ms": 9.523375,
+        "offline_drain_ms": 185.314708,
+        "pg_distinguishing_recompute_ms": 0.40549999999999997,
+        "pg_distinguishing_tx_ms": 0.1,
+        "pg_matched_recompute_ms": 0.311,
+        "pg_matched_tx_ms": 0.152,
+        "probes_median": 14.0,
+        "proxy_peak_bytes": 36560,
+        "proxy_peak_objects": 34,
+        "recovery_proxy_requests": 364,
+        "recovery_put_bytes": 27642,
+        "resume_ms": 795.227625,
+        "scan_build_ms": 29.25875,
+        "settled_bytes_max": 17129,
+        "settled_objects_max": 10,
+        "total_ex_age_wait_ms": 1155.385333,
+        "total_proxy_requests": 4294,
+        "total_put_bytes": 186611,
+        "visits_median": 6.0,
+        "warmup_proxy_requests": 110,
+        "work_get_requests": 623,
+        "work_list_requests": 148,
+        "work_proxy_requests": 852,
+        "work_put_bytes": 85759,
+        "work_put_requests": 49,
+        "work_worker_cpu_s": 0.6000000000000002,
+        "worker_exit_cpu_seconds": 2.564,
+        "worker_exit_peak_rss_bytes": 35782656
+      },
+      "pair": 1,
+      "phases": {
+        "close": {
+          "elapsed_ms": 172.781334,
+          "proxy": {
+            "operations": {
+              "DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "GET": {
+                "request_bytes": 0,
+                "requests": 4,
+                "response_bytes": 559
+              },
+              "HEAD": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "LIST": {
+                "request_bytes": 0,
+                "requests": 1,
+                "response_bytes": 3022
+              },
+              "MULTI_DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "PUT": {
+                "request_bytes": 6816,
+                "requests": 4,
+                "response_bytes": 0
+              }
+            },
+            "put_request_bytes": 6816,
+            "request_bytes": 6816,
+            "requests": 9,
+            "response_bytes": 3581
+          }
+        },
+        "drain": {
+          "elapsed_ms": 16767.252458,
+          "proxy": {
+            "operations": {
+              "DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "GET": {
+                "request_bytes": 0,
+                "requests": 1716,
+                "response_bytes": 584514
+              },
+              "HEAD": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "LIST": {
+                "request_bytes": 0,
+                "requests": 538,
+                "response_bytes": 604640
+              },
+              "MULTI_DELETE": {
+                "request_bytes": 7672,
+                "requests": 43,
+                "response_bytes": 9951
+              },
+              "PUT": {
+                "request_bytes": 38882,
+                "requests": 36,
+                "response_bytes": 0
+              }
+            },
+            "put_request_bytes": 38882,
+            "request_bytes": 46554,
+            "requests": 2333,
+            "response_bytes": 1199105
+          }
+        },
+        "idle": {
+          "elapsed_ms": 8480.991958,
+          "proxy": {
+            "operations": {
+              "DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "GET": {
+                "request_bytes": 0,
+                "requests": 453,
+                "response_bytes": 134230
+              },
+              "HEAD": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "LIST": {
+                "request_bytes": 0,
+                "requests": 80,
+                "response_bytes": 83980
+              },
+              "MULTI_DELETE": {
+                "request_bytes": 2914,
+                "requests": 16,
+                "response_bytes": 3762
+              },
+              "PUT": {
+                "request_bytes": 504,
+                "requests": 4,
+                "response_bytes": 0
+              }
+            },
+            "put_request_bytes": 504,
+            "request_bytes": 3418,
+            "requests": 553,
+            "response_bytes": 221972
+          }
+        },
+        "recovery": {
+          "elapsed_ms": 2674.943084,
+          "proxy": {
+            "operations": {
+              "DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "GET": {
+                "request_bytes": 0,
+                "requests": 236,
+                "response_bytes": 151690
+              },
+              "HEAD": {
+                "request_bytes": 0,
+                "requests": 30,
+                "response_bytes": 0
+              },
+              "LIST": {
+                "request_bytes": 0,
+                "requests": 47,
+                "response_bytes": 117815
+              },
+              "MULTI_DELETE": {
+                "request_bytes": 3018,
+                "requests": 17,
+                "response_bytes": 3919
+              },
+              "PUT": {
+                "request_bytes": 27642,
+                "requests": 34,
+                "response_bytes": 0
+              }
+            },
+            "put_request_bytes": 27642,
+            "request_bytes": 30660,
+            "requests": 364,
+            "response_bytes": 273424
+          }
+        },
+        "warmup": {
+          "elapsed_ms": 612.177916,
+          "proxy": {
+            "operations": {
+              "DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "GET": {
+                "request_bytes": 0,
+                "requests": 59,
+                "response_bytes": 32589
+              },
+              "HEAD": {
+                "request_bytes": 0,
+                "requests": 9,
+                "response_bytes": 0
+              },
+              "LIST": {
+                "request_bytes": 0,
+                "requests": 23,
+                "response_bytes": 52030
+              },
+              "MULTI_DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "PUT": {
+                "request_bytes": 27008,
+                "requests": 19,
+                "response_bytes": 0
+              }
+            },
+            "put_request_bytes": 27008,
+            "request_bytes": 27008,
+            "requests": 110,
+            "response_bytes": 84619
+          }
+        },
+        "work": {
+          "elapsed_ms": 11341.2015,
+          "proxy": {
+            "operations": {
+              "DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "GET": {
+                "request_bytes": 0,
+                "requests": 623,
+                "response_bytes": 194153
+              },
+              "HEAD": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "LIST": {
+                "request_bytes": 0,
+                "requests": 148,
+                "response_bytes": 310783
+              },
+              "MULTI_DELETE": {
+                "request_bytes": 5580,
+                "requests": 32,
+                "response_bytes": 7276
+              },
+              "PUT": {
+                "request_bytes": 85759,
+                "requests": 49,
+                "response_bytes": 0
+              }
+            },
+            "put_request_bytes": 85759,
+            "request_bytes": 91339,
+            "requests": 852,
+            "response_bytes": 512212
+          }
+        }
+      },
+      "postgres_comparator": {
+        "connection_mode": "persistent_psql_unix_socket",
+        "distinguishing_2": {
+          "recompute_ms": {
+            "count": 2,
+            "max": 0.41,
+            "median": 0.40549999999999997,
+            "min": 0.401,
+            "values": [
+              0.41,
+              0.401
+            ]
+          },
+          "tx_ms": {
+            "count": 2,
+            "max": 0.123,
+            "median": 0.1,
+            "min": 0.077,
+            "values": [
+              0.077,
+              0.123
+            ]
+          }
+        },
+        "guarantees": "query_only_no_pi01_durability_or_delivery",
+        "index_created": "orders_customer_id_idx",
+        "matched_10": {
+          "recompute_ms": {
+            "count": 10,
+            "max": 0.725,
+            "median": 0.311,
+            "min": 0.277,
+            "values": [
+              0.725,
+              0.43,
+              0.351,
+              0.429,
+              0.317,
+              0.305,
+              0.289,
+              0.288,
+              0.279,
+              0.277
+            ]
+          },
+          "tx_ms": {
+            "count": 10,
+            "max": 0.596,
+            "median": 0.152,
+            "min": 0.126,
+            "values": [
+              0.596,
+              0.168,
+              0.148,
+              0.175,
+              0.146,
+              0.156,
+              0.134,
+              0.182,
+              0.139,
+              0.126
+            ]
+          }
+        },
+        "warm_cache_bias": true
+      },
+      "provenance": {
+        "binary_sha256": "26437ac98bb1def3cbc408851a9f24a0fbf56e7cd9a7c477b5c3a4237f67d5ea",
+        "docker_daemon_id": "d603234e-2e51-44cc-a405-055c0683ea8d",
+        "postgresql_settings_sha256": "5c07ee5cf774cbd4a27ee152c00d361ae10d163b9804ddbdc5671640b7178086",
+        "postgresql_version": "180007",
+        "silo_image": "pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329",
+        "source_revision": "7767dade37771383e0fa06ca4a34ff68bbf2d831",
+        "source_tree_sha256": "aa54e92753f433ceda39b44f37a478a7541414fb929a5f9a40d3d87059452100"
+      },
+      "reclamation_windows": [
+        {
+          "compacted_files": 1,
+          "eligible_objects": 0,
+          "l0_files": 1,
+          "reclaimed_wal": 7,
+          "settled_bytes": 14948,
+          "settled_objects": 9,
+          "unreferenced_bytes": 0,
+          "unreferenced_objects": 0,
+          "window": 1,
+          "written_wal": 8
+        },
+        {
+          "compacted_files": 1,
+          "eligible_objects": 0,
+          "l0_files": 1,
+          "reclaimed_wal": 9,
+          "settled_bytes": 9805,
+          "settled_objects": 7,
+          "unreferenced_bytes": 0,
+          "unreferenced_objects": 0,
+          "window": 2,
+          "written_wal": 9
+        },
+        {
+          "compacted_files": 1,
+          "eligible_objects": 0,
+          "l0_files": 2,
+          "reclaimed_wal": 9,
+          "settled_bytes": 17129,
+          "settled_objects": 10,
+          "unreferenced_bytes": 0,
+          "unreferenced_objects": 0,
+          "window": 3,
+          "written_wal": 10
+        }
+      ],
+      "status": "observed"
+    },
+    {
+      "arm": "small",
+      "case": "small-2",
+      "compaction_and_l0_removal_observed": true,
+      "issues": [],
+      "metrics": {
+        "activation_work": 22408821,
+        "affected_keys_median": 2.0,
+        "age_wait_ms": 1210.027833,
+        "commit_to_client_matched_ms": 263.6355,
+        "commit_to_client_ms": 263.461,
+        "commit_to_read_matched_ms": 247.99349999999998,
+        "commit_to_read_ms": 248.832,
+        "copied_images_max": 6,
+        "copied_images_median": 5.0,
+        "drain_proxy_requests": 2325,
+        "drain_put_bytes": 38838,
+        "first_cold_update_client_ms": 266.215,
+        "first_cold_update_ms": 255.56,
+        "head_serialized_bytes": 27183,
+        "idle_proxy_bytes": 233579,
+        "idle_proxy_requests": 570,
+        "indexed_replace_ms": 27.435416,
+        "init_ready_ms": 423.592583,
+        "initial_snapshot_ms": 40.987375,
+        "inspect_plus_resume_ms": 981.551333,
+        "inspect_stale_ms": 175.284083,
+        "low_709_wal_ids_used": 10,
+        "max_schedule_miss_ms": 10.02375,
+        "offline_drain_ms": 204.260166,
+        "pg_distinguishing_recompute_ms": 0.30500000000000005,
+        "pg_distinguishing_tx_ms": 0.105,
+        "pg_matched_recompute_ms": 0.311,
+        "pg_matched_tx_ms": 0.1485,
+        "probes_median": 14.0,
+        "proxy_peak_bytes": 36566,
+        "proxy_peak_objects": 34,
+        "recovery_proxy_requests": 370,
+        "recovery_put_bytes": 27651,
+        "resume_ms": 806.26725,
+        "scan_build_ms": 29.627917,
+        "settled_bytes_max": 17119,
+        "settled_objects_max": 10,
+        "total_ex_age_wait_ms": 1185.811499,
+        "total_proxy_requests": 4308,
+        "total_put_bytes": 186637,
+        "visits_median": 6.0,
+        "warmup_proxy_requests": 108,
+        "work_get_requests": 629,
+        "work_list_requests": 148,
+        "work_proxy_requests": 858,
+        "work_put_bytes": 85814,
+        "work_put_requests": 49,
+        "work_worker_cpu_s": 0.5900000000000002,
+        "worker_exit_cpu_seconds": 2.5540000000000003,
+        "worker_exit_peak_rss_bytes": 35864576
+      },
+      "pair": 2,
+      "phases": {
+        "close": {
+          "elapsed_ms": 149.821375,
+          "proxy": {
+            "operations": {
+              "DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "GET": {
+                "request_bytes": 0,
+                "requests": 10,
+                "response_bytes": 2248
+              },
+              "HEAD": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "LIST": {
+                "request_bytes": 0,
+                "requests": 1,
+                "response_bytes": 3022
+              },
+              "MULTI_DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "PUT": {
+                "request_bytes": 6820,
+                "requests": 4,
+                "response_bytes": 0
+              }
+            },
+            "put_request_bytes": 6820,
+            "request_bytes": 6820,
+            "requests": 15,
+            "response_bytes": 5270
+          }
+        },
+        "drain": {
+          "elapsed_ms": 16655.163083,
+          "proxy": {
+            "operations": {
+              "DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "GET": {
+                "request_bytes": 0,
+                "requests": 1706,
+                "response_bytes": 581949
+              },
+              "HEAD": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "LIST": {
+                "request_bytes": 0,
+                "requests": 541,
+                "response_bytes": 604952
+              },
+              "MULTI_DELETE": {
+                "request_bytes": 7672,
+                "requests": 43,
+                "response_bytes": 9951
+              },
+              "PUT": {
+                "request_bytes": 38838,
+                "requests": 35,
+                "response_bytes": 0
+              }
+            },
+            "put_request_bytes": 38838,
+            "request_bytes": 46510,
+            "requests": 2325,
+            "response_bytes": 1196852
+          }
+        },
+        "idle": {
+          "elapsed_ms": 8512.565542,
+          "proxy": {
+            "operations": {
+              "DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "GET": {
+                "request_bytes": 0,
+                "requests": 466,
+                "response_bytes": 137552
+              },
+              "HEAD": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "LIST": {
+                "request_bytes": 0,
+                "requests": 84,
+                "response_bytes": 88847
+              },
+              "MULTI_DELETE": {
+                "request_bytes": 2914,
+                "requests": 16,
+                "response_bytes": 3762
+              },
+              "PUT": {
+                "request_bytes": 504,
+                "requests": 4,
+                "response_bytes": 0
+              }
+            },
+            "put_request_bytes": 504,
+            "request_bytes": 3418,
+            "requests": 570,
+            "response_bytes": 230161
+          }
+        },
+        "recovery": {
+          "elapsed_ms": 2696.363083,
+          "proxy": {
+            "operations": {
+              "DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "GET": {
+                "request_bytes": 0,
+                "requests": 242,
+                "response_bytes": 153362
+              },
+              "HEAD": {
+                "request_bytes": 0,
+                "requests": 30,
+                "response_bytes": 0
+              },
+              "LIST": {
+                "request_bytes": 0,
+                "requests": 47,
+                "response_bytes": 117815
+              },
+              "MULTI_DELETE": {
+                "request_bytes": 3018,
+                "requests": 17,
+                "response_bytes": 3919
+              },
+              "PUT": {
+                "request_bytes": 27651,
+                "requests": 34,
+                "response_bytes": 0
+              }
+            },
+            "put_request_bytes": 27651,
+            "request_bytes": 30669,
+            "requests": 370,
+            "response_bytes": 275096
+          }
+        },
+        "warmup": {
+          "elapsed_ms": 609.926292,
+          "proxy": {
+            "operations": {
+              "DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "GET": {
+                "request_bytes": 0,
+                "requests": 57,
+                "response_bytes": 31480
+              },
+              "HEAD": {
+                "request_bytes": 0,
+                "requests": 9,
+                "response_bytes": 0
+              },
+              "LIST": {
+                "request_bytes": 0,
+                "requests": 23,
+                "response_bytes": 52030
+              },
+              "MULTI_DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "PUT": {
+                "request_bytes": 27010,
+                "requests": 19,
+                "response_bytes": 0
+              }
+            },
+            "put_request_bytes": 27010,
+            "request_bytes": 27010,
+            "requests": 108,
+            "response_bytes": 83510
+          }
+        },
+        "work": {
+          "elapsed_ms": 11316.186542,
+          "proxy": {
+            "operations": {
+              "DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "GET": {
+                "request_bytes": 0,
+                "requests": 629,
+                "response_bytes": 195862
+              },
+              "HEAD": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "LIST": {
+                "request_bytes": 0,
+                "requests": 148,
+                "response_bytes": 315241
+              },
+              "MULTI_DELETE": {
+                "request_bytes": 5580,
+                "requests": 32,
+                "response_bytes": 7276
+              },
+              "PUT": {
+                "request_bytes": 85814,
+                "requests": 49,
+                "response_bytes": 0
+              }
+            },
+            "put_request_bytes": 85814,
+            "request_bytes": 91394,
+            "requests": 858,
+            "response_bytes": 518379
+          }
+        }
+      },
+      "postgres_comparator": {
+        "connection_mode": "persistent_psql_unix_socket",
+        "distinguishing_2": {
+          "recompute_ms": {
+            "count": 2,
+            "max": 0.334,
+            "median": 0.30500000000000005,
+            "min": 0.276,
+            "values": [
+              0.334,
+              0.276
+            ]
+          },
+          "tx_ms": {
+            "count": 2,
+            "max": 0.122,
+            "median": 0.105,
+            "min": 0.088,
+            "values": [
+              0.122,
+              0.088
+            ]
+          }
+        },
+        "guarantees": "query_only_no_pi01_durability_or_delivery",
+        "index_created": "orders_customer_id_idx",
+        "matched_10": {
+          "recompute_ms": {
+            "count": 10,
+            "max": 0.82,
+            "median": 0.311,
+            "min": 0.277,
+            "values": [
+              0.82,
+              0.402,
+              0.311,
+              0.311,
+              0.31,
+              0.294,
+              0.284,
+              0.277,
+              0.535,
+              0.469
+            ]
+          },
+          "tx_ms": {
+            "count": 10,
+            "max": 0.596,
+            "median": 0.1485,
+            "min": 0.127,
+            "values": [
+              0.596,
+              0.235,
+              0.153,
+              0.153,
+              0.144,
+              0.14,
+              0.127,
+              0.132,
+              0.133,
+              0.214
+            ]
+          }
+        },
+        "warm_cache_bias": true
+      },
+      "provenance": {
+        "binary_sha256": "26437ac98bb1def3cbc408851a9f24a0fbf56e7cd9a7c477b5c3a4237f67d5ea",
+        "docker_daemon_id": "d603234e-2e51-44cc-a405-055c0683ea8d",
+        "postgresql_settings_sha256": "5c07ee5cf774cbd4a27ee152c00d361ae10d163b9804ddbdc5671640b7178086",
+        "postgresql_version": "180007",
+        "silo_image": "pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329",
+        "source_revision": "7767dade37771383e0fa06ca4a34ff68bbf2d831",
+        "source_tree_sha256": "aa54e92753f433ceda39b44f37a478a7541414fb929a5f9a40d3d87059452100"
+      },
+      "reclamation_windows": [
+        {
+          "compacted_files": 1,
+          "eligible_objects": 0,
+          "l0_files": 1,
+          "reclaimed_wal": 7,
+          "settled_bytes": 14942,
+          "settled_objects": 9,
+          "unreferenced_bytes": 0,
+          "unreferenced_objects": 0,
+          "window": 1,
+          "written_wal": 8
+        },
+        {
+          "compacted_files": 1,
+          "eligible_objects": 0,
+          "l0_files": 1,
+          "reclaimed_wal": 9,
+          "settled_bytes": 9796,
+          "settled_objects": 7,
+          "unreferenced_bytes": 0,
+          "unreferenced_objects": 0,
+          "window": 2,
+          "written_wal": 9
+        },
+        {
+          "compacted_files": 1,
+          "eligible_objects": 0,
+          "l0_files": 2,
+          "reclaimed_wal": 9,
+          "settled_bytes": 17119,
+          "settled_objects": 10,
+          "unreferenced_bytes": 0,
+          "unreferenced_objects": 0,
+          "window": 3,
+          "written_wal": 10
+        }
+      ],
+      "status": "observed"
+    },
+    {
+      "arm": "large",
+      "case": "large-2",
+      "compaction_and_l0_removal_observed": true,
+      "issues": [],
+      "metrics": {
+        "activation_work": 27035710,
+        "affected_keys_median": 2.0,
+        "age_wait_ms": 1201.381541,
+        "commit_to_client_matched_ms": 262.9,
+        "commit_to_client_ms": 263.872,
+        "commit_to_read_matched_ms": 250.85250000000002,
+        "commit_to_read_ms": 252.548,
+        "copied_images_max": 32,
+        "copied_images_median": 31.0,
+        "drain_proxy_requests": 2330,
+        "drain_put_bytes": 53856,
+        "first_cold_update_client_ms": 270.419,
+        "first_cold_update_ms": 259.946,
+        "head_serialized_bytes": 41798,
+        "idle_proxy_bytes": 231436,
+        "idle_proxy_requests": 559,
+        "indexed_replace_ms": 27.587125,
+        "init_ready_ms": 423.068583,
+        "initial_snapshot_ms": 41.005375,
+        "inspect_plus_resume_ms": 971.265917,
+        "inspect_stale_ms": 176.9815,
+        "low_709_wal_ids_used": 10,
+        "max_schedule_miss_ms": 10.029334,
+        "offline_drain_ms": 200.260709,
+        "pg_distinguishing_recompute_ms": 0.3315,
+        "pg_distinguishing_tx_ms": 0.093,
+        "pg_matched_recompute_ms": 0.346,
+        "pg_matched_tx_ms": 0.176,
+        "probes_median": 14.0,
+        "proxy_peak_bytes": 74015,
+        "proxy_peak_objects": 34,
+        "recovery_proxy_requests": 376,
+        "recovery_put_bytes": 33027,
+        "resume_ms": 794.284417,
+        "scan_build_ms": 29.955959,
+        "settled_bytes_max": 26247,
+        "settled_objects_max": 10,
+        "total_ex_age_wait_ms": 1171.526626,
+        "total_proxy_requests": 4295,
+        "total_put_bytes": 282699,
+        "visits_median": 6.0,
+        "warmup_proxy_requests": 108,
+        "work_get_requests": 633,
+        "work_list_requests": 148,
+        "work_proxy_requests": 862,
+        "work_put_bytes": 124257,
+        "work_put_requests": 49,
+        "work_worker_cpu_s": 0.6000000000000002,
+        "worker_exit_cpu_seconds": 2.59,
+        "worker_exit_peak_rss_bytes": 36012032
+      },
+      "pair": 2,
+      "phases": {
+        "close": {
+          "elapsed_ms": 164.436792,
+          "proxy": {
+            "operations": {
+              "DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "GET": {
+                "request_bytes": 0,
+                "requests": 4,
+                "response_bytes": 559
+              },
+              "HEAD": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "LIST": {
+                "request_bytes": 0,
+                "requests": 1,
+                "response_bytes": 3022
+              },
+              "MULTI_DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "PUT": {
+                "request_bytes": 9260,
+                "requests": 4,
+                "response_bytes": 0
+              }
+            },
+            "put_request_bytes": 9260,
+            "request_bytes": 9260,
+            "requests": 9,
+            "response_bytes": 3581
+          }
+        },
+        "drain": {
+          "elapsed_ms": 16805.89354,
+          "proxy": {
+            "operations": {
+              "DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "GET": {
+                "request_bytes": 0,
+                "requests": 1710,
+                "response_bytes": 622176
+              },
+              "HEAD": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "LIST": {
+                "request_bytes": 0,
+                "requests": 541,
+                "response_bytes": 603848
+              },
+              "MULTI_DELETE": {
+                "request_bytes": 7672,
+                "requests": 43,
+                "response_bytes": 9951
+              },
+              "PUT": {
+                "request_bytes": 53856,
+                "requests": 36,
+                "response_bytes": 0
+              }
+            },
+            "put_request_bytes": 53856,
+            "request_bytes": 61528,
+            "requests": 2330,
+            "response_bytes": 1235975
+          }
+        },
+        "idle": {
+          "elapsed_ms": 8489.231333,
+          "proxy": {
+            "operations": {
+              "DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "GET": {
+                "request_bytes": 0,
+                "requests": 455,
+                "response_bytes": 134569
+              },
+              "HEAD": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "LIST": {
+                "request_bytes": 0,
+                "requests": 84,
+                "response_bytes": 89687
+              },
+              "MULTI_DELETE": {
+                "request_bytes": 2914,
+                "requests": 16,
+                "response_bytes": 3762
+              },
+              "PUT": {
+                "request_bytes": 504,
+                "requests": 4,
+                "response_bytes": 0
+              }
+            },
+            "put_request_bytes": 504,
+            "request_bytes": 3418,
+            "requests": 559,
+            "response_bytes": 228018
+          }
+        },
+        "recovery": {
+          "elapsed_ms": 2664.743708,
+          "proxy": {
+            "operations": {
+              "DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "GET": {
+                "request_bytes": 0,
+                "requests": 248,
+                "response_bytes": 208527
+              },
+              "HEAD": {
+                "request_bytes": 0,
+                "requests": 30,
+                "response_bytes": 0
+              },
+              "LIST": {
+                "request_bytes": 0,
+                "requests": 47,
+                "response_bytes": 117815
+              },
+              "MULTI_DELETE": {
+                "request_bytes": 3018,
+                "requests": 17,
+                "response_bytes": 3919
+              },
+              "PUT": {
+                "request_bytes": 33027,
+                "requests": 34,
+                "response_bytes": 0
+              }
+            },
+            "put_request_bytes": 33027,
+            "request_bytes": 36045,
+            "requests": 376,
+            "response_bytes": 330261
+          }
+        },
+        "warmup": {
+          "elapsed_ms": 606.376666,
+          "proxy": {
+            "operations": {
+              "DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "GET": {
+                "request_bytes": 0,
+                "requests": 57,
+                "response_bytes": 31367
+              },
+              "HEAD": {
+                "request_bytes": 0,
+                "requests": 9,
+                "response_bytes": 0
+              },
+              "LIST": {
+                "request_bytes": 0,
+                "requests": 23,
+                "response_bytes": 52030
+              },
+              "MULTI_DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "PUT": {
+                "request_bytes": 61795,
+                "requests": 19,
+                "response_bytes": 0
+              }
+            },
+            "put_request_bytes": 61795,
+            "request_bytes": 61795,
+            "requests": 108,
+            "response_bytes": 83397
+          }
+        },
+        "work": {
+          "elapsed_ms": 11324.105625,
+          "proxy": {
+            "operations": {
+              "DELETE": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "GET": {
+                "request_bytes": 0,
+                "requests": 633,
+                "response_bytes": 207587
+              },
+              "HEAD": {
+                "request_bytes": 0,
+                "requests": 0,
+                "response_bytes": 0
+              },
+              "LIST": {
+                "request_bytes": 0,
+                "requests": 148,
+                "response_bytes": 311862
+              },
+              "MULTI_DELETE": {
+                "request_bytes": 5580,
+                "requests": 32,
+                "response_bytes": 7276
+              },
+              "PUT": {
+                "request_bytes": 124257,
+                "requests": 49,
+                "response_bytes": 0
+              }
+            },
+            "put_request_bytes": 124257,
+            "request_bytes": 129837,
+            "requests": 862,
+            "response_bytes": 526725
+          }
+        }
+      },
+      "postgres_comparator": {
+        "connection_mode": "persistent_psql_unix_socket",
+        "distinguishing_2": {
+          "recompute_ms": {
+            "count": 2,
+            "max": 0.342,
+            "median": 0.3315,
+            "min": 0.321,
+            "values": [
+              0.321,
+              0.342
+            ]
+          },
+          "tx_ms": {
+            "count": 2,
+            "max": 0.097,
+            "median": 0.093,
+            "min": 0.089,
+            "values": [
+              0.097,
+              0.089
+            ]
+          }
+        },
+        "guarantees": "query_only_no_pi01_durability_or_delivery",
+        "index_created": "orders_customer_id_idx",
+        "matched_10": {
+          "recompute_ms": {
+            "count": 10,
+            "max": 0.713,
+            "median": 0.346,
+            "min": 0.282,
+            "values": [
+              0.713,
+              0.379,
+              0.312,
+              0.382,
+              0.282,
+              0.334,
+              0.329,
+              0.311,
+              0.372,
+              0.358
+            ]
+          },
+          "tx_ms": {
+            "count": 10,
+            "max": 0.613,
+            "median": 0.176,
+            "min": 0.135,
+            "values": [
+              0.613,
+              0.173,
+              0.171,
+              0.141,
+              0.192,
+              0.179,
+              0.217,
+              0.201,
+              0.135,
+              0.168
+            ]
+          }
+        },
+        "warm_cache_bias": true
+      },
+      "provenance": {
+        "binary_sha256": "26437ac98bb1def3cbc408851a9f24a0fbf56e7cd9a7c477b5c3a4237f67d5ea",
+        "docker_daemon_id": "d603234e-2e51-44cc-a405-055c0683ea8d",
+        "postgresql_settings_sha256": "5c07ee5cf774cbd4a27ee152c00d361ae10d163b9804ddbdc5671640b7178086",
+        "postgresql_version": "180007",
+        "silo_image": "pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329",
+        "source_revision": "7767dade37771383e0fa06ca4a34ff68bbf2d831",
+        "source_tree_sha256": "aa54e92753f433ceda39b44f37a478a7541414fb929a5f9a40d3d87059452100"
+      },
+      "reclamation_windows": [
+        {
+          "compacted_files": 1,
+          "eligible_objects": 0,
+          "l0_files": 1,
+          "reclaimed_wal": 7,
+          "settled_bytes": 22728,
+          "settled_objects": 9,
+          "unreferenced_bytes": 0,
+          "unreferenced_objects": 0,
+          "window": 1,
+          "written_wal": 8
+        },
+        {
+          "compacted_files": 1,
+          "eligible_objects": 0,
+          "l0_files": 1,
+          "reclaimed_wal": 9,
+          "settled_bytes": 15202,
+          "settled_objects": 7,
+          "unreferenced_bytes": 0,
+          "unreferenced_objects": 0,
+          "window": 2,
+          "written_wal": 9
+        },
+        {
+          "compacted_files": 1,
+          "eligible_objects": 0,
+          "l0_files": 2,
+          "reclaimed_wal": 9,
+          "settled_bytes": 26247,
+          "settled_objects": 10,
+          "unreferenced_bytes": 0,
+          "unreferenced_objects": 0,
+          "window": 3,
+          "written_wal": 10
+        }
+      ],
+      "status": "observed"
+    }
+  ],
+  "pair_comparisons": {
+    "activation_work": {
+      "delta_per_row_slope": 177957.26923076922,
+      "deltas": [
+        4626907,
+        4626637,
+        4626889
+      ],
+      "large": [
+        27035530,
+        27035576,
+        27035710
+      ],
+      "large_median": 27035576,
+      "large_over_small_median_ratio": 1.2064702556194278,
+      "max_delta": 4626907,
+      "median_delta": 4626889,
+      "min_delta": 4626637,
+      "per_pair_slopes": [
+        177957.96153846153,
+        177947.57692307694,
+        177957.26923076922
+      ],
+      "rel_deltas": [
+        0.20647886306981023,
+        0.2064639026417092,
+        0.20647623540747637
+      ],
+      "sign_agrees": true,
+      "small": [
+        22408623,
+        22408939,
+        22408821
+      ],
+      "small_median": 22408821
+    },
+    "affected_keys_median": {
+      "delta_per_row_slope": 0.0,
+      "deltas": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "large": [
+        2.0,
+        2.0,
+        2.0
+      ],
+      "large_median": 2.0,
+      "large_over_small_median_ratio": 1.0,
+      "max_delta": 0.0,
+      "median_delta": 0.0,
+      "min_delta": 0.0,
+      "per_pair_slopes": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "rel_deltas": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "sign_agrees": true,
+      "small": [
+        2.0,
+        2.0,
+        2.0
+      ],
+      "small_median": 2.0
+    },
+    "age_wait_ms": {
+      "delta_per_row_slope": -0.034080115384610435,
+      "deltas": [
+        4.344083000000182,
+        -0.8860829999998714,
+        -8.64629200000013
+      ],
+      "large": [
+        1210.032875,
+        1209.132125,
+        1201.381541
+      ],
+      "large_median": 1209.132125,
+      "large_over_small_median_ratio": 0.9992677110194362,
+      "max_delta": 4.344083000000182,
+      "median_delta": -0.8860829999998714,
+      "min_delta": -8.64629200000013,
+      "per_pair_slopes": [
+        0.1670801153846224,
+        -0.034080115384610435,
+        -0.3325496923076973
+      ],
+      "rel_deltas": [
+        0.0036029886226230947,
+        -0.00073228898056373,
+        -0.0071455315028279434
+      ],
+      "sign_agrees": false,
+      "small": [
+        1205.688792,
+        1210.018208,
+        1210.027833
+      ],
+      "small_median": 1210.018208
+    },
+    "commit_to_client_matched_ms": {
+      "delta_per_row_slope": 0.040480769230769584,
+      "deltas": [
+        1.052500000000009,
+        10.230999999999995,
+        -0.7355000000000018
+      ],
+      "large": [
+        266.17449999999997,
+        269.169,
+        262.9
+      ],
+      "large_median": 266.17449999999997,
+      "large_over_small_median_ratio": 1.0096307212040867,
+      "max_delta": 10.230999999999995,
+      "median_delta": 1.052500000000009,
+      "min_delta": -0.7355000000000018,
+      "per_pair_slopes": [
+        0.040480769230769584,
+        0.3934999999999998,
+        -0.02828846153846161
+      ],
+      "rel_deltas": [
+        0.003969870474724879,
+        0.039511388826668915,
+        -0.0027898367253272106
+      ],
+      "sign_agrees": false,
+      "small": [
+        265.12199999999996,
+        258.938,
+        263.6355
+      ],
+      "small_median": 263.6355
+    },
+    "commit_to_client_ms": {
+      "delta_per_row_slope": 0.01580769230769236,
+      "deltas": [
+        -4.300999999999988,
+        8.999000000000024,
+        0.41100000000000136
+      ],
+      "large": [
+        261.6775,
+        267.937,
+        263.872
+      ],
+      "large_median": 263.872,
+      "large_over_small_median_ratio": 1.0015600031883276,
+      "max_delta": 8.999000000000024,
+      "median_delta": 0.41100000000000136,
+      "min_delta": -4.300999999999988,
+      "per_pair_slopes": [
+        -0.16542307692307645,
+        0.34611538461538555,
+        0.01580769230769236
+      ],
+      "rel_deltas": [
+        -0.016170479944807522,
+        0.03475349311418187,
+        0.0015600031883276893
+      ],
+      "sign_agrees": false,
+      "small": [
+        265.9785,
+        258.938,
+        263.461
+      ],
+      "small_median": 263.461
+    },
+    "commit_to_read_matched_ms": {
+      "delta_per_row_slope": 0.1099615384615399,
+      "deltas": [
+        -2.709000000000003,
+        8.466000000000008,
+        2.8590000000000373
+      ],
+      "large": [
+        251.1365,
+        256.9275,
+        250.85250000000002
+      ],
+      "large_median": 251.1365,
+      "large_over_small_median_ratio": 1.0107662555365722,
+      "max_delta": 8.466000000000008,
+      "median_delta": 2.8590000000000373,
+      "min_delta": -2.709000000000003,
+      "per_pair_slopes": [
+        -0.10419230769230782,
+        0.3256153846153849,
+        0.1099615384615399
+      ],
+      "rel_deltas": [
+        -0.010671845669905526,
+        0.034073689485091284,
+        0.011528527965450858
+      ],
+      "sign_agrees": false,
+      "small": [
+        253.84550000000002,
+        248.4615,
+        247.99349999999998
+      ],
+      "small_median": 248.4615
+    },
+    "commit_to_read_ms": {
+      "delta_per_row_slope": 0.14292307692307724,
+      "deltas": [
+        -5.023500000000013,
+        8.466000000000008,
+        3.716000000000008
+      ],
+      "large": [
+        249.6515,
+        256.9275,
+        252.548
+      ],
+      "large_median": 252.548,
+      "large_over_small_median_ratio": 1.0149337705761317,
+      "max_delta": 8.466000000000008,
+      "median_delta": 3.716000000000008,
+      "min_delta": -5.023500000000013,
+      "per_pair_slopes": [
+        -0.19321153846153896,
+        0.3256153846153849,
+        0.14292307692307724
+      ],
+      "rel_deltas": [
+        -0.019725139884166142,
+        0.034073689485091284,
+        0.014933770576131721
+      ],
+      "sign_agrees": false,
+      "small": [
+        254.675,
+        248.4615,
+        248.832
+      ],
+      "small_median": 248.832
+    },
+    "copied_images_max": {
+      "delta_per_row_slope": 1.0,
+      "deltas": [
+        26,
+        26,
+        26
+      ],
+      "large": [
+        32,
+        32,
+        32
+      ],
+      "large_median": 32,
+      "large_over_small_median_ratio": 5.333333333333333,
+      "max_delta": 26,
+      "median_delta": 26,
+      "min_delta": 26,
+      "per_pair_slopes": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "rel_deltas": [
+        4.333333333333333,
+        4.333333333333333,
+        4.333333333333333
+      ],
+      "sign_agrees": true,
+      "small": [
+        6,
+        6,
+        6
+      ],
+      "small_median": 6
+    },
+    "copied_images_median": {
+      "delta_per_row_slope": 1.0,
+      "deltas": [
+        26.0,
+        26.0,
+        26.0
+      ],
+      "large": [
+        31.0,
+        31.0,
+        31.0
+      ],
+      "large_median": 31.0,
+      "large_over_small_median_ratio": 6.2,
+      "max_delta": 26.0,
+      "median_delta": 26.0,
+      "min_delta": 26.0,
+      "per_pair_slopes": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "rel_deltas": [
+        5.2,
+        5.2,
+        5.2
+      ],
+      "sign_agrees": true,
+      "small": [
+        5.0,
+        5.0,
+        5.0
+      ],
+      "small_median": 5.0
+    },
+    "drain_proxy_requests": {
+      "delta_per_row_slope": 0.9230769230769231,
+      "deltas": [
+        24,
+        30,
+        5
+      ],
+      "large": [
+        2334,
+        2363,
+        2330
+      ],
+      "large_median": 2334,
+      "large_over_small_median_ratio": 1.0038709677419355,
+      "max_delta": 30,
+      "median_delta": 24,
+      "min_delta": 5,
+      "per_pair_slopes": [
+        0.9230769230769231,
+        1.1538461538461537,
+        0.19230769230769232
+      ],
+      "rel_deltas": [
+        0.01038961038961039,
+        0.012858979854264894,
+        0.002150537634408602
+      ],
+      "sign_agrees": true,
+      "small": [
+        2310,
+        2333,
+        2325
+      ],
+      "small_median": 2325
+    },
+    "drain_put_bytes": {
+      "delta_per_row_slope": 576.5,
+      "deltas": [
+        14989,
+        14950,
+        15018
+      ],
+      "large": [
+        53828,
+        53832,
+        53856
+      ],
+      "large_median": 53832,
+      "large_over_small_median_ratio": 1.3860295064239554,
+      "max_delta": 15018,
+      "median_delta": 14989,
+      "min_delta": 14950,
+      "per_pair_slopes": [
+        576.5,
+        575.0,
+        577.6153846153846
+      ],
+      "rel_deltas": [
+        0.385926517160586,
+        0.38449668226943057,
+        0.38668314537308823
+      ],
+      "sign_agrees": true,
+      "small": [
+        38839,
+        38882,
+        38838
+      ],
+      "small_median": 38839
+    },
+    "first_cold_update_client_ms": {
+      "delta_per_row_slope": 0.161692307692308,
+      "deltas": [
+        -11.74799999999999,
+        19.25999999999999,
+        4.204000000000008
+      ],
+      "large": [
+        259.781,
+        268.116,
+        270.419
+      ],
+      "large_median": 268.116,
+      "large_over_small_median_ratio": 1.00714084480589,
+      "max_delta": 19.25999999999999,
+      "median_delta": 4.204000000000008,
+      "min_delta": -11.74799999999999,
+      "per_pair_slopes": [
+        -0.45184615384615345,
+        0.7407692307692304,
+        0.161692307692308
+      ],
+      "rel_deltas": [
+        -0.043266096807339144,
+        0.07739415565628312,
+        0.01579174727194188
+      ],
+      "sign_agrees": false,
+      "small": [
+        271.529,
+        248.856,
+        266.215
+      ],
+      "small_median": 266.215
+    },
+    "first_cold_update_ms": {
+      "delta_per_row_slope": 0.1686923076923086,
+      "deltas": [
+        -9.398000000000025,
+        18.755999999999972,
+        4.386000000000024
+      ],
+      "large": [
+        249.702,
+        257.453,
+        259.946
+      ],
+      "large_median": 257.453,
+      "large_over_small_median_ratio": 1.0074072624823915,
+      "max_delta": 18.755999999999972,
+      "median_delta": 4.386000000000024,
+      "min_delta": -9.398000000000025,
+      "per_pair_slopes": [
+        -0.3614615384615394,
+        0.7213846153846143,
+        0.1686923076923086
+      ],
+      "rel_deltas": [
+        -0.036271709764569754,
+        0.0785766054872913,
+        0.01716231022069191
+      ],
+      "sign_agrees": false,
+      "small": [
+        259.1,
+        238.697,
+        255.56
+      ],
+      "small_median": 255.56
+    },
+    "head_serialized_bytes": {
+      "delta_per_row_slope": 563.8846153846154,
+      "deltas": [
+        14678,
+        14661,
+        14615
+      ],
+      "large": [
+        41827,
+        41821,
+        41798
+      ],
+      "large_median": 41821,
+      "large_over_small_median_ratio": 1.5398011782032401,
+      "max_delta": 14678,
+      "median_delta": 14661,
+      "min_delta": 14615,
+      "per_pair_slopes": [
+        564.5384615384615,
+        563.8846153846154,
+        562.1153846153846
+      ],
+      "rel_deltas": [
+        0.540646064311761,
+        0.53980117820324,
+        0.5376522091012765
+      ],
+      "sign_agrees": true,
+      "small": [
+        27149,
+        27160,
+        27183
+      ],
+      "small_median": 27160
+    },
+    "idle_proxy_bytes": {
+      "delta_per_row_slope": -517.3461538461538,
+      "deltas": [
+        -16630,
+        -13451,
+        -2143
+      ],
+      "large": [
+        202861,
+        211939,
+        231436
+      ],
+      "large_median": 211939,
+      "large_over_small_median_ratio": 0.9403212209947203,
+      "max_delta": -2143,
+      "median_delta": -13451,
+      "min_delta": -16630,
+      "per_pair_slopes": [
+        -639.6153846153846,
+        -517.3461538461538,
+        -82.42307692307692
+      ],
+      "rel_deltas": [
+        -0.07576620453686028,
+        -0.059678779005279736,
+        -0.009174626143617363
+      ],
+      "sign_agrees": true,
+      "small": [
+        219491,
+        225390,
+        233579
+      ],
+      "small_median": 225390
+    },
+    "idle_proxy_requests": {
+      "delta_per_row_slope": -1.1923076923076923,
+      "deltas": [
+        -39,
+        -31,
+        -11
+      ],
+      "large": [
+        508,
+        522,
+        559
+      ],
+      "large_median": 522,
+      "large_over_small_median_ratio": 0.9439421338155516,
+      "max_delta": -11,
+      "median_delta": -31,
+      "min_delta": -39,
+      "per_pair_slopes": [
+        -1.5,
+        -1.1923076923076923,
+        -0.4230769230769231
+      ],
+      "rel_deltas": [
+        -0.0712979890310786,
+        -0.05605786618444846,
+        -0.01929824561403509
+      ],
+      "sign_agrees": true,
+      "small": [
+        547,
+        553,
+        570
+      ],
+      "small_median": 553
+    },
+    "indexed_replace_ms": {
+      "delta_per_row_slope": 0.005834961538461551,
+      "deltas": [
+        4.692958000000001,
+        -0.3028750000000002,
+        0.15170900000000032
+      ],
+      "large": [
+        31.017083,
+        28.129333,
+        27.587125
+      ],
+      "large_median": 28.129333,
+      "large_over_small_median_ratio": 1.0252927456977505,
+      "max_delta": 4.692958000000001,
+      "median_delta": 0.15170900000000032,
+      "min_delta": -0.3028750000000002,
+      "per_pair_slopes": [
+        0.18049838461538464,
+        -0.011649038461538471,
+        0.005834961538461551
+      ],
+      "rel_deltas": [
+        0.1782759350975579,
+        -0.010652531804775775,
+        0.005529677406750469
+      ],
+      "sign_agrees": false,
+      "small": [
+        26.324125,
+        28.432208,
+        27.435416
+      ],
+      "small_median": 27.435416
+    },
+    "init_ready_ms": {
+      "delta_per_row_slope": -0.0463781923076917,
+      "deltas": [
+        -918.1614169999999,
+        -1.2058329999999842,
+        -0.5240000000000009
+      ],
+      "large": [
+        427.998792,
+        423.877917,
+        423.068583
+      ],
+      "large_median": 423.877917,
+      "large_over_small_median_ratio": 0.9971633048781564,
+      "max_delta": -0.5240000000000009,
+      "median_delta": -1.2058329999999842,
+      "min_delta": -918.1614169999999,
+      "per_pair_slopes": [
+        -35.31390065384615,
+        -0.0463781923076917,
+        -0.02015384615384619
+      ],
+      "rel_deltas": [
+        -0.6820595430331874,
+        -0.002836695121843599,
+        -0.0012370377127212374
+      ],
+      "sign_agrees": true,
+      "small": [
+        1346.160209,
+        425.08375,
+        423.592583
+      ],
+      "small_median": 425.08375
+    },
+    "initial_snapshot_ms": {
+      "delta_per_row_slope": 0.1432163461538461,
+      "deltas": [
+        5.387999999999998,
+        3.7236249999999984,
+        0.018000000000000682
+      ],
+      "large": [
+        46.143125,
+        42.925958,
+        41.005375
+      ],
+      "large_median": 42.925958,
+      "large_over_small_median_ratio": 1.0532652764529615,
+      "max_delta": 5.387999999999998,
+      "median_delta": 3.7236249999999984,
+      "min_delta": 0.018000000000000682,
+      "per_pair_slopes": [
+        0.20723076923076916,
+        0.1432163461538461,
+        0.0006923076923077185
+      ],
+      "rel_deltas": [
+        0.1322042319830941,
+        0.09498478062517346,
+        0.00043915961927302446
+      ],
+      "sign_agrees": true,
+      "small": [
+        40.755125,
+        39.202333,
+        40.987375
+      ],
+      "small_median": 40.755125
+    },
+    "inspect_plus_resume_ms": {
+      "delta_per_row_slope": -0.3955929230769252,
+      "deltas": [
+        -13.645792000000029,
+        292.179084,
+        -10.285416000000055
+      ],
+      "large": [
+        971.790541,
+        1262.249709,
+        971.265917
+      ],
+      "large_median": 971.790541,
+      "large_over_small_median_ratio": 0.9900557498402378,
+      "max_delta": 292.179084,
+      "median_delta": -10.285416000000055,
+      "min_delta": -13.645792000000029,
+      "per_pair_slopes": [
+        -0.524838153846155,
+        11.237657076923076,
+        -0.3955929230769252
+      ],
+      "rel_deltas": [
+        -0.013847461822782242,
+        0.30119362082528783,
+        -0.010478734686818519
+      ],
+      "sign_agrees": false,
+      "small": [
+        985.436333,
+        970.070625,
+        981.551333
+      ],
+      "small_median": 981.551333
+    },
+    "inspect_stale_ms": {
+      "delta_per_row_slope": -0.09411857692307662,
+      "deltas": [
+        -9.337250000000012,
+        -2.447082999999992,
+        1.6974170000000015
+      ],
+      "large": [
+        172.676875,
+        172.395917,
+        176.9815
+      ],
+      "large_median": 172.676875,
+      "large_over_small_median_ratio": 0.9851258143045424,
+      "max_delta": 1.6974170000000015,
+      "median_delta": -2.447082999999992,
+      "min_delta": -9.337250000000012,
+      "per_pair_slopes": [
+        -0.35912500000000047,
+        -0.09411857692307662,
+        0.06528526923076929
+      ],
+      "rel_deltas": [
+        -0.05129959007302324,
+        -0.013995887739286058,
+        0.009683805688163948
+      ],
+      "sign_agrees": false,
+      "small": [
+        182.014125,
+        174.843,
+        175.284083
+      ],
+      "small_median": 175.284083
+    },
+    "low_709_wal_ids_used": {
+      "delta_per_row_slope": 0.0,
+      "deltas": [
+        0,
+        0,
+        0
+      ],
+      "large": [
+        10,
+        10,
+        10
+      ],
+      "large_median": 10,
+      "large_over_small_median_ratio": 1.0,
+      "max_delta": 0,
+      "median_delta": 0,
+      "min_delta": 0,
+      "per_pair_slopes": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "rel_deltas": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "sign_agrees": true,
+      "small": [
+        10,
+        10,
+        10
+      ],
+      "small_median": 10
+    },
+    "offline_drain_ms": {
+      "delta_per_row_slope": -0.09625157692307723,
+      "deltas": [
+        -2.502541000000008,
+        8.974792000000008,
+        -3.9994570000000067
+      ],
+      "large": [
+        192.612709,
+        194.2895,
+        200.260709
+      ],
+      "large_median": 194.2895,
+      "large_over_small_median_ratio": 0.9957678859033315,
+      "max_delta": 8.974792000000008,
+      "median_delta": -2.502541000000008,
+      "min_delta": -3.9994570000000067,
+      "per_pair_slopes": [
+        -0.09625157692307723,
+        0.345184307692308,
+        -0.1538252692307695
+      ],
+      "rel_deltas": [
+        -0.012825963116670829,
+        0.04843000373181393,
+        -0.0195802102696813
+      ],
+      "sign_agrees": false,
+      "small": [
+        195.11525,
+        185.314708,
+        204.260166
+      ],
+      "small_median": 195.11525
+    },
+    "pg_distinguishing_recompute_ms": {
+      "delta_per_row_slope": 0.001019230769230768,
+      "deltas": [
+        0.07699999999999996,
+        -0.08449999999999996,
+        0.026499999999999968
+      ],
+      "large": [
+        0.36,
+        0.321,
+        0.3315
+      ],
+      "large_median": 0.3315,
+      "large_over_small_median_ratio": 1.0868852459016392,
+      "max_delta": 0.07699999999999996,
+      "median_delta": 0.026499999999999968,
+      "min_delta": -0.08449999999999996,
+      "per_pair_slopes": [
+        0.00296153846153846,
+        -0.0032499999999999985,
+        0.001019230769230768
+      ],
+      "rel_deltas": [
+        0.27208480565371007,
+        -0.2083847102342786,
+        0.08688524590163922
+      ],
+      "sign_agrees": false,
+      "small": [
+        0.28300000000000003,
+        0.40549999999999997,
+        0.30500000000000005
+      ],
+      "small_median": 0.30500000000000005
+    },
+    "pg_distinguishing_tx_ms": {
+      "delta_per_row_slope": -0.0002692307692307695,
+      "deltas": [
+        0.02850000000000001,
+        -0.007000000000000006,
+        -0.011999999999999997
+      ],
+      "large": [
+        0.1125,
+        0.093,
+        0.093
+      ],
+      "large_median": 0.093,
+      "large_over_small_median_ratio": 0.9299999999999999,
+      "max_delta": 0.02850000000000001,
+      "median_delta": -0.007000000000000006,
+      "min_delta": -0.011999999999999997,
+      "per_pair_slopes": [
+        0.0010961538461538465,
+        -0.0002692307692307695,
+        -0.0004615384615384614
+      ],
+      "rel_deltas": [
+        0.33928571428571447,
+        -0.07000000000000006,
+        -0.11428571428571425
+      ],
+      "sign_agrees": false,
+      "small": [
+        0.08399999999999999,
+        0.1,
+        0.105
+      ],
+      "small_median": 0.1
+    },
+    "pg_matched_recompute_ms": {
+      "delta_per_row_slope": 0.0015769230769230762,
+      "deltas": [
+        0.07750000000000001,
+        0.04099999999999998,
+        0.034999999999999976
+      ],
+      "large": [
+        0.3895,
+        0.352,
+        0.346
+      ],
+      "large_median": 0.352,
+      "large_over_small_median_ratio": 1.1318327974276527,
+      "max_delta": 0.07750000000000001,
+      "median_delta": 0.04099999999999998,
+      "min_delta": 0.034999999999999976,
+      "per_pair_slopes": [
+        0.0029807692307692313,
+        0.0015769230769230762,
+        0.0013461538461538452
+      ],
+      "rel_deltas": [
+        0.24839743589743593,
+        0.13183279742765266,
+        0.11254019292604493
+      ],
+      "sign_agrees": true,
+      "small": [
+        0.312,
+        0.311,
+        0.311
+      ],
+      "small_median": 0.311
+    },
+    "pg_matched_tx_ms": {
+      "delta_per_row_slope": 0.0006923076923076918,
+      "deltas": [
+        0.017999999999999988,
+        0.014499999999999985,
+        0.027499999999999997
+      ],
+      "large": [
+        0.1765,
+        0.16649999999999998,
+        0.176
+      ],
+      "large_median": 0.176,
+      "large_over_small_median_ratio": 1.1578947368421053,
+      "max_delta": 0.027499999999999997,
+      "median_delta": 0.017999999999999988,
+      "min_delta": 0.014499999999999985,
+      "per_pair_slopes": [
+        0.0006923076923076918,
+        0.0005576923076923071,
+        0.0010576923076923077
+      ],
+      "rel_deltas": [
+        0.113564668769716,
+        0.09539473684210517,
+        0.18518518518518517
+      ],
+      "sign_agrees": true,
+      "small": [
+        0.1585,
+        0.152,
+        0.1485
+      ],
+      "small_median": 0.152
+    },
+    "probes_median": {
+      "delta_per_row_slope": 0.0,
+      "deltas": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "large": [
+        14.0,
+        14.0,
+        14.0
+      ],
+      "large_median": 14.0,
+      "large_over_small_median_ratio": 1.0,
+      "max_delta": 0.0,
+      "median_delta": 0.0,
+      "min_delta": 0.0,
+      "per_pair_slopes": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "rel_deltas": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "sign_agrees": true,
+      "small": [
+        14.0,
+        14.0,
+        14.0
+      ],
+      "small_median": 14.0
+    },
+    "proxy_peak_bytes": {
+      "delta_per_row_slope": 1439.8846153846155,
+      "deltas": [
+        37436,
+        37437,
+        37449
+      ],
+      "large": [
+        73983,
+        73997,
+        74015
+      ],
+      "large_median": 73997,
+      "large_over_small_median_ratio": 2.023987964989059,
+      "max_delta": 37449,
+      "median_delta": 37437,
+      "min_delta": 37436,
+      "per_pair_slopes": [
+        1439.8461538461538,
+        1439.8846153846155,
+        1440.3461538461538
+      ],
+      "rel_deltas": [
+        1.0243248419842943,
+        1.023987964989059,
+        1.0241481157359296
+      ],
+      "sign_agrees": true,
+      "small": [
+        36547,
+        36560,
+        36566
+      ],
+      "small_median": 36560
+    },
+    "proxy_peak_objects": {
+      "delta_per_row_slope": 0.0,
+      "deltas": [
+        0,
+        0,
+        0
+      ],
+      "large": [
+        34,
+        34,
+        34
+      ],
+      "large_median": 34,
+      "large_over_small_median_ratio": 1.0,
+      "max_delta": 0,
+      "median_delta": 0,
+      "min_delta": 0,
+      "per_pair_slopes": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "rel_deltas": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "sign_agrees": true,
+      "small": [
+        34,
+        34,
+        34
+      ],
+      "small_median": 34
+    },
+    "recovery_proxy_requests": {
+      "delta_per_row_slope": 0.6153846153846154,
+      "deltas": [
+        16,
+        29,
+        6
+      ],
+      "large": [
+        388,
+        393,
+        376
+      ],
+      "large_median": 388,
+      "large_over_small_median_ratio": 1.0486486486486486,
+      "max_delta": 29,
+      "median_delta": 16,
+      "min_delta": 6,
+      "per_pair_slopes": [
+        0.6153846153846154,
+        1.1153846153846154,
+        0.23076923076923078
+      ],
+      "rel_deltas": [
+        0.043010752688172046,
+        0.07967032967032966,
+        0.016216216216216217
+      ],
+      "sign_agrees": true,
+      "small": [
+        372,
+        364,
+        370
+      ],
+      "small_median": 370
+    },
+    "recovery_put_bytes": {
+      "delta_per_row_slope": 206.76923076923077,
+      "deltas": [
+        5375,
+        5395,
+        5376
+      ],
+      "large": [
+        33029,
+        33037,
+        33027
+      ],
+      "large_median": 33029,
+      "large_over_small_median_ratio": 1.1944956782756502,
+      "max_delta": 5395,
+      "median_delta": 5376,
+      "min_delta": 5375,
+      "per_pair_slopes": [
+        206.73076923076923,
+        207.5,
+        206.76923076923077
+      ],
+      "rel_deltas": [
+        0.19436609532074925,
+        0.19517401056363504,
+        0.19442334816100684
+      ],
+      "sign_agrees": true,
+      "small": [
+        27654,
+        27642,
+        27651
+      ],
+      "small_median": 27651
+    },
+    "resume_ms": {
+      "delta_per_row_slope": -0.1657131538461534,
+      "deltas": [
+        -4.3085419999999885,
+        294.6261670000001,
+        -11.982833000000028
+      ],
+      "large": [
+        799.113666,
+        1089.853792,
+        794.284417
+      ],
+      "large_median": 799.113666,
+      "large_over_small_median_ratio": 0.9946372630018213,
+      "max_delta": 294.6261670000001,
+      "median_delta": -4.3085419999999885,
+      "min_delta": -11.982833000000028,
+      "per_pair_slopes": [
+        -0.1657131538461534,
+        11.331775653846158,
+        -0.4608781923076934
+      ],
+      "rel_deltas": [
+        -0.005362736998178658,
+        0.3704928724024145,
+        -0.014862110547092206
+      ],
+      "sign_agrees": false,
+      "small": [
+        803.422208,
+        795.227625,
+        806.26725
+      ],
+      "small_median": 803.422208
+    },
+    "scan_build_ms": {
+      "delta_per_row_slope": 0.06329165384615393,
+      "deltas": [
+        2.034333,
+        1.645583000000002,
+        0.32804199999999994
+      ],
+      "large": [
+        29.348208,
+        30.904333,
+        29.955959
+      ],
+      "large_median": 29.955959,
+      "large_over_small_median_ratio": 1.0238290767719058,
+      "max_delta": 2.034333,
+      "median_delta": 1.645583000000002,
+      "min_delta": 0.32804199999999994,
+      "per_pair_slopes": [
+        0.07824357692307693,
+        0.06329165384615393,
+        0.012616999999999998
+      ],
+      "rel_deltas": [
+        0.07447983854359735,
+        0.0562424232067331,
+        0.011072057478762342
+      ],
+      "sign_agrees": true,
+      "small": [
+        27.313875,
+        29.25875,
+        29.627917
+      ],
+      "small_median": 29.25875
+    },
+    "settled_bytes_max": {
+      "delta_per_row_slope": 350.96153846153845,
+      "deltas": [
+        9125,
+        9101,
+        9128
+      ],
+      "large": [
+        26231,
+        26230,
+        26247
+      ],
+      "large_median": 26231,
+      "large_over_small_median_ratio": 1.53227408142999,
+      "max_delta": 9128,
+      "median_delta": 9125,
+      "min_delta": 9101,
+      "per_pair_slopes": [
+        350.96153846153845,
+        350.03846153846155,
+        351.0769230769231
+      ],
+      "rel_deltas": [
+        0.5334385595697416,
+        0.5313211512639383,
+        0.5332087154623518
+      ],
+      "sign_agrees": true,
+      "small": [
+        17106,
+        17129,
+        17119
+      ],
+      "small_median": 17119
+    },
+    "settled_objects_max": {
+      "delta_per_row_slope": 0.0,
+      "deltas": [
+        0,
+        0,
+        0
+      ],
+      "large": [
+        10,
+        10,
+        10
+      ],
+      "large_median": 10,
+      "large_over_small_median_ratio": 1.0,
+      "max_delta": 0,
+      "median_delta": 0,
+      "min_delta": 0,
+      "per_pair_slopes": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "rel_deltas": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "sign_agrees": true,
+      "small": [
+        10,
+        10,
+        10
+      ],
+      "small_median": 10
+    },
+    "total_ex_age_wait_ms": {
+      "delta_per_row_slope": -0.549418192307686,
+      "deltas": [
+        -16.148332999999866,
+        301.1538760000001,
+        -14.284872999999834
+      ],
+      "large": [
+        1164.40325,
+        1456.539209,
+        1171.526626
+      ],
+      "large_median": 1171.526626,
+      "large_over_small_median_ratio": 0.9923553048168673,
+      "max_delta": 301.1538760000001,
+      "median_delta": -14.284872999999834,
+      "min_delta": -16.148332999999866,
+      "per_pair_slopes": [
+        -0.6210897307692256,
+        11.582841384615389,
+        -0.549418192307686
+      ],
+      "rel_deltas": [
+        -0.013678633981383486,
+        0.26065232732186683,
+        -0.01204649559567126
+      ],
+      "sign_agrees": false,
+      "small": [
+        1180.551583,
+        1155.385333,
+        1185.811499
+      ],
+      "small_median": 1180.551583
+    },
+    "total_proxy_requests": {
+      "delta_per_row_slope": -0.8076923076923077,
+      "deltas": [
+        -21,
+        -23,
+        -13
+      ],
+      "large": [
+        4272,
+        4271,
+        4295
+      ],
+      "large_median": 4272,
+      "large_over_small_median_ratio": 0.9948765719608756,
+      "max_delta": -13,
+      "median_delta": -21,
+      "min_delta": -23,
+      "per_pair_slopes": [
+        -0.8076923076923077,
+        -0.8846153846153846,
+        -0.5
+      ],
+      "rel_deltas": [
+        -0.004891684136967156,
+        -0.00535631113181183,
+        -0.0030176415970287838
+      ],
+      "sign_agrees": true,
+      "small": [
+        4293,
+        4294,
+        4308
+      ],
+      "small_median": 4294
+    },
+    "total_put_bytes": {
+      "delta_per_row_slope": 3694.6923076923076,
+      "deltas": [
+        96028,
+        96065,
+        96062
+      ],
+      "large": [
+        282644,
+        282676,
+        282699
+      ],
+      "large_median": 282676,
+      "large_over_small_median_ratio": 1.5147468598619624,
+      "max_delta": 96065,
+      "median_delta": 96062,
+      "min_delta": 96028,
+      "per_pair_slopes": [
+        3693.3846153846152,
+        3694.8076923076924,
+        3694.6923076923076
+      ],
+      "rel_deltas": [
+        0.5145753847472886,
+        0.5147874455417955,
+        0.5146996576241581
+      ],
+      "sign_agrees": true,
+      "small": [
+        186616,
+        186611,
+        186637
+      ],
+      "small_median": 186616
+    },
+    "visits_median": {
+      "delta_per_row_slope": 0.0,
+      "deltas": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "large": [
+        6.0,
+        6.0,
+        6.0
+      ],
+      "large_median": 6.0,
+      "large_over_small_median_ratio": 1.0,
+      "max_delta": 0.0,
+      "median_delta": 0.0,
+      "min_delta": 0.0,
+      "per_pair_slopes": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "rel_deltas": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "sign_agrees": true,
+      "small": [
+        6.0,
+        6.0,
+        6.0
+      ],
+      "small_median": 6.0
+    },
+    "warmup_proxy_requests": {
+      "delta_per_row_slope": -0.07692307692307693,
+      "deltas": [
+        -8,
+        -2,
+        0
+      ],
+      "large": [
+        108,
+        108,
+        108
+      ],
+      "large_median": 108,
+      "large_over_small_median_ratio": 0.9818181818181818,
+      "max_delta": 0,
+      "median_delta": -2,
+      "min_delta": -8,
+      "per_pair_slopes": [
+        -0.3076923076923077,
+        -0.07692307692307693,
+        0.0
+      ],
+      "rel_deltas": [
+        -0.06896551724137931,
+        -0.01818181818181818,
+        0.0
+      ],
+      "sign_agrees": false,
+      "small": [
+        116,
+        110,
+        108
+      ],
+      "small_median": 110
+    },
+    "work_get_requests": {
+      "delta_per_row_slope": -0.3076923076923077,
+      "deltas": [
+        -8,
+        -18,
+        4
+      ],
+      "large": [
+        623,
+        605,
+        633
+      ],
+      "large_median": 623,
+      "large_over_small_median_ratio": 0.9904610492845787,
+      "max_delta": 4,
+      "median_delta": -8,
+      "min_delta": -18,
+      "per_pair_slopes": [
+        -0.3076923076923077,
+        -0.6923076923076923,
+        0.15384615384615385
+      ],
+      "rel_deltas": [
+        -0.012678288431061807,
+        -0.028892455858747994,
+        0.006359300476947536
+      ],
+      "sign_agrees": false,
+      "small": [
+        631,
+        623,
+        629
+      ],
+      "small_median": 629
+    },
+    "work_list_requests": {
+      "delta_per_row_slope": -0.07692307692307693,
+      "deltas": [
+        -2,
+        -9,
+        0
+      ],
+      "large": [
+        146,
+        139,
+        148
+      ],
+      "large_median": 146,
+      "large_over_small_median_ratio": 0.9864864864864865,
+      "max_delta": 0,
+      "median_delta": -2,
+      "min_delta": -9,
+      "per_pair_slopes": [
+        -0.07692307692307693,
+        -0.34615384615384615,
+        0.0
+      ],
+      "rel_deltas": [
+        -0.013513513513513514,
+        -0.060810810810810814,
+        0.0
+      ],
+      "sign_agrees": false,
+      "small": [
+        148,
+        148,
+        148
+      ],
+      "small_median": 148
+    },
+    "work_proxy_requests": {
+      "delta_per_row_slope": -0.38461538461538464,
+      "deltas": [
+        -10,
+        -33,
+        4
+      ],
+      "large": [
+        850,
+        819,
+        862
+      ],
+      "large_median": 850,
+      "large_over_small_median_ratio": 0.9906759906759907,
+      "max_delta": 4,
+      "median_delta": -10,
+      "min_delta": -33,
+      "per_pair_slopes": [
+        -0.38461538461538464,
+        -1.2692307692307692,
+        0.15384615384615385
+      ],
+      "rel_deltas": [
+        -0.011627906976744186,
+        -0.03873239436619718,
+        0.004662004662004662
+      ],
+      "sign_agrees": false,
+      "small": [
+        860,
+        852,
+        858
+      ],
+      "small_median": 858
+    },
+    "work_put_bytes": {
+      "delta_per_row_slope": 1480.7307692307693,
+      "deltas": [
+        38499,
+        39020,
+        38443
+      ],
+      "large": [
+        124270,
+        124779,
+        124257
+      ],
+      "large_median": 124270,
+      "large_over_small_median_ratio": 1.448858005619615,
+      "max_delta": 39020,
+      "median_delta": 38499,
+      "min_delta": 38443,
+      "per_pair_slopes": [
+        1480.7307692307693,
+        1500.7692307692307,
+        1478.576923076923
+      ],
+      "rel_deltas": [
+        0.44885800561961503,
+        0.45499597709861356,
+        0.44798051599972033
+      ],
+      "sign_agrees": true,
+      "small": [
+        85771,
+        85759,
+        85814
+      ],
+      "small_median": 85771
+    },
+    "work_put_requests": {
+      "delta_per_row_slope": 0.0,
+      "deltas": [
+        0,
+        -1,
+        0
+      ],
+      "large": [
+        49,
+        48,
+        49
+      ],
+      "large_median": 49,
+      "large_over_small_median_ratio": 1.0,
+      "max_delta": 0,
+      "median_delta": 0,
+      "min_delta": -1,
+      "per_pair_slopes": [
+        0.0,
+        -0.038461538461538464,
+        0.0
+      ],
+      "rel_deltas": [
+        0.0,
+        -0.02040816326530612,
+        0.0
+      ],
+      "sign_agrees": false,
+      "small": [
+        49,
+        49,
+        49
+      ],
+      "small_median": 49
+    },
+    "work_worker_cpu_s": {
+      "delta_per_row_slope": 0.00038461538461538494,
+      "deltas": [
+        0.039999999999999925,
+        -0.030000000000000027,
+        0.010000000000000009
+      ],
+      "large": [
+        0.62,
+        0.5700000000000002,
+        0.6000000000000002
+      ],
+      "large_median": 0.6000000000000002,
+      "large_over_small_median_ratio": 1.0169491525423728,
+      "max_delta": 0.039999999999999925,
+      "median_delta": 0.010000000000000009,
+      "min_delta": -0.030000000000000027,
+      "per_pair_slopes": [
+        0.0015384615384615356,
+        -0.0011538461538461548,
+        0.00038461538461538494
+      ],
+      "rel_deltas": [
+        0.06896551724137917,
+        -0.05000000000000003,
+        0.01694915254237289
+      ],
+      "sign_agrees": false,
+      "small": [
+        0.5800000000000001,
+        0.6000000000000002,
+        0.5900000000000002
+      ],
+      "small_median": 0.5900000000000002
+    },
+    "worker_exit_cpu_seconds": {
+      "delta_per_row_slope": 0.0013846153846153687,
+      "deltas": [
+        0.2290000000000001,
+        -0.014000000000000234,
+        0.03599999999999959
+      ],
+      "large": [
+        2.738,
+        2.55,
+        2.59
+      ],
+      "large_median": 2.59,
+      "large_over_small_median_ratio": 1.014095536413469,
+      "max_delta": 0.2290000000000001,
+      "median_delta": 0.03599999999999959,
+      "min_delta": -0.014000000000000234,
+      "per_pair_slopes": [
+        0.008807692307692312,
+        -0.0005384615384615474,
+        0.0013846153846153687
+      ],
+      "rel_deltas": [
+        0.09127142287764053,
+        -0.005460218408736441,
+        0.014095536413468905
+      ],
+      "sign_agrees": false,
+      "small": [
+        2.509,
+        2.564,
+        2.5540000000000003
+      ],
+      "small_median": 2.5540000000000003
+    },
+    "worker_exit_peak_rss_bytes": {
+      "delta_per_row_slope": 8822.153846153846,
+      "deltas": [
+        229376,
+        262144,
+        147456
+      ],
+      "large": [
+        36028416,
+        36044800,
+        36012032
+      ],
+      "large_median": 36028416,
+      "large_over_small_median_ratio": 1.0064073226544623,
+      "max_delta": 262144,
+      "median_delta": 229376,
+      "min_delta": 147456,
+      "per_pair_slopes": [
+        8822.153846153846,
+        10082.461538461539,
+        5671.384615384615
+      ],
+      "rel_deltas": [
+        0.006407322654462242,
+        0.007326007326007326,
+        0.004111466423024212
+      ],
+      "sign_agrees": true,
+      "small": [
+        35799040,
+        35782656,
+        35864576
+      ],
+      "small_median": 35799040
+    }
+  },
+  "provenance": {
+    "binary_sha256": "26437ac98bb1def3cbc408851a9f24a0fbf56e7cd9a7c477b5c3a4237f67d5ea",
+    "docker_daemon_id": "d603234e-2e51-44cc-a405-055c0683ea8d",
+    "postgresql_settings_sha256": "5c07ee5cf774cbd4a27ee152c00d361ae10d163b9804ddbdc5671640b7178086",
+    "postgresql_version": "180007",
+    "silo_image": "pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329",
+    "source_revision": "7767dade37771383e0fa06ca4a34ff68bbf2d831",
+    "source_tree_sha256": "aa54e92753f433ceda39b44f37a478a7541414fb929a5f9a40d3d87059452100",
+    "trace_sha256": "2138a31e4036fbe7759a5ae99be26cbee5d7d59127be0bc5c6298dd8021ed67e"
+  },
+  "schedule": [
+    "small-0",
+    "large-0",
+    "large-1",
+    "small-1",
+    "small-2",
+    "large-2"
+  ],
+  "scope": "Bounded MS-145 paired diagnostic (Small=5 images vs Large=31->32 images, Q4 EXISTS indexed + 5 base views + real SQLite client delivery + Window 3 cold Low/709 recovery). PostgreSQL comparator is query-only (warm_cache_bias=True, no PI-01 durability/delivery/recovery guarantees)."
+}
