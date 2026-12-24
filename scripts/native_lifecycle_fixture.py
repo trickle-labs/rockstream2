@@ -18,11 +18,19 @@ PG_SETTINGS = "5c07ee5cf774cbd4a27ee152c00d361ae10d163b9804ddbdc5671640b7178086"
 LOCK = Path("/private/tmp/ms110-single-runner.lock")
 LABEL = "rockstream.ms110.fixture"
 DAEMON_ID = "5cfbcc23-d323-498f-a0bd-d841b48ff27a"
+DEFAULT_DAEMON = f"{DAEMON_ID} Docker Desktop 29.10.1"
 
 spec = importlib.util.spec_from_file_location("native_replacement", Path(__file__).with_name("check-native-replacement.py"))
 replacement = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(replacement)
 base = replacement.base
+
+
+def _daemon_spec(expected_daemon=None):
+    expected = DEFAULT_DAEMON if expected_daemon is None else expected_daemon
+    if type(expected) is not str or not expected.strip():
+        raise ValueError("invalid Docker daemon identity")
+    return expected, expected.split()[0]
 
 
 def docker(*args):
@@ -38,13 +46,14 @@ def docker(*args):
     return result.stdout.strip()
 
 
-def check_daemon():
-    if docker("info", "--format", "{{.ID}} {{.OperatingSystem}} {{.ServerVersion}}") != f"{DAEMON_ID} Docker Desktop 29.10.1":
+def check_daemon(expected_daemon=None):
+    expected, _ = _daemon_spec(expected_daemon)
+    if docker("info", "--format", "{{.ID}} {{.OperatingSystem}} {{.ServerVersion}}") != expected:
         raise RuntimeError("unexpected Docker daemon")
 
 
 @contextmanager
-def local_endpoint():
+def local_endpoint(expected_daemon=None):
     # All inherited Docker and curl calls run in this single-purpose process.
     endpoint = Path.home() / ".docker/run/docker.sock"
     if not endpoint.is_socket() or endpoint.stat().st_uid != os.getuid():
@@ -55,7 +64,10 @@ def local_endpoint():
             os.environ.clear()
             os.environ.update(PATH=original["PATH"], HOME=home, CURL_HOME=home,
                               NO_PROXY="*", DOCKER_HOST=f"unix://{endpoint}", LC_ALL="C", TZ="UTC")
-            check_daemon()
+            if expected_daemon is None:
+                check_daemon()
+            else:
+                check_daemon(expected_daemon=expected_daemon)
             yield
         finally:
             os.environ.clear()
@@ -226,20 +238,29 @@ def cleanup(fixture_id, container_name, network_name):
 
 
 @contextmanager
-def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case, *, predecessor=False):
+def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case, *, predecessor=False,
+            expected_daemon=None):
     if (not re.fullmatch(r"[0-9a-f]{40}", revision or "")
             or not re.fullmatch(r"[0-9a-f]{64}", tree_sha256 or "")
             or not re.fullmatch(r"[0-9a-f]{64}", binary_sha256 or "")
             or type(count) is not int or count not in (0, 5)
             or type(case) is not str or not re.fullmatch(r"[a-z0-9_-]{1,32}", case)):
         raise ValueError("invalid fixture parameters")
+    _, daemon_id = _daemon_spec(expected_daemon)
     if predecessor and case != "lifecycle":
         raise ValueError("invalid predecessor fixture")
     guarded = predecessor or case == "ms140"
     binary = binary.resolve(strict=True)
     if not binary.is_file() or hashlib.sha256(binary.read_bytes()).hexdigest() != binary_sha256:
         raise ValueError("binary pin mismatch")
-    with lock_fixture(), local_endpoint(), quiet_diagnostics():
+    endpoint_ctx = (local_endpoint() if expected_daemon is None
+                    else local_endpoint(expected_daemon=expected_daemon))
+    def verify_daemon():
+        if expected_daemon is None:
+            check_daemon()
+        else:
+            check_daemon(expected_daemon=expected_daemon)
+    with lock_fixture(), endpoint_ctx, quiet_diagnostics():
         if replacement.source_pin(replacement.ROOT) != (revision, tree_sha256):
             raise ValueError("source pin changed before launch")
         if ids("container") or ids("network"):
@@ -248,7 +269,7 @@ def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case, *, 
         network_name, container_name = f"ms120-fixture-{fixture_id}", f"ms120-silo-{fixture_id}"
         replacement.record("fixture_start", fixture_id=fixture_id, case=case, count=count,
                            network_name=network_name, container_name=container_name,
-                           daemon_id=DAEMON_ID, image=replacement.SILO_IMAGE,
+                           daemon_id=daemon_id, image=replacement.SILO_IMAGE,
                            revision=revision, binary_sha256=binary_sha256,
                            docker_timeout_seconds=10, health_attempts=30, health_seconds=30,
                            cleanup_max_commands=16)
@@ -275,7 +296,7 @@ def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case, *, 
             stage = "attestation"
             if not re.fullmatch(r"[0-9a-f]{64}", cid):
                 raise RuntimeError("invalid Silo container ID")
-            check_daemon()
+            verify_daemon()
             container = replacement.inspect_fixture_container(cid)
             bindings = container["NetworkSettings"]["Ports"]["9000/tcp"]
             if len(bindings) != 1 or bindings[0]["HostIp"] != "127.0.0.1":
@@ -363,14 +384,14 @@ def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case, *, 
             if reconcile:
                 replacement.record("reconciliation_required", fixture_id=fixture_id, stage=stage,
                                    network_name=network_name, container_name=container_name,
-                                   daemon_id=DAEMON_ID)
+                                   daemon_id=daemon_id)
                 if key_dir is not None:
                     replacement.record("key_custody", directory=str(key_dir))
             else:
                 try:
-                    check_daemon()
+                    verify_daemon()
                     cleanup(fixture_id, container_name, network_name)
-                    check_daemon()
+                    verify_daemon()
                     if key_dir is not None:
                         expected_keys = [(run.ms140_key, run.ms140_key_identity)]
                         expected_keys.extend(zip(run.ms140_principal_files,
@@ -380,7 +401,7 @@ def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case, *, 
                 except BaseException:
                     replacement.record("reconciliation_required", fixture_id=fixture_id, stage="cleanup",
                                        network_name=network_name, container_name=container_name,
-                                       daemon_id=DAEMON_ID)
+                                       daemon_id=daemon_id)
                     if key_dir is not None:
                         replacement.record("key_custody", directory=str(key_dir))
                     raise
