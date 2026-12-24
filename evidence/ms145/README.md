@@ -22,53 +22,49 @@
 
 ## 2. Profile A Summary — Why Full CH-benCHmark Is Excluded Up Front
 
-Code-verified against the accepted MS-140 native executable and G1–G3a SQL contracts ([ms145.md §2](../../docs/planning/ms145.md#2-profile-a--reference-ch-benchmark-workload--fit-assessment)), full PostgreSQL CH-benCHmark (`SF=1`, 12 tables, 107 columns, **609,118** initial rows / ~91 MB raw payload, 200 tx/s, 22 OLAP queries) fails deterministically at six ordered fail-closed gates:
+The [static fit assessment](../../docs/planning/ms145.md#22-10-dimension-requirement-to-capability-matrix) excludes the full SF=1 workload without running it. The fixed two-table catalog cannot represent the 12-table schema. None of the 22 queries fits the native SQL surface. The 609,118 initial rows exceed the 32-image bootstrap limit. A 15-line NewOrder and a Delivery covering ten active districts exceed 32 changes. Transaction frequencies, encoded sizes and time to refusal were not measured.
 
-1. **SQL binding & 2-table catalog:** `0 / 22` unmodified queries bind against MS-140 (or broader G1–G3a `rock-sql`): `ORDER BY` (18/22), `timestamp` (15/22), >2 table occurrences (15/22), `MOD` (10/22), `LIKE` (9/22), `substring` (6/22), >512 B SQL (6/22), `CASE`/`HAVING`/`extract` (3/22 each), `COUNT(DISTINCT)` (1/22), `CREATE/DROP VIEW` (1/22).
-2. **CDC schema gate (`cdc.rs:340-410`):** Requires 2 fixed tables (`customers`, `orders`) with single-column `bigint` PKs vs. 12 tables, 6 composite PKs, 1 PK-less table (`history`), `int`, `float`, `char(n)`, `varchar(n)`, `timestamp`.
-3. **32-row / 16 KiB snapshot ceiling:** `609,118` initial rows exceed the MS-140 cap by **19,035×** (~91 MB raw data exceeds the 48 MiB hard object-store stop).
-4. **32-change / 16 KiB transaction cap:** `100%` of TPC-C `Delivery` txns (80–180 mutations, ~26–49 KiB under `REPLICA IDENTITY FULL`) and `9.09%` of `NewOrder` txns (`ol_cnt=15` → 33 mutations) halt ingestion (~60 ms at 200 tx/s).
-5. **Throughput, freshness & retention:** Single synchronous remote commit caps rate to ~5 tx/s (MS-106 release) vs. 183 write tx/s; 3-commit subscriber lag expires in ~16 ms offline; 64-file WAL reserve fills in <0.35 s.
-6. **Whole-image cold hydration, 100M work budget & request/settlement caps:** Full-state `chunks(1)` replay, `0head` embedding, and `8,192` request / `< 18` settled-object ceilings exclude SF=1.
+**Throughput remains unknown.** The sample configuration targets 200 TPC-C offers/s plus 200 analytical requests/s. The projected ~183 writes/s assumes the reference mix. [MS-106 offered five transactions/s](../ms106/read5-comparison.md) and [observed about 4.99/s](../ms106/read5-results.md). [MS-140 targeted one/s within windows](../ms140/economics.md) and observed 0.389–0.431/s through forced drains. MS-145 also paced offers and reserved time for recovery and drains. None swept load to saturation. Neither a remote durability wait nor a sampled latency establishes sustainable throughput. The three-successor lag allowance and 64 ordinary replay files are count limits. Their duration depends on actual publication, acknowledgement, WAL creation and reclamation.
 
 ---
 
 ## 3. Profile B Live Campaign Results (`H3` — Split Regime)
 
-One bounded local campaign executed **6 fresh isolated fixtures** in counterbalanced order (`small-0, large-0, large-1, small-1, small-2, large-2`) on the unmodified MS-140 executable, varying only 26 unrelated unmatched customers (`9..34`, exact 32-byte UTF-8 regions, `5` vs. `31` seed / `32` peak images) while holding changed keys, matched fanout, all 6 maintained query outputs (5 MS-106 base results + MS-130 Query 4 `EXISTS` via `scan`→`indexed`), real SQLite transactional client delivery (`scripts/native_ms140_app.py`), fixed monotonic schedule, single Window 2 renewal, Window 3 post-publication pre-delivery `SIGKILL` recovery, and 3 settlement drains identical.
+The [sanitized report](report.json) records six fresh local fixtures in order `small-0, large-0, large-1, small-1, small-2, large-2`. Each pair varied 26 initially unmatched customers with 32-byte regions. Small had 5 seed images and peaked at 6, Large had 31 and peaked at 32. Both ran five base results, Q4 `EXISTS` (scan build then indexed replacement), SQLite delivery and a Window 3 restart.
 
-**Integrity, schedule, recovery & cleanup checks (6/6 passed, independently verified directly on raw JSONL):**
-- Zero failures, zero `reconciliation_required` events, zero skipped envelopes (`78/78` units verified in SQLite with contiguous sequences), max schedule lateness **`10.040 ms`** vs. `100 ms` limit.
-- All 6 Window 3 interruptions confirmed exact `B` publication → `SIGKILL` before `B` delivery → cold `inspect-stale` (`172.4–182.0 ms`, `<= 20 s`) → offline drain reaching `Low/709` (`files=0`, `next_wal=36`) → `1.2 s` age wait → writable `resume` → `B` delivered & acked before `33.0 s` (`2,664–2,958 ms` headroom) → exact `D1` divergence (`Large` at `32/32` images adds `'West-CH-Region-Unmatched-0000009'` to `Q4 EXISTS` and `('West-CH-Region-Unmatched-0000009', 1, '100')` to `sales`; `Small` unchanged) → exact `D2` convergence.
-- All `18/18` settlements stayed strictly below ceilings: **`9 / 7 / 10` settled objects** (`< 18`), `9.8–26.2 KiB` (`< 3.25 MiB`), `0` unreferenced/eligible/pending debt, verified physical WAL deletion and Window 2 L0 compaction disappearance, and exact **`10 / 21`** post-drain `Low/709` WAL IDs (`wal/36..45` independently verified from `ms140_store_close.mutations`).
-- Verified cleanup: `0` fixture containers, `0` fixture networks, loopback port `45483` free.
+Ten matched A/B transactions per fixture kept relevant keys and outputs equal. After B publication, the driver kills the worker before delivery, inspects without the source, drains, waits for age, resumes, then delivers B. D1 deliberately matches customer 9 only in Large and changes sales and Q4. D2 restores equality. These two continuation checks contribute to the 12-cut totals, so the totals include different necessary output. The matched read medians alone were 248.46 and 251.14 ms.
+
+The reducer marked all six fixtures observed with no campaign issues. Maximum offer lateness was 10.040 ms against 100 ms. All 18 settled inventories held 9, 7 and 10 objects in successive windows (9,789–26,247 bytes), below 18 objects and 3.25 MiB. They show no eligible or unreferenced objects at those samples. Long-run equilibrium remains open.
+
+**Evidence boundary.** The [original raw review](https://github.com/trickle-labs/rockstream2/pull/755#issuecomment-8049349865) reported agreement with the private trace. The original campaign record also reports 78 contiguous SQLite units, the kill and recovery sequence, WAL IDs 36–45 and cleanup. The published report retains summaries and flags. It omits individual event times, cut bags, WAL IDs and teardown events. In particular, the driver logs a precomputed 10 of 21 Low/709 IDs. These raw observations cannot be independently reconstructed from that field or from a trace digest.
+
+**Review provenance.** [Roadmap](https://github.com/trickle-labs/rockstream2/pull/753#issuecomment-8047379472), [assessment and campaign admission](https://github.com/trickle-labs/rockstream2/pull/754#issuecomment-8048974833) and [results](https://github.com/trickle-labs/rockstream2/pull/755#issuecomment-8049349865) record four reviews that requested Astra 6.3 High and ran on Gemini 4 Neon. The separate pre-acceptance review of `c70ee721857299a770d455f1251a88ff26aa2523` covers the retained evidence. It does not retroactively change the admission review or repeat the private trace audit.
 
 ### 3.1 Per-Pair Comparative Measurements (`Δ_i = Large_i − Small_i`, `Δ_row = +26`)
 
 | Metric | Small median | Large median | Median Δ | `[min Δ, max Δ]` | Large / Small | Δ / Δ_row |
 | --- | ---: | ---: | ---: | --- | ---: | ---: |
-| **Warm incremental work & timing** | | | | | | |
+| **Incremental work & timing** | | | | | | |
 | `affected_keys_median` / `probes_median` / `visits_median` | `2 / 14 / 6` | `2 / 14 / 6` | `+0 / +0 / +0` | `[0, 0]` | `1.000×` | `0.00` |
 | `copied_images_median` / `copied_images_max` | `5.0` / `6` | `31.0` / `32` | `+26.0` / `+26` | `[+26, +26]` | `6.200×` / `5.333×` | `+1.000` |
-| **`commit → WAL PUT complete` ms *(trace-derived engine)*** | **14.50** | **15.01** | **+0.51** | `[-0.04, +2.00]` | **1.035×** | `+0.020` |
-| `commit_to_read_ms` *(harness-inclusive, ~235 ms `psql` floor)* | 248.832 | 252.548 | +3.716 | `[-5.024, +8.466]` | 1.015× | +0.143 |
-| `commit_to_client_ms` *(12 cuts incl. W3 `B` ~3.0 s recovery)* | 263.461 | 263.872 | +0.411 | `[-4.301, +8.999]` | 1.002× | +0.016 |
+| `commit_to_read_ms` *(harness-inclusive)* | 248.832 | 252.548 | +3.716 | `[-5.024, +8.466]` | 1.015× | +0.143 |
+| `commit_to_client_ms` *(12 cuts incl. W3 `B` recovery)* | 263.461 | 263.872 | +0.411 | `[-4.301, +8.999]` | 1.002× | +0.016 |
 | `work_worker_cpu_s` *(0.01 s `ps` quantized)* | 0.590 | 0.600 | +0.010 | `[-0.030, +0.040]` | 1.017× | +0.0004 |
 | `worker_exit_cpu_seconds` *(0.001 s exit resolution)* | 2.554 | 2.590 | +0.036 | `[-0.014, +0.229]` | 1.014× | +0.0014 |
 | **State serialization, remote bytes & physical peaks** | | | | | | |
-| `head_serialized_bytes` *(12 data commits; resets on restart)* | **27,160** | **41,821** | **+14,661** | `[+14,615, +14,678]` | **1.540×** | **+563.9** |
-| `work_put_bytes` *(data + `ack`/`renew` `0head` WAL PUTs)* | **85,771** | **124,270** | **+38,499** | `[+38,443, +39,020]` | **1.449×** | **+1,480.7** |
+| `head_serialized_bytes` *(12 data commits across restart)* | **27,160** | **41,821** | **+14,661** | `[+14,615, +14,678]` | **1.540×** | **+563.9** |
+| `work_put_bytes` *(all work-phase PUT bodies)* | **85,771** | **124,270** | **+38,499** | `[+38,443, +39,020]` | **1.449×** | **+1,480.7** |
 | `total_put_bytes` | **186,616** | **282,676** | **+96,062** | `[+96,028, +96,065]` | **1.515×** | **+3,694.7** |
 | `proxy_peak_bytes` (`proxy_peak_objects` = 34 both) | **36,560** | **73,997** | **+37,437** | `[+37,436, +37,449]` | **2.024×** | **+1,439.9** |
 | `settled_bytes_max` (`settled_objects_max` = 10 both) | **17,119** | **26,231** | **+9,125** | `[+9,101, +9,128]` | **1.532×** | **+351.0** |
-| **Phase-separated proxy request counts (`93.2%` GET + LIST)** | | | | | | |
+| **Phase-separated proxy request counts** | | | | | | |
 | `total_proxy_requests` | 4,294 | 4,272 | -21 | `[-23, -13]` | 0.995× | -0.81 |
-| `work_proxy_requests` (`PUT` = 49 both) | 858 | 850 | -10 | `[-33, +4]` | 0.991× | -0.38 |
-| `drain_proxy_requests` *(3 forced `settle()` drains = 54.6%)* | 2,325 | 2,334 | +24 | `[+5, +30]` | 1.004× | +0.92 |
+| `work_proxy_requests` (median 49 PUTs in both arms) | 858 | 850 | -10 | `[-33, +4]` | 0.991× | -0.38 |
+| `drain_proxy_requests` *(3 forced drains)* | 2,325 | 2,334 | +24 | `[+5, +30]` | 1.004× | +0.92 |
 | `recovery_proxy_requests` / `idle_proxy_requests` / `warmup` | `370 / 553 / 110` | `388 / 522 / 108` | `+16 / -31 / -2` | — | `1.049× / 0.944× / 0.982×` | — |
 | **Cold recovery & lifecycle** | | | | | | |
 | `activation_work` *(vs. `100M` hard cap)* | **22,408,821** | **27,035,576** | **+4,626,889** | `[+4,626,637, +4,626,907]` | **1.206×** | **+177,957** |
-| `recovery_source_rows` / cold `probes` *(trace-derived)* | `21` / `11` | `99` / `115` | `+78` / `+104` | exact | **4.71×** / **10.45×** | `+3.0` / `+4.0` |
+| `inspect_plus_resume_ms` *(cold timing used by classifier)* | 981.551 | 971.791 | -10.285 | `[-13.646, +292.179]` | 0.990× | -0.396 |
 | `inspect_stale_ms` / `offline_drain_ms` / `age_wait_ms` | `175.3 / 195.1 / 1210.0` | `172.7 / 194.3 / 1209.1` | `-2.4 / -2.5 / -0.9` | — | `0.985× / 0.996× / 0.999×` | — |
 | `resume_ms` *(includes `large-1` outlier `1,089.9 ms`)* | 803.422 | 799.114 | -4.309 | `[-11.983, +294.626]` | 0.995× | -0.166 |
 | `total_ex_age_wait_ms` | 1,180.552 | 1,171.527 | -14.285 | `[-16.148, +301.154]` | 0.992× | -0.549 |
@@ -82,30 +78,33 @@ One bounded local campaign executed **6 fresh isolated fixtures** in counterbala
 
 ### 3.2 Attribution Precision, Outliers & Measurement Limits (Required Disclosures)
 
-1. **Harness `psql` floor inside `commit_to_read_ms` (~235 ms of ~250 ms):** `run.change()` + oracle verification spawn ~8–10 `psql` subprocesses after `pg_xact_commit_timestamp`. Direct trace correlation of `source_commit` to Silo data-WAL `PUT` completion establishes true local-Silo Rockstream commit latency as **`14.50 ms` (Small, `[12.06, 74.24]`) vs. `15.01 ms` (Large, `[11.71, 76.44]`)** (Silo HTTP `PUT` RTT `1.69–2.31 ms`; `ack` IPC+WAL `8.6–10.2 ms`). Do **not** compare `~250 ms` against `0.35 ms` persistent-connection PostgreSQL; the true local-Silo durable-commit vs. query-only-PG ratio is `~42–48×`, reflecting CDC + remote object-store WAL durability vs. warm-cache local query evaluation (which omits PI-01 durability, resumable delivery envelopes, transactional client cursors, group quarantine, and empty-worker recovery).
-2. **`W3:1` post-recovery delivery inside `commit_to_client_ms`:** Window 3 `B` deliberately traverses `SIGKILL` + recovery + `1.2 s` age wait (`2,980–3,282 ms`). The 11-cut uninterrupted warm-only median is `258.8–267.8 ms` (also harness-inclusive).
-3. **Exact `H3` trigger booleans & preserved outliers:** `report.py` classified **`H3`** strictly on `head_rise=True` (`+54.0% >= 35%`) and `put_rise=True` (`+44.9% >= 15%`), while `cold_compute_rise=False`, `activation_work_rise=False` (`+20.6% < 25%`), and `activation_work_ge_70m=False` (`27.0M < 70M`). Two single-fixture outliers are preserved verbatim: `small-0` (first fixture) `init_ready_ms = 1,346.2 ms` (vs. `423.1–428.0 ms` on the other 5 fixtures), and `large-1` `resume_ms = 1,089.9 ms` (vs. `794.3–806.3 ms` on the other 5 fixtures, driving `+30.1%` on Pair 1 while Pairs 0 & 2 were `-1.4%` and `-1.0%`).
-4. **Control-commit write amplification (`ack` WALs):** `work_put_bytes` grew `2.63×` faster than `head_serialized_bytes` (`+38,499 B` vs. `+14,661 B`) because even delivery control commits (`ack`/`renew`) rewrite all `31–32` full source images inside `0head` (`2,267 B → 3,484 B` per `ack` WAL).
-5. **Why `4,272` proxy requests occurred:** `93.2%` are `GET` (`73.5%`) + `LIST` (`19.7%`), driven by `crates/rock-cli/src/native/db.rs:119-147`'s `250 ms` dev/test polling intervals (`50 ms` GC loop at `db.rs:1280`) and 3 forced `settle()` drains (`54.6%` of requests = `2,334`, plus `12.2%` idle = `522`, and only `3.4%` `PUT`).
-6. **CPU quantization & inter-phase request gap:** `work_worker_cpu_s` sums 4 `ps` segments quantized to `0.01 s` (`±0.04 s` rounding error across `0.59 s` total; `worker_exit_cpu_seconds` has `0.001 s` resolution). Between `51` and `73` GET/LIST requests (`1.2–1.7%` of total, `0` unattributed PUT bytes) occur during the `60–101 ms` inter-phase `measure()` subprocess windows.
-7. **Reducer audit note:** `scripts/native_ms145_diagnostic.py` logs `POST_DRAIN_WAL_IDS = 10`; independent raw-trace inspection directly confirmed actual `wal/36..45` = `10/21` post-drain WAL `PUT`s, `Low/709` (`files=0`), and contiguous `ms145_applied` sequences across all 6 fixtures.
+**What triggered H3.** In all three pairs, commit to read, commit to client and work request counts stayed within 4% of Small, inside the 10% band. Data-head bytes rose 53.8–54.1% (threshold 35%) and work PUT bytes rose 44.8–45.5% (threshold 15%). Both byte tests passed independently. The [reducer](report.py) returns H3 before its mixed-sign fallback. The [protocol](../../docs/planning/ms145.md#32-stage-2-gate--predeclared-competing-explanations-measurements--outcomes) also flags disagreement or unexplained variance as inconclusive. H3 here identifies the consistent byte increases. Directional timing effects remain inconclusive. The frozen `next_action` text records a proposed response to the signature, without establishing causation or authorization.
+
+**Cold timing and counters.** Inspection plus resume changed −1.4%, +30.1% and −1.0%. The 1,089.9 ms Large-1 resume and 1,346.2 ms Small-0 initial readiness remain in the data. Charged activation work grew 20.6%, below 25%, and stayed below 70M. No cold trigger passed across all pairs. This counter includes [fixed reservations](../../crates/rock-cli/src/native/state/lifecycle.rs) and does not measure elapsed time.
+
+**Latency boundaries.** Read timing includes harness and oracle work. Client timing includes the interrupted B delivery. The earlier private-trace analysis reported 14.50 and 15.01 ms from source commit to local Silo WAL PUT completion. The sanitized data cannot verify event pairing, clock alignment or error. That interval establishes neither the full durable acknowledgement path nor a fixed harness overhead. PostgreSQL measured six warm-cache queries over a persistent connection without equivalent remote durability, recovery and delivery. A speed comparison would mix guarantees.
+
+**Attribution.** The data-head counter sums 12 data commits across the restart. The proxy counts work-phase PUT bodies, including control writes. [Coverage](../../crates/rock-cli/src/native/state/lifecycle.rs) and [head sealing](../../crates/rock-cli/src/native/state/seal.rs) explain how unchanged images can be serialized again. The difference between counters cannot isolate control cost. Three forced drains accounted for roughly 54% of requests. Between 51 and 73 requests per fixture fall outside the listed phase totals including close, with zero residual PUT bytes. Work CPU uses 0.01 s samples. Neither the request mix nor small timing differences isolate the cost of polling.
 
 ---
 
-## 4. `U / V` Screen & Single Recommended Next Milestone
+## 4. Economics and single proposed successor
 
-### 4.1 `U / V` Screen (Honest Cost Attribution)
+### 4.1 Measured differences and extrapolations
 
-Inside the 32-row envelope, eliminating whole-image copying/serialization removes **`U ≈ 0%` of proxy requests** (`-0.5%`), **`U < 4%` of true engine warm commit latency** (`14.5→15.0 ms`), **`U < 2%` of worker CPU**, and **`U ≈ 7%` of total wire bytes**, while removing **`31–51%` of `PUT` and physical peak bytes at 31 rows** (approaching `>99%` as state scales toward Scenario `S-1`). Meanwhile, the measured cold-hydration slope (`+177,957 activation_work / unrelated row`) hits the `100M` work ceiling at **`~441` rows** and `0head` hits `96 KiB` at **`~1k–2k` rows**. State locality is therefore commissioned as a **structural scalability prerequisite** to lift the 32-row / ~441-row wall — **not** as a warm-request or warm-latency win at 32 rows.
+[WF-16 §9](https://github.com/trickle-labs/rockstream2/issues/751#issuecomment-8026124896) requires comparable cost V and an independently justified estimate of removable cost U. Large minus Small includes required work, and neither arm removes the copying mechanism. There is no measured savings percentage for requests, CPU, latency, wire bytes or storage. The U/V screen and comparison with a priced incumbent remain open.
 
-### 4.2 Single Recommended Next Milestone: **MS-146 — Bounded State-Locality and Keyed Persistence under ADR 0024**
+The observed paired median difference was 4,626,889 charged units across 26 extra images, or about 177,957 per image **over this interval only**. Extending that slope linearly gives `5 + (100,000,000 − 22,408,821) / 177,957 ≈ 441` images. This is an unvalidated extrapolation beyond the enforced 32-image cap. The two sizes cannot establish the curve. The earlier 1,000–2,000-image head estimate is also unverified. A cumulative data-head counter cannot establish where a single encoded head reaches 96 KiB.
 
-- **Scope (2–4 active engineering days, retaining SlateDB `0.18.1`, ADR `0024`, PI-01, `v11` unchanged, default-off MS-110 replacement, paused MS-200 `#624`):**
-  1. Decouple full source images (`Lifecycle.coverage` / `Build.snapshot`) from `0head` across **both data commits and delivery control commits** (`ack`/`renew`/`register`/`cancel`), replacing whole-image double-JSON HMAC sealing with compact keyed/versioned commitment under the same single SlateDB batch (no second authority).
-  2. Replace `View::apply`'s full `self.clone()` (`view.rs:118`) with affected-key delta staging and replace $O(N^2)$ `View::verify` (`view.rs:241-295`) and `chunks(1)` replay (`state.rs:1116`) with bounded keyed incremental state verification/reopen.
-  3. **Explicit staging boundary:** Deliver keyed warm persistence + decoupled `0head` + bounded keyed cold verification tested at **`1,000–10,000` unrelated rows** (proving flat `O(affected)` `PUT` bytes, `0head` bytes, and `copied_images` across `5 → 1,000 → 10,000` unrelated rows with exact PI-01 cold continuation on distinguishing updates). Explicitly separate **full zero-preload demand-driven cold hydration** (replacing in-memory `JoinCountEngine`/`View` maps with SlateDB-backed point-probe state) as a distinct subsequent increment rather than silently bundling both.
-- **Tracked paired follow-up (separate from paused `#624` / MS-200):** Address **ADR 0024 / SlateDB `0.18.1` operational polling, commit/flush amortization, and long-run Low-ID / settlement equilibrium** (`db.rs:119-147` 250 ms polling ticks, 100-cycle reclamation debt) once keyed persistence establishes the real storage shape. Keep **MS-200 (`#624`) paused** and keep **MS-210** (sharing), **MS-230** (factorization), **P2.11** (secondary indexes), and **G6-S** deferred until state scale and partner/operational evidence justify them.
-- **Reversal conditions:** Stop/redirect if keyed `0head` commitment cannot preserve exact PI-01 cold continuation and distinguishing-update parity without a second authority, if `PUT` bytes or `activation_work` still scale linearly with unrelated rows at `1,000` rows, or if settled objects / physical reserves regress under the existing strict ceilings.
+### 4.2 Proposed MS-146 under ADR 0024
+
+Consider **affected-key warm persistence with bounded cold reconstruction** as a structural change if a larger workload is needed. No work is commissioned. Retain SlateDB 0.18.1, one serialized owner and [one remotely durable batch](../../docs/adr/0024-object-native-commit.md). Preserve [PI-01](../../docs/planning/requirements.md#binding-product-invariants-p0), v11 and default-off MS-110 source replacement.
+
+- **Warm writes.** [Current source rows](../../crates/rock-cli/src/native/state.rs) already have keys. Target the [whole-view clone](../../crates/rock-cli/src/native/view.rs) and repeated full images in `0head` on data and control commits (register, acknowledge, renew and cancel). Include the seed receipt and pending build snapshot. At fixed changed keys, fanout and necessary output, compare copies, individual head sizes and PUT bytes separately for matched updates and controls. Count bootstrap, deferred work and reclamation separately.
+- **Cold reconstruction.** Permit an explicitly bounded full scan and eager rebuild. Linear work in selected rows is compatible with this goal. Measure replay, verification, memory, requests and time through the first correct update. Examine repeated [Q4 verification scans](../../crates/rock-cli/src/native/view/application.rs) and single-image replay without assuming larger batches cost less. Preserve exact predecessor and receipt validation, pinned builds, hidden rows, delivery history and [surviving head checks](../../crates/rock-cli/src/native/recovery_tail.rs). After complete worker loss require the exact cut, B delivery and D1/D2 divergence and convergence. Refuse missing or inconsistent dependencies.
+- **Future demand-driven hydration.** Loading only the keys needed for the first read or update is a separate decision if measured reconstruction misses an agreed recovery or memory budget. It would require independent evidence of coverage and later access to unloaded keys. An unloaded key cannot be assumed absent.
+
+If separately authorized, start inside the existing 5 versus 31→32 envelope. The proposed 1,000 and 10,000-row points require separate review of admission, format, work, memory, replay and recovery limits. Retain the baseline if warm work still copies unrelated state, exact continuation or protection weakens, a second authority is required, or resource and settlement bounds fail. Revisit polling and reclamation separately when measured costs warrant it. Keep MS-200 (#624) paused and MS-210, MS-230, P2.11 and G6-S deferred.
 
 ---
 
@@ -116,6 +115,8 @@ Inside the 32-row envelope, eliminating whole-image copying/serialization remove
 python3 -B -m unittest discover -s scripts -p 'native_ms145*_tests.py'
 python3 -B -m unittest discover -s evidence/ms145 -p '*test*.py'
 
+# Historical campaign only. The single run budget is spent.
+# Any rerun requires separate maintainer authorization and the original pins.
 # Build unmodified debug binary outside the clean checkout:
 cargo build --locked --offline -p rock-cli --features test-publication-gate --bin rockstream
 
