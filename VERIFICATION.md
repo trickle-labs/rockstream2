@@ -97,15 +97,16 @@ candidate or G3a is qualified. Preserve the earlier experiment and its evidence.
 
 | Boundary | Enforcement and distinguishing checks |
 | --- | --- |
-| Direct identity and publication | [Direct commands](crates/rock-cli/src/native/direct.rs) validate generation, sequence and transaction bounds; [state](crates/rock-cli/src/native/state/direct.rs) validates keyed images and receipts. [Proof driver](scripts/native_ms140_direct_proof.py) and [driver controls](scripts/native_ms140_direct_proof_tests.py) cover retries and faults. Remote commit ambiguity still requires the specified real-process evidence. |
+| Direct identity and publication | [Direct commands](crates/rock-cli/src/native/direct.rs) validate generation, sequence and transaction bounds; [state](crates/rock-cli/src/native/state/direct.rs) validates keyed images and receipts. [Proof driver](scripts/native_ms140_direct_proof.py) and [driver controls](scripts/native_ms140_direct_proof_tests.py) cover retries and faults. See [direct receipts](evidence/ms140/reports/direct-live-3.json) and the separate [ambiguous CDC commits](evidence/ms140/reports/combined-live-6.json). |
 | Authentication and grant revision | [Identity](crates/rock-cli/src/native/identity.rs) authenticates configured principals; [grant transitions](crates/rock-cli/src/native/state/delivery/access.rs) check member rights and terminate affected slots. [W19 driver](scripts/native_ms140_w19.py) and [controls](scripts/native_ms140_w19_tests.py) exercise group and revocation scenarios. |
 | Complete delivery and client application | [Protocol](crates/rock-cli/src/native/state/delivery/protocol.rs) validates positions and tokens; [output](crates/rock-cli/src/native/state/delivery/output.rs) constructs member changes. [Client](scripts/native_ms140_app.py) and [client tests](scripts/native_ms140_app_tests.py) stage complete units. [Delivery model](models/g2/delivery.qnt) and its [mapping](models/g2/README.md) include negative controls; model coverage does not substitute for backend tests. |
-| Recovery and limits | [Delivery admission and clock](crates/rock-cli/src/native/subscription.rs), [recovery](crates/rock-cli/src/native/recovery_tail.rs) and [physical budget](crates/rock-cli/src/native/recovery_budget.rs) enforce bounded operation and fail closed. [Fault driver](scripts/native_ms140_faults.py), [SQL driver](scripts/native_ms140_sql.py) and [combined driver](scripts/native_ms140_combined.py) identify candidate process evidence. Exact-boundary, negative-control and cold-recovery results must be recorded for the actual candidate. |
+| Recovery and limits | [Delivery admission and clock](crates/rock-cli/src/native/subscription.rs), [recovery](crates/rock-cli/src/native/recovery_tail.rs) and [physical budget](crates/rock-cli/src/native/recovery_budget.rs) enforce bounded operation and fail closed. [Fault driver](scripts/native_ms140_faults.py), [SQL driver](scripts/native_ms140_sql.py) and [combined driver](scripts/native_ms140_combined.py) exercise the development profile. The [cold boundary test](crates/rock-cli/src/native/online/tests/delivery/drain.rs) covers interrupted checkpoint selection, first subsequent WAL loss and full protection. |
 
-The [requirement-to-evidence matrix](docs/planning/ms140.md#g3a-requirement-to-evidence-matrix)
-retains open Kubernetes, CDC, lifecycle, delivery, authorization and combined
-failure obligations. Process scripts, unit tests and prior v11 evidence do not
-alone establish those obligations or long-run reclamation.
+The [contract matrix](docs/planning/ms140.md#g3a-requirement-to-evidence-matrix)
+maps to the [integrated application observations](evidence/ms140/application.md).
+The [G2 chart smoke](evidence/ms140/chart/README.md) has a separate lifecycle
+scope. [Finite reclamation measurements](evidence/ms140/economics.md) leave
+long-run equilibrium and design-partner requirements open.
 
 ## 3. Production architecture for deterministic verification
 
