@@ -133,6 +133,30 @@ fn ms147_gate1_native_plan_work() -> Outcome<()> {
         rows.sort();
         Ok(rows)
     };
+    let expected_moved = |groups: &[Option<(i64, i64)>]| -> Outcome<Vec<(EngineRow, i64)>> {
+        let mut rows = Vec::new();
+        for (id, value) in groups.iter().enumerate() {
+            if let Some((count, cents)) = value {
+                rows.push((
+                    EngineRow::new(
+                        plan.schema(),
+                        vec![
+                            Value::Text(format!("M{id:031}")),
+                            Value::BigInt(*count),
+                            Value::Numeric(
+                                rock_core::scaled_numeric::ScaledNumeric::new((*cents).into(), 2)
+                                    .unwrap(),
+                            ),
+                        ],
+                    )
+                    .unwrap(),
+                    1,
+                ));
+            }
+        }
+        rows.sort();
+        Ok(rows)
+    };
     let expected_sales_seed = expected(
         &(0..32)
             .map(|id| Some((1, if id == 3 { -2 } else { 2 })))
@@ -214,15 +238,16 @@ fn ms147_gate1_native_plan_work() -> Outcome<()> {
     );
     assert!(cold_work < sales.last_work());
 
-    let update = (0..32)
+    let updated_orders: Vec<_> = (0..32)
         .map(|id| {
+            let value = crate::native::state::amount(4)?;
             Ok((
                 EngineRow::new(
                     &schemas[1].image,
                     vec![
-                        Value::BigInt(20_000 + id),
+                        Value::BigInt(10_000 + id),
                         Value::BigInt(id),
-                        Value::Decimal(crate::native::state::amount(2)?),
+                        Value::Decimal(value),
                     ],
                 )
                 .unwrap(),
@@ -230,51 +255,126 @@ fn ms147_gate1_native_plan_work() -> Outcome<()> {
             ))
         })
         .collect::<Outcome<Vec<_>>>()?;
+    let sales_order_updates = orders
+        .iter()
+        .zip(&updated_orders)
+        .flat_map(|((old, _), (new, _))| [(old.clone(), -1), (new.clone(), 1)])
+        .collect::<Vec<_>>();
+    let filtered_order_updates = orders
+        .iter()
+        .zip(&updated_orders)
+        .enumerate()
+        .flat_map(|(index, ((old, _), (new, _)))| {
+            let mut changes = Vec::new();
+            if index != 3 {
+                changes.push((old.clone(), -1));
+            }
+            changes.push((new.clone(), 1));
+            changes
+        })
+        .collect::<Vec<_>>();
     sales
-        .apply_bounded_work(Epoch(1), &Vec::new(), &update, limits.work)
+        .apply_bounded_work(Epoch(1), &Vec::new(), &sales_order_updates, limits.work)
         .map_err(|e| format!("sales update: {e:?}"))?;
     filtered
-        .apply_bounded_work(Epoch(1), &Vec::new(), &update, limits.work)
+        .apply_bounded_work(Epoch(1), &Vec::new(), &filtered_order_updates, limits.work)
         .map_err(|e| format!("filtered update: {e:?}"))?;
     let update_work = sales
         .last_work()
         .checked_add(filtered.last_work())
         .ok_or("native update work overflow")?;
     eprintln!(
-        "native_first_update_sales_work={} filtered_work={} total={update_work}",
+        "native_order_update_sales_work={} filtered_work={} total={update_work}",
         sales.last_work(),
         filtered.last_work()
     );
     assert!(update_work > 0);
     assert!(update_work < total);
-    cold.apply_bounded_work(Epoch(epoch), &Vec::new(), &update, limits.work)
+    cold.apply_bounded_work(Epoch(epoch), &Vec::new(), &sales_order_updates, limits.work)
         .map_err(|e| format!("cold update: {e:?}"))?;
-    let expected_sales_update = expected(
-        &(0..32)
-            .map(|id| Some((2, if id == 3 { 0 } else { 4 })))
-            .collect::<Vec<_>>(),
-    )?;
-    let expected_filtered_update = expected(
-        &(0..32)
-            .map(|id| Some(if id == 3 { (1, 2) } else { (2, 4) }))
-            .collect::<Vec<_>>(),
-    )?;
+    let expected_sales_order_update = expected(&(0..32).map(|_| Some((1, 4))).collect::<Vec<_>>())?;
+    let expected_filtered_order_update =
+        expected(&(0..32).map(|_| Some((1, 4))).collect::<Vec<_>>())?;
     assert_eq!(
         sales
             .current_results()
             .map_err(|e| format!("sales update results: {e:?}"))?,
-        expected_sales_update
+        expected_sales_order_update
     );
     assert_eq!(
         filtered
             .current_results()
             .map_err(|e| format!("filtered update results: {e:?}"))?,
-        expected_filtered_update
+        expected_filtered_order_update
     );
     assert_eq!(
         cold.current_results()
             .map_err(|e| format!("cold update results: {e:?}"))?,
-        expected_sales_update
+        expected_sales_order_update
+    );
+
+    let mut moved_sales =
+        JoinCountEngine::new(&plan, limits).map_err(|e| format!("move sales plan: {e:?}"))?;
+    let mut moved_filtered =
+        JoinCountEngine::new(&plan, limits).map_err(|e| format!("move filtered plan: {e:?}"))?;
+    moved_sales
+        .apply_bounded_work(Epoch(0), &customers, &orders, limits.work)
+        .map_err(|e| format!("move sales seed: {e:?}"))?;
+    moved_filtered
+        .apply_bounded_work(Epoch(0), &customers, &filtered_orders, limits.work)
+        .map_err(|e| format!("move filtered seed: {e:?}"))?;
+    let moved_customers = customers
+        .iter()
+        .take(32)
+        .enumerate()
+        .flat_map(|(id, (old, _))| {
+            let new = EngineRow::new(
+                &schemas[0].image,
+                vec![
+                    Value::BigInt(id as i64),
+                    Value::Text(format!("M{:031}", id)),
+                ],
+            )
+            .unwrap();
+            [(old.clone(), -1), (new, 1)]
+        })
+        .collect::<Vec<_>>();
+    moved_sales
+        .apply_bounded_work(Epoch(1), &moved_customers, &Vec::new(), limits.work)
+        .map_err(|e| format!("sales region move: {e:?}"))?;
+    moved_filtered
+        .apply_bounded_work(Epoch(1), &moved_customers, &Vec::new(), limits.work)
+        .map_err(|e| format!("filtered region move: {e:?}"))?;
+    let region_move_work = moved_sales
+        .last_work()
+        .checked_add(moved_filtered.last_work())
+        .ok_or("region move work overflow")?;
+    eprintln!(
+        "native_region_move_sales_work={} filtered_work={} total={region_move_work}",
+        moved_sales.last_work(),
+        moved_filtered.last_work()
+    );
+    let expected_sales_move = expected_moved(
+        &(0..32)
+            .map(|id| Some((1, if id == 3 { -2 } else { 2 })))
+            .collect::<Vec<_>>(),
+    )?;
+    let expected_filtered_move = expected_moved(
+        &(0..32)
+            .map(|id| (id != 3).then_some((1, 2)))
+            .collect::<Vec<_>>(),
+    )?;
+    assert_eq!(
+        moved_sales
+            .current_results()
+            .map_err(|e| format!("sales move results: {e:?}"))?,
+        expected_sales_move
+    );
+    assert_eq!(
+        moved_filtered
+            .current_results()
+            .map_err(|e| format!("filtered move results: {e:?}"))?,
+        expected_filtered_move
     );
     Ok(())
 }
