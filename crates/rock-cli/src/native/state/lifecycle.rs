@@ -100,15 +100,28 @@ struct Intent {
     parent: Option<Selected>,
     start: Boundary,
     phase: Phase,
+    #[cfg(test)]
+    #[serde(skip)]
+    profile_plan: Option<Plan>,
 }
 impl Intent {
     fn target(&self) -> Selected {
-        self.target_with_profile(false)
+        #[cfg(test)]
+        let ms147 = self.profile_plan.is_some();
+        #[cfg(not(test))]
+        let ms147 = false;
+        self.target_with_profile(ms147)
     }
     fn target_with_profile(&self, ms147: bool) -> Selected {
+        #[cfg(test)]
+        let plan = self
+            .profile_plan
+            .unwrap_or_else(|| Self::target_plan(self.parent.map(|p| p.plan), ms147));
+        #[cfg(not(test))]
+        let plan = Self::target_plan(self.parent.map(|p| p.plan), ms147);
         Selected {
             generation: Generation(self.id.0),
-            plan: Self::target_plan(self.parent.map(|p| p.plan), ms147),
+            plan,
         }
     }
     fn active(&self) -> Option<Selected> {
@@ -1661,6 +1674,8 @@ impl State {
                     parent,
                     start: at,
                     phase,
+                    #[cfg(test)]
+                    profile_plan: ms147.then_some(Plan::Indexed),
                 });
             }
             Control::Activate(..) => {
@@ -1760,6 +1775,10 @@ impl State {
             .check_live()
             .map_err(|e| format!("MS-147 pending live: {e}"))?;
         state.select_with_profile(Control::Activate(1, state.cut), 1, true)?;
+        state
+            .check_live()
+            .map_err(|e| format!("MS-147 active live: {e}"))?;
+        state.validate_lifecycle_with_rows(state.counts(), SOURCE_ROWS)?;
         let lifecycle = state.lifecycle.as_ref().ok_or("missing lifecycle")?;
         let live = lifecycle
             .live
