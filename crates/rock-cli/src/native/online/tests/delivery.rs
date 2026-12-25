@@ -136,7 +136,7 @@ async fn delivery_control(db: &Db, state: &mut State, cmd: &str) -> Outcome<(Val
     let result = state.delivery_request(cmd, subscription::now()?)?;
     if result.1 {
         state.begin_delivery()?;
-        super::append(db, state.control_batch()?).await?;
+        super::append(db, state.control_batch()?.0).await?;
         checkpoint(db).await?;
     }
     Ok(result)
@@ -146,7 +146,7 @@ async fn unflushed_delivery_control(db: &Db, state: &mut State, cmd: &str) -> Ou
     let (result, changed) = state.delivery_request(cmd, subscription::now()?)?;
     if changed {
         state.begin_delivery()?;
-        super::append(db, state.control_batch()?).await?;
+        super::append(db, state.control_batch()?.0).await?;
     }
     Ok(result)
 }
@@ -162,7 +162,7 @@ async fn lifecycle_control(db: &Db, state: &mut State, cmd: Control) -> Outcome<
         checkpoint(db).await?;
     }
     state.select(cmd, 1)?;
-    super::append(db, state.control_batch()?).await
+    super::append(db, state.control_batch()?.0).await
 }
 
 #[test]

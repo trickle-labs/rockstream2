@@ -183,8 +183,9 @@ fn compacted_admission_cannot_replace_a_retained_start_image() -> Outcome<()> {
     else {
         panic!("expected pending")
     };
-    b.snapshot[0] = Row::C(1, "West".into());
-    b.tail[0].changes[0].old = Some(b.snapshot[0].clone());
+    let snap = b.snapshot.as_mut().unwrap();
+    snap[0] = Row::C(1, "West".into());
+    b.tail[0].changes[0].old = Some(snap[0].clone());
     cold.validate_recovered_head(cold.counts())?;
     assert!(cold.check_selected_parent(&origin, "test", 3).is_err());
     Ok(())

@@ -8,6 +8,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 const GEN_DOMAIN: &[u8] = b"rockstream/ms140/direct-generation/v1\0";
 const WRITE_DOMAIN: &[u8] = b"rockstream/ms140/direct-write/v1\0";
+const MS146_GEN_DOMAIN: &[u8] = b"rockstream/ms146/direct-generation/v1\0";
+const MS146_WRITE_DOMAIN: &[u8] = b"rockstream/ms146/direct-write/v1\0";
 const MAX_MUTATIONS: usize = 32;
 const MAX_BYTES: usize = 16 * 1024;
 const MAX_FRAME: usize = MAX_BYTES + 512;
@@ -56,27 +58,36 @@ pub(super) fn store_prefix(bucket: &str, direct: bool, ms140: bool) -> Outcome<S
     Ok(format!("direct-{bucket}"))
 }
 
-pub(super) fn source_identity(installation: &str) -> String {
-    format!("direct-ms140:{installation}:1")
+pub(super) fn source_identity(installation: &str, ms146: bool) -> String {
+    if ms146 {
+        format!("direct-ms146:{installation}:1")
+    } else {
+        format!("direct-ms140:{installation}:1")
+    }
 }
 
-pub(super) fn generation_token(installation: &str, generation: u64) -> Outcome<String> {
+pub(super) fn generation_token(
+    installation: &str,
+    generation: u64,
+    ms146: bool,
+) -> Outcome<String> {
     let sig = hmac::sign(
         subscription::delivery_key()?,
-        &generation_payload(installation, generation),
+        &generation_payload(installation, generation, ms146),
     );
     Ok(format!("g1.{generation}.{}", hex(sig.as_ref())))
 }
 
-fn generation_payload(installation: &str, generation: u64) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(GEN_DOMAIN.len() + installation.len() + 16);
-    payload.extend_from_slice(GEN_DOMAIN);
+fn generation_payload(installation: &str, generation: u64, ms146: bool) -> Vec<u8> {
+    let domain = if ms146 { MS146_GEN_DOMAIN } else { GEN_DOMAIN };
+    let mut payload = Vec::with_capacity(domain.len() + installation.len() + 16);
+    payload.extend_from_slice(domain);
     append_string(&mut payload, installation);
     payload.extend_from_slice(&generation.to_be_bytes());
     payload
 }
 
-fn check_generation(token: &str, installation: &str, generation: u64) -> Outcome<()> {
+fn check_generation(token: &str, installation: &str, generation: u64, ms146: bool) -> Outcome<()> {
     let mut parts = token.split('.');
     let generation_text = generation.to_string();
     if parts.next() != Some("g1") || parts.next() != Some(generation_text.as_str()) {
@@ -89,7 +100,7 @@ fn check_generation(token: &str, installation: &str, generation: u64) -> Outcome
     let signature = unhex(signature).ok_or("invalid generation")?;
     hmac::verify(
         subscription::delivery_key()?,
-        &generation_payload(installation, generation),
+        &generation_payload(installation, generation, ms146),
         &signature,
     )
     .map_err(|_| "invalid generation".into())
@@ -131,9 +142,15 @@ fn receipt_payload(
     installation: &str,
     generation: u64,
     receipt: &direct_state::Receipt,
+    ms146: bool,
 ) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(WRITE_DOMAIN.len() + installation.len() + 96);
-    payload.extend_from_slice(WRITE_DOMAIN);
+    let domain = if ms146 {
+        MS146_WRITE_DOMAIN
+    } else {
+        WRITE_DOMAIN
+    };
+    let mut payload = Vec::with_capacity(domain.len() + installation.len() + 96);
+    payload.extend_from_slice(domain);
     append_string(&mut payload, installation);
     payload.extend_from_slice(&generation.to_be_bytes());
     payload.extend_from_slice(&receipt.sequence.to_be_bytes());
@@ -148,10 +165,11 @@ fn write_token(
     installation: &str,
     generation: u64,
     receipt: &direct_state::Receipt,
+    ms146: bool,
 ) -> Outcome<String> {
     let signature = hmac::sign(
         subscription::delivery_key()?,
-        &receipt_payload(installation, generation, receipt),
+        &receipt_payload(installation, generation, receipt, ms146),
     );
     Ok(format!(
         "w1.{}.{}.{}",
@@ -208,7 +226,8 @@ pub(super) async fn request(
         .ok_or("missing direct installation")?
         .to_owned();
     let generation = state.direct_generation()?;
-    if let Err(reason) = check_generation(token, &installation, generation) {
+    let ms146 = state.ms146();
+    if let Err(reason) = check_generation(token, &installation, generation, ms146) {
         return Ok(error(reason.to_string()));
     }
     match action {
@@ -217,10 +236,10 @@ pub(super) async fn request(
             Ok(json!({
                 "status":"active",
                 "generation":generation,
-                "generation_token":generation_token(&installation, generation)?,
+                "generation_token":generation_token(&installation, generation, ms146)?,
                 "floor":state.direct_floor()?,
                 "cut":state.cut.0,
-                "last_token":last.map(|receipt| write_token(&installation, generation, receipt)).transpose()?,
+                "last_token":last.map(|receipt| write_token(&installation, generation, receipt, ms146)).transpose()?,
             }))
         }
         Some("write") => {
@@ -249,7 +268,7 @@ pub(super) async fn request(
                 direct_state::Check::Replay(receipt) => Ok(json!({
                     "status":"accepted",
                     "cut":receipt.cut.0,
-                    "token":write_token(&installation, generation, &receipt)?,
+                    "token":write_token(&installation, generation, &receipt, ms146)?,
                     "replayed":true,
                 })),
                 direct_state::Check::Apply(prepared) => {
@@ -260,11 +279,14 @@ pub(super) async fn request(
                         && !bounded("extend build", authority.admit_pending()).await?
                     {
                         state.abort_view(super::state::lifecycle::Reason::Capacity)?;
+                        let (batch, rows, head_bytes, put_bytes) =
+                            state.control_batch_measured()?;
                         bounded(
                             "cancel under pressure",
-                            authority.commit(state.control_batch()?, BatchKind::Cancel, 1),
+                            authority.commit(batch, BatchKind::Cancel, rows),
                         )
                         .await?;
+                        authority.record_control_bytes(head_bytes, put_bytes)?;
                     }
                     if !state.pending() {
                         bounded("direct admission", subscription::barrier(authority)).await?;
@@ -284,7 +306,7 @@ pub(super) async fn request(
                     Ok(json!({
                         "status":"accepted",
                         "cut":receipt.cut.0,
-                        "token":write_token(&installation, generation, &receipt)?,
+                        "token":write_token(&installation, generation, &receipt, ms146)?,
                     }))
                 }
             }
@@ -315,11 +337,27 @@ mod tests {
     #[test]
     fn tokens_bind_installation_and_generation() -> Outcome<()> {
         subscription::test_key();
-        let token = generation_token("direct-test", 4)?;
-        check_generation(&token, "direct-test", 4)?;
-        assert!(check_generation(&token, "other", 4).is_err());
-        assert!(check_generation(&token, "direct-test", 5).is_err());
-        assert!(check_generation("g1.4.00", "direct-test", 4).is_err());
+        let token = generation_token("direct-test", 4, false)?;
+        check_generation(&token, "direct-test", 4, false)?;
+        assert!(check_generation(&token, "other", 4, false).is_err());
+        assert!(check_generation(&token, "direct-test", 5, false).is_err());
+        assert!(check_generation("g1.4.00", "direct-test", 4, false).is_err());
+        // Cross-format isolation: MS-140 and MS-146 tokens cannot cross-verify.
+        assert!(check_generation(&token, "direct-test", 4, true).is_err());
+        let ms146_token = generation_token("direct-test", 4, true)?;
+        check_generation(&ms146_token, "direct-test", 4, true)?;
+        assert!(check_generation(&ms146_token, "direct-test", 4, false).is_err());
+        let receipt = direct_state::Receipt {
+            sequence: 1,
+            digest: [7u8; 32],
+            parent: super::super::SourceEnd(1),
+            cut: super::super::SourceEnd(2),
+            xid: 1,
+        };
+        assert_ne!(
+            write_token("direct-test", 1, &receipt, false)?,
+            write_token("direct-test", 1, &receipt, true)?
+        );
         Ok(())
     }
 

@@ -244,6 +244,7 @@ impl State {
         self.binding = Some(super::replacement::Binding::direct(
             &self.source,
             installation,
+            self.ms146,
         )?);
         self.direct = Some(Direct {
             installation: installation.to_owned(),
@@ -368,7 +369,7 @@ impl State {
 
     pub(in crate::native) fn validate_direct(&self, installation: &str) -> Outcome<()> {
         let d = self.direct.as_ref().ok_or("missing direct installation")?;
-        let source = format!("direct-ms140:{installation}:1");
+        let source = crate::native::direct::source_identity(installation, self.ms146);
         if d.installation != installation
             || !(3..=56).contains(&installation.len())
             || installation.starts_with('-')

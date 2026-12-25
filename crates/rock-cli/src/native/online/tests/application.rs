@@ -167,7 +167,7 @@ async fn all_application_definitions_survive_online_replacement_and_cold_recover
             Control::Build(1, 0, SourceEnd(1)),
             db.manifest().writer_epoch(),
         )?;
-        append(&db, state.control_batch()?).await?;
+        append(&db, state.control_batch()?.0).await?;
         assert!(state.run_step(db.manifest().writer_epoch(), false)?);
         let catchup = tx(
             2,
@@ -190,7 +190,7 @@ async fn all_application_definitions_survive_online_replacement_and_cold_recover
             Control::Activate(1, SourceEnd(2)),
             db.manifest().writer_epoch(),
         )?;
-        append(&db, state.control_batch()?).await?;
+        append(&db, state.control_batch()?.0).await?;
         assert_application(&state, query, &images)?;
 
         // A plausible result at the right cut still has to match the durable images.
@@ -208,7 +208,7 @@ async fn all_application_definitions_survive_online_replacement_and_cold_recover
             Control::Build(2, 1, SourceEnd(2)),
             db.manifest().writer_epoch(),
         )?;
-        append(&db, state.control_batch()?).await?;
+        append(&db, state.control_batch()?.0).await?;
         assert!(state.run_step(db.manifest().writer_epoch(), false)?);
         let mut lost = serde_json::to_value(&state)?;
         let pending = &mut lost["lifecycle"]["last"]["phase"]["pending"]["snapshot"];
@@ -243,7 +243,7 @@ async fn all_application_definitions_survive_online_replacement_and_cold_recover
             Control::Activate(2, SourceEnd(3)),
             db.manifest().writer_epoch(),
         )?;
-        append(&db, state.control_batch()?).await?;
+        append(&db, state.control_batch()?.0).await?;
         assert_application(&state, query, &images)?;
         assert_eq!(state.read("view")["plan"], json!("indexed"));
 
@@ -283,9 +283,9 @@ async fn all_application_definitions_survive_online_replacement_and_cold_recover
             Control::Build(3, 2, SourceEnd(6)),
             db.manifest().writer_epoch(),
         )?;
-        append(&db, state.control_batch()?).await?;
+        append(&db, state.control_batch()?.0).await?;
         state.select(Control::Cancel(3), db.manifest().writer_epoch())?;
-        append(&db, state.control_batch()?).await?;
+        append(&db, state.control_batch()?.0).await?;
         assert_application(&state, query, &images)?;
         recovery_tail::verify(store.clone(), APPLICATION_PATH, &db.manifest()).await?;
 
@@ -296,7 +296,7 @@ async fn all_application_definitions_survive_online_replacement_and_cold_recover
             Control::Drop(4, 2, SourceEnd(6)),
             db.manifest().writer_epoch(),
         )?;
-        append(&db, state.control_batch()?).await?;
+        append(&db, state.control_batch()?.0).await?;
         assert_eq!(state.read("view")["error"], json!("absent"));
         assert_eq!(protected.read(&state, "view"), protected_view);
         assert_eq!(protected.read(&state, "end"), json!({"ok": true}));

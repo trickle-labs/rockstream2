@@ -135,6 +135,20 @@ where
     deserializer.deserialize_seq(Visitor::<T, N>(std::marker::PhantomData))
 }
 
+pub(super) fn bounded_optional_sequence<'de, D, T, const N: usize>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    bounded_sequence::<D, T, N>(deserializer).map(Some)
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 fn restore_receipt_preimage(prior: &mut BTreeMap<[u8; 9], Row>, row: &Row) -> Outcome<()> {
     let len = prior.len();
     match prior.entry(row.key()) {
@@ -365,6 +379,8 @@ pub(super) struct Sequence(pub u64);
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct State {
+    #[serde(default, skip_serializing_if = "is_false")]
+    ms146: bool,
     pub cut: SourceEnd,
     pub sequence: Sequence,
     #[serde(deserialize_with = "bounded_receipt")]
@@ -441,8 +457,31 @@ impl Row {
 }
 
 impl State {
+    pub(in crate::native) fn ms146(&self) -> bool {
+        self.ms146
+    }
+
+    pub(in crate::native) fn init_ms146(&mut self) -> Outcome<()> {
+        if self.sequence.0 != 0
+            || !self.delivering()
+            || self.application_query().is_none()
+            || self.direct.is_some()
+        {
+            return Err("invalid ms146 initialization".into());
+        }
+        self.ms146 = true;
+        self.init_ms146_lifecycle()?;
+        Ok(())
+    }
+
     fn catalog_name(&self, name: &str) -> String {
-        if self.delivering() {
+        if self.ms146 {
+            format!(
+                "{name}/ms146-v1/{}/{:?}",
+                self.application_query().map_or(0, |q| q.id()),
+                crate::native::subscription::target()
+            )
+        } else if self.delivering() {
             format!(
                 "{name}/ms140-v2/{}/{:?}",
                 self.application_query().map_or(0, |q| q.id()),
@@ -594,6 +633,11 @@ impl State {
     ) -> Outcome<WriteBatch> {
         let mut batch = WriteBatch::new();
         let mut batch_rows = 0;
+        let mut put_bytes = 0usize;
+        let add_put = |put_bytes: &mut usize, len: usize| -> Outcome<()> {
+            *put_bytes = put_bytes.checked_add(len).ok_or("counter overflow")?;
+            Ok(())
+        };
         self.batch_rows = 0;
         if tx.lsn < self.cut {
             return Err("expired receipt".into());
@@ -629,6 +673,7 @@ impl State {
                 return Err("catalog capacity".into());
             }
             count_batch_row(&mut batch_rows)?;
+            add_put(&mut put_bytes, catalog.len())?;
             batch.put(b"catalog", catalog);
         }
         let mut touched = BTreeSet::new();
@@ -644,8 +689,10 @@ impl State {
             if let Some(new) = &change.new {
                 engine.counters.source(1)?;
                 insert_source_image(&mut self.images, new.clone())?;
+                let encoded = to_vec(new)?;
                 count_batch_row(&mut batch_rows)?;
-                batch.put(new.key(), to_vec(new)?);
+                add_put(&mut put_bytes, encoded.len())?;
+                batch.put(new.key(), encoded);
             }
             if let Some(Row::O(id, _, _)) = change.old.as_ref().or(change.new.as_ref()) {
                 touched.insert(*id);
@@ -674,8 +721,10 @@ impl State {
                     count_batch_row(&mut batch_rows)?;
                     batch.delete(k);
                 } else {
+                    let encoded = to_vec(&(n, &cents))?;
                     count_batch_row(&mut batch_rows)?;
-                    batch.put(k, to_vec(&(n, &cents))?);
+                    add_put(&mut put_bytes, encoded.len())?;
+                    batch.put(k, encoded);
                     if self.sales.insert(region, (n, cents)).is_some() {
                         return Err("duplicate sales result".into());
                     }
@@ -686,7 +735,13 @@ impl State {
             self.update_overlap(engine, tx, &delta)?;
         }
         if self.failed.is_none() {
-            self.project(&mut batch, &mut batch_rows, touched, &mut engine.counters)?;
+            self.project(
+                &mut batch,
+                &mut batch_rows,
+                &mut put_bytes,
+                touched,
+                &mut engine.counters,
+            )?;
         }
         if let Some(prior) = prior {
             self.finish_replacement(prior, &mut batch, &mut engine.counters, &mut batch_rows)?;
@@ -713,7 +768,12 @@ impl State {
             self.cancel_in_source_batch()?;
             head = self.encode_head()?;
         }
+        // Emit b'B' snapshot tombstones after any inline capacity cancellation
+        // (advance_view !b.fits, plus defense-in-depth after cancel_in_source_batch).
+        self.emit_snapshot_tombstones(&mut batch, &mut batch_rows)?;
         engine.counters.head_bytes(head.len())?;
+        add_put(&mut put_bytes, head.len())?;
+        engine.counters.data_commit(put_bytes)?;
         let head_limit = self.head_limit();
         if head.len() > head_limit {
             return Err("head capacity".into());
@@ -813,6 +873,7 @@ impl State {
         &mut self,
         batch: &mut WriteBatch,
         batch_rows: &mut usize,
+        put_bytes: &mut usize,
         ids: BTreeSet<i64>,
         counters: &mut super::counters::Counters,
     ) -> Outcome<()> {
@@ -839,8 +900,12 @@ impl State {
             let k = key(b'P', id);
             if let Some(pair) = value {
                 self.paired.insert(id, pair);
+                let encoded = to_vec(&pair)?;
                 count_batch_row(batch_rows)?;
-                batch.put(k, to_vec(&pair)?);
+                *put_bytes = put_bytes
+                    .checked_add(encoded.len())
+                    .ok_or("counter overflow")?;
+                batch.put(k, encoded);
             } else {
                 self.paired.remove(&id);
                 count_batch_row(batch_rows)?;
@@ -892,20 +957,31 @@ impl State {
     }
 
     pub async fn restore(db: &Db, engine: &mut Engine<'_>) -> Outcome<Self> {
-        Self::restore_mode_for_request(db, engine, None, None).await
+        Self::restore_mode_for_request_inner(db, engine, None, None, false, false).await
     }
 
+    #[cfg(test)]
     pub async fn restore_mode(db: &Db, engine: &mut Engine<'_>, mode: Option<u8>) -> Outcome<Self> {
-        Self::restore_mode_for_request(db, engine, mode, None).await
+        Self::restore_mode_for_request_inner(db, engine, mode, None, false, false).await
     }
 
+    pub async fn restore_mode_ms146(
+        db: &Db,
+        engine: &mut Engine<'_>,
+        mode: Option<u8>,
+        ms146: bool,
+    ) -> Outcome<Self> {
+        Self::restore_mode_for_request_inner(db, engine, mode, None, false, ms146).await
+    }
+
+    #[cfg(test)]
     pub async fn restore_mode_for_request(
         db: &Db,
         engine: &mut Engine<'_>,
         mode: Option<u8>,
         request: Option<&Request>,
     ) -> Outcome<Self> {
-        Self::restore_mode_for_request_inner(db, engine, mode, request, false).await
+        Self::restore_mode_for_request_inner(db, engine, mode, request, false, false).await
     }
 
     pub(super) async fn restore_mode_for_request_precharged(
@@ -913,8 +989,9 @@ impl State {
         engine: &mut Engine<'_>,
         mode: Option<u8>,
         request: &Request,
+        ms146: bool,
     ) -> Outcome<Self> {
-        Self::restore_mode_for_request_inner(db, engine, mode, Some(request), true).await
+        Self::restore_mode_for_request_inner(db, engine, mode, Some(request), true, ms146).await
     }
 
     async fn restore_mode_for_request_inner(
@@ -923,6 +1000,7 @@ impl State {
         mode: Option<u8>,
         request: Option<&Request>,
         init_precharged: bool,
+        ms146: bool,
     ) -> Outcome<Self> {
         let precharged_work = if request.is_some() {
             if !init_precharged {
@@ -943,6 +1021,9 @@ impl State {
             return Err("invalid head".into());
         }
         let (mut state, counts): (Self, [usize; 3]) = from_slice(&head.value)?;
+        if state.ms146 != ms146 {
+            return Err("incompatible store format".into());
+        }
         if state.overlap.as_ref().map(|o| o.mode) != mode {
             return Err("incompatible result mode".into());
         }
@@ -979,6 +1060,14 @@ impl State {
                 .hydration_work(precharged_work.ok_or("missing restore precharge")?)?;
         }
         let mut owner = None;
+        let expected_snapshot = if ms146 {
+            state
+                .pending_snapshot_count()
+                .map(|count| (state.lifecycle_operation_id(), count))
+        } else {
+            None
+        };
+        let mut actual_snapshot: Vec<Row> = Vec::new();
         while let Some(entry) = scan.next().await? {
             let k = entry.key.as_ref();
             let v = entry.value.as_ref();
@@ -1012,6 +1101,31 @@ impl State {
                     }
                     state.source = source;
                 }
+                [b'B', ..] if ms146 => {
+                    let Some((expected_op, expected_count)) = expected_snapshot else {
+                        return Err("unexpected build snapshot record".into());
+                    };
+                    let Some((op_id, row_key)) = lifecycle::decode_snapshot_key(k) else {
+                        return Err("invalid build snapshot key".into());
+                    };
+                    if op_id == 0 || op_id != expected_op || actual_snapshot.len() >= expected_count
+                    {
+                        return Err("invalid build snapshot record".into());
+                    }
+                    engine.counters.recovery(1, 0)?;
+                    let row: Row = from_slice(v)?;
+                    row.validate()?;
+                    if row_key != row.key() {
+                        return Err("build snapshot identity".into());
+                    }
+                    if actual_snapshot
+                        .last()
+                        .is_some_and(|prev| prev.key() >= row.key())
+                    {
+                        return Err("duplicate build snapshot record".into());
+                    }
+                    actual_snapshot.push(row);
+                }
                 [b'C' | b'O', ..] if state.images.len() < counts[0] => {
                     engine.counters.recovery(1, 0)?;
                     let row: Row = from_slice(v)?;
@@ -1038,6 +1152,9 @@ impl State {
         if state.counts() != counts {
             return Err("missing state".into());
         }
+        if ms146 {
+            state.restore_ms146_snapshot(actual_snapshot)?;
+        }
         if state.direct_mode() {
             engine.counters.charge_read_work(direct::RECEIPT_WORK)?;
         }
@@ -1056,8 +1173,18 @@ impl State {
         Ok(state)
     }
 
+    #[cfg(test)]
     pub async fn restore_overlap(db: &Db, engine: &mut Engine<'_>, mode: u8) -> Outcome<Self> {
         Self::restore_mode(db, engine, Some(mode)).await
+    }
+
+    pub async fn restore_overlap_ms146(
+        db: &Db,
+        engine: &mut Engine<'_>,
+        mode: u8,
+        ms146: bool,
+    ) -> Outcome<Self> {
+        Self::restore_mode_ms146(db, engine, Some(mode), ms146).await
     }
 
     #[cfg(test)]
