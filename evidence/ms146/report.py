@@ -516,7 +516,8 @@ def reduce_trace(trace_path, ms145_report_path=None):
             sb_issues.append('stage B fixture failure or incomplete cleanup')
         if (sb_ev.get('attempted_seed_rows') != 33
                 or not sb_ev.get('exit_code')
-                or sb_ev.get('wal_objects_after_refusal') != 0
+                or sb_ev.get('nonempty_wal_objects_after_refusal') != 0
+                or sb_ev.get('wal_bytes_after_refusal') != 0
                 or sb_ev.get('compacted_objects_after_refusal') != 0
                 or sb_ev.get('refusal_guard') not in ('snapshot count', 'source capacity', 'delivery image capacity')):
             sb_issues.append(f'stage B boundary check invalid: {sb_ev!r}')

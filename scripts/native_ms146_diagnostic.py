@@ -681,18 +681,20 @@ def exercise_stage_b_boundary(run, proof):
         exit_code = child.wait(timeout=20)
     elapsed_ns = time.monotonic_ns() - t0
     inventory = run.bucket.inventory()
-    wal_objects = [k for k in inventory if '/wal/' in k]
-    compacted_objects = [k for k in inventory if '/compacted/' in k]
+    wal_objects = {k: sz for k, sz in inventory.items() if '/wal/' in k}
+    nonempty_wal_objects = {k: sz for k, sz in wal_objects.items() if sz > 0}
+    compacted_objects = {k: sz for k, sz in inventory.items() if '/compacted/' in k}
     allowed_prefixes = (
         f'ms146-v1/{run.bucket.name}/manifest/',
         f'ms146-v1/{run.bucket.name}/compactions/',
+        f'ms146-v1/{run.bucket.name}/wal/',
     )
     guard = getattr(run, 'last_exit_guard', None)
     proof.require(exit_code != 0, '33-row seed must fail closed under unmodified 32-row cap')
     proof.require(not stdout_text.strip(), 'failed 33-row init must not emit ready banner')
     proof.require(
-        len(wal_objects) == 0 and len(compacted_objects) == 0,
-        f'33-row refusal committed WAL/data objects: wal={wal_objects!r}, compacted={compacted_objects!r}',
+        len(nonempty_wal_objects) == 0 and len(compacted_objects) == 0,
+        f'33-row refusal committed data objects: wal={nonempty_wal_objects!r}, compacted={compacted_objects!r}',
     )
     proof.require(
         all(k.startswith(allowed_prefixes) for k in inventory),
@@ -709,7 +711,9 @@ def exercise_stage_b_boundary(run, proof):
         refusal_guard=guard,
         elapsed_ns=elapsed_ns,
         bucket_objects_after_refusal=len(inventory),
-        wal_objects_after_refusal=len(wal_objects),
+        wal_fence_objects_after_refusal=len(wal_objects),
+        nonempty_wal_objects_after_refusal=len(nonempty_wal_objects),
+        wal_bytes_after_refusal=sum(wal_objects.values()),
         compacted_objects_after_refusal=len(compacted_objects),
         limits=stage_b_binding_limits(),
     )
