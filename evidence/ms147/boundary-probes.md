@@ -2,7 +2,7 @@
 
 [Tracking issue #765](https://github.com/trickle-labs/rockstream2/issues/765) · [Specification](../../docs/planning/ms147.md) · [Gate-1 probe commit](https://github.com/trickle-labs/rockstream2/commit/211bcbf4055f050d6b9a22669515ae25ca280b04)
 
-[Gate-2 exact-resource probe commit](https://github.com/trickle-labs/rockstream2/commit/6c6dc144f90049eac3f1ae37dabb8d402b5c3c58)
+[Gate-2 exact-resource probe commit](https://github.com/trickle-labs/rockstream2/commit/3f7f5ede5cecbafe4a4cb94033f75a048b065121)
 
 **Scope:** inert/test-only deterministic measurements authorized by MS-147 Gate 1. These tests do not add a selectable `ms147-v1/` prefix, durable format, admission path, recovery path, or live service configuration. They do not approve Gate 2.
 
