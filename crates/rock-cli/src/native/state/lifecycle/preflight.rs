@@ -31,11 +31,19 @@ impl<'de> Deserialize<'de> for Map32 {
     }
 }
 
+fn bounded_opt_seq<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<IgnoredAny>>, D::Error> {
+    bounded_sequence::<_, IgnoredAny, ROWS>(deserializer).map(Some)
+}
+
 #[derive(Deserialize)]
 struct Head(StateHead, IgnoredAny);
 
 #[derive(Deserialize)]
 struct StateHead {
+    #[serde(default)]
+    ms146: Option<bool>,
     #[serde(default)]
     overlap: Option<Overlap>,
     #[serde(default)]
@@ -72,8 +80,10 @@ struct Application {
 struct Lifecycle {
     rows: Map32,
     app: Option<Application>,
-    #[serde(default, deserialize_with = "bounded_sequence::<_, _, ROWS>")]
-    coverage: Vec<IgnoredAny>,
+    #[serde(default, deserialize_with = "bounded_opt_seq")]
+    coverage: Option<Vec<IgnoredAny>>,
+    #[serde(default)]
+    coverage_count: Option<usize>,
     #[serde(default)]
     last: Option<Intent>,
 }
@@ -94,8 +104,10 @@ enum Phase {
 
 #[derive(Deserialize)]
 struct Build {
-    #[serde(deserialize_with = "bounded_sequence::<_, _, ROWS>")]
-    snapshot: Vec<IgnoredAny>,
+    #[serde(default, deserialize_with = "bounded_opt_seq")]
+    snapshot: Option<Vec<IgnoredAny>>,
+    #[serde(default)]
+    snapshot_count: Option<usize>,
     #[serde(deserialize_with = "bounded_sequence::<_, _, TAIL>")]
     tail: Vec<Delta>,
 }
@@ -106,13 +118,20 @@ struct Delta {
     changes: Vec<IgnoredAny>,
 }
 
-pub(in crate::native) fn preflight(bytes: &[u8]) -> Outcome<()> {
+pub(in crate::native) fn preflight(bytes: &[u8], ms146: bool) -> Outcome<()> {
     if bytes.len() > ONLINE_HEAD {
         return Err("oversized online head".into());
     }
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
     let Head(state, _) = Head::deserialize(&mut deserializer)?;
     deserializer.end()?;
+    if ms146 {
+        if state.ms146 != Some(true) {
+            return Err("ms146 format mismatch".into());
+        }
+    } else if state.ms146.is_some() {
+        return Err("unexpected ms146 flag".into());
+    }
     let Some(lifecycle) = state.lifecycle else {
         return Err("head has no online lifecycle".into());
     };
@@ -122,14 +141,20 @@ pub(in crate::native) fn preflight(bytes: &[u8]) -> Outcome<()> {
     {
         return Err("online binding gaps".into());
     }
+    if ms146 {
+        if lifecycle.coverage.is_some() || lifecycle.coverage_count.is_none_or(|count| count > ROWS)
+        {
+            return Err("invalid ms146 coverage".into());
+        }
+    } else if lifecycle.coverage_count.is_some()
+        || lifecycle.coverage.as_ref().is_some_and(|c| c.len() > ROWS)
+    {
+        return Err("invalid legacy coverage".into());
+    }
     let _ = state
         .overlap
         .map(|overlap| (overlap.r2, overlap.r3, overlap.r4, overlap.r5));
-    let _ = (
-        lifecycle.rows,
-        lifecycle.coverage,
-        lifecycle.app.map(|a| a.rows),
-    );
+    let _ = (lifecycle.rows, lifecycle.app.map(|a| a.rows));
     if let Some(delivery) = state.delivery
         && serde_json::to_vec(&delivery)?.len() > MAX_DELIVERY_BYTES
     {
@@ -138,14 +163,22 @@ pub(in crate::native) fn preflight(bytes: &[u8]) -> Outcome<()> {
     if let Some(Intent {
         phase: Phase::Pending(build),
     }) = lifecycle.last
-        && (build.snapshot.len() > ROWS
+    {
+        let valid_snapshot = if ms146 {
+            build.snapshot.is_none() && build.snapshot_count.is_some_and(|count| count <= ROWS)
+        } else {
+            build.snapshot_count.is_none()
+                && build.snapshot.as_ref().is_some_and(|s| s.len() <= ROWS)
+        };
+        if !valid_snapshot
             || build
                 .tail
                 .iter()
                 .try_fold(0usize, |sum, delta| sum.checked_add(delta.changes.len()))
-                .is_none_or(|sum| sum > ROWS))
-    {
-        return Err("online build capacity".into());
+                .is_none_or(|sum| sum > ROWS)
+        {
+            return Err("online build capacity".into());
+        }
     }
     Ok(())
 }
@@ -169,7 +202,7 @@ mod tests {
             let mut head = base();
             head[0]["lifecycle"]["app"] = json!({"query":1, "rows":vec![0; size]});
             assert_eq!(
-                preflight(&serde_json::to_vec(&head).unwrap()).is_ok(),
+                preflight(&serde_json::to_vec(&head).unwrap(), false).is_ok(),
                 size == 32
             );
         }
@@ -191,7 +224,52 @@ mod tests {
     }
 
     fn accepted(head: &Value) -> bool {
-        preflight(&serde_json::to_vec(head).unwrap()).is_ok()
+        preflight(&serde_json::to_vec(head).unwrap(), false).is_ok()
+    }
+
+    fn accepted_ms146(head: &Value) -> bool {
+        preflight(&serde_json::to_vec(head).unwrap(), true).is_ok()
+    }
+
+    #[test]
+    fn ms146_and_legacy_preflight_are_strictly_isolated() {
+        let legacy = base();
+        assert!(accepted(&legacy));
+        assert!(!accepted_ms146(&legacy));
+
+        let mut ms146 = json!([{
+            "ms146": true,
+            "overlap": {"r2": {}, "r3": {}, "r4": {}, "r5": {}},
+            "binding": {"gaps": []},
+            "lifecycle": {"rows": {}, "coverage_count": 32, "last": {
+                "phase": {"pending": {"snapshot_count": 32, "tail": []}}
+            }}
+        }, [32, 0, 0]]);
+        assert!(accepted_ms146(&ms146));
+        assert!(!accepted(&ms146));
+
+        // Excess coverage_count / snapshot_count fail closed.
+        ms146[0]["lifecycle"]["coverage_count"] = json!(33);
+        assert!(!accepted_ms146(&ms146));
+        ms146[0]["lifecycle"]["coverage_count"] = json!(32);
+        ms146[0]["lifecycle"]["last"]["phase"]["pending"]["snapshot_count"] = json!(33);
+        assert!(!accepted_ms146(&ms146));
+        ms146[0]["lifecycle"]["last"]["phase"]["pending"]["snapshot_count"] = json!(32);
+
+        // Inline coverage or snapshot inside ms146 head fails closed.
+        ms146[0]["lifecycle"]["coverage"] = json!([]);
+        assert!(!accepted_ms146(&ms146));
+        ms146[0]["lifecycle"]
+            .as_object_mut()
+            .unwrap()
+            .remove("coverage");
+        ms146[0]["lifecycle"]["last"]["phase"]["pending"]["snapshot"] = json!([]);
+        assert!(!accepted_ms146(&ms146));
+
+        // coverage_count inside legacy head fails closed.
+        let mut mixed_legacy = base();
+        mixed_legacy[0]["lifecycle"]["coverage_count"] = json!(0);
+        assert!(!accepted(&mixed_legacy));
     }
 
     fn delivery_with_view(rows: usize, totals: usize) -> Value {
@@ -233,7 +311,7 @@ mod tests {
     fn cold_preflight_rejects_totals_in_each_view_delivery_position() {
         let mut head = base();
         head[0]["delivery"] = delivery_with_view(32, 0);
-        preflight(&serde_json::to_vec(&head).unwrap()).unwrap();
+        preflight(&serde_json::to_vec(&head).unwrap(), false).unwrap();
         head[0]["delivery"] = delivery_with_view(32, 32);
         assert!(!accepted(&head));
     }

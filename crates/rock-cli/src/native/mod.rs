@@ -280,7 +280,35 @@ fn inspection_result(
 }
 
 fn online_prefix(path: &str) -> bool {
-    path.starts_with("ms120-v1/") || path.starts_with("ms130-v1/") || path.starts_with("ms140-v2/")
+    path.starts_with("ms120-v1/")
+        || path.starts_with("ms130-v1/")
+        || path.starts_with("ms140-v2/")
+        || path.starts_with("ms146-v1/")
+}
+
+pub(super) fn parse_ms146_profile(
+    value: std::result::Result<String, env::VarError>,
+    delivering: bool,
+    has_query: bool,
+) -> Outcome<bool> {
+    match value {
+        Err(env::VarError::NotPresent) => Ok(false),
+        Ok(value) if value == "1" => {
+            if !delivering || !has_query {
+                return Err("invalid ms146 profile".into());
+            }
+            Ok(true)
+        }
+        _ => Err("invalid ms146 profile".into()),
+    }
+}
+
+pub(super) fn ms146_profile(query: Option<rock_sql::ApplicationQuery>) -> Outcome<bool> {
+    parse_ms146_profile(
+        env::var("ROCKSTREAM_NATIVE_MS146"),
+        subscription::enabled(),
+        query.is_some(),
+    )
 }
 
 fn application_query(
@@ -448,9 +476,13 @@ async fn start(
     let (plan, schemas) = super::w1g_profile()?;
     let query = application_query(&schemas)?;
     subscription::configure(query)?;
+    let ms146 = ms146_profile(query)?;
     let direct = direct::configured(query)?;
     if direct && (overlap != Some(5) || replacement.is_some()) {
         return Err("invalid direct profile".into());
+    }
+    if ms146 && (overlap != Some(5) || replacement.is_some()) {
+        return Err("invalid ms146 profile".into());
     }
     let new_engine = |limits| -> Outcome<Engine<'_>> {
         Ok(Engine {
@@ -519,7 +551,7 @@ async fn start(
                     bytes: 0,
                     changes: Vec::new(),
                 },
-                direct::source_identity(bucket),
+                direct::source_identity(bucket, ms146),
             )
         } else {
             let (source, tx, id) = if authority.ms110() {
@@ -541,6 +573,9 @@ async fn start(
         if subscription::enabled() {
             state.init_delivery(bucket)?;
         }
+        if ms146 {
+            state.init_ms146()?;
+        }
         if direct {
             state.init_direct(bucket)?;
         }
@@ -556,13 +591,14 @@ async fn start(
                         &mut engine,
                         Some(mode),
                         request,
+                        ms146,
                     ),
                 )
                 .await?
             } else {
                 bounded(
                     "State::restore",
-                    State::restore_overlap(&authority.db, &mut engine, mode),
+                    State::restore_overlap_ms146(&authority.db, &mut engine, mode, ms146),
                 )
                 .await?
             }
@@ -575,6 +611,7 @@ async fn start(
                         &mut engine,
                         None,
                         request,
+                        ms146,
                     ),
                 )
                 .await?
@@ -583,6 +620,7 @@ async fn start(
             }
         };
         if state.delivering() != subscription::enabled()
+            || state.ms146() != ms146
             || state.application_query() != query
             || state.online() != online
             || state.direct_mode() != direct
@@ -835,6 +873,7 @@ async fn serve(
                 "generation_token":direct::generation_token(
                     state.direct_installation().ok_or("missing direct installation")?,
                     state.direct_generation()?,
+                    state.ms146(),
                 )?,
             })
         } else {
@@ -984,7 +1023,12 @@ async fn serve(
                 reply["queued"] = json!(source.as_ref().map_or(0, Source::queued));
                 reply["peak_queued"] = json!(source.as_ref().map_or(0, |s| s.peak_queued));
                 reply["source_restart_lag"] = json!(lag);
-                reply["access"] = engine.counters.json();
+                let mut access = engine.counters.json();
+                let (control_bytes, control_put_bytes, control_commits) = authority.control_stats();
+                access["control_serialized_bytes"] = json!(control_bytes);
+                access["control_put_bytes"] = json!(control_put_bytes);
+                access["control_commits"] = json!(control_commits);
+                reply["access"] = access;
                 #[cfg(feature = "test-retry-notifications")]
                 if let Some(notifications) = retry_notifications::snapshot()? {
                     reply["retry_notifications"] = notifications;
@@ -1033,11 +1077,13 @@ async fn serve(
 
             if state.pending() && !bounded("extend build", authority.admit_pending()).await? {
                 state.abort_view(state::lifecycle::Reason::Capacity)?;
+                let (batch, rows, head_bytes, put_bytes) = state.control_batch_measured()?;
                 bounded(
                     "cancel under pressure",
-                    authority.commit(state.control_batch()?, BatchKind::Cancel, 1),
+                    authority.commit(batch, BatchKind::Cancel, rows),
                 )
                 .await?;
+                authority.record_control_bytes(head_bytes, put_bytes)?;
             }
             if !state.pending() {
                 if state.delivering() {

@@ -10,6 +10,7 @@ struct Session<'a> {
     index: usize,
     slot: Slot,
     sealed: bool,
+    ms146: bool,
 }
 
 fn error(message: &str) -> Value {
@@ -19,8 +20,13 @@ fn error(message: &str) -> Value {
 impl Session<'_> {
     fn binding(&self) -> Outcome<String> {
         let d = self.delivery;
+        let domain = if self.ms146 {
+            "ms146-v1/application/v1"
+        } else {
+            "ms140-v2/application/v1"
+        };
         let bytes = to_vec(&(
-            "ms140-v2/application/v1",
+            domain,
             &d.installation,
             self.source,
             d.target,
@@ -44,8 +50,13 @@ impl Session<'_> {
         Ok(binding)
     }
     fn message(&self, v: &Version, stage: u8) -> Outcome<Vec<u8>> {
+        let domain = if self.ms146 {
+            "ms146-v1/cursor/v1"
+        } else {
+            "ms140-v2/cursor/v1"
+        };
         Ok(to_vec(&(
-            "ms140-v2/cursor/v1",
+            domain,
             self.binding()?,
             v.physical,
             v.mapping,
@@ -242,6 +253,7 @@ impl State {
             index,
             slot: old,
             sealed: self.target_sealed(),
+            ms146: self.ms146(),
         };
         if action == Action::None {
             if !old.live() {

@@ -97,6 +97,11 @@ pub(super) struct Counters {
     recovery_source_rows: usize,
     recovery_result_rows: usize,
     head_serialized_bytes: usize,
+    data_put_bytes: usize,
+    data_commits: usize,
+    control_serialized_bytes: usize,
+    control_put_bytes: usize,
+    control_commits: usize,
 }
 
 impl Counters {
@@ -233,6 +238,36 @@ impl Counters {
             .ok_or("counter overflow")?;
         Ok(())
     }
+
+    pub fn data_commit(&mut self, put_bytes: usize) -> Result<(), &'static str> {
+        self.data_put_bytes = self
+            .data_put_bytes
+            .checked_add(put_bytes)
+            .ok_or("counter overflow")?;
+        self.data_commits = self.data_commits.checked_add(1).ok_or("counter overflow")?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn control_commit(
+        &mut self,
+        head_bytes: usize,
+        put_bytes: usize,
+    ) -> Result<(), &'static str> {
+        self.control_serialized_bytes = self
+            .control_serialized_bytes
+            .checked_add(head_bytes)
+            .ok_or("counter overflow")?;
+        self.control_put_bytes = self
+            .control_put_bytes
+            .checked_add(put_bytes)
+            .ok_or("counter overflow")?;
+        self.control_commits = self
+            .control_commits
+            .checked_add(1)
+            .ok_or("counter overflow")?;
+        Ok(())
+    }
     // Call start and finish on the same thread around a single synchronous engine apply.
     pub fn start() {
         #[cfg(rockstream_w1_ladder)]
@@ -282,6 +317,11 @@ impl Counters {
             "recovery_source_rows": self.recovery_source_rows,
             "recovery_result_rows": self.recovery_result_rows,
             "head_serialized_bytes": self.head_serialized_bytes,
+            "data_put_bytes": self.data_put_bytes,
+            "data_commits": self.data_commits,
+            "control_serialized_bytes": self.control_serialized_bytes,
+            "control_put_bytes": self.control_put_bytes,
+            "control_commits": self.control_commits,
             "result_map_accesses": {
                 "sales": self.result_map_accesses[0], "r2": self.result_map_accesses[1],
                 "r3": self.result_map_accesses[2], "r4": self.result_map_accesses[3],
@@ -313,6 +353,8 @@ mod tests {
         counts.read(7, 9).unwrap();
         counts.recovery(11, 13).unwrap();
         counts.head_bytes(17).unwrap();
+        counts.data_commit(41).unwrap();
+        counts.control_commit(19, 23).unwrap();
         assert_eq!(counts.json()["source_map_accesses"], 3);
         assert_eq!(counts.json()["result_map_accesses"]["sales"], 5);
         assert_eq!(counts.json()["read_state_rows"], 7);
@@ -320,6 +362,11 @@ mod tests {
         assert_eq!(counts.json()["recovery_source_rows"], 11);
         assert_eq!(counts.json()["recovery_result_rows"], 13);
         assert_eq!(counts.json()["head_serialized_bytes"], 17);
+        assert_eq!(counts.json()["data_put_bytes"], 41);
+        assert_eq!(counts.json()["data_commits"], 1);
+        assert_eq!(counts.json()["control_serialized_bytes"], 19);
+        assert_eq!(counts.json()["control_put_bytes"], 23);
+        assert_eq!(counts.json()["control_commits"], 1);
         assert!(counts.source(usize::MAX).is_err());
         assert!(counts.read(usize::MAX, 0).is_err());
         if !cfg!(rockstream_w1_ladder) {

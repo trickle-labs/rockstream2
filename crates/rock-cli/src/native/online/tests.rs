@@ -68,15 +68,15 @@ async fn lifecycle_wal_and_selected_tables_agree_on_generation_and_continuation(
         let mut reader = Pin::None;
         assert_eq!(reader.read(&s, "begin"), json!({"ok":true}));
         s.select(Control::Build(1, 0, SourceEnd(1)), 1)?;
-        append(&db, s.control_batch()?).await?;
+        append(&db, s.control_batch()?.0).await?;
         assert!(s.run_step(1, true)?);
         s.select(Control::Activate(1, SourceEnd(1)), 1)?;
-        append(&db, s.control_batch()?).await?;
+        append(&db, s.control_batch()?.0).await?;
         assert_eq!(reader.read(&s, "view"), json!({"error":"absent"}));
         assert_eq!(reader.read(&s, "end"), json!({"ok":true}));
         assert_eq!(reader.read(&s, "view")["rows"], json!({"N":1}));
         s.select(Control::Build(2, 1, SourceEnd(1)), 1)?;
-        append(&db, s.control_batch()?).await?;
+        append(&db, s.control_batch()?.0).await?;
         let change = Tx {
             xid: 3,
             lsn: SourceEnd(42),
@@ -98,7 +98,7 @@ async fn lifecycle_wal_and_selected_tables_agree_on_generation_and_continuation(
         assert!(resumed.pending());
         assert!(resumed.run_step(1, true)?);
         resumed.select(Control::Activate(2, SourceEnd(42)), 1)?;
-        append(&db, resumed.control_batch()?).await?;
+        append(&db, resumed.control_batch()?.0).await?;
         assert_eq!(
             resumed.read("view"),
             json!({"generation":2,"plan":"indexed","cut":42,"sequence":2,"rows":{"N":1,"S":1}})
@@ -112,7 +112,7 @@ async fn lifecycle_wal_and_selected_tables_agree_on_generation_and_continuation(
         let mut live = State::restore_mode(&db, &mut hydrated, mode).await?;
         assert_eq!(live.read("view"), resumed.read("view"));
         live.select(Control::Drop(3, 2, SourceEnd(42)), 1)?;
-        let drop_batch = live.control_batch()?;
+        let drop_batch = live.control_batch()?.0;
         append(&db, drop_batch.clone()).await?;
         recovery_tail::verify(store.clone(), PATH, &db.manifest()).await?;
         // A retry must return the outcome without appending a second drop.
@@ -186,7 +186,7 @@ async fn retained_sst_checks_survive_a_later_source_commit() -> Outcome<()> {
         (true, false, Some("mixed selected control")),
     ] {
         let (db, store, state) = pending_build().await?;
-        let mut batch = state.control_batch()?;
+        let mut batch = state.control_batch()?.0;
         if extra {
             let row = Row::O(2, 2, -1);
             batch.put(row.key(), serde_json::to_vec(&row)?);
@@ -242,7 +242,7 @@ async fn retained_sst_checks_survive_a_later_source_commit() -> Outcome<()> {
 #[tokio::test]
 async fn recovery_rejects_wrong_activation_even_after_drop() -> Outcome<()> {
     let (db, store, mut state) = pending_build().await?;
-    append(&db, state.control_batch()?).await?;
+    append(&db, state.control_batch()?.0).await?;
     assert!(state.run_step(1, true)?);
     state.select(Control::Activate(1, SourceEnd(1)), 1)?;
     let mut value = serde_json::to_value(&state)?;
@@ -252,7 +252,7 @@ async fn recovery_rejects_wrong_activation_even_after_drop() -> Outcome<()> {
     batch.put(b"0head", serde_json::to_vec(&(wrong, [3usize, 1, 2]))?);
     append(&db, batch).await?;
     state.select(Control::Drop(2, 1, SourceEnd(1)), 1)?;
-    append(&db, state.control_batch()?).await?;
+    append(&db, state.control_batch()?.0).await?;
     let result = recovery_tail::verify(store, PATH, &db.manifest()).await;
     db.close().await?;
     assert_eq!(
@@ -284,7 +284,7 @@ async fn mismatched_pending_snapshot_is_rejected_even_if_activation_rows_match()
     append(&db, forged_batch).await?;
     assert!(state.run_step(1, true)?);
     state.select(Control::Activate(1, SourceEnd(1)), 1)?;
-    append(&db, state.control_batch()?).await?;
+    append(&db, state.control_batch()?.0).await?;
     assert_eq!(state.read("view")["rows"], json!({"N": 1}));
     let result = recovery_tail::verify(store, PATH, &db.manifest()).await;
     eprintln!(
@@ -364,16 +364,16 @@ async fn control_burst(path: &str, query: Option<rock_sql::ApplicationQuery>) ->
         append(&db, state.apply_bound(&mut engine, &tx, SOURCE, 1)?).await?;
     }
     state.select(Control::Build(1, 0, SourceEnd(4)), 1)?;
-    append(&db, state.control_batch()?).await?;
+    append(&db, state.control_batch()?.0).await?;
     assert!(state.run_step(1, true)?);
     state.select(Control::Activate(1, SourceEnd(4)), 1)?;
-    append(&db, state.control_batch()?).await?;
+    append(&db, state.control_batch()?.0).await?;
     for id in 2..=20 {
         tokio::time::timeout(std::time::Duration::from_secs(12), checkpoint(&db)).await??;
         state.select(Control::Build(id, 1, SourceEnd(4)), 1)?;
-        append(&db, state.control_batch()?).await?;
+        append(&db, state.control_batch()?.0).await?;
         state.select(Control::Cancel(id), 1)?;
-        append(&db, state.control_batch()?).await?;
+        append(&db, state.control_batch()?.0).await?;
     }
     let mut recovered_engine = make();
     let init_work = recovered_engine.init_work()?;
@@ -426,3 +426,4 @@ async fn control_burst(path: &str, query: Option<rock_sql::ApplicationQuery>) ->
 
 mod application;
 mod delivery;
+mod ms146;

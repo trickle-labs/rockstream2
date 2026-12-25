@@ -295,6 +295,9 @@ pub(super) struct Authority {
     budget: Option<Budget>,
     through: u64,
     continuation: recovery_tail::Continuation,
+    control_serialized_bytes: std::sync::atomic::AtomicUsize,
+    control_put_bytes: std::sync::atomic::AtomicUsize,
+    control_commits: std::sync::atomic::AtomicUsize,
 }
 
 struct Prepared {
@@ -318,7 +321,10 @@ async fn prepare(
     evaluation: Option<&mut super::counters::Counters>,
 ) -> Outcome<Prepared> {
     let online = super::online_profile()?;
-    let version = if super::subscription::enabled() {
+    let ms146 = super::ms146_profile(query)?;
+    let version = if ms146 {
+        "ms146-v1"
+    } else if super::subscription::enabled() {
         "ms140-v2"
     } else if online {
         if query.is_some() {
@@ -341,7 +347,7 @@ async fn prepare(
     let name = super::direct::store_prefix(
         bucket,
         super::direct::enabled(),
-        super::subscription::enabled(),
+        super::subscription::enabled() || ms146,
     )?;
     let path = format!("{version}/{name}");
     let budget = (online || version == "ms110-v3").then(|| Budget::new(&path));
@@ -1007,6 +1013,9 @@ impl Authority {
             budget,
             through,
             continuation,
+            control_serialized_bytes: std::sync::atomic::AtomicUsize::new(0),
+            control_put_bytes: std::sync::atomic::AtomicUsize::new(0),
+            control_commits: std::sync::atomic::AtomicUsize::new(0),
         };
         this.check()?;
         if !fresh {
@@ -1072,6 +1081,28 @@ impl Authority {
             return Err("lost writer".into());
         }
         Ok(())
+    }
+
+    pub(super) fn record_control_bytes(&self, head_bytes: usize, put_bytes: usize) -> Outcome<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let add = |slot: &std::sync::atomic::AtomicUsize, delta: usize| -> Outcome<()> {
+            slot.try_update(Relaxed, Relaxed, |v| v.checked_add(delta))
+                .map_err(|_| "counter overflow")?;
+            Ok(())
+        };
+        add(&self.control_serialized_bytes, head_bytes)?;
+        add(&self.control_put_bytes, put_bytes)?;
+        add(&self.control_commits, 1)?;
+        Ok(())
+    }
+
+    pub(super) fn control_stats(&self) -> (usize, usize, usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.control_serialized_bytes.load(Relaxed),
+            self.control_put_bytes.load(Relaxed),
+            self.control_commits.load(Relaxed),
+        )
     }
 
     pub async fn commit(

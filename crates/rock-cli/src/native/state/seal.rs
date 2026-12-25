@@ -43,6 +43,7 @@ fn bounded_json(value: &impl Serialize, capacity: usize, prefix: &[u8]) -> Outco
 }
 
 const DOMAIN: &[u8] = b"rockstream/ms140/head/v2\0";
+const MS146_DOMAIN: &[u8] = b"rockstream/ms146/head/v1\0";
 const DATA: usize = 52 << 10;
 pub(super) const DELIVERY: usize = 5 * 8192 + 4096 - 160;
 
@@ -51,13 +52,18 @@ impl State {
         self.delivery.is_some()
     }
 
+    fn seal_domain(&self) -> &'static [u8] {
+        if self.ms146() { MS146_DOMAIN } else { DOMAIN }
+    }
+
     fn authenticated_bytes(&self, sizes: [usize; 3]) -> Outcome<Vec<u8>> {
         let delivery = self.delivery.as_ref().ok_or("missing delivery record")?;
         let record = bounded_json(delivery, DELIVERY, &[])?.len();
-        bounded_json(&(self, sizes), DATA + record + DOMAIN.len(), DOMAIN)
+        let domain = self.seal_domain();
+        bounded_json(&(self, sizes), DATA + record + domain.len(), domain)
     }
 
-    pub(super) fn encode_head(&self) -> Outcome<Vec<u8>> {
+    pub(in crate::native) fn encode_head(&self) -> Outcome<Vec<u8>> {
         let sizes = self.counts();
         if !self.delivering() {
             return Ok(to_vec(&(self, sizes))?);
@@ -89,7 +95,8 @@ mod tests {
     #[test]
     fn codec_exact_fit_and_one_over() -> Outcome<()> {
         assert_eq!(bounded_json(&"n", 4, b"p")?, br#"p"n""#);
-        assert!(bounded_json(&"n", 3, b"p").is_err());
+        let err = bounded_json(&"n", 3, b"p").unwrap_err().to_string();
+        assert!(err.contains("delivery head capacity"), "unexpected: {err}");
         assert!(bounded_json(&"\n", 4, b"p").is_err());
         Ok(())
     }

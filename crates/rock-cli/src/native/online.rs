@@ -22,8 +22,9 @@ pub(super) async fn checkpoint(db: &slatedb::Db) -> Outcome<()> {
 }
 
 async fn commit(a: &Authority, s: &State, kind: BatchKind) -> Outcome<()> {
-    let batch = s.control_batch()?;
-    bounded("view commit", a.commit(batch, kind, 1)).await?;
+    let (batch, rows, head_bytes, put_bytes) = s.control_batch_measured()?;
+    bounded("view commit", a.commit(batch, kind, rows)).await?;
+    a.record_control_bytes(head_bytes, put_bytes)?;
     #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
     super::hit(match kind {
         BatchKind::Build => "build-durable",

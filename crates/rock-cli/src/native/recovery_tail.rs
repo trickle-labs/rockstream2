@@ -250,12 +250,12 @@ fn head_recovery_work(bytes: usize, entries: usize) -> Outcome<usize> {
 const GROUP_WORK: usize = 3 * 5 * 8192;
 
 fn delivery_recovery_work(path: &str, bytes: usize) -> Outcome<usize> {
-    let work = if path.starts_with("ms140-v2/direct-") {
+    let work = if path.starts_with("ms140-v2/direct-") || path.starts_with("ms146-v1/direct-") {
         GROUP_WORK + super::state::direct::RECEIPT_WORK
     } else {
         GROUP_WORK
     };
-    if installation_suffix(path, "ms140-v2/") {
+    if installation_suffix(path, "ms140-v2/") || installation_suffix(path, "ms146-v1/") {
         work.checked_add(
             bytes
                 .checked_mul(5)
@@ -344,10 +344,11 @@ fn version_tree_work(versions_seen: usize) -> Outcome<usize> {
         .ok_or_else(|| "record work overflow".into())
 }
 
-fn check_record(key: &[u8], bytes: usize) -> Outcome<()> {
+fn check_record(key: &[u8], bytes: usize, ms146: bool) -> Outcome<()> {
     match key {
         b"0head" if bytes <= 512 << 10 => Ok(()),
         b"catalog" if bytes <= 1024 => Ok(()),
+        [b'B', ..] if ms146 && key.len() == 18 && bytes <= 1024 => Ok(()),
         [b'C' | b'O' | b'P', ..] if key.len() == 9 && bytes <= 1024 => Ok(()),
         [b'S', region @ ..] if region.len() <= 32 && bytes <= 1024 => Ok(()),
         _ => Err("unsupported recovery record".into()),
@@ -355,14 +356,14 @@ fn check_record(key: &[u8], bytes: usize) -> Outcome<()> {
 }
 
 // After State::restore_mode and before advancing the owner, under exclusion.
-pub(super) async fn capture(db: &slatedb::Db) -> Outcome<Images> {
+pub(super) async fn capture(db: &slatedb::Db, ms146: bool) -> Outcome<Images> {
     let mut scan = db.scan(..).await?;
     let mut expected = Images::new();
     while let Some(row) = scan.next().await? {
         if row.key == b"owner"[..] {
             continue;
         }
-        check_record(&row.key, row.value.len())?;
+        check_record(&row.key, row.value.len(), ms146)?;
         if expected.len() >= MAX_BATCH_ROWS - 1
             || row.expire_ts.is_some()
             || expected
@@ -380,8 +381,14 @@ pub(super) async fn capture(db: &slatedb::Db) -> Outcome<Images> {
 struct Versions(BTreeMap<(Vec<u8>, u64), bool>);
 
 impl Versions {
-    fn observe(&mut self, row: &RowEntry, expected: Option<&Images>, limit: usize) -> Outcome<()> {
-        check_record(&row.key, row.value.len())?;
+    fn observe(
+        &mut self,
+        row: &RowEntry,
+        expected: Option<&Images>,
+        limit: usize,
+        ms146: bool,
+    ) -> Outcome<()> {
+        check_record(&row.key, row.value.len(), ms146)?;
         if self.0.len() >= limit || row.expire_ts.is_some() {
             return Err("unsupported recovery history".into());
         }
@@ -538,15 +545,16 @@ fn charge_record(
                     counters.charge_read_work(head_preflight_work(value.len())?)?;
                 }
                 if online_path(path)? {
+                    let ms146 = ms146_path(path)?;
                     if let Some(counters) = work.as_deref_mut() {
                         counters.charge_read_work(head_preflight_work(value.len())?)?;
                         counters.charge_read_work(delivery_recovery_work(path, value.len())?)?;
                     }
-                    super::state::lifecycle::preflight::preflight(value)?;
+                    super::state::lifecycle::preflight::preflight(value, ms146)?;
                     if let Some(counters) = work.as_deref_mut() {
                         // Reverse up to 32 changes on 32 images and reconstruct up to 32 counts.
                         counters.charge_read_work(128 * MAX_HEAD_ENTRY_WORK + 32 * 32 * 32)?;
-                        if path.starts_with("ms130-v1/") || path.starts_with("ms140-v2/") {
+                        if path.starts_with("ms130-v1/") || path.starts_with("ms140-v2/") || ms146 {
                             // Verification also deduplicates up to 32 projected keys.
                             counters.charge_read_work(32 * MAX_HEAD_ENTRY_WORK)?;
                         }
@@ -592,6 +600,7 @@ async fn selected(
 ) -> Outcome<Selected> {
     let mut versions = Versions::default();
     let online = online_path(path)?;
+    let ms146 = ms146_path(path)?;
     let limit = if online {
         ONLINE_VERSIONS
     } else {
@@ -605,6 +614,7 @@ async fn selected(
     let mut heads = BTreeMap::new();
     let mut head_space = 1usize << 20;
     let mut latest_data = 0u64;
+    let mut snapshot_meta: BTreeMap<u64, SnapshotOp> = BTreeMap::new();
     // One additional u64 per owner version, at most 64 KiB of recovery scratch.
     let mut owners = Vec::new();
     let mut previous = None;
@@ -647,7 +657,7 @@ async fn selected(
                         newest = (row.seq, epoch, continuation, ready_tail);
                     }
                 } else {
-                    versions.observe(&row, expected, limit)?;
+                    versions.observe(&row, expected, limit, ms146)?;
                     // An owner-only flush leaves the logical head at an older sequence.
                     if row.key == b"0head"[..] {
                         // Validate every selected head version, including
@@ -678,6 +688,18 @@ async fn selected(
                                 head_seq = row.seq;
                             }
                         }
+                    } else if ms146 && row.key.first() == Some(&b'B') {
+                        if data_column(&row, true)? != 3 {
+                            return Err("invalid selected build snapshot".into());
+                        }
+                        if !snapshot_meta.contains_key(&row.seq) && snapshot_meta.len() >= limit {
+                            return Err("selected snapshot history capacity".into());
+                        }
+                        let mut slot = snapshot_meta.get(&row.seq).copied();
+                        record_snapshot_op(&mut slot, &row)?;
+                        if let Some(op) = slot {
+                            snapshot_meta.insert(row.seq, op);
+                        }
                     } else {
                         latest_data = latest_data.max(row.seq);
                     }
@@ -691,6 +713,7 @@ async fn selected(
             }
         }
     }
+    let mut newest_head_seq = head_seq;
     for row in heads.into_values() {
         let (_, head) = decode_head(path, &row)?;
         let source = head.source_revision().ok_or("missing online revision")?;
@@ -705,12 +728,17 @@ async fn selected(
         }
         if row.seq != 1 && owners.contains(&row.seq)
             || source < row.seq
-                && versions
-                    .0
-                    .keys()
-                    .any(|(key, seq)| *seq > source && *seq <= row.seq && key != b"0head")
+                && versions.0.keys().any(|(key, seq)| {
+                    *seq > source
+                        && *seq <= row.seq
+                        && key != b"0head"
+                        && !(ms146 && key.first() == Some(&b'B'))
+                })
         {
             return Err("mixed selected control".into());
+        }
+        if ms146 {
+            check_surviving_head_snapshot(&head, row.seq, source, snapshot_meta.get(&row.seq))?;
         }
         if let Some(prior) = previous.as_ref() {
             if let Some(counters) = work.as_deref_mut() {
@@ -722,8 +750,21 @@ async fn selected(
             }
             head.check_selected_parent(prior, installation(path)?, newest.1.0)?;
         }
+        newest_head_seq = row.seq;
         previous = Some(head);
         previous_bytes = row.value.len();
+    }
+    if ms146 && !snapshot_meta.is_empty() {
+        let max_op = previous
+            .as_ref()
+            .ok_or("missing selected head for snapshot")?
+            .lifecycle_operation_id();
+        for (&seq, op) in &snapshot_meta {
+            if seq > newest_head_seq || op.op_id == 0 || op.op_id > max_op || owners.contains(&seq)
+            {
+                return Err("unbounded selected snapshot record".into());
+            }
+        }
     }
     if previous
         .as_ref()
@@ -750,12 +791,114 @@ async fn selected(
     })
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SnapshotOp {
+    op_id: u64,
+    puts: usize,
+    tombstones: usize,
+}
+
+fn record_snapshot_op(slot: &mut Option<SnapshotOp>, row: &RowEntry) -> Outcome<()> {
+    let (op_id, _) = super::state::lifecycle::decode_snapshot_key(row.key.as_ref())
+        .ok_or("invalid WAL snapshot key")?;
+    if op_id == 0 {
+        return Err("invalid WAL snapshot generation".into());
+    }
+    let is_tombstone = row.value.is_tombstone();
+    let entry = slot.get_or_insert(SnapshotOp {
+        op_id,
+        puts: 0,
+        tombstones: 0,
+    });
+    if entry.op_id != op_id {
+        return Err("mixed snapshot generations".into());
+    }
+    if is_tombstone {
+        if entry.puts != 0 {
+            return Err("mixed snapshot puts and tombstones".into());
+        }
+        entry.tombstones = entry
+            .tombstones
+            .checked_add(1)
+            .ok_or("snapshot tombstone overflow")?;
+        if entry.tombstones > super::state::lifecycle::ROWS {
+            return Err("snapshot tombstone capacity".into());
+        }
+    } else {
+        if entry.tombstones != 0 {
+            return Err("mixed snapshot puts and tombstones".into());
+        }
+        entry.puts = entry.puts.checked_add(1).ok_or("snapshot put overflow")?;
+        if entry.puts > super::state::lifecycle::ROWS {
+            return Err("snapshot put capacity".into());
+        }
+    }
+    Ok(())
+}
+
+// Exhaustive 4-way check over (before_pending, now_pending) for a surviving
+// ms146-v1/ 0head@seq inside selected().
+fn check_surviving_head_snapshot(
+    head: &State,
+    seq: u64,
+    source: u64,
+    meta: Option<&SnapshotOp>,
+) -> Outcome<()> {
+    let Some((before_pending, now_pending, op_id, snapshot_count, tail_empty, inline_cancel)) =
+        head.lifecycle_transition_state()
+    else {
+        return Err("missing ms146 lifecycle".into());
+    };
+    match (before_pending, now_pending) {
+        (false, true) => {
+            let expected = snapshot_count.ok_or("missing snapshot count")?;
+            if source >= seq || !tail_empty || op_id == 0 {
+                return Err("invalid selected build start".into());
+            }
+            if expected == 0 {
+                if meta.is_some() {
+                    return Err("unexpected empty-build snapshot records".into());
+                }
+            } else {
+                let Some(op) = meta else {
+                    return Err("missing selected build snapshot records".into());
+                };
+                if op.op_id != op_id || op.puts != expected || op.tombstones != 0 {
+                    return Err("mismatched selected build snapshot records".into());
+                }
+            }
+        }
+        (true, false) => {
+            let valid_phase = source < seq || (source == seq && inline_cancel);
+            if !valid_phase || op_id == 0 {
+                return Err("invalid selected snapshot retirement".into());
+            }
+            // None is valid for both empty-table builds and bottommost
+            // SortedRun(0) compaction dropping tombstones while 0head survives.
+            if let Some(op) = meta
+                && (op.op_id != op_id
+                    || op.puts != 0
+                    || op.tombstones == 0
+                    || op.tombstones > super::state::lifecycle::ROWS)
+            {
+                return Err("mismatched selected snapshot tombstones".into());
+            }
+        }
+        (false, false) | (true, true) => {
+            if meta.is_some() {
+                return Err("unexpected selected snapshot records".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 enum Body {
     Fence,
     Seed(Box<State>, usize),
     Owner(Epoch, Continuation, u64),
-    Control(Box<State>, usize),
-    Data(Box<State>, usize),
+    Control(Box<State>, usize, Option<SnapshotOp>),
+    Data(Box<State>, usize, Option<SnapshotOp>),
 }
 
 fn canonical<T: serde::de::DeserializeOwned + serde::Serialize>(bytes: &[u8]) -> Outcome<T> {
@@ -777,9 +920,10 @@ fn installation(path: &str) -> Outcome<&str> {
         .or_else(|| path.strip_prefix("ms120-v1/"))
         .or_else(|| path.strip_prefix("ms130-v1/"))
         .or_else(|| path.strip_prefix("ms140-v2/"))
+        .or_else(|| path.strip_prefix("ms146-v1/"))
         .filter(|installation| !installation.is_empty() && !installation.contains('/'))
         .ok_or("wrong store identity")?;
-    if path.starts_with("ms140-v2/direct-") {
+    if path.starts_with("ms140-v2/direct-") || path.starts_with("ms146-v1/direct-") {
         return value
             .strip_prefix("direct-")
             .filter(|installation| !installation.is_empty())
@@ -788,12 +932,22 @@ fn installation(path: &str) -> Outcome<&str> {
     Ok(value)
 }
 
+pub(super) fn ms146_path(path: &str) -> Outcome<bool> {
+    if installation_suffix(path, "ms146-v1/") {
+        Ok(true)
+    } else {
+        let _ = online_path(path)?;
+        Ok(false)
+    }
+}
+
 fn online_path(path: &str) -> Outcome<bool> {
     if installation_suffix(path, "ms110-v3/") {
         Ok(false)
     } else if installation_suffix(path, "ms120-v1/")
         || installation_suffix(path, "ms130-v1/")
         || installation_suffix(path, "ms140-v2/")
+        || installation_suffix(path, "ms146-v1/")
     {
         Ok(true)
     } else {
@@ -826,15 +980,19 @@ fn decode_head(path: &str, row: &RowEntry) -> Outcome<([usize; 3], Box<State>)> 
     let (mut state, sizes): (State, [usize; 3]) = canonical(value)?;
     state.verify_seal(sizes)?;
     let online_path = online_path(path)?;
-    let application_path = path.starts_with("ms130-v1/") || path.starts_with("ms140-v2/");
+    let ms146 = ms146_path(path)?;
+    let application_path = path.starts_with("ms130-v1/") || path.starts_with("ms140-v2/") || ms146;
+    let delivering_path = path.starts_with("ms140-v2/") || ms146;
+    let direct_path = path.starts_with("ms140-v2/direct-") || path.starts_with("ms146-v1/direct-");
     if state.online() != online_path
+        || state.ms146() != ms146
         || state.application_query().is_some() != application_path
-        || state.delivering() != path.starts_with("ms140-v2/")
+        || state.delivering() != delivering_path
         || path.starts_with("ms130-v1/")
             && state
                 .application_query()
                 .is_some_and(|q| rock_sql::ApplicationQuery::from_id(q.id()).is_none())
-        || state.direct_mode() != path.starts_with("ms140-v2/direct-")
+        || state.direct_mode() != direct_path
     {
         return Err("store/head format mismatch".into());
     }
@@ -876,11 +1034,26 @@ fn decode_head(path: &str, row: &RowEntry) -> Outcome<([usize; 3], Box<State>)> 
 }
 
 // Validate even versions that a later WAL will replace before State::restore.
-fn data_column(row: &RowEntry) -> Outcome<usize> {
+fn data_column(row: &RowEntry, ms146: bool) -> Outcome<usize> {
     let key = row.key.as_ref();
-    check_record(key, row.value.len())?;
+    check_record(key, row.value.len(), ms146)?;
     let value = row.value.as_bytes();
     match key {
+        [b'B', ..] if ms146 => {
+            let (op_id, row_key) = super::state::lifecycle::decode_snapshot_key(key)
+                .ok_or("invalid WAL snapshot key")?;
+            if op_id == 0 {
+                return Err("invalid WAL snapshot generation".into());
+            }
+            if let Some(bytes) = value {
+                let image: Row = canonical(&bytes)?;
+                if row_key != image.key() {
+                    return Err("wrong WAL snapshot key".into());
+                }
+                image.validate()?;
+            }
+            Ok(3)
+        }
         [b'C' | b'O', ..] => {
             if let Some(bytes) = value {
                 let image: Row = canonical(&bytes)?;
@@ -967,6 +1140,7 @@ fn check_receipt_images(head: &State, rows: &[RowEntry]) -> Outcome<()> {
 // single canonical head record. State::restore owns data semantics.
 fn classify(path: &str, rows: &[RowEntry]) -> Outcome<Body> {
     let is_online = online_path(path)?;
+    let ms146 = ms146_path(path)?;
     let Some(first) = rows.first() else {
         return Ok(Body::Fence);
     };
@@ -975,7 +1149,8 @@ fn classify(path: &str, rows: &[RowEntry]) -> Outcome<Body> {
     }
     let mut catalog = false;
     let mut epoch = None;
-    let mut counts = [0usize; 3];
+    let mut counts = [0usize; 4];
+    let mut snap_op = None;
     let mut head = None;
     let mut head_bytes = 0;
     for row in rows {
@@ -1000,12 +1175,23 @@ fn classify(path: &str, rows: &[RowEntry]) -> Outcome<Body> {
                 let _: (String, String, String) = canonical(value)?;
                 catalog = true;
             }
-            _ => counts[data_column(row)?] += 1,
+            _ => {
+                let col = data_column(row, ms146)?;
+                if col == 3 {
+                    record_snapshot_op(&mut snap_op, row)?;
+                }
+                counts[col] += 1;
+            }
         }
     }
     let online_control = is_online
-        && rows.len() == 1
         && first.key == b"0head"[..]
+        && counts[0] == 0
+        && counts[1] == 0
+        && counts[2] == 0
+        && !catalog
+        && epoch.is_none()
+        && (rows.len() == 1 || (ms146 && counts[3] > 0 && rows.len() == 1 + counts[3]))
         && head.as_ref().is_some_and(|(_, state)| {
             state.online() && (!state.pristine() || state.delivery_revision() != 0) && first.seq > 1
         });
@@ -1017,7 +1203,8 @@ fn classify(path: &str, rows: &[RowEntry]) -> Outcome<Body> {
     match (epoch, head) {
         (Some((Epoch(1), Continuation::Normal, _)), Some((sizes, head)))
             if first.seq == 1
-                && sizes == counts
+                && sizes == [counts[0], counts[1], counts[2]]
+                && counts[3] == 0
                 && catalog
                 && head.pristine()
                 && !rows.iter().any(|r| r.value.is_tombstone()) =>
@@ -1027,7 +1214,13 @@ fn classify(path: &str, rows: &[RowEntry]) -> Outcome<Body> {
         (Some((e, continuation, ready_tail)), None) if rows.len() == 1 && first.seq > 1 => {
             Ok(Body::Owner(e, continuation, ready_tail))
         }
-        (None, Some((_, head))) if online_control => Ok(Body::Control(head, head_bytes)),
+        (None, Some((_, head))) if online_control => {
+            if ms146 {
+                let source = head.source_revision().ok_or("missing online revision")?;
+                check_surviving_head_snapshot(&head, first.seq, source, snap_op.as_ref())?;
+            }
+            Ok(Body::Control(head, head_bytes, snap_op))
+        }
         (None, Some((_, head)))
             if is_online
                 && counts[0] > 0
@@ -1035,15 +1228,26 @@ fn classify(path: &str, rows: &[RowEntry]) -> Outcome<Body> {
                 && !catalog
                 && first.seq > 1 =>
         {
-            Ok(Body::Data(head, head_bytes))
+            if !ms146 && counts[3] != 0 {
+                return Err("unexpected snapshot rows".into());
+            }
+            if ms146 {
+                if snap_op.is_some_and(|op| op.puts != 0) {
+                    return Err("snapshot puts forbidden in data batch".into());
+                }
+                let source = head.source_revision().ok_or("missing online revision")?;
+                check_surviving_head_snapshot(&head, first.seq, source, snap_op.as_ref())?;
+            }
+            Ok(Body::Data(head, head_bytes, snap_op))
         }
         (None, Some((_, head)))
             if !is_online
                 && (counts[0] > 0 || head.replacement_seed())
+                && counts[3] == 0
                 && !catalog
                 && first.seq > 1 =>
         {
-            Ok(Body::Data(head, head_bytes))
+            Ok(Body::Data(head, head_bytes, None))
         }
         _ => Err("invalid WAL contents".into()),
     }
@@ -1287,7 +1491,7 @@ async fn verify_inner(
                 ready_tail = tail;
                 ownerless_fences = 0;
             }
-            Body::Control(head, head_bytes) if index < ORDINARY && !recovering => {
+            Body::Control(head, head_bytes, snap_op) if index < ORDINARY && !recovering => {
                 ownerless_fences = 0;
                 let prior = previous.as_ref().ok_or("missing selected head")?;
                 if let Some(counters) = work.as_deref_mut() {
@@ -1297,17 +1501,32 @@ async fn verify_inner(
                         false,
                     )?)?;
                 }
-                if !head.online()
-                    || !prior.online()
-                    || !(head.matches_control(prior) || head.matches_delivery_control(prior))
-                {
+                let is_lifecycle = head.matches_control(prior);
+                let is_delivery = head.matches_delivery_control(prior);
+                if !head.online() || !prior.online() || !(is_lifecycle || is_delivery) {
                     return Err("discontinuous lifecycle control".into());
+                }
+                if head.ms146() {
+                    if is_delivery {
+                        if snap_op.is_some() {
+                            return Err("unexpected snapshot rows on delivery control".into());
+                        }
+                    } else if let Some(prior_count) = prior.pending_snapshot_count() {
+                        let expected = (prior_count > 0).then_some(SnapshotOp {
+                            op_id: head.lifecycle_operation_id(),
+                            puts: 0,
+                            tombstones: prior_count,
+                        });
+                        if snap_op != expected {
+                            return Err("mismatched control snapshot tombstones".into());
+                        }
+                    }
                 }
                 previous = Some(head);
                 previous_bytes = head_bytes;
             }
             // A recovered owner flushes before any new ordinary work.
-            Body::Data(head, head_bytes) if index < ORDINARY && !recovering => {
+            Body::Data(head, head_bytes, snap_op) if index < ORDINARY && !recovering => {
                 ownerless_fences = 0;
                 let prior = previous.as_ref().ok_or("missing selected head")?;
                 if let Some(counters) = work.as_deref_mut() {
@@ -1337,6 +1556,19 @@ async fn verify_inner(
                         "discontinuous WAL receipt"
                     }
                     .into());
+                }
+                if head.ms146() {
+                    let expected = match (prior.pending_snapshot_count(), head.pending()) {
+                        (Some(prior_count), false) if prior_count > 0 => Some(SnapshotOp {
+                            op_id: head.lifecycle_operation_id(),
+                            puts: 0,
+                            tombstones: prior_count,
+                        }),
+                        _ => None,
+                    };
+                    if snap_op != expected {
+                        return Err("mismatched inline-cancel snapshot tombstones".into());
+                    }
                 }
                 previous = Some(head);
                 previous_bytes = head_bytes;
@@ -2055,17 +2287,21 @@ pub(super) mod tests {
             row("SW", 3, put("obsolete")),
             row("SN", 5, ValueDeletable::Tombstone),
         ] {
-            versions.observe(&record, Some(&expected), 5)?;
+            versions.observe(&record, Some(&expected), 5, false)?;
         }
         versions.compare(&expected)?;
         let deleted = row("SN", 7, ValueDeletable::Tombstone);
-        assert!(versions.observe(&deleted, Some(&expected), 5).is_err());
-        versions.observe(&deleted, Some(&expected), 6)?;
+        assert!(
+            versions
+                .observe(&deleted, Some(&expected), 5, false)
+                .is_err()
+        );
+        versions.observe(&deleted, Some(&expected), 6, false)?;
         assert!(versions.compare(&expected).is_err());
         let duplicate = row("SW", 3, put("different"));
         assert_eq!(
             versions
-                .observe(&duplicate, Some(&expected), 7)
+                .observe(&duplicate, Some(&expected), 7, false)
                 .unwrap_err()
                 .to_string(),
             "duplicate recovery version"
@@ -2118,13 +2354,16 @@ pub(super) mod tests {
     #[test]
     fn typed_wal_values_match_keys_and_ranges() {
         let check = |key: &[u8], value: serde_json::Value| {
-            data_column(&RowEntry {
-                key: key.to_vec().into(),
-                value: ValueDeletable::Value(serde_json::to_vec(&value).unwrap().into()),
-                seq: 2,
-                create_ts: Some(1),
-                expire_ts: None,
-            })
+            data_column(
+                &RowEntry {
+                    key: key.to_vec().into(),
+                    value: ValueDeletable::Value(serde_json::to_vec(&value).unwrap().into()),
+                    seq: 2,
+                    create_ts: Some(1),
+                    expire_ts: None,
+                },
+                false,
+            )
         };
         use serde_json::json;
         let order = Row::O(1, 2, -3);
@@ -2392,7 +2631,7 @@ pub(super) mod tests {
         .await?;
         let manifest = db.manifest();
         assert_eq!(manifest.replay_after_wal_id(), 4);
-        let expected = capture(&db).await?;
+        let expected = capture(&db, false).await?;
         assert!(
             verify_drain(
                 store.as_ref(),

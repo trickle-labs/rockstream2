@@ -151,8 +151,13 @@ pub(super) async fn request(a: &Authority, s: &mut State, cmd: &str) -> Outcome<
     if changed {
         bounded("delivery admission", barrier(a)).await?;
         s.begin_delivery()?;
-        let batch = s.control_batch()?;
-        bounded("delivery commit", a.commit(batch, BatchKind::Delivery, 1)).await?;
+        let (batch, rows, head_bytes, put_bytes) = s.control_batch_measured()?;
+        bounded(
+            "delivery commit",
+            a.commit(batch, BatchKind::Delivery, rows),
+        )
+        .await?;
+        a.record_control_bytes(head_bytes, put_bytes)?;
     }
     a.check()?;
     if serde_json::to_vec(&result)?.len() > 8192 {
