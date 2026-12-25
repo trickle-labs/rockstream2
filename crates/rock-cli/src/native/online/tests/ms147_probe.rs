@@ -67,18 +67,19 @@ fn ms147_gate1_native_plan_work() -> Outcome<()> {
         state_rows: 1_184,
         output_rows: 64,
         bytes: 8 << 20,
-        work: 2_000_000_000,
+        work: 1_500_000_000,
     };
     let mut sales =
         JoinCountEngine::new(&plan, limits).map_err(|e| format!("sales plan: {e:?}"))?;
     let mut filtered =
         JoinCountEngine::new(&plan, limits).map_err(|e| format!("filtered plan: {e:?}"))?;
+    let region = |id: i64| format!("R{id:031}");
     let customers: Vec<_> = (0..992)
         .map(|id| {
             (
                 EngineRow::new(
                     &schemas[0].image,
-                    vec![Value::BigInt(id), Value::Text(format!("R{}", id % 4))],
+                    vec![Value::BigInt(id), Value::Text(region(id % 32))],
                 )
                 .unwrap(),
                 1,
@@ -87,7 +88,7 @@ fn ms147_gate1_native_plan_work() -> Outcome<()> {
         .collect();
     let orders: Vec<_> = (0..32)
         .map(|id| {
-            let value = crate::native::state::amount(2)?;
+            let value = crate::native::state::amount(if id == 3 { -2 } else { 2 })?;
             Ok((
                 EngineRow::new(
                     &schemas[1].image,
@@ -102,11 +103,51 @@ fn ms147_gate1_native_plan_work() -> Outcome<()> {
             ))
         })
         .collect::<Outcome<Vec<_>>>()?;
+    let filtered_orders = orders
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != 3)
+        .map(|(_, row)| row.clone())
+        .collect::<Vec<_>>();
+    let expected = |groups: &[Option<(i64, i64)>]| -> Outcome<Vec<(EngineRow, i64)>> {
+        let mut rows = Vec::new();
+        for (id, value) in groups.iter().enumerate() {
+            if let Some((count, cents)) = value {
+                rows.push((
+                    EngineRow::new(
+                        plan.schema(),
+                        vec![
+                            Value::Text(region(id as i64)),
+                            Value::BigInt(*count),
+                            Value::Numeric(
+                                rock_core::scaled_numeric::ScaledNumeric::new((*cents).into(), 2)
+                                    .unwrap(),
+                            ),
+                        ],
+                    )
+                    .unwrap(),
+                    1,
+                ));
+            }
+        }
+        rows.sort();
+        Ok(rows)
+    };
+    let expected_sales_seed = expected(
+        &(0..32)
+            .map(|id| Some((1, if id == 3 { -2 } else { 2 })))
+            .collect::<Vec<_>>(),
+    )?;
+    let expected_filtered_seed = expected(
+        &(0..32)
+            .map(|id| (id != 3).then_some((1, 2)))
+            .collect::<Vec<_>>(),
+    )?;
     sales
         .apply_bounded_work(Epoch(0), &customers, &orders, limits.work)
         .map_err(|e| format!("sales seed: {e:?}"))?;
     filtered
-        .apply_bounded_work(Epoch(0), &customers, &orders, limits.work)
+        .apply_bounded_work(Epoch(0), &customers, &filtered_orders, limits.work)
         .map_err(|e| format!("filtered seed: {e:?}"))?;
     let total = sales
         .last_work()
@@ -120,8 +161,21 @@ fn ms147_gate1_native_plan_work() -> Outcome<()> {
         sales.output().len()
     );
     assert!(total > 100_000_000);
-    assert!(total < limits.work);
-    assert!(sales.output().len() <= limits.output_rows);
+    assert!(total < 3_000_000_000);
+    assert_eq!(sales.output().len(), 32);
+    assert_eq!(filtered.output().len(), 31);
+    assert_eq!(
+        sales
+            .current_results()
+            .map_err(|e| format!("sales results: {e:?}"))?,
+        expected_sales_seed
+    );
+    assert_eq!(
+        filtered
+            .current_results()
+            .map_err(|e| format!("filtered results: {e:?}"))?,
+        expected_filtered_seed
+    );
 
     let mut cold = JoinCountEngine::new(&plan, limits).map_err(|e| format!("cold plan: {e:?}"))?;
     let mut cold_work = 0usize;
@@ -156,24 +210,26 @@ fn ms147_gate1_native_plan_work() -> Outcome<()> {
     assert_eq!(
         cold.current_results()
             .map_err(|e| format!("cold results: {e:?}"))?,
-        sales
-            .current_results()
-            .map_err(|e| format!("seed results: {e:?}"))?
+        expected_sales_seed
     );
     assert!(cold_work < sales.last_work());
 
-    let update = vec![(
-        EngineRow::new(
-            &schemas[1].image,
-            vec![
-                Value::BigInt(20_000),
-                Value::BigInt(0),
-                Value::Decimal(crate::native::state::amount(2)?),
-            ],
-        )
-        .unwrap(),
-        1,
-    )];
+    let update = (0..32)
+        .map(|id| {
+            Ok((
+                EngineRow::new(
+                    &schemas[1].image,
+                    vec![
+                        Value::BigInt(20_000 + id),
+                        Value::BigInt(id),
+                        Value::Decimal(crate::native::state::amount(2)?),
+                    ],
+                )
+                .unwrap(),
+                1,
+            ))
+        })
+        .collect::<Outcome<Vec<_>>>()?;
     sales
         .apply_bounded_work(Epoch(1), &Vec::new(), &update, limits.work)
         .map_err(|e| format!("sales update: {e:?}"))?;
@@ -191,6 +247,35 @@ fn ms147_gate1_native_plan_work() -> Outcome<()> {
     );
     assert!(update_work > 0);
     assert!(update_work < total);
+    cold.apply_bounded_work(Epoch(epoch), &Vec::new(), &update, limits.work)
+        .map_err(|e| format!("cold update: {e:?}"))?;
+    let expected_sales_update = expected(
+        &(0..32)
+            .map(|id| Some((2, if id == 3 { 0 } else { 4 })))
+            .collect::<Vec<_>>(),
+    )?;
+    let expected_filtered_update = expected(
+        &(0..32)
+            .map(|id| Some(if id == 3 { (1, 2) } else { (2, 4) }))
+            .collect::<Vec<_>>(),
+    )?;
+    assert_eq!(
+        sales
+            .current_results()
+            .map_err(|e| format!("sales update results: {e:?}"))?,
+        expected_sales_update
+    );
+    assert_eq!(
+        filtered
+            .current_results()
+            .map_err(|e| format!("filtered update results: {e:?}"))?,
+        expected_filtered_update
+    );
+    assert_eq!(
+        cold.current_results()
+            .map_err(|e| format!("cold update results: {e:?}"))?,
+        expected_sales_update
+    );
     Ok(())
 }
 
