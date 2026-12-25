@@ -479,7 +479,111 @@ impl<'a> JoinCountEngine<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rock_core::{Field, FieldId, LogicalType, Schema};
+    use rock_core::{Field, FieldId, LogicalType, Schema, Value};
+
+    #[test]
+    fn ms147_gate1_seed_work_probe() {
+        let left_schema = Schema::new(vec![
+            Field {
+                id: FieldId(1),
+                name: "customer_id".into(),
+                data_type: LogicalType::BigInt,
+                nullable: false,
+            },
+            Field {
+                id: FieldId(2),
+                name: "region".into(),
+                data_type: LogicalType::BigInt,
+                nullable: false,
+            },
+        ])
+        .unwrap();
+        let right_schema = Schema::new(vec![
+            Field {
+                id: FieldId(3),
+                name: "order_id".into(),
+                data_type: LogicalType::BigInt,
+                nullable: false,
+            },
+            Field {
+                id: FieldId(4),
+                name: "customer_id".into(),
+                data_type: LogicalType::BigInt,
+                nullable: false,
+            },
+        ])
+        .unwrap();
+        let join = Plan::inner_join(
+            Plan::source(RelationId(1), left_schema.clone()),
+            Plan::source(RelationId(2), right_schema.clone()),
+            vec![(FieldId(1), FieldId(4))],
+        )
+        .unwrap();
+        let plan = Plan::count(join, vec![], None, FieldId(5), "matched".into()).unwrap();
+        let left: Vec<_> = (0..992)
+            .map(|id| {
+                (
+                    Row::new(&left_schema, vec![Value::BigInt(id), Value::BigInt(id % 4)]).unwrap(),
+                    1,
+                )
+            })
+            .collect();
+        let right: Vec<_> = (0..32)
+            .map(|id| {
+                (
+                    Row::new(
+                        &right_schema,
+                        vec![Value::BigInt(id + 10_000), Value::BigInt(id)],
+                    )
+                    .unwrap(),
+                    1,
+                )
+            })
+            .collect();
+        let limits = Limits {
+            input_rows: 1_024,
+            state_rows: 1_184,
+            output_rows: 64,
+            bytes: 8 << 20,
+            work: 40_000_000,
+        };
+        let mut engine = JoinCountEngine::new(&plan, limits).unwrap();
+        let result = engine.apply_with_precharged_work(
+            Epoch(0),
+            &left,
+            &right,
+            left.len() + right.len(),
+            limits.work,
+        );
+        assert!(matches!(result, Err(Error::WorkLimit)));
+        let measured_limits = Limits {
+            work: 1_000_000_000,
+            ..limits
+        };
+        let mut measured = JoinCountEngine::new(&plan, measured_limits).unwrap();
+        measured
+            .apply_with_precharged_work(
+                Epoch(0),
+                &left,
+                &right,
+                left.len() + right.len(),
+                measured_limits.work,
+            )
+            .unwrap();
+        eprintln!("current_seed_work={}", measured.last_work());
+        assert!(measured.last_work() > limits.work);
+        let output = measured.output();
+        assert_eq!(output.len(), 2);
+        assert_eq!(
+            output[0],
+            (Row::new(plan.schema(), vec![Value::BigInt(0)]).unwrap(), -1)
+        );
+        assert_eq!(
+            output[1],
+            (Row::new(plan.schema(), vec![Value::BigInt(32)]).unwrap(), 1)
+        );
+        assert_eq!(measured.accounted_state().unwrap().0, 1_025);
+    }
     #[test]
     fn zero_work_does_not_follow_outer_filter_before_admission() {
         use rock_core::{Field, FieldId, LogicalType, RelationId, Schema, Value};
