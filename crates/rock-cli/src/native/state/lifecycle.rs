@@ -103,9 +103,12 @@ struct Intent {
 }
 impl Intent {
     fn target(&self) -> Selected {
+        self.target_with_profile(false)
+    }
+    fn target_with_profile(&self, ms147: bool) -> Selected {
         Selected {
             generation: Generation(self.id.0),
-            plan: Self::target_plan(self.parent.map(|p| p.plan), false),
+            plan: Self::target_plan(self.parent.map(|p| p.plan), ms147),
         }
     }
     fn active(&self) -> Option<Selected> {
@@ -587,6 +590,19 @@ struct Scratch {
     verified: Option<(u64, Operation, Boundary)>,
 }
 
+#[cfg(test)]
+fn profile_view(plan: Plan, query: Option<ApplicationQuery>, rows: usize) -> Outcome<View> {
+    Ok(match query {
+        Some(query) => View::profile_application(plan, query, rows),
+        None => View::new_profile(plan, rows),
+    })
+}
+
+#[cfg(not(test))]
+fn profile_view(_: Plan, _: Option<ApplicationQuery>, _: usize) -> Outcome<View> {
+    Err("MS-147 profile unavailable".into())
+}
+
 fn clock() -> Option<u64> {
     if crate::native::subscription::enabled() {
         return crate::native::subscription::now().ok();
@@ -648,12 +664,17 @@ impl Build {
     }
 }
 impl Build {
-    fn validate(&self, mut point: Boundary, state: &State) -> Outcome<()> {
+    fn validate_with_rows(
+        &self,
+        mut point: Boundary,
+        state: &State,
+        row_limit: usize,
+    ) -> Outcome<()> {
         if self.started_ms.checked_add(WINDOW_MS).is_none() {
             return Err("invalid build snapshot".into());
         }
         if state.ms146 {
-            if self.snapshot.is_some() || self.snapshot_count.is_none_or(|n| n > ROWS) {
+            if self.snapshot.is_some() || self.snapshot_count.is_none_or(|n| n > row_limit) {
                 return Err("invalid build snapshot".into());
             }
         } else {
@@ -1001,6 +1022,9 @@ impl State {
     }
 
     pub(in crate::native) fn validate_lifecycle(&self, sizes: [usize; 3]) -> Outcome<()> {
+        self.validate_lifecycle_with_rows(sizes, ROWS)
+    }
+    fn validate_lifecycle_with_rows(&self, sizes: [usize; 3], row_limit: usize) -> Outcome<()> {
         if self.ms146 && (!self.delivering() || self.application_query().is_none()) {
             return Err("ms146 requires delivery application profile".into());
         }
@@ -1048,7 +1072,7 @@ impl State {
                     .is_some_and(|f| !self.valid_failure(true, o.r3_cut, f))
             })
             || !coverage_valid
-            || sizes.into_iter().any(|n| n > ROWS)
+            || sizes.into_iter().any(|n| n > row_limit)
             || l.rows.len() > ROWS
             || (l.active().is_none() && !l.empty_result())
             || (l.app.is_some() && (!l.rows.is_empty() || self.overlap.is_none()))
@@ -1069,7 +1093,7 @@ impl State {
         if let Some(r) = &l.last {
             let at = match &r.phase {
                 Phase::Pending(b) => {
-                    b.validate(r.start, self)?;
+                    b.validate_with_rows(r.start, self, row_limit)?;
                     if !self.ms146 {
                         let snap = b.snapshot.as_deref().ok_or("missing build snapshot")?;
                         let cov = l.coverage.as_deref().ok_or("missing legacy coverage")?;
@@ -1463,7 +1487,12 @@ impl State {
         }
     }
 
-    fn progress(&mut self, epoch: u64, drain: bool) -> Outcome<()> {
+    fn progress_with_profile(
+        &mut self,
+        epoch: u64,
+        drain: bool,
+        profile: Option<(usize, usize)>,
+    ) -> Outcome<()> {
         let point = self.boundary();
         let ms146 = self.ms146;
         let l = self.lifecycle.as_mut().ok_or("no lifecycle")?;
@@ -1481,17 +1510,26 @@ impl State {
         };
 
         let query = l.query();
+        let target = r.target_with_profile(profile.is_some());
+        let turn = profile.map_or(TURN, |(_, turn)| turn);
+        let steps = profile.map_or(ROWS.div_ceil(TURN) + TAIL, |(rows, turn)| {
+            rows.div_ceil(turn) + TAIL
+        });
+        let profile_view = match profile {
+            Some((rows, _)) => Some(profile_view(target.plan, query, rows)?),
+            None => None,
+        };
         let s = l.scratch.get_or_insert_with(|| Scratch {
-            view: View::bound(r.target().plan, query),
+            view: profile_view.unwrap_or_else(|| View::bound(target.plan, query)),
             copied: 0,
             applied: 0,
             verified: None,
         });
-        for _ in 0..=ROWS.div_ceil(TURN) + TAIL {
+        for _ in 0..=steps {
             if s.copied < snapshot.len() {
                 let to = s
                     .copied
-                    .checked_add(TURN)
+                    .checked_add(turn)
                     .ok_or("snapshot offset")?
                     .min(snapshot.len());
                 s.view
@@ -1512,7 +1550,7 @@ impl State {
                     return Err("unequal views".into());
                 }
                 if s.view.query() != query
-                    || s.view.plan() != r.target().plan
+                    || s.view.plan() != target.plan
                     || s.applied != b.tail.len()
                     || s.copied != snapshot.len()
                 {
@@ -1528,9 +1566,17 @@ impl State {
         Err("catchup limit".into())
     }
     pub(in crate::native) fn run_step(&mut self, epoch: u64, drain: bool) -> Outcome<bool> {
-        self.validate_lifecycle(self.counts())?;
+        self.run_step_with_profile(epoch, drain, None)
+    }
+    fn run_step_with_profile(
+        &mut self,
+        epoch: u64,
+        drain: bool,
+        profile: Option<(usize, usize)>,
+    ) -> Outcome<bool> {
+        self.validate_lifecycle_with_rows(self.counts(), profile.map_or(ROWS, |(rows, _)| rows))?;
         self.check_live()?;
-        if self.progress(epoch, drain).is_err() {
+        if self.progress_with_profile(epoch, drain, profile).is_err() {
             self.abort_view(Reason::Evaluation)?;
             return Ok(false);
         }
@@ -1572,6 +1618,9 @@ impl State {
     }
 
     pub(in crate::native) fn select(&mut self, cmd: Control, epoch: u64) -> Outcome<()> {
+        self.select_with_profile(cmd, epoch, false)
+    }
+    fn select_with_profile(&mut self, cmd: Control, epoch: u64, ms147: bool) -> Outcome<()> {
         if !matches!(self.decide(cmd, epoch), Decision::Start | Decision::Finish) {
             return Err("stale lifecycle control".into());
         }
@@ -1620,7 +1669,7 @@ impl State {
                 let candidate = l.scratch.take().ok_or("missing candidate")?.view;
                 candidate.verify(&self.images)?;
                 if candidate.query() != query
-                    || candidate.plan() != r.target().plan
+                    || candidate.plan() != r.target_with_profile(ms147).plan
                     || l.live.as_ref().is_some_and(|live| {
                         live.verify(&self.images).is_err()
                             || live.counts() != candidate.counts()
@@ -1652,6 +1701,86 @@ impl State {
             self.trim_delivery()?;
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(in crate::native) fn ms147_lifecycle_progress_probe(
+        rows: Vec<Row>,
+    ) -> Outcome<(Plan, usize, i64)> {
+        const SOURCE: &str = "ms110:1:13:1:postgres:2:wfpub:3:4:5:wfslot:1";
+        const SOURCE_ROWS: usize = 1_024;
+        const PROFILE_TURN: usize = 32;
+        if rows.len() > SOURCE_ROWS || rows.windows(2).any(|w| w[0].key() >= w[1].key()) {
+            return Err("MS-147 lifecycle source".into());
+        }
+        let (plan, schemas) = crate::w1g_profile()?;
+        let mut engine = Engine {
+            sales: rock_engine::JoinCountEngine::new(&plan, crate::native::LIMITS)
+                .map_err(|e| format!("MS-147 lifecycle kernel: {e:?}"))?,
+            filtered: None,
+            schemas,
+            counters: Default::default(),
+        };
+        let mut state = State::new(SOURCE.into());
+        state.init_lifecycle();
+        state.apply(
+            &mut engine,
+            &Tx {
+                xid: 0,
+                lsn: SourceEnd(1),
+                bytes: 0,
+                changes: vec![
+                    Change {
+                        old: None,
+                        new: Some(Row::C(1_001, "seed".into())),
+                        note: None,
+                    },
+                    Change {
+                        old: None,
+                        new: Some(Row::O(9_001, 1_001, 1)),
+                        note: None,
+                    },
+                ],
+            },
+        )?;
+        state.images = rows.iter().cloned().map(|row| (row.key(), row)).collect();
+        state.remember_sizes(state.counts());
+        let lifecycle = state.lifecycle.as_mut().ok_or("missing lifecycle")?;
+        lifecycle.coverage = Some(rows);
+        lifecycle.coverage_count = None;
+        state
+            .check_live()
+            .map_err(|e| format!("MS-147 pre-build live: {e}"))?;
+
+        state.select_with_profile(Control::Build(1, 0, state.cut), 1, true)?;
+        if !state.run_step_with_profile(1, true, Some((SOURCE_ROWS, PROFILE_TURN)))? {
+            return Err("MS-147 lifecycle progression failed".into());
+        }
+        state
+            .check_live()
+            .map_err(|e| format!("MS-147 pending live: {e}"))?;
+        state.select_with_profile(Control::Activate(1, state.cut), 1, true)?;
+        let lifecycle = state.lifecycle.as_ref().ok_or("missing lifecycle")?;
+        let live = lifecycle
+            .live
+            .as_ref()
+            .ok_or("missing active profile view")?;
+        if !lifecycle
+            .last
+            .as_ref()
+            .is_some_and(|intent| matches!(intent.phase, Phase::Active(_)))
+            || live.plan() != Plan::Indexed
+            || live.counts() != &lifecycle.rows
+        {
+            return Err("MS-147 Indexed activation".into());
+        }
+        Ok((
+            live.plan(),
+            state.images.len(),
+            lifecycle.rows.values().try_fold(0i64, |n, value| {
+                n.checked_add(*value).ok_or("MS-147 output sum")
+            })?,
+        ))
     }
 
     pub(super) fn emit_snapshot_tombstones(

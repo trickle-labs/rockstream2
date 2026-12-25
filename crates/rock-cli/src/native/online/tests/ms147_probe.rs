@@ -120,6 +120,11 @@ fn ms147_gate2_indexed_lifecycle_and_output_boundaries() -> Outcome<()> {
     );
 
     let rows = source_fixture(0, 0);
+    let (activated_plan, activated_rows, activated_output) =
+        crate::native::State::ms147_lifecycle_progress_probe(rows.clone())?;
+    assert_eq!(activated_plan, Plan::Indexed);
+    assert_eq!(activated_rows, 1_024);
+    assert_eq!(activated_output, 32);
     let expected: BTreeMap<_, _> = rows.iter().map(|row| (row.key(), row.clone())).collect();
     let mut view = crate::native::view::View::new_profile(Plan::Indexed, 1_024);
     apply_profile_rows(&mut view, &rows)?;
@@ -145,7 +150,7 @@ fn ms147_gate2_indexed_lifecycle_and_output_boundaries() -> Outcome<()> {
     apply_profile_rows(&mut not_in, &exact_not_in)?;
     not_in.verify(&expected)?;
 
-    let over_output: Vec<Row> = (0..34).map(|id| Row::C(id, format!("R{id:031}"))).collect();
+    let over_output: Vec<Row> = (0..33).map(|id| Row::C(id, format!("R{id:031}"))).collect();
     let mut over_output_view = crate::native::view::View::profile_application(
         Plan::Indexed,
         ApplicationQuery::NotIn,
