@@ -57,7 +57,10 @@ module reconstruction {
   val complete = s.remote == reference(s.cut)
   val visible = not(ready) or (s.warm == reference(s.cut) and s.confirmed == s.cut)
   val once = s.effects == s.cut
-  val durable = s.feedback <= s.cut and (not(ready) or s.feedback <= s.confirmed)
+  // A stopped process has discarded volatile confirmation. At all live
+  // boundaries, feedback must stay behind confirmed durable progress.
+  val durable = s.feedback <= s.cut and s.confirmed <= s.cut
+    and (down or s.feedback <= s.confirmed)
   // With one handoff, check every post-handoff commit against its owner.
   val fenced = s.cut <= s.handoff or s.lastWriter == s.owner
   val safe = complete and visible and once and durable and fenced
@@ -77,6 +80,8 @@ module reconstruction {
   run overwriteTest = init.then(write).then(prepare)
     .then(s' = { ...batch, remote: { ...empty, c: s.staged.c } }).expect(not(complete))
   run earlyTest = init.then(prepare).then(s' = { ...s, feedback: 1 }).expect(not(durable))
+  run earlyConfirmTest = init.then(prepare).then(commit)
+    .then(s' = { ...s, feedback: s.cut }).expect(not(safe))
   run doubleTest = init.then(prepare).then(commit).then(crash).then(recover)
     .then(s' = { ...s, effects: s.effects + 1 }).expect(not(once))
   run fenceTest = init.then(prepare).then(crash).then(recover)

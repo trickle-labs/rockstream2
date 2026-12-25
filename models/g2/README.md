@@ -226,9 +226,9 @@ directory with the locked Quint and the repository's verified Apalache cache:
 quint verify reconstruction.qnt --invariant safe --max-steps 18 --apalache-version 0.63.0
 ```
 
-Seven separate controls must violate their intended predicates: missing
-dirty key, omitted deletion, lost untouched keys, premature feedback,
-duplicate effect, stale publication with correct rows, and reopen from
+Eight separate controls must violate their intended predicates: missing
+dirty key, omitted deletion, lost untouched keys, feedback before durability or before
+confirmation, duplicate effect, stale publication with correct rows, and reopen from
 discarded local state. These actions are excluded from normal exploration.
 The abstraction assumes atomic storage and reads an already materialized
 remote image. It cannot establish SQL semantics, native exclusion, physical

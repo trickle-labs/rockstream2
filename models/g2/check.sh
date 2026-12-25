@@ -38,7 +38,7 @@ trap 'rm -rf "$work"' EXIT
         --apalache-version 0.63.0
     "$quint" test "$models/reconstruction.qnt" --backend typescript --seed 557 \
         --out-itf 'reconstruction-{test}.json'
-    for case in full lost absent omit delete overwrite early double fence local; do
+    for case in full lost absent omit delete overwrite early earlyConfirm double fence local; do
         test -s "reconstruction-${case}Test.json" || { echo "missing reconstruction case: $case" >&2; exit 1; }
     done
     python3 "$models/reconstruction.py" > reconstruction.traces
