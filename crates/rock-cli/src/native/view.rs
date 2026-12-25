@@ -129,7 +129,11 @@ impl View {
             return Err("view plan index shape".into());
         }
 
-        let mut candidate = self.clone();
+        // Stage only affected keys and index edges without cloning the whole view.
+        let mut staged_images: BTreeMap<[u8; 9], Option<Row>> = BTreeMap::new();
+        let mut staged_len = self.images.len();
+        let mut index_ops: Vec<(i64, i64, bool)> = Vec::new();
+        let mut staged_buckets: BTreeMap<i64, BTreeMap<i64, bool>> = BTreeMap::new();
         let mut note_bytes = 0usize;
         let mut changed_customers = BTreeSet::new();
         let mut changed_orders = BTreeSet::new();
@@ -174,71 +178,162 @@ impl View {
             }
 
             if let Some(old) = &change.old {
-                if candidate.images.remove(&old.key()).as_ref() != Some(old) {
+                let key = old.key();
+                let current = match staged_images.get(&key) {
+                    Some(entry) => entry.as_ref(),
+                    None => self.images.get(&key),
+                };
+                if current != Some(old) {
                     return Err("view old image mismatch".into());
                 }
-                if let Row::O(id, customer_id, amount) = old {
-                    remove_index_entry(
-                        &mut candidate.order_index,
-                        self.bucket(*customer_id, *amount),
-                        *id,
-                    )?;
+                staged_images.insert(key, None);
+                staged_len = staged_len
+                    .checked_sub(1)
+                    .ok_or("view image count underflow")?;
+                if let Row::O(id, customer_id, amount) = old
+                    && self.order_index.is_some()
+                {
+                    let bucket = self.bucket(*customer_id, *amount);
+                    let present = staged_buckets
+                        .get(&bucket)
+                        .and_then(|m| m.get(id))
+                        .copied()
+                        .unwrap_or_else(|| {
+                            self.order_index
+                                .as_ref()
+                                .and_then(|idx| idx.get(&bucket))
+                                .is_some_and(|set| set.contains(id))
+                        });
+                    if !present {
+                        return Err("missing view order index entry".into());
+                    }
+                    staged_buckets.entry(bucket).or_default().insert(*id, false);
+                    index_ops.push((bucket, *id, false));
                 }
             }
             if let Some(new) = &change.new {
-                if candidate.images.len() >= MAX_TRANSIENT_ROWS {
+                if staged_len >= MAX_TRANSIENT_ROWS {
                     return Err("view transient image limit".into());
                 }
-                if candidate.images.insert(new.key(), new.clone()).is_some() {
+                let key = new.key();
+                let occupied = match staged_images.get(&key) {
+                    Some(entry) => entry.is_some(),
+                    None => self.images.contains_key(&key),
+                };
+                if occupied {
                     return Err("view duplicate image".into());
                 }
-                if let Row::O(id, customer_id, amount) = new {
-                    insert_index_entry(
-                        &mut candidate.order_index,
-                        self.bucket(*customer_id, *amount),
-                        *id,
-                    )?;
+                staged_images.insert(key, Some(new.clone()));
+                staged_len = staged_len
+                    .checked_add(1)
+                    .ok_or("view image count overflow")?;
+                if let Row::O(id, customer_id, amount) = new
+                    && self.order_index.is_some()
+                {
+                    let bucket = self.bucket(*customer_id, *amount);
+                    let present = staged_buckets
+                        .get(&bucket)
+                        .and_then(|m| m.get(id))
+                        .copied()
+                        .unwrap_or_else(|| {
+                            self.order_index
+                                .as_ref()
+                                .and_then(|idx| idx.get(&bucket))
+                                .is_some_and(|set| set.contains(id))
+                        });
+                    if present {
+                        return Err("duplicate view order index entry".into());
+                    }
+                    staged_buckets.entry(bucket).or_default().insert(*id, true);
+                    index_ops.push((bucket, *id, true));
                 }
             }
         }
 
-        if candidate.images.len() > MAX_CURRENT_ROWS {
+        if staged_len > MAX_CURRENT_ROWS {
             return Err("view current image limit".into());
         }
 
-        if let Some(mut app) = candidate.app.take() {
+        let undo_images: Vec<([u8; 9], Option<Row>)> = staged_images
+            .keys()
+            .map(|k| (*k, self.images.get(k).cloned()))
+            .collect();
+
+        if let Some(mut app) = self.app.take() {
             let mut access = Access {
-                copied_images: self.images.len(),
+                copied_images: 0,
                 affected_keys: changed_customers.len(),
                 ..Access::default()
             };
-            app.include_not_in_global_changes(
-                self,
-                &candidate,
-                &mut changed_customers,
-                &mut access,
-            )?;
-            access.affected_keys = changed_customers.len();
-            app.endpoint(self, &changed_customers, -1, &mut access)?;
-            app.endpoint(&candidate, &changed_customers, 1, &mut access)?;
-            candidate.access = access;
-            candidate.app = Some(app);
-            *self = candidate;
-            return Ok(());
+            let result = (|| -> Outcome<()> {
+                let mut next_app = app.clone();
+                if next_app.query == rock_sql::ApplicationQuery::NotIn {
+                    let before_flags = Application::not_in_flags(self, &mut access)?;
+                    apply_staged(self, &staged_images, &index_ops)?;
+                    let after_flags_res = Application::not_in_flags(self, &mut access);
+                    let after_flags = match after_flags_res {
+                        Ok(f) => f,
+                        Err(e) => {
+                            rollback_staged(self, &undo_images, &index_ops);
+                            return Err(e);
+                        }
+                    };
+                    if before_flags != after_flags {
+                        access.visits = access
+                            .visits
+                            .checked_add(self.images.len())
+                            .ok_or("NOT IN customer scan visits")?;
+                        changed_customers.extend(self.images.values().filter_map(
+                            |row| match row {
+                                Row::C(id, _) => Some(*id),
+                                Row::O(..) => None,
+                            },
+                        ));
+                        rollback_staged(self, &undo_images, &index_ops);
+                        access.visits = access
+                            .visits
+                            .checked_add(self.images.len())
+                            .ok_or("NOT IN customer scan visits")?;
+                        changed_customers.extend(self.images.values().filter_map(
+                            |row| match row {
+                                Row::C(id, _) => Some(*id),
+                                Row::O(..) => None,
+                            },
+                        ));
+                    } else {
+                        rollback_staged(self, &undo_images, &index_ops);
+                    }
+                }
+                access.affected_keys = changed_customers.len();
+                next_app.endpoint(self, &changed_customers, -1, &mut access)?;
+                apply_staged(self, &staged_images, &index_ops)?;
+                if let Err(err) = next_app.endpoint(self, &changed_customers, 1, &mut access) {
+                    rollback_staged(self, &undo_images, &index_ops);
+                    return Err(err);
+                }
+                app = next_app;
+                self.access = access;
+                Ok(())
+            })();
+            self.app = Some(app);
+            return result;
         }
+
         let mut affected_orders = changed_orders;
         affected_orders.retain(|id| {
-            self.images.contains_key(&order_key(*id))
-                || candidate.images.contains_key(&order_key(*id))
+            let key = order_key(*id);
+            self.images.contains_key(&key) || staged_images.get(&key).is_some_and(Option::is_some)
         });
         match self.plan {
             Plan::Scan => {
                 collect_customer_orders(&self.images, &changed_customers, &mut affected_orders);
-                collect_customer_orders(
-                    &candidate.images,
-                    &changed_customers,
-                    &mut affected_orders,
-                );
+                for row in staged_images.values().flatten() {
+                    if let Row::O(id, customer_id, _) = row
+                        && changed_customers.contains(customer_id)
+                    {
+                        affected_orders.insert(*id);
+                    }
+                }
             }
             Plan::Indexed => {
                 collect_indexed_orders(
@@ -246,42 +341,62 @@ impl View {
                     &changed_customers,
                     &mut affected_orders,
                 );
-                collect_indexed_orders(
-                    candidate.order_index.as_ref(),
-                    &changed_customers,
-                    &mut affected_orders,
-                );
-            }
-        }
-
-        let mut regional_delta = BTreeMap::new();
-        for order_id in affected_orders {
-            for (view, weight) in [(&*self, -1), (&candidate, 1)] {
-                if let Some(Row::O(_, customer_id, _)) = view.images.get(&order_key(order_id))
-                    && let Some(Row::C(_, region)) = view.images.get(&customer_key(*customer_id))
-                {
-                    add_delta(&mut regional_delta, region, weight)?;
+                for &(bucket, id, added) in &index_ops {
+                    if added && changed_customers.contains(&bucket) {
+                        affected_orders.insert(id);
+                    }
                 }
             }
         }
 
-        for (region, delta) in regional_delta {
-            let prior = candidate.counts.get(&region).copied().unwrap_or(0);
-            let next = prior.checked_add(delta).ok_or("view count overflow")?;
-            if next < 0 {
-                return Err("view count underflow".into());
-            }
-            if next == 0 {
-                candidate.counts.remove(&region);
-            } else {
-                candidate.counts.insert(region, next);
+        let mut regional_delta = BTreeMap::new();
+        for &order_id in &affected_orders {
+            if let Some(Row::O(_, customer_id, _)) = self.images.get(&order_key(order_id))
+                && let Some(Row::C(_, region)) = self.images.get(&customer_key(*customer_id))
+            {
+                add_delta(&mut regional_delta, region, -1)?;
             }
         }
-        if candidate.counts.len() > MAX_CURRENT_ROWS {
-            return Err("view group limit".into());
+        apply_staged(self, &staged_images, &index_ops)?;
+        let delta_result = (|| -> Outcome<()> {
+            for &order_id in &affected_orders {
+                if let Some(Row::O(_, customer_id, _)) = self.images.get(&order_key(order_id))
+                    && let Some(Row::C(_, region)) = self.images.get(&customer_key(*customer_id))
+                {
+                    add_delta(&mut regional_delta, region, 1)?;
+                }
+            }
+            let mut count_updates: Vec<(String, i64)> = Vec::with_capacity(regional_delta.len());
+            let mut next_count_len = self.counts.len();
+            for (region, delta) in regional_delta {
+                let prior = self.counts.get(&region).copied().unwrap_or(0);
+                let next = prior.checked_add(delta).ok_or("view count overflow")?;
+                if next < 0 {
+                    return Err("view count underflow".into());
+                }
+                if prior == 0 && next != 0 {
+                    next_count_len += 1;
+                } else if prior != 0 && next == 0 {
+                    next_count_len -= 1;
+                }
+                count_updates.push((region, next));
+            }
+            if next_count_len > MAX_CURRENT_ROWS {
+                return Err("view group limit".into());
+            }
+            for (region, next) in count_updates {
+                if next == 0 {
+                    self.counts.remove(&region);
+                } else {
+                    self.counts.insert(region, next);
+                }
+            }
+            Ok(())
+        })();
+        if let Err(err) = delta_result {
+            rollback_staged(self, &undo_images, &index_ops);
+            return Err(err);
         }
-
-        *self = candidate;
         Ok(())
     }
 
@@ -369,6 +484,62 @@ fn order_key(id: i64) -> [u8; 9] {
     let mut key = [b'O'; 9];
     key[1..].copy_from_slice(&id.to_be_bytes());
     key
+}
+
+fn apply_staged(
+    view: &mut View,
+    staged_images: &BTreeMap<[u8; 9], Option<Row>>,
+    index_ops: &[(i64, i64, bool)],
+) -> Outcome<()> {
+    for (key, value) in staged_images {
+        match value {
+            Some(row) => {
+                view.images.insert(*key, row.clone());
+            }
+            None => {
+                view.images.remove(key);
+            }
+        }
+    }
+    for &(bucket, id, added) in index_ops {
+        if added {
+            insert_index_entry(&mut view.order_index, bucket, id)?;
+        } else {
+            remove_index_entry(&mut view.order_index, bucket, id)?;
+        }
+    }
+    Ok(())
+}
+
+fn rollback_staged(
+    view: &mut View,
+    undo_images: &[([u8; 9], Option<Row>)],
+    index_ops: &[(i64, i64, bool)],
+) {
+    for (key, prev) in undo_images {
+        match prev {
+            Some(row) => {
+                view.images.insert(*key, row.clone());
+            }
+            None => {
+                view.images.remove(key);
+            }
+        }
+    }
+    if let Some(index) = view.order_index.as_mut() {
+        for &(bucket, id, added) in index_ops.iter().rev() {
+            if added {
+                if let Some(set) = index.get_mut(&bucket) {
+                    set.remove(&id);
+                    if set.is_empty() {
+                        index.remove(&bucket);
+                    }
+                }
+            } else {
+                index.entry(bucket).or_default().insert(id);
+            }
+        }
+    }
 }
 
 fn insert_index_entry(

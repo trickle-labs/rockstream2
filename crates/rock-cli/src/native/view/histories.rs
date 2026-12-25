@@ -852,7 +852,7 @@ fn fixed_update_separates_bucket_visits_from_whole_image_copies() -> Outcome<()>
                     (Plan::Indexed, ApplicationQuery::NotIn) => 0,
                     (Plan::Indexed, _) => 2 * usize::try_from(matches)?,
                 };
-                assert_eq!(view.access.copied_images, rows);
+                assert_eq!(view.access.copied_images, 0);
                 assert_eq!(view.access.visits, expected);
                 if query == ApplicationQuery::NotIn {
                     let probes = match plan {
@@ -870,6 +870,40 @@ fn fixed_update_separates_bucket_visits_from_whole_image_copies() -> Outcome<()>
                 );
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_apply_leaves_view_unchanged_without_cloning() -> Outcome<()> {
+    for plan in [Plan::Scan, Plan::Indexed] {
+        let mut view = View::application(plan, ApplicationQuery::RegionalSales);
+        view.apply(&[
+            change(None, Some(Row::C(1, "West".into()))),
+            change(None, Some(Row::C(2, "East".into()))),
+            change(None, Some(Row::O(1, 1, 100))),
+        ])?;
+        let before = view.clone();
+        // Valid first mutation followed by invalid old image must roll back completely.
+        let err = view.apply(&[
+            change(Some(Row::O(1, 1, 100)), Some(Row::O(1, 1, 200))),
+            change(
+                Some(Row::C(2, "Wrong".into())),
+                Some(Row::C(2, "North".into())),
+            ),
+        ]);
+        assert!(err.is_err());
+        assert_eq!(view, before);
+        // Valid mutation followed by duplicate insert must also leave view intact.
+        let dup = view.apply(&[
+            change(
+                Some(Row::C(1, "West".into())),
+                Some(Row::C(1, "South".into())),
+            ),
+            change(None, Some(Row::O(1, 1, 100))),
+        ]);
+        assert!(dup.is_err());
+        assert_eq!(view, before);
     }
     Ok(())
 }
