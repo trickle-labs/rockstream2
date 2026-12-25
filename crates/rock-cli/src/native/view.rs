@@ -20,11 +20,21 @@
 //! - at most 64 source rows in the private candidate while changes are staged;
 //! - customer regions are at most 32 UTF-8 bytes, and borrowed change notes are
 //!   limited to 16 KiB total;
-//! - apply keeps at most 32 old plus 64 candidate image entries, 32 old plus
-//!   64 candidate order-index entries, 32 changed customer IDs and 64 affected
-//!   order IDs. The candidate count map can transiently hold 64 entries while
-//!   the old map holds 32; regional deltas hold at most 64 entries, and
-//!   regional aggregate totals hold at most 32 entries per application state;
+//! - apply stages only touched source-row keys (`staged_images`) and exact
+//!   inverse snapshots (`undo_images`) plus changed order-index edges
+//!   (`index_ops`), without cloning `self.images`, `self.order_index`, or
+//!   `self.counts`. For application views, `app` is still cloned once into
+//!   `next_app` (bounded by `MAX_CURRENT_ROWS` entries). Any error inside
+//!   `apply_staged` or inside the post-apply window rolls back `undo_images`
+//!   and the exact applied prefix of `index_ops` so `self` is restored
+//!   unchanged. Regional `counts` updates are staged in `count_updates` and
+//!   committed only after overflow/underflow/group-limit checks succeed.
+//! - `Access.copied_images` records untouched whole-view image copies (0 under
+//!   affected-key staging; field name retained for MS-130/MS-145 script
+//!   compatibility). `Access.staged_row_clones` counts every `Row` clone made
+//!   during `apply` across `staged_images`, `undo_images`, `apply_staged`, and
+//!   `rollback_staged` (`app.clone()` is separate and bounded by
+//!   `MAX_CURRENT_ROWS`).
 //! - Key-local `Scan` visits at most 2 × 64 × 32 image entries; `Indexed`
 //!   visits at most 64 matching order IDs and performs at most 256 customer
 //!   and index lookups. NOT IN scans at most 256 image entries in the scan
@@ -37,19 +47,18 @@
 //!
 //! Variable payload retained by one image map is at most 32×40 = 1,280 bytes
 //! (8-byte customer ID plus a 32-byte region, or three 8-byte order fields).
-//! During apply, the old and candidate source maps therefore retain at most
-//! 1,280 + 64×40 = 3,840 payload bytes. Candidate index IDs are bounded by 64
-//! pairs (1,024 bytes), affected-ID sets by 96 IDs (768 bytes), and 64
-//! regional delta keys by 64×32 = 2,048 string bytes plus 512 bytes of i64
-//! values. Old and candidate regional total maps hold at most 64 region keys
-//! (2,048 string bytes) and 1,536 bytes of i128/i64 values. Old and candidate
-//! count maps together hold at most 96 keys (3,072 string bytes) and 768 bytes
-//! of i64 values. The input note payload is
-//! borrowed and capped at 16 KiB; the input changes also carry at most 64 row
-//! images (2,560 payload bytes). Verification borrows at most 32 source rows
-//! and reconstructs at most 32 index entries, 32 customer refs, 32 order refs
-//! and 32 grouped rows. These are payload bounds; the owner must
-//! include bounded B-tree node and allocator overhead in the aggregate
+//! During apply, `staged_images` and `undo_images` retain at most 64 touched
+//! row entries each alongside `self.images` (<= 32 entries). `index_ops` holds
+//! at most 64 edge operations, affected-ID sets at most 96 IDs (768 bytes),
+//! and 64 regional delta keys at most 64×32 = 2,048 string bytes plus 512 bytes
+//! of i64 values. Regional `counts` holds at most 32 entries and staged
+//! `count_updates` at most 64 entries (2,048 string bytes + 512 bytes of i64
+//! values); application `app`/`next_app` together hold at most 64 entries. The
+//! input note payload is borrowed and capped at 16 KiB; the input changes also
+//! carry at most 64 row images (2,560 payload bytes). Verification borrows at
+//! most 32 source rows and reconstructs at most 32 index entries, 32 customer
+//! refs, 32 order refs and 32 grouped rows. These are payload bounds; the owner
+//! must include bounded B-tree node and allocator overhead in the aggregate
 //! reservation. No call performs work proportional to more than the fixed
 //! 32-row fixture and its 32-change turn.
 
@@ -86,7 +95,11 @@ pub(super) struct View {
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize)]
 pub(super) struct Access {
+    /// Untouched whole-view image copies (0 under affected-key staging).
+    /// Retained for MS-130/MS-145 script compatibility.
     copied_images: usize,
+    /// Exact count of `Row` clones during `apply` (staging, undo, apply, rollback).
+    staged_row_clones: usize,
     affected_keys: usize,
     probes: usize,
     visits: usize,
@@ -129,7 +142,12 @@ impl View {
             return Err("view plan index shape".into());
         }
 
-        let mut candidate = self.clone();
+        // Stage only affected keys and index edges without cloning the whole view.
+        let mut staged_images: BTreeMap<[u8; 9], Option<Row>> = BTreeMap::new();
+        let mut staged_len = self.images.len();
+        let mut staged_row_clones = 0usize;
+        let mut index_ops: Vec<(i64, i64, bool)> = Vec::new();
+        let mut staged_buckets: BTreeMap<i64, BTreeMap<i64, bool>> = BTreeMap::new();
         let mut note_bytes = 0usize;
         let mut changed_customers = BTreeSet::new();
         let mut changed_orders = BTreeSet::new();
@@ -174,71 +192,178 @@ impl View {
             }
 
             if let Some(old) = &change.old {
-                if candidate.images.remove(&old.key()).as_ref() != Some(old) {
+                let key = old.key();
+                let current = match staged_images.get(&key) {
+                    Some(entry) => entry.as_ref(),
+                    None => self.images.get(&key),
+                };
+                if current != Some(old) {
                     return Err("view old image mismatch".into());
                 }
-                if let Row::O(id, customer_id, amount) = old {
-                    remove_index_entry(
-                        &mut candidate.order_index,
-                        self.bucket(*customer_id, *amount),
-                        *id,
-                    )?;
+                staged_images.insert(key, None);
+                staged_len = staged_len
+                    .checked_sub(1)
+                    .ok_or("view image count underflow")?;
+                if let Row::O(id, customer_id, amount) = old
+                    && self.order_index.is_some()
+                {
+                    let bucket = self.bucket(*customer_id, *amount);
+                    let present = staged_buckets
+                        .get(&bucket)
+                        .and_then(|m| m.get(id))
+                        .copied()
+                        .unwrap_or_else(|| {
+                            self.order_index
+                                .as_ref()
+                                .and_then(|idx| idx.get(&bucket))
+                                .is_some_and(|set| set.contains(id))
+                        });
+                    if !present {
+                        return Err("missing view order index entry".into());
+                    }
+                    staged_buckets.entry(bucket).or_default().insert(*id, false);
+                    index_ops.push((bucket, *id, false));
                 }
             }
             if let Some(new) = &change.new {
-                if candidate.images.len() >= MAX_TRANSIENT_ROWS {
+                if staged_len >= MAX_TRANSIENT_ROWS {
                     return Err("view transient image limit".into());
                 }
-                if candidate.images.insert(new.key(), new.clone()).is_some() {
+                let key = new.key();
+                let occupied = match staged_images.get(&key) {
+                    Some(entry) => entry.is_some(),
+                    None => self.images.contains_key(&key),
+                };
+                if occupied {
                     return Err("view duplicate image".into());
                 }
-                if let Row::O(id, customer_id, amount) = new {
-                    insert_index_entry(
-                        &mut candidate.order_index,
-                        self.bucket(*customer_id, *amount),
-                        *id,
-                    )?;
+                staged_images.insert(key, Some(new.clone()));
+                staged_row_clones = staged_row_clones
+                    .checked_add(1)
+                    .ok_or("staged clone count overflow")?;
+                staged_len = staged_len
+                    .checked_add(1)
+                    .ok_or("view image count overflow")?;
+                if let Row::O(id, customer_id, amount) = new
+                    && self.order_index.is_some()
+                {
+                    let bucket = self.bucket(*customer_id, *amount);
+                    let present = staged_buckets
+                        .get(&bucket)
+                        .and_then(|m| m.get(id))
+                        .copied()
+                        .unwrap_or_else(|| {
+                            self.order_index
+                                .as_ref()
+                                .and_then(|idx| idx.get(&bucket))
+                                .is_some_and(|set| set.contains(id))
+                        });
+                    if present {
+                        return Err("duplicate view order index entry".into());
+                    }
+                    staged_buckets.entry(bucket).or_default().insert(*id, true);
+                    index_ops.push((bucket, *id, true));
                 }
             }
         }
 
-        if candidate.images.len() > MAX_CURRENT_ROWS {
+        if staged_len > MAX_CURRENT_ROWS {
             return Err("view current image limit".into());
         }
 
-        if let Some(mut app) = candidate.app.take() {
+        let mut undo_images: Vec<([u8; 9], Option<Row>)> = Vec::with_capacity(staged_images.len());
+        for k in staged_images.keys() {
+            let prev = self.images.get(k).cloned();
+            if prev.is_some() {
+                staged_row_clones = staged_row_clones
+                    .checked_add(1)
+                    .ok_or("staged clone count overflow")?;
+            }
+            undo_images.push((*k, prev));
+        }
+
+        if let Some(mut app) = self.app.take() {
             let mut access = Access {
-                copied_images: self.images.len(),
+                copied_images: 0,
+                staged_row_clones,
                 affected_keys: changed_customers.len(),
                 ..Access::default()
             };
-            app.include_not_in_global_changes(
-                self,
-                &candidate,
-                &mut changed_customers,
-                &mut access,
-            )?;
-            access.affected_keys = changed_customers.len();
-            app.endpoint(self, &changed_customers, -1, &mut access)?;
-            app.endpoint(&candidate, &changed_customers, 1, &mut access)?;
-            candidate.access = access;
-            candidate.app = Some(app);
-            *self = candidate;
-            return Ok(());
+            let result = (|| -> Outcome<()> {
+                let mut next_app = app.clone();
+                if next_app.query == rock_sql::ApplicationQuery::NotIn {
+                    let before_flags = Application::not_in_flags(self, &mut access)?;
+                    let (global_changed, precheck_clones) = with_staged_and_rollback(
+                        self,
+                        &staged_images,
+                        &undo_images,
+                        &index_ops,
+                        true,
+                        |view| {
+                            not_in_after_scan(
+                                view,
+                                before_flags,
+                                &mut access,
+                                &mut changed_customers,
+                            )
+                        },
+                    )?;
+                    access.staged_row_clones = access
+                        .staged_row_clones
+                        .checked_add(precheck_clones)
+                        .ok_or("staged clone count overflow")?;
+                    if global_changed {
+                        access.visits = access
+                            .visits
+                            .checked_add(self.images.len())
+                            .ok_or("NOT IN customer scan visits")?;
+                        changed_customers.extend(self.images.values().filter_map(
+                            |row| match row {
+                                Row::C(id, _) => Some(*id),
+                                Row::O(..) => None,
+                            },
+                        ));
+                    }
+                }
+                access.affected_keys = changed_customers.len();
+                next_app.endpoint(self, &changed_customers, -1, &mut access)?;
+                let ((), applied_clones) = with_staged_and_rollback(
+                    self,
+                    &staged_images,
+                    &undo_images,
+                    &index_ops,
+                    false,
+                    |view| next_app.endpoint(view, &changed_customers, 1, &mut access),
+                )?;
+                if let Some(next_clones) = access.staged_row_clones.checked_add(applied_clones) {
+                    access.staged_row_clones = next_clones;
+                } else {
+                    rollback_staged(self, &undo_images, &index_ops);
+                    return Err("staged clone count overflow".into());
+                }
+                app = next_app;
+                self.access = access;
+                Ok(())
+            })();
+            self.app = Some(app);
+            return result;
         }
+
         let mut affected_orders = changed_orders;
         affected_orders.retain(|id| {
-            self.images.contains_key(&order_key(*id))
-                || candidate.images.contains_key(&order_key(*id))
+            let key = order_key(*id);
+            self.images.contains_key(&key) || staged_images.get(&key).is_some_and(Option::is_some)
         });
         match self.plan {
             Plan::Scan => {
                 collect_customer_orders(&self.images, &changed_customers, &mut affected_orders);
-                collect_customer_orders(
-                    &candidate.images,
-                    &changed_customers,
-                    &mut affected_orders,
-                );
+                for row in staged_images.values().flatten() {
+                    if let Row::O(id, customer_id, _) = row
+                        && changed_customers.contains(customer_id)
+                    {
+                        affected_orders.insert(*id);
+                    }
+                }
             }
             Plan::Indexed => {
                 collect_indexed_orders(
@@ -246,42 +371,70 @@ impl View {
                     &changed_customers,
                     &mut affected_orders,
                 );
-                collect_indexed_orders(
-                    candidate.order_index.as_ref(),
-                    &changed_customers,
-                    &mut affected_orders,
-                );
-            }
-        }
-
-        let mut regional_delta = BTreeMap::new();
-        for order_id in affected_orders {
-            for (view, weight) in [(&*self, -1), (&candidate, 1)] {
-                if let Some(Row::O(_, customer_id, _)) = view.images.get(&order_key(order_id))
-                    && let Some(Row::C(_, region)) = view.images.get(&customer_key(*customer_id))
-                {
-                    add_delta(&mut regional_delta, region, weight)?;
+                for &(bucket, id, added) in &index_ops {
+                    if added && changed_customers.contains(&bucket) {
+                        affected_orders.insert(id);
+                    }
                 }
             }
         }
 
-        for (region, delta) in regional_delta {
-            let prior = candidate.counts.get(&region).copied().unwrap_or(0);
-            let next = prior.checked_add(delta).ok_or("view count overflow")?;
-            if next < 0 {
-                return Err("view count underflow".into());
-            }
-            if next == 0 {
-                candidate.counts.remove(&region);
-            } else {
-                candidate.counts.insert(region, next);
+        let mut regional_delta = BTreeMap::new();
+        for &order_id in &affected_orders {
+            if let Some(Row::O(_, customer_id, _)) = self.images.get(&order_key(order_id))
+                && let Some(Row::C(_, region)) = self.images.get(&customer_key(*customer_id))
+            {
+                add_delta(&mut regional_delta, region, -1)?;
             }
         }
-        if candidate.counts.len() > MAX_CURRENT_ROWS {
-            return Err("view group limit".into());
-        }
-
-        *self = candidate;
+        with_staged_and_rollback(
+            self,
+            &staged_images,
+            &undo_images,
+            &index_ops,
+            false,
+            |view| {
+                for &order_id in &affected_orders {
+                    if let Some(Row::O(_, customer_id, _)) = view.images.get(&order_key(order_id))
+                        && let Some(Row::C(_, region)) =
+                            view.images.get(&customer_key(*customer_id))
+                    {
+                        add_delta(&mut regional_delta, region, 1)?;
+                    }
+                }
+                let mut count_updates: Vec<(String, i64)> =
+                    Vec::with_capacity(regional_delta.len());
+                let mut next_count_len = view.counts.len();
+                for (region, delta) in regional_delta {
+                    let prior = view.counts.get(&region).copied().unwrap_or(0);
+                    let next = prior.checked_add(delta).ok_or("view count overflow")?;
+                    if next < 0 {
+                        return Err("view count underflow".into());
+                    }
+                    if prior == 0 && next != 0 {
+                        next_count_len = next_count_len
+                            .checked_add(1)
+                            .ok_or("view group count overflow")?;
+                    } else if prior != 0 && next == 0 {
+                        next_count_len = next_count_len
+                            .checked_sub(1)
+                            .ok_or("view group count underflow")?;
+                    }
+                    count_updates.push((region, next));
+                }
+                if next_count_len > MAX_CURRENT_ROWS {
+                    return Err("view group limit".into());
+                }
+                for (region, next) in count_updates {
+                    if next == 0 {
+                        view.counts.remove(&region);
+                    } else {
+                        view.counts.insert(region, next);
+                    }
+                }
+                Ok(())
+            },
+        )?;
         Ok(())
     }
 
@@ -369,6 +522,128 @@ fn order_key(id: i64) -> [u8; 9] {
     let mut key = [b'O'; 9];
     key[1..].copy_from_slice(&id.to_be_bytes());
     key
+}
+
+fn not_in_after_scan(
+    view: &View,
+    before_flags: (bool, bool),
+    access: &mut Access,
+    changed_customers: &mut BTreeSet<i64>,
+) -> Outcome<bool> {
+    let after_flags = Application::not_in_flags(view, access)?;
+    if before_flags != after_flags {
+        access.visits = access
+            .visits
+            .checked_add(view.images.len())
+            .ok_or("NOT IN customer scan visits")?;
+        changed_customers.extend(view.images.values().filter_map(|row| match row {
+            Row::C(id, _) => Some(*id),
+            Row::O(..) => None,
+        }));
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+fn with_staged_and_rollback<T>(
+    view: &mut View,
+    staged_images: &BTreeMap<[u8; 9], Option<Row>>,
+    undo_images: &[([u8; 9], Option<Row>)],
+    index_ops: &[(i64, i64, bool)],
+    rollback_always: bool,
+    f: impl FnOnce(&mut View) -> Outcome<T>,
+) -> Outcome<(T, usize)> {
+    let mut clones = apply_staged(view, staged_images, undo_images, index_ops)?;
+    let res = f(view);
+    if rollback_always || res.is_err() {
+        let rb =
+            rollback_staged(view, undo_images, index_ops).ok_or("staged clone count overflow")?;
+        clones = clones
+            .checked_add(rb)
+            .ok_or("staged clone count overflow")?;
+    }
+    Ok((res?, clones))
+}
+
+fn apply_staged(
+    view: &mut View,
+    staged_images: &BTreeMap<[u8; 9], Option<Row>>,
+    undo_images: &[([u8; 9], Option<Row>)],
+    index_ops: &[(i64, i64, bool)],
+) -> Outcome<usize> {
+    let mut clones = 0usize;
+    for (key, value) in staged_images {
+        match value {
+            Some(row) => {
+                view.images.insert(*key, row.clone());
+                clones = match clones.checked_add(1) {
+                    Some(n) => n,
+                    None => {
+                        rollback_staged(view, undo_images, &[]);
+                        return Err("staged clone count overflow".into());
+                    }
+                };
+            }
+            None => {
+                view.images.remove(key);
+            }
+        }
+    }
+    let mut applied = 0usize;
+    for &(bucket, id, added) in index_ops {
+        let step = if added {
+            insert_index_entry(&mut view.order_index, bucket, id)
+        } else {
+            remove_index_entry(&mut view.order_index, bucket, id)
+        };
+        if let Err(err) = step {
+            rollback_staged(view, undo_images, &index_ops[..applied]);
+            return Err(err);
+        }
+        applied = match applied.checked_add(1) {
+            Some(n) => n,
+            None => {
+                rollback_staged(view, undo_images, &index_ops[..applied]);
+                return Err("index op count overflow".into());
+            }
+        };
+    }
+    Ok(clones)
+}
+
+fn rollback_staged(
+    view: &mut View,
+    undo_images: &[([u8; 9], Option<Row>)],
+    index_ops: &[(i64, i64, bool)],
+) -> Option<usize> {
+    let mut clones = Some(0usize);
+    for (key, prev) in undo_images {
+        match prev {
+            Some(row) => {
+                view.images.insert(*key, row.clone());
+                clones = clones.and_then(|n| n.checked_add(1));
+            }
+            None => {
+                view.images.remove(key);
+            }
+        }
+    }
+    if let Some(index) = view.order_index.as_mut() {
+        for &(bucket, id, added) in index_ops.iter().rev() {
+            if added {
+                if let Some(set) = index.get_mut(&bucket) {
+                    set.remove(&id);
+                    if set.is_empty() {
+                        index.remove(&bucket);
+                    }
+                }
+            } else {
+                index.entry(bucket).or_default().insert(id);
+            }
+        }
+    }
+    clones
 }
 
 fn insert_index_entry(
@@ -638,6 +913,179 @@ mod tests {
         let mut overfull = source.clone();
         overfull.insert(extra.key(), extra);
         assert!(view.verify(&overfull).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn apply_staged_rolls_back_images_and_index_prefix_on_mid_loop_error() -> Outcome<()> {
+        let c1 = Row::C(1, "West".into());
+        let o1 = Row::O(1, 1, 100);
+        let o2 = Row::O(2, 1, 200);
+        let mut view = View::new(Plan::Indexed);
+        view.apply(&[
+            change(None, Some(c1)),
+            change(None, Some(o1.clone())),
+            change(None, Some(o2.clone())),
+        ])?;
+        // Corrupt bucket 2 so the third index_op (remove (2, 2)) fails after
+        // the first two index_ops have already mutated view.order_index.
+        let mut staged = BTreeMap::new();
+        staged.insert(order_key(1), Some(Row::O(1, 2, 100)));
+        staged.insert(order_key(2), None);
+        let undo = vec![(order_key(1), Some(o1)), (order_key(2), Some(o2))];
+        let index_ops = vec![(1, 1, false), (2, 1, true), (2, 2, false)];
+        let before = view.clone();
+
+        let err = apply_staged(&mut view, &staged, &undo, &index_ops);
+        assert_eq!(
+            err.unwrap_err().to_string(),
+            "missing view order index entry"
+        );
+        assert_eq!(view, before);
+
+        // Also exercise duplicate insert mid-loop after bucket mutation.
+        let dup_ops = vec![(1, 1, false), (1, 2, true)];
+        let err = apply_staged(&mut view, &staged, &undo, &dup_ops);
+        assert_eq!(
+            err.unwrap_err().to_string(),
+            "duplicate view order index entry"
+        );
+        assert_eq!(view, before);
+        Ok(())
+    }
+
+    #[test]
+    fn regional_apply_rolls_back_after_apply_staged_on_count_errors() -> Outcome<()> {
+        let c1 = Row::C(1, "West".into());
+        let c2 = Row::C(2, "East".into());
+        let o1 = Row::O(1, 1, 100);
+        let o2 = Row::O(2, 2, 200);
+        let moves = [
+            change(Some(o1.clone()), Some(Row::O(1, 2, 150))),
+            change(Some(o2.clone()), Some(Row::O(2, 1, 250))),
+            change(Some(c2.clone()), Some(Row::C(2, "North".into()))),
+        ];
+        for plan in [Plan::Scan, Plan::Indexed] {
+            // Underflow on post-apply delta computation.
+            let mut view = View::new(plan);
+            view.apply(&[
+                change(None, Some(c1.clone())),
+                change(None, Some(c2.clone())),
+                change(None, Some(o1.clone())),
+                change(None, Some(o2.clone())),
+            ])?;
+            view.counts.remove("East");
+            let before = view.clone();
+            let err = view.apply(&moves);
+            assert_eq!(err.unwrap_err().to_string(), "view count underflow");
+            assert_eq!(view, before);
+
+            // Overflow on post-apply delta computation.
+            let mut view = View::new(plan);
+            view.apply(&[
+                change(None, Some(c1.clone())),
+                change(None, Some(c2.clone())),
+                change(None, Some(o1.clone())),
+                change(None, Some(o2.clone())),
+            ])?;
+            view.counts.insert("North".into(), i64::MAX);
+            let before = view.clone();
+            let err = view.apply(&moves);
+            assert_eq!(err.unwrap_err().to_string(), "view count overflow");
+            assert_eq!(view, before);
+
+            // Group limit after apply_staged succeeded.
+            let mut view = View::new(plan);
+            view.apply(&[
+                change(None, Some(c1.clone())),
+                change(None, Some(c2.clone())),
+                change(None, Some(o1.clone())),
+                change(None, Some(o2.clone())),
+            ])?;
+            for i in 0..(MAX_CURRENT_ROWS - 2) {
+                view.counts.insert(format!("G{i}"), 1);
+            }
+            let before = view.clone();
+            let err = view.apply(&[
+                change(Some(o1.clone()), Some(Row::O(1, 1, 150))),
+                change(None, Some(Row::C(3, "New".into()))),
+                change(None, Some(Row::O(3, 3, 50))),
+            ]);
+            assert_eq!(err.unwrap_err().to_string(), "view group limit");
+            assert_eq!(view, before);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn application_apply_rolls_back_on_endpoint_and_not_in_post_apply_errors() -> Outcome<()> {
+        let c1 = Row::C(1, "West".into());
+        let o1 = Row::O(1, 1, 100);
+        let o2 = Row::O(2, 1, 200);
+        for plan in [Plan::Scan, Plan::Indexed] {
+            // Force endpoint(+1) to fail after apply_staged succeeds by filling
+            // app.rows to MAX_CURRENT_ROWS while keeping West nonzero during
+            // endpoint(-1).
+            let mut view = View::application(plan, rock_sql::ApplicationQuery::RegionalSales);
+            let mut seed = vec![
+                change(None, Some(c1.clone())),
+                change(None, Some(o1.clone())),
+                change(None, Some(o2.clone())),
+            ];
+            for i in 2..=15 {
+                seed.push(change(None, Some(Row::C(i, format!("R{i}")))));
+                seed.push(change(None, Some(Row::O(i + 10, i, 10))));
+            }
+            assert!(seed.len() <= MAX_CHANGES);
+            view.apply(&seed)?;
+            let mut fill_app = view.app.clone().unwrap();
+            fill_app.fill_rows_to_limit();
+            view.app = Some(fill_app);
+            let before = view.clone();
+            let err = view.apply(&[
+                change(Some(o1.clone()), Some(Row::O(1, 20, 100))),
+                change(None, Some(Row::C(20, "Overflow".into()))),
+            ]);
+            // Note: c20 inserts a brand new region "Overflow" into a full 32-row app
+            // while West still has o2, so endpoint(-1) succeeds and endpoint(+1) fails.
+            assert_eq!(
+                err.unwrap_err().to_string(),
+                "missing contribution or full result"
+            );
+            assert_eq!(view, before);
+
+            // Force NotIn post-apply visit overflow inside with_staged_and_rollback.
+            let mut view = View::application(plan, rock_sql::ApplicationQuery::NotIn);
+            view.apply(&[change(None, Some(c1.clone()))])?;
+            let before = view.clone();
+            let mut staged = BTreeMap::new();
+            let new_order = Row::O(9, 9, 10);
+            staged.insert(order_key(9), Some(new_order.clone()));
+            let undo = vec![(order_key(9), None)];
+            let index_ops = if plan == Plan::Indexed {
+                vec![(9, 9, true)]
+            } else {
+                vec![]
+            };
+            let mut access = Access {
+                visits: usize::MAX,
+                ..Access::default()
+            };
+            let mut changed_customers = BTreeSet::new();
+            let before_flags = Application::not_in_flags(&view, &mut Access::default())?;
+            let err = with_staged_and_rollback(&mut view, &staged, &undo, &index_ops, true, |v| {
+                not_in_after_scan(v, before_flags, &mut access, &mut changed_customers)
+            });
+            // On Plan::Scan, not_in_flags overflows visits before the branch;
+            // on Plan::Indexed, not_in_flags uses probes so the overflow hits
+            // inside `if before_flags != after_flags` after apply_staged.
+            let expected_err = match plan {
+                Plan::Scan => "NOT IN scan visits",
+                Plan::Indexed => "NOT IN customer scan visits",
+            };
+            assert_eq!(err.unwrap_err().to_string(), expected_err);
+            assert_eq!(view, before);
+        }
         Ok(())
     }
 
