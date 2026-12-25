@@ -2,7 +2,7 @@
 
 [Tracking issue #752](https://github.com/trickle-labs/rockstream2/issues/752) · [Specification](../../docs/planning/ms145.md) · [WF-16 decision #751](https://github.com/trickle-labs/rockstream2/issues/751#issuecomment-8026840834) · [Sanitized report](report.json) · [Diagnostic driver](../../scripts/native_ms145_diagnostic.py) · [Reducer](report.py)
 
-**Disposition: B — Completed with verified comparative evidence (supplemented by Profile A fit limitations).** Maintainer acceptance and authorization of any successor milestone remain separate decisions. This is **public benchmark and synthetic diagnostic evidence** — not official CH-benCHmark compliance, real design-partner validation, sustainable production throughput, long-run reclamation equilibrium, or competitive production economics.
+**Disposition B accepted for the bounded workload assessment** at main `160805c287ef40f365e38d404f0dc00ae6272c5d` ([maintainer decision](https://github.com/trickle-labs/rockstream2/issues/752#issuecomment-8061205936)). MS-146 authorization and production release remain separate decisions. This is **public benchmark and synthetic diagnostic evidence** — not official CH-benCHmark compliance, real design-partner validation, sustainable production throughput, long-run reclamation equilibrium, or competitive production economics.
 
 ---
 
