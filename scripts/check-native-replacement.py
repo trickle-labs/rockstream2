@@ -275,6 +275,8 @@ class Run(base.Run):
                     env["ROCKSTREAM_NATIVE_TARGET"] = self.ms140_target
                     if self.ms140_direct:
                         env["ROCKSTREAM_NATIVE_MS140_DIRECT"] = "1"
+                    if getattr(self, "ms146", False):
+                        env["ROCKSTREAM_NATIVE_MS146"] = "1"
                     env["ROCKSTREAM_NATIVE_MS140"] = str(self.ms140_key)
                 del env["ROCKSTREAM_NATIVE_MS110"]
             elif self.case in ("ms105-twin0", "ms105-twin1", "ms105-unavailable",
@@ -341,8 +343,10 @@ class Run(base.Run):
                             "invalid online compaction", "invalid online binding",
                             "delivery clock uncertain", "publication coverage",
                             "activation deadline", "delivery image capacity",
+                            "snapshot count", "source capacity",
                             "wrong store identity", "discontinuous selected head",
                         ) if name in diagnostic), None)
+                        self.last_exit_guard = guard
                         record("ms140_exit", mode=mode, worker=self.workers, code=child.returncode, guard=guard)
                     if self.case != "ms140" and child.returncode and child.stderr and not child.stderr.closed:
                         try:
@@ -1709,7 +1713,8 @@ def drain_process(
         )
         equal(operation_class_delta["manifest"]["PUT"]["requests"], 1)
         new_objects = {key: size for key, size in interrupted_inventory.items() if key not in before}
-        namespace = "ms140-v2" if run.case == "ms140" else "ms130-v1" if run.case.startswith("ms130-") else "ms120-v1" if run.case == "lifecycle" else "ms110-v3"
+        namespace = ("ms146-v1" if run.case == "ms140" and getattr(run, "ms146", False)
+                     else "ms140-v2" if run.case == "ms140" else "ms130-v1" if run.case.startswith("ms130-") else "ms120-v1" if run.case == "lifecycle" else "ms110-v3")
         manifest_prefix = f"{namespace}/{run.bucket.name}/manifest/"
         before_manifest_ids = [
             int(Path(key).stem) for key in before if key.startswith(manifest_prefix)
@@ -2429,7 +2434,8 @@ def low577_recovery(run, source_revision, source_tree_sha256, binary_sha256, pg_
 
 
 def reference_keys(run, refs):
-    namespace = ("ms140-v2" if run.case == "ms140" else "ms130-v1" if run.case.startswith("ms130-")
+    namespace = ("ms146-v1" if run.case == "ms140" and getattr(run, "ms146", False)
+                 else "ms140-v2" if run.case == "ms140" else "ms130-v1" if run.case.startswith("ms130-")
                  else "ms120-v1" if run.case == "lifecycle" else "ms110-v3")
     marker = "direct-" if run.case == "ms140" and getattr(run, "ms140_direct", False) else ""
     prefix = f"{namespace}/{marker}{run.bucket.name}/"
@@ -2672,7 +2678,8 @@ def seed_inventory(run, objects, byte_count, cutoff_ms, eligible_objects=None, e
         require(remaining - eligible_bytes <= newer_count * (2 << 20), "newer fixture payload capacity")
     else:
         require(remaining <= additions * (2 << 20), "physical fixture object payload capacity")
-    namespace = "ms140-v2" if run.case == "ms140" else "ms130-v1" if run.case.startswith("ms130-") else "ms120-v1" if run.case == "lifecycle" else "ms110-v3"
+    namespace = ("ms146-v1" if run.case == "ms140" and getattr(run, "ms146", False)
+                 else "ms140-v2" if run.case == "ms140" else "ms130-v1" if run.case.startswith("ms130-") else "ms120-v1" if run.case == "lifecycle" else "ms110-v3")
     prefix = f"{namespace}/{run.bucket.name}/compacted/"
     ids = {Path(key).stem for key in before if key.startswith(prefix)}
     eligible, newer = [], None

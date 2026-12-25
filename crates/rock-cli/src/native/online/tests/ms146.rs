@@ -834,16 +834,19 @@ async fn cancellation_tombstone_handoff_all_paths_sorted_run_gc_and_controls() -
         );
         append(&db, seed).await?;
         flush_memtable(&db).await?;
-        state.select(Control::Build(1, 0, SourceEnd(1)), 1)?;
+        let data = state.apply_bound(
+            &mut engine,
+            &tx(2, vec![upd(Row::O(1, 1, 50), Row::O(1, 1, 75))]),
+            SOURCE,
+            1,
+        )?;
+        append(&db, data).await?;
+        flush_memtable(&db).await?;
+        state.select(Control::Build(1, 0, SourceEnd(2)), 1)?;
         append(&db, state.control_batch()?.0).await?;
         flush_memtable(&db).await?;
         assert!(state.run_step(1, true)?);
-        state.select(Control::Activate(1, SourceEnd(1)), 1)?;
-        append(&db, state.control_batch()?.0).await?;
-        flush_memtable(&db).await?;
-        let (_, changed) = state.delivery_request("grant 0 1 1", subscription::now()?)?;
-        assert!(changed);
-        state.begin_delivery()?;
+        state.select(Control::Activate(1, SourceEnd(2)), 1)?;
         append(&db, state.control_batch()?.0).await?;
         flush_memtable(&db).await?;
         tokio::time::timeout(Duration::from_secs(6), async {
@@ -856,6 +859,10 @@ async fn cancellation_tombstone_handoff_all_paths_sorted_run_gc_and_controls() -
         let mut cold_engine = make_engine()?;
         let resumed = State::restore_mode_ms146(&db, &mut cold_engine, Some(5), true).await?;
         assert_eq!(resumed.read("view")["generation"], json!(1));
+        assert_eq!(
+            resumed.lifecycle_transition_state().map(|s| (s.0, s.1)),
+            Some((true, false))
+        );
         db.close().await?;
     }
 
@@ -1224,6 +1231,36 @@ async fn cross_format_isolation_and_warm_locality_proof() -> Outcome<()> {
         let mut cold = make_engine()?;
         assert!(
             State::restore_mode_ms146(&db, &mut cold, Some(5), true)
+                .await
+                .is_err()
+        );
+        db.close().await?;
+    }
+
+    // (e) b'B' entry paired with Control::Drop fails closed.
+    {
+        let (db, store, mut state, _engine) = seed_store(
+            MS146_PATH,
+            true,
+            ApplicationQuery::Semi,
+            vec![Row::C(1, "North".into())],
+        )
+        .await?;
+        state.select(Control::Build(1, 0, SourceEnd(1)), 1)?;
+        append(&db, state.control_batch()?.0).await?;
+        assert!(state.run_step(1, true)?);
+        state.select(Control::Activate(1, SourceEnd(1)), 1)?;
+        append(&db, state.control_batch()?.0).await?;
+        state.select(Control::Drop(2, 1, SourceEnd(1)), 1)?;
+        let mut bad_drop = state.control_batch()?.0;
+        let row = Row::C(1, "North".into());
+        bad_drop.put(
+            lifecycle::snapshot_key(2, row.key()),
+            serde_json::to_vec(&row)?,
+        );
+        append(&db, bad_drop).await?;
+        assert!(
+            recovery_tail::verify(store, MS146_PATH, &db.manifest())
                 .await
                 .is_err()
         );

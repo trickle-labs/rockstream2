@@ -66,6 +66,10 @@ def settle(run, ask, proof, window, baseline):
     return last, debt
 
 
+def _namespace(run):
+    return 'ms146-v1' if getattr(run, 'ms146', False) else 'ms140-v2'
+
+
 def read_at_drain(run, ask, proof, window, listing, pin_id, state):
     """Verify the terminal cut on every arm. A new L0 can retire a prior GC watermark."""
     started = time.monotonic_ns()
@@ -79,7 +83,7 @@ def read_at_drain(run, ask, proof, window, listing, pin_id, state):
     if not head['l0']:
         marker = stats['last_compacted']
         cutoff = proof.gc_cutoff_ms(gc, int(time.time() * 1000))
-        key = f'ms140-v2/{run.bucket.name}/compacted/{marker}.sst'
+        key = f'{_namespace(run)}/{run.bucket.name}/compacted/{marker}.sst'
         unused = {k for k in listing.keys() - required if '/compacted/' in k}
         checks = dict(completed=bool(marker and head['compacted'] and not gc['l0_ids']),
                       marker_cut=bool(marker and proof.ulid_timestamp_ms(marker) == gc['newest_l0_ms'] == cutoff),
@@ -107,7 +111,7 @@ def read_at_drain(run, ask, proof, window, listing, pin_id, state):
 
 def active_metadata(run, refs):
     # SlateDB retains the floor itself as well as the verified replay suffix.
-    prefix = f'ms140-v2/{run.bucket.name}/'
+    prefix = f'{_namespace(run)}/{run.bucket.name}/'
     floor = refs['head']['replay_after_wal_id']
     suffix = refs['inventory']['verified_suffix_files']
     revision = refs['highwaters']['compactions_revision']
@@ -417,7 +421,7 @@ def exercise(run, base, proof, arm):
             previous_unreferenced, previous_eligible, previous_pending = debt_now, eligible_now, pending_now
             if refs['head']['compacted'] and prior_l0 - inventory.keys():
                 merged = True
-            prior_l0.update(f"ms140-v2/{run.bucket.name}/compacted/{v['sst']['id']}.sst" for v in refs['head']['l0'])
+            prior_l0.update(f"{_namespace(run)}/{run.bucket.name}/compacted/{v['sst']['id']}.sst" for v in refs['head']['l0'])
             measure('drain_end', window)
             record('ms140_economics_debt', window=window, objects=len(after), bytes=sum(after.values()),
                    object_delta=None if previous_debt is None else len(after)-previous_debt[0],
