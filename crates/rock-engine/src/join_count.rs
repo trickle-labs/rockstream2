@@ -570,42 +570,44 @@ mod tests {
                 measured_limits.work,
             )
             .unwrap();
-        eprintln!(
-            "current_seed_work={} bulk_candidate_bound_pending",
-            measured.last_work()
-        );
+        eprintln!("current_seed_work={}", measured.last_work());
         assert!(measured.last_work() > limits.work);
 
-        // Inert hand-formula candidate. The sort executes, but comparisons are
-        // not instrumented and this does not construct or verify production state.
-        let mut left_bulk = left
-            .iter()
-            .map(|(row, _)| {
-                let values = row.values();
-                (values[0].clone(), row.clone())
-            })
-            .collect::<Vec<_>>();
-        let mut right_bulk = right
-            .iter()
-            .map(|(row, _)| {
-                let values = row.values();
-                (values[1].clone(), row.clone())
-            })
-            .collect::<Vec<_>>();
-        left_bulk.sort();
-        right_bulk.sort();
-        assert_eq!(left_bulk.len(), 992);
-        assert_eq!(right_bulk.len(), 32);
-        let depth = usize::BITS as usize - 1_024usize.leading_zeros() as usize;
-        let candidate_compare_bytes = 128usize;
-        let bulk_work = (left_bulk.len() + right_bulk.len()) * depth * 11 * candidate_compare_bytes;
-        let joined_work = left_bulk.len() + right_bulk.len() + 32;
+        // Inert test-only candidate: use production Prepared, join emission,
+        // Budget, and CountEngine transition types without enabling a runtime path.
+        let mut bulk = JoinCountEngine::new(&plan, limits).unwrap();
+        let mut budget = Budget {
+            remaining_bytes: limits.bytes,
+            remaining_work: limits.work,
+        };
+        let joined = bulk
+            .join
+            .prepare_bulk_primary_key_image_probe(Epoch(0), &left, &right, &mut budget)
+            .unwrap();
         eprintln!(
-            "bulk_candidate_hand_work={} current_limit={}",
-            bulk_work + joined_work,
+            "bulk_join_delta={} bulk_join_rows={}",
+            joined.reducer_delta.len(),
+            joined.state_rows
+        );
+        bulk.finish_epoch(Epoch(0), joined, &mut budget, limits.work)
+            .unwrap();
+        let output = bulk.output();
+        assert_eq!(output.len(), 2);
+        assert_eq!(
+            output[0],
+            (Row::new(plan.schema(), vec![Value::BigInt(0)]).unwrap(), -1)
+        );
+        assert_eq!(
+            output[1],
+            (Row::new(plan.schema(), vec![Value::BigInt(32)]).unwrap(), 1)
+        );
+        assert_eq!(bulk.accounted_state().unwrap().0, 1_025);
+        eprintln!(
+            "bulk_candidate_measured_work={} current_limit={}",
+            bulk.last_work(),
             limits.work
         );
-        assert!(bulk_work + joined_work < limits.work);
+        assert!(bulk.last_work() < limits.work);
     }
     #[test]
     fn zero_work_does_not_follow_outer_filter_before_admission() {

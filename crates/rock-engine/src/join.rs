@@ -787,6 +787,156 @@ impl<'a> JoinEngine<'a> {
         self.prepare_epoch_inner(epoch, left, right, budget, InputMode::Direct, true)
     }
 
+    #[cfg(test)]
+    pub(super) fn prepare_bulk_primary_key_image_probe(
+        &self,
+        epoch: Epoch,
+        left: &Vec<(Row, i64)>,
+        right: &Vec<(Row, i64)>,
+        budget: &mut Budget,
+    ) -> Result<JoinEpoch, Error> {
+        if self.positional_reducer_sources().is_none()
+            || self.lossy
+            || self.left_derived
+            || self.right_derived
+            || self.state_rows != 0
+            || self.epoch != epoch
+            || !self.left.is_empty()
+            || !self.right.is_empty()
+        {
+            return Err(Error::UnsupportedPlan);
+        }
+        let Node::InnerJoin {
+            left: left_plan,
+            right: right_plan,
+            ..
+        } = self.join.node()
+        else {
+            unreachable!()
+        };
+        if !matches!(left_plan.node(), Node::Source(_))
+            || !matches!(right_plan.node(), Node::Source(_))
+        {
+            return Err(Error::UnsupportedPlan);
+        }
+        let input_rows = left
+            .len()
+            .checked_add(right.len())
+            .ok_or(Error::InputLimit)?;
+        if input_rows > self.limits.input_rows {
+            return Err(Error::InputLimit);
+        }
+        budget.bytes(
+            left.capacity()
+                .checked_mul(size_of::<(Row, i64)>())
+                .and_then(|n| {
+                    right
+                        .capacity()
+                        .checked_mul(size_of::<(Row, i64)>())
+                        .and_then(|m| n.checked_add(m))
+                })
+                .ok_or(Error::ByteLimit)?,
+        )?;
+        let prepared_left = bulk_primary_prepared(left, self.left_schema, &self.left_keys, budget)?;
+        let prepared_right =
+            bulk_primary_prepared(right, self.right_schema, &self.right_keys, budget)?;
+        let mut state_bytes = 0usize;
+        for item in prepared_left.iter().chain(&prepared_right) {
+            state_bytes = state_bytes
+                .checked_add(item.charge)
+                .ok_or(Error::ByteLimit)?;
+        }
+        if input_rows > self.limits.state_rows {
+            return Err(Error::StateLimit);
+        }
+        let mut delta = Vec::new();
+        let mut left_index = 0usize;
+        let mut right_index = 0usize;
+        while left_index < prepared_left.len() && right_index < prepared_right.len() {
+            match prepared_left[left_index]
+                .key
+                .cmp(&prepared_right[right_index].key)
+            {
+                std::cmp::Ordering::Less => left_index += 1,
+                std::cmp::Ordering::Greater => right_index += 1,
+                std::cmp::Ordering::Equal => {
+                    let left_end = prepared_left[left_index..]
+                        .iter()
+                        .position(|item| item.key != prepared_left[left_index].key)
+                        .map_or(prepared_left.len(), |n| left_index + n);
+                    let right_end = prepared_right[right_index..]
+                        .iter()
+                        .position(|item| item.key != prepared_right[right_index].key)
+                        .map_or(prepared_right.len(), |n| right_index + n);
+                    for left_item in &prepared_left[left_index..left_end] {
+                        for right_item in &prepared_right[right_index..right_end] {
+                            emit(
+                                self.join,
+                                left_item,
+                                &right_item.row,
+                                (right_item.old, right_item.new),
+                                true,
+                                &mut delta,
+                                budget,
+                                true,
+                                (self.left_chain, self.right_chain),
+                                None,
+                            )?;
+                            emit(
+                                self.join,
+                                right_item,
+                                &left_item.row,
+                                (left_item.old, left_item.new),
+                                false,
+                                &mut delta,
+                                budget,
+                                true,
+                                (self.left_chain, self.right_chain),
+                                None,
+                            )?;
+                        }
+                    }
+                    left_index = left_end;
+                    right_index = right_end;
+                }
+            }
+        }
+        consolidate(&mut delta, budget)?;
+        budget.work(
+            delta
+                .capacity()
+                .checked_mul(size_of::<Change>())
+                .ok_or(Error::WorkLimit)?,
+        )?;
+        for item in &delta {
+            budget.work(
+                item.row
+                    .values()
+                    .len()
+                    .checked_add(1)
+                    .ok_or(Error::WorkLimit)?,
+            )?;
+        }
+        let next = epoch.checked_next().ok_or(Error::EpochOverflow)?;
+        Ok(JoinEpoch {
+            inputs: EpochInputs::Direct {
+                left: prepared_left,
+                right: prepared_right,
+                physical_left: None,
+                physical_right: None,
+            },
+            upstream: None,
+            result: Vec::new(),
+            state_rows: input_rows,
+            peak_rows: input_rows,
+            state_bytes,
+            output: Vec::new(),
+            reducer_delta: delta,
+            output_bytes: 0,
+            next,
+        })
+    }
+
     pub(super) fn positional_reducer_sources(&self) -> Option<(RelationId, RelationId)> {
         (self.upstream.is_none() && self.role_state.is_empty() && self.left_id != self.right_id)
             .then_some(self.sources())
@@ -1649,6 +1799,75 @@ pub(super) fn key_accounting(key: &Key) -> Result<(usize, usize), Error> {
         capacity.checked_add(backing).ok_or(Error::ByteLimit)?,
         count,
     ))
+}
+
+#[cfg(test)]
+fn bulk_primary_prepared(
+    batch: &[(Row, i64)],
+    schema: &Schema,
+    keys: &[usize],
+    budget: &mut Budget,
+) -> Result<Vec<Prepared>, Error> {
+    let mut prepared = Vec::new();
+    budget.reserve(&mut prepared, batch.len())?;
+    let mut max_key_bytes = 0usize;
+    for (row, weight) in batch {
+        budget.work(
+            schema
+                .fields()
+                .len()
+                .checked_add(1)
+                .ok_or(Error::WorkLimit)?,
+        )?;
+        row.validate(schema).map_err(Error::InvalidRow)?;
+        if *weight != 1 {
+            return Err(Error::InvalidMultiplicity);
+        }
+        let row = budget.copy_row(row)?;
+        let mut key = Vec::new();
+        budget.reserve(&mut key, keys.len())?;
+        for &index in keys {
+            let Some(value) = row.values().get(index) else {
+                return Err(Error::UnsupportedPlan);
+            };
+            key.push(clone_value(value, budget)?);
+        }
+        let key_bytes = key_bytes(&key)?;
+        max_key_bytes = max_key_bytes.max(key_bytes);
+        let charge = ENTRY_BYTES
+            .checked_add(key_bytes)
+            .and_then(|n| n.checked_add(row.allocated_bytes()?))
+            .ok_or(Error::ByteLimit)?;
+        budget.bytes(charge)?;
+        prepared.push(Prepared {
+            key,
+            row,
+            old: 0,
+            new: 1,
+            charge,
+        });
+    }
+    if prepared
+        .windows(2)
+        .any(|pair| pair[0].key == pair[1].key && pair[0].row == pair[1].row)
+    {
+        return Err(Error::InvalidMultiplicity);
+    }
+    let sort_and_commit = prepared
+        .len()
+        .checked_mul(probe_steps(prepared.len()))
+        .and_then(|n| n.checked_mul(max_key_bytes.max(1)))
+        .and_then(|n| n.checked_mul(2))
+        .ok_or(Error::WorkLimit)?;
+    budget.work(sort_and_commit)?;
+    prepared.sort_unstable_by(|left, right| left.key.cmp(&right.key));
+    if prepared
+        .windows(2)
+        .any(|pair| pair[0].key == pair[1].key && pair[0].row == pair[1].row)
+    {
+        return Err(Error::InvalidMultiplicity);
+    }
+    Ok(prepared)
 }
 
 pub(super) fn charge_compare(budget: &mut Budget, key: &Key, row: &Row) -> Result<(), Error> {
