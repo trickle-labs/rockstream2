@@ -400,10 +400,21 @@ impl Application {
         &self,
         rows: impl Iterator<Item = &'a Row> + Clone,
     ) -> Outcome<()> {
+        self.verify_profile(rows, MAX_CURRENT_ROWS)
+    }
+
+    pub(in crate::native) fn verify_profile<'a>(
+        &self,
+        rows: impl Iterator<Item = &'a Row> + Clone,
+        row_limit: usize,
+    ) -> Outcome<()> {
         let mut expected = Self::absent(self.query);
+        let row_limit_with_sentinel = row_limit
+            .checked_add(1)
+            .ok_or("application verification row limit")?;
         if matches!(self.query, RegionalSales | RegionalAvg) {
-            let rows = rows.take(MAX_CURRENT_ROWS + 1).collect::<Vec<_>>();
-            if rows.len() > MAX_CURRENT_ROWS {
+            let rows = rows.take(row_limit_with_sentinel).collect::<Vec<_>>();
+            if rows.len() > row_limit {
                 return Err("application verification row limit".into());
             }
             for row in &rows {
@@ -433,8 +444,8 @@ impl Application {
                 .rows
                 .sort_by(|(left, _), (right, _)| left.cmp(right));
         } else if self.query == NotIn {
-            let rows = rows.take(MAX_CURRENT_ROWS + 1).collect::<Vec<_>>();
-            if rows.len() > MAX_CURRENT_ROWS {
+            let rows = rows.take(row_limit_with_sentinel).collect::<Vec<_>>();
+            if rows.len() > row_limit {
                 return Err("application verification row limit".into());
             }
             let right = rows
@@ -702,6 +713,17 @@ impl View {
             app: Some(app),
             ..Self::new(plan)
         }
+    }
+
+    #[cfg(test)]
+    pub(in crate::native) fn profile_application(
+        plan: Plan,
+        query: ApplicationQuery,
+        rows: usize,
+    ) -> Self {
+        let mut view = Self::application(plan, query);
+        view.profile_rows = rows;
+        view
     }
 
     #[cfg(test)]

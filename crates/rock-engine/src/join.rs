@@ -137,6 +137,10 @@ const NODE_FIXED: usize = 15 * size_of::<usize>();
 const OUTER_NODE: usize = NODE_FIXED + 11 * size_of::<(Key, BTreeMap<Row, Stored>)>();
 const INNER_NODE: usize = NODE_FIXED + 11 * size_of::<(Row, Stored)>();
 const ENTRY_BYTES: usize = 2 * (OUTER_NODE + INNER_NODE);
+#[cfg(test)]
+pub(super) fn entry_bytes_probe() -> usize {
+    ENTRY_BYTES
+}
 // Each arrangement lookup visits two B-tree levels with at most 11 keys per
 // node. A nonempty internal node has at least two children, so `rows` entries
 // bound each map's search depth by ceil(log2(rows + 1)).

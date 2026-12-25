@@ -818,6 +818,7 @@ fn delivery_controls_reserve_lifetime_operations_and_separate_finish() {
             xid: 1,
         },
         phase: Phase::Active(point),
+        profile_plan: None,
     };
     let before = Parent {
         revision: 6,

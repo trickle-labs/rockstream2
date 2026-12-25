@@ -90,9 +90,22 @@ async fn lifecycle_wal_and_selected_tables_agree_on_generation_and_continuation(
         append(&db, s.apply_bound(&mut engine, &change, SOURCE, 1)?).await?;
         let mut counters = Counters::default();
         counters.begin_work();
-        let v = recovery_tail::verify_with_work(store.clone(), PATH, &db.manifest(), &mut counters)
-            .await?;
+        let (v, versions_left) = recovery_tail::verify_profile_versions_left(
+            store.clone(),
+            PATH,
+            &db.manifest(),
+            &mut counters,
+        )
+        .await?;
         assert_eq!(v.files, 6);
+        let mut ledger = recovery_tail::ProfileVersionLedger::from_verified(versions_left)?;
+        ledger.reserve(129)?;
+        ledger.reserve(1)?;
+        for tail_len in 0..=4 {
+            let reserve = (4 - tail_len) * 129 + 1_153;
+            let mut pending = recovery_tail::ProfileVersionLedger::from_verified(versions_left)?;
+            assert!(pending.reserve(reserve).is_ok());
+        }
         let mut next = make();
         let mut resumed = State::restore_mode(&db, &mut next, mode).await?;
         assert!(resumed.pending());

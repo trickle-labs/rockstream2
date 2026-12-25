@@ -1333,12 +1333,41 @@ impl Verified {
     }
 }
 
+#[cfg(test)]
+pub(in crate::native) struct ProfileVersionLedger {
+    remaining: usize,
+}
+
+#[cfg(test)]
+impl ProfileVersionLedger {
+    pub(in crate::native) fn from_verified(remaining: usize) -> Outcome<Self> {
+        if remaining > ONLINE_VERSIONS {
+            return Err("MS-147 verified version reserve".into());
+        }
+        Ok(Self { remaining })
+    }
+
+    pub(in crate::native) fn remaining(&self) -> usize {
+        self.remaining
+    }
+
+    pub(in crate::native) fn reserve(&mut self, rows: usize) -> Outcome<()> {
+        self.remaining = self
+            .remaining
+            .checked_sub(rows)
+            .ok_or("MS-147 recovery version reserve")?;
+        Ok(())
+    }
+}
+
 pub(super) async fn verify(
     store: Arc<dyn ObjectStore>,
     path: &str,
     manifest: &VersionedManifest,
 ) -> Outcome<Verified> {
-    verify_inner(store, path, manifest, None).await
+    verify_inner(store, path, manifest, None)
+        .await
+        .map(|(verified, _)| verified)
 }
 
 pub(super) async fn verify_with_work(
@@ -1347,6 +1376,18 @@ pub(super) async fn verify_with_work(
     manifest: &VersionedManifest,
     work: &mut Counters,
 ) -> Outcome<Verified> {
+    verify_inner(store, path, manifest, Some(work))
+        .await
+        .map(|(verified, _)| verified)
+}
+
+#[cfg(test)]
+pub(super) async fn verify_profile_versions_left(
+    store: Arc<dyn ObjectStore>,
+    path: &str,
+    manifest: &VersionedManifest,
+    work: &mut Counters,
+) -> Outcome<(Verified, usize)> {
     verify_inner(store, path, manifest, Some(work)).await
 }
 
@@ -1355,7 +1396,7 @@ async fn verify_inner(
     path: &str,
     manifest: &VersionedManifest,
     mut work: Option<&mut Counters>,
-) -> Outcome<Verified> {
+) -> Outcome<(Verified, usize)> {
     identity(path, manifest)?;
     // WalReader::list ignores unexpected names. Check every key directly.
     let prefix = Path::from(format!("{path}/wal"));
@@ -1581,15 +1622,18 @@ async fn verify_inner(
         return Err("missing seed or inconsistent writer epoch".into());
     }
     seq.checked_add(1).ok_or("WAL sequence exhausted")?;
-    Ok(Verified {
-        query: previous.as_ref().and_then(|head| head.application_query()),
-        files: files.len(),
-        seq,
-        epoch: epoch.0,
-        ownerless_fences,
-        continuation,
-        ready_tail,
-    })
+    Ok((
+        Verified {
+            query: previous.as_ref().and_then(|head| head.application_query()),
+            files: files.len(),
+            seq,
+            epoch: epoch.0,
+            ownerless_fences,
+            continuation,
+            ready_tail,
+        },
+        versions_left,
+    ))
 }
 
 #[cfg(test)]
@@ -1605,6 +1649,98 @@ pub(super) mod tests {
     };
 
     const PATH: &str = "ms110-v3/test";
+
+    fn charge_ms147_selected_pass(counters: &mut Counters) -> Outcome<usize> {
+        for versions_seen in 1..=ONLINE_VERSIONS {
+            counters.charge_read_work(record_recovery_work(18, 1_024, versions_seen)?)?;
+        }
+        let mut worst_head_pass = 0usize;
+        for (bytes, count) in [
+            (8 << 10, 128usize),
+            (16 << 10, 64),
+            (32 << 10, 32),
+            (64 << 10, 16),
+            (96 << 10, 10),
+        ] {
+            let per_head = head_preflight_work(bytes)?
+                .checked_mul(2)
+                .and_then(|n| n.checked_add(delivery_recovery_work("ms140-v2/test", bytes).ok()?))
+                .and_then(|n| n.checked_add(128 * MAX_HEAD_ENTRY_WORK + 32 * 32 * 32))
+                .and_then(|n| n.checked_add(32 * MAX_HEAD_ENTRY_WORK))
+                .and_then(|n| n.checked_add(head_recovery_work(bytes, 160).ok()?))
+                .and_then(|n| n.checked_add(version_entry_work(5, ONLINE_VERSIONS - 1).ok()?))
+                .and_then(|n| n.checked_add((ONLINE_VERSIONS * 2).checked_mul(32)?))
+                .and_then(|n| n.checked_add(head_match_work(bytes, bytes, false).ok()?))
+                .ok_or("head recovery work overflow")?;
+            worst_head_pass = worst_head_pass.max(
+                per_head
+                    .checked_mul(count)
+                    .ok_or("selected head work overflow")?,
+            );
+        }
+        counters.charge_read_work(worst_head_pass)?;
+        for versions_seen in 1..=ONLINE_VERSIONS {
+            counters.charge_read_work(record_recovery_work(5, 80, versions_seen)?)?;
+        }
+        counters.charge_read_work(48 << 20)?;
+        Ok(worst_head_pass)
+    }
+
+    fn charge_ms147_recovery(counters: &mut Counters) -> Outcome<(usize, usize, usize)> {
+        let first = charge_ms147_selected_pass(counters)?;
+        let second = charge_ms147_selected_pass(counters)?;
+        assert_eq!(first, second);
+        counters.charge_read_work(2 * 197_751_198)?;
+        let restore_records = 2_115usize
+            .checked_mul(super::super::state::record_restore_work(18, 1_024)?)
+            .ok_or("restore record work overflow")?;
+        counters.charge_read_work(super::super::state::head_restore_work(96 << 10)?)?;
+        counters.charge_read_work(restore_records)?;
+        let lifecycle = super::super::state::lifecycle::ms147_progress_work(1_024, 4_000_000_000)?;
+        counters.charge_work(lifecycle)?;
+        counters.charge_work(super::super::state::lifecycle::activation_work(false)?)?;
+        counters.charge_work(super::super::subscription::TURN_WORK)?;
+        let cleanup = 1_024usize
+            .checked_mul(super::super::state::record_restore_work(18, 0)?)
+            .and_then(|work| {
+                work.checked_add(super::super::state::head_restore_work(96 << 10).ok()?)
+            })
+            .and_then(|work| {
+                work.checked_add(super::super::state::record_restore_work(5, 80).ok()?)
+            })
+            .ok_or("MS-147 cleanup work overflow")?;
+        counters.charge_work(cleanup)?;
+        Ok((first, lifecycle, cleanup))
+    }
+
+    #[test]
+    fn ms147_gate2_worst_recovery_work_probe() -> Outcome<()> {
+        let mut counters = Counters::default();
+        counters.begin_profile_work(2_000_000_000);
+        let (worst_head_pass, lifecycle, cleanup) = charge_ms147_recovery(&mut counters)?;
+        let total = counters.work_spent();
+        let cleanup_reserve = counters.work_limit();
+        eprintln!(
+            "worst_head_pass={worst_head_pass} lifecycle_work={lifecycle} cleanup_work={cleanup} \
+             recovery_work={total} cleanup_reserve={cleanup_reserve}"
+        );
+        assert!(total < 2_000_000_000);
+        assert!(counters.charge_work(cleanup_reserve + 1).is_err());
+        counters.charge_work(cleanup_reserve)?;
+        let mut exact = Counters::default();
+        exact.begin_profile_work(total);
+        charge_ms147_recovery(&mut exact)?;
+        let mut one_over = Counters::default();
+        one_over.begin_profile_work(total + 1);
+        charge_ms147_recovery(&mut one_over)?;
+        let remaining = one_over.work_limit();
+        assert_eq!(
+            one_over.charge_work(remaining + 1).unwrap_err(),
+            "replacement work limit"
+        );
+        one_over.charge_work(remaining)?;
+        Ok(())
+    }
 
     async fn open(store: Arc<dyn ObjectStore>) -> Outcome<Db> {
         Ok(Db::builder(PATH, store)

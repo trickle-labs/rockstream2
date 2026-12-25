@@ -88,6 +88,8 @@ struct Replacement {
 pub(super) struct Counters {
     replacement: Option<Replacement>,
     replacement_work_remaining: Option<usize>,
+    #[cfg(test)]
+    replacement_work_budget: Option<usize>,
     unfiltered: Access,
     filtered: Access,
     source_map_accesses: usize,
@@ -106,8 +108,21 @@ pub(super) struct Counters {
 
 impl Counters {
     pub fn begin_work(&mut self) {
+        self.begin_work_with_limit(super::LIMITS.work);
+    }
+
+    #[cfg(test)]
+    pub(super) fn begin_profile_work(&mut self, limit: usize) {
+        self.begin_work_with_limit(limit);
+    }
+
+    fn begin_work_with_limit(&mut self, limit: usize) {
         if self.replacement_work_remaining.is_none() {
-            self.replacement_work_remaining = Some(super::LIMITS.work);
+            self.replacement_work_remaining = Some(limit);
+            #[cfg(test)]
+            {
+                self.replacement_work_budget = Some(limit);
+            }
         }
     }
 
@@ -134,8 +149,13 @@ impl Counters {
     }
 
     pub fn work_spent(&self) -> usize {
-        self.replacement_work_remaining
-            .map_or(0, |remaining| super::LIMITS.work - remaining)
+        self.replacement_work_remaining.map_or(0, |remaining| {
+            #[cfg(test)]
+            let budget = self.replacement_work_budget.unwrap_or(super::LIMITS.work);
+            #[cfg(not(test))]
+            let budget = super::LIMITS.work;
+            budget - remaining
+        })
     }
 
     pub fn charge_work(&mut self, work: usize) -> Result<(), &'static str> {
@@ -197,6 +217,10 @@ impl Counters {
 
     pub fn finish_activation(&mut self) {
         self.replacement_work_remaining = None;
+        #[cfg(test)]
+        {
+            self.replacement_work_budget = None;
+        }
         if let Some(r) = &mut self.replacement {
             if r.maps.is_some() {
                 r.complete = true;
