@@ -60,15 +60,16 @@ def stage_b_binding_limits():
     return {
         'highest_unmodified_verified_rows': 32,
         'first_binding_limit_rows': 33,
-        'first_binding_limit_name': 'lifecycle::ROWS (32) / View MAX_CURRENT_ROWS (32) / Delivery image cap (32)',
+        'first_binding_limit_name': 'cdc::ROWS (32) / lifecycle::ROWS (32) / View MAX_CURRENT_ROWS (32) / Delivery image cap (32)',
         'stage_b_targets': {
             '1000_rows': {
                 'admitted_unmodified': False,
                 'blocking_limits': [
+                    'cdc::ROWS = 32 (cdc.rs:17) refuses initial CDC bootstrap snapshot > 32 rows ("snapshot count")',
                     'lifecycle::ROWS = 32 (state/lifecycle.rs:10) caps current source images, preflight::Map32, and delivery image count at 32',
                     'MAX_TX_CHANGES = 32 (state.rs) caps single-transaction / bootstrap changes at 32',
                     'MAX_ROWS = 256 (state.rs) caps total source rows in State::restore_mode and decode_head',
-                    'DELIVERY_LIMITS.work = 100,000,000 (mod.rs) projects exhaustion near ~441 images under eager recovery_tail + JoinCountEngine replay',
+                    'LIMITS.work = 100,000,000 (mod.rs, activation/counters budget; DELIVERY_LIMITS.work = 40,000,000 per kernel) projects exhaustion near ~441 images under eager recovery_tail + JoinCountEngine replay',
                     'MAX_BATCH_ROWS = 771 (recovery_tail.rs) caps single WriteBatch (Build start writes 1,000 b\'B\' puts + 0head = 1,001 > 771) and capture() (770)',
                 ],
                 'physical_ceilings_unchanged': '768 objects / 48 MiB / 384 MiB RSS / 64-68 WAL files / ONLINE_WAL 512 KiB / ONLINE_VERSIONS 8192',
@@ -76,7 +77,7 @@ def stage_b_binding_limits():
             '10000_rows': {
                 'admitted_unmodified': False,
                 'blocking_limits': [
-                    'All 1,000-row limits above (lifecycle::ROWS = 32, MAX_ROWS = 256, MAX_BATCH_ROWS = 771, DELIVERY_LIMITS.work = 100M)',
+                    'All 1,000-row limits above (cdc::ROWS = 32, lifecycle::ROWS = 32, MAX_ROWS = 256, MAX_BATCH_ROWS = 771, LIMITS.work = 100M / DELIVERY_LIMITS.work = 40M)',
                     'ONLINE_WAL = 512 KiB (recovery_budget.rs:24): single Build-start WriteBatch with 10,000 b\'B\' puts (~800 KiB+) exceeds 512 KiB WAL cap',
                     'ONLINE_VERSIONS = 8,192 (recovery_tail.rs): single Build + Activate/Cancel lifecycle writes 20,000 b\'B\' versions > 8,192',
                 ],
@@ -673,18 +674,25 @@ def exercise_stage_b_boundary(run, proof):
         for cid in range(9, 37)
     ]
     run.sql('BEGIN;\nINSERT INTO customers (customer_id, region) VALUES\n  ' + ',\n  '.join(values) + ';\nCOMMIT;')
+    run.last_exit_guard = None
     t0 = time.monotonic_ns()
     with run.worker('init', fault='manual') as child:
         stdout_text = child.stdout.read()
         exit_code = child.wait(timeout=20)
     elapsed_ns = time.monotonic_ns() - t0
     inventory = run.bucket.inventory()
-    proof.require(exit_code != 0, '33-row seed must fail closed under unmodified lifecycle::ROWS = 32')
+    guard = getattr(run, 'last_exit_guard', None)
+    proof.require(exit_code != 0, '33-row seed must fail closed under unmodified 32-row cap')
     proof.require(not stdout_text.strip(), 'failed 33-row init must not emit ready banner')
+    proof.require(
+        guard in ('snapshot count', 'source capacity', 'delivery image capacity'),
+        f'33-row refusal triggered unexpected guard: {guard!r}',
+    )
     proof.record(
         'ms146_stage_b_boundary',
         attempted_seed_rows=33,
         exit_code=exit_code,
+        refusal_guard=guard,
         elapsed_ns=elapsed_ns,
         bucket_objects_after_refusal=len(inventory),
         limits=stage_b_binding_limits(),

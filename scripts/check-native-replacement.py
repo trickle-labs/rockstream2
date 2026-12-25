@@ -343,8 +343,10 @@ class Run(base.Run):
                             "invalid online compaction", "invalid online binding",
                             "delivery clock uncertain", "publication coverage",
                             "activation deadline", "delivery image capacity",
+                            "snapshot count", "source capacity",
                             "wrong store identity", "discontinuous selected head",
                         ) if name in diagnostic), None)
+                        self.last_exit_guard = guard
                         record("ms140_exit", mode=mode, worker=self.workers, code=child.returncode, guard=guard)
                     if self.case != "ms140" and child.returncode and child.stderr and not child.stderr.closed:
                         try:
