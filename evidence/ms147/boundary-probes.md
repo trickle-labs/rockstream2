@@ -39,7 +39,7 @@ cargo test -p rock-cli --locked --offline \
 ## Decisions for Gate 2
 
 - A single 1,024-row `JoinCountEngine::apply_with_precharged_work` batch cannot satisfy the unchanged 40M work ceiling on the simplified BigInt/ungrouped COUNT plan. Repeated one-row execution was then measured on the real grouped native plan as cold hydration; it costs `197,751,198` for one kernel.
-- With legal 32-byte regions, 32 output groups and one negative order, the real grouped `sales` / `filtered` seed paths consume `1,182,719,088` / `1,167,719,589` and pass exact independent `(region, count, revenue)` expectations. A legal 32-order in-place update (64 weighted rows) consumes `506,014,608` / `502,709,457`; a legal 32-customer region move with 64 group transitions consumes `972,091,472` / `913,722,480`. These measurements rule out the existing `40M` profile and support evaluating a profile-specific `1.5B` per-kernel / `3B` aggregate ceiling while retaining `100M/40M` for every existing default format. They do not establish complete recovery or Gate-2 admission.
+- With legal 32-byte regions, 32 output groups and one negative order, the real grouped `sales` / `filtered` seed paths consume `1,182,719,088` / `1,167,719,589` and pass exact independent `(region, count, revenue)` expectations. A legal 32-order in-place update (64 weighted rows) consumes `506,014,608` / `502,709,457`; a legal 32-customer region move with 64 group transitions consumes `972,091,472` / `913,722,480`. These measurements rule out the existing `40M` profile and support evaluating a profile-specific ceiling while retaining `100M/40M` for every existing default format. A literal `1.5B` per-kernel / `3B` aggregate pair has zero non-kernel headroom because `2 * 1.5B = 3B`; final values must satisfy `2 * kernel_work + non_kernel_work <= aggregate_work`.
 - The proposed 112-KiB source-byte cap admits the target 32-byte ASCII fixture while refusing the measured escaped-row case before it can create an unbounded drain object.
 - The single-batch B-only + 96-KiB-head probe fits the ASCII case at `170,703 B`; it does not establish the full 112-KiB cap or a combined uncompacted WAL drain. Those remain blocking Gate-2 measurements. Binary chunking measured `143,771 B` and remains an inert fallback.
 - A version-debt ledger can conservatively admit two complete inline-cancel B lifecycle cycles (`6,478`) and must refuse the third projection (`9,172`) before it exceeds 8,192 unless a separately proven compaction transition is available. Inter-cycle ordinary/delivery/drop commits consume additional headroom.
@@ -50,6 +50,7 @@ cargo test -p rock-cli --locked --offline \
 This probe does not prove:
 
 - exact kernel `init_work`/state bytes and complete 1.5B/3B recovery margin through full native `Engine` conversion; the direct `JoinCountEngine` probe currently owns the measured seed, cold and legal-update evidence;
+- either an engine work reduction that preserves the existing `40M/100M` contract, or a reviewed reconciliation of `docs/planning/ms147.md` and ADR 0024 before Gate-2 adopts any larger profile work ceiling;
 - complete `recovery_tail` plus double-`selected()` work under the proposed aggregate profile ceiling;
 - open/compaction bytes for live C/O plus B state;
 - prospective version-ledger integration with SlateDB manifests and `ONLINE_L0 = 4`;
