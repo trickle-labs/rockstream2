@@ -5,6 +5,9 @@ import importlib.util
 import json
 from pathlib import Path
 import statistics
+import sys
+
+sys.dont_write_bytecode = True
 
 ROOT = Path(__file__).resolve().parents[2]
 _spec = importlib.util.spec_from_file_location('ms145_report', ROOT / 'evidence' / 'ms145' / 'report.py')
@@ -513,7 +516,8 @@ def reduce_trace(trace_path, ms145_report_path=None):
             sb_issues.append('stage B fixture failure or incomplete cleanup')
         if (sb_ev.get('attempted_seed_rows') != 33
                 or not sb_ev.get('exit_code')
-                or sb_ev.get('bucket_objects_after_refusal') != 0
+                or sb_ev.get('wal_objects_after_refusal') != 0
+                or sb_ev.get('compacted_objects_after_refusal') != 0
                 or sb_ev.get('refusal_guard') not in ('snapshot count', 'source capacity', 'delivery image capacity')):
             sb_issues.append(f'stage B boundary check invalid: {sb_ev!r}')
         if sb_issues:

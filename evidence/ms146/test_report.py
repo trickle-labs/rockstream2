@@ -279,6 +279,61 @@ class Ms146ReportTests(unittest.TestCase):
                 result = ms146_report.reduce_trace(path)
                 self.assertFalse(result['observed'], f'{flag} should fail closed')
 
+    def test_stage_b_boundary_positive_and_negative_controls(self):
+        def sb_fixture(wal_objs=0, guard='snapshot count'):
+            return [
+                json.dumps({
+                    'event': 'fixture_start',
+                    'revision': '837bd9ffba3b4cedbcbf46327c993d57e27ddc8a',
+                    'binary_sha256': 'a' * 64,
+                    'image': 'pgsty/silo@sha256:' + 'b' * 64,
+                    'daemon_id': 'daemon-test',
+                }),
+                json.dumps({
+                    'event': 'fixture_pin',
+                    'source_revision': '837bd9ffba3b4cedbcbf46327c993d57e27ddc8a',
+                    'source_tree_sha256': 'c' * 64,
+                    'binary_sha256': 'a' * 64,
+                    'postgresql_version': '180007',
+                    'postgresql_settings_sha256': 'd' * 64,
+                    'starting_inventory': {},
+                }),
+                json.dumps({
+                    'event': 'ms146_stage_b_boundary',
+                    'attempted_seed_rows': 33,
+                    'exit_code': 1,
+                    'refusal_guard': guard,
+                    'bucket_objects_after_refusal': 2,
+                    'wal_objects_after_refusal': wal_objs,
+                    'compacted_objects_after_refusal': 0,
+                }),
+                json.dumps({'event': 'cleanup_verified'}),
+            ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_trace(tmp)
+            base_text = path.read_text(encoding='utf-8')
+            # Positive: 2 manifest/compactions metadata objects, 0 WAL/compacted objects, valid guard.
+            pos = Path(tmp) / 'pos.jsonl'
+            pos.write_text(base_text + '\n'.join(sb_fixture()) + '\n', encoding='utf-8')
+            res = ms146_report.reduce_trace(pos, ms146_report.ROOT / 'evidence' / 'ms145' / 'report.json')
+            self.assertTrue(res['observed'], res['issues'])
+            self.assertTrue(res['stage_b_boundary']['verified'])
+
+            # Negative 1: committed WAL object on refusal fails closed.
+            neg_wal = Path(tmp) / 'neg_wal.jsonl'
+            neg_wal.write_text(base_text + '\n'.join(sb_fixture(wal_objs=1)) + '\n', encoding='utf-8')
+            res_wal = ms146_report.reduce_trace(neg_wal)
+            self.assertFalse(res_wal['observed'])
+            self.assertFalse(res_wal['stage_b_boundary']['verified'])
+
+            # Negative 2: unknown refusal guard fails closed.
+            neg_guard = Path(tmp) / 'neg_guard.jsonl'
+            neg_guard.write_text(base_text + '\n'.join(sb_fixture(guard=None)) + '\n', encoding='utf-8')
+            res_guard = ms146_report.reduce_trace(neg_guard)
+            self.assertFalse(res_guard['observed'])
+            self.assertFalse(res_guard['stage_b_boundary']['verified'])
+
 
 if __name__ == '__main__':
     unittest.main()
