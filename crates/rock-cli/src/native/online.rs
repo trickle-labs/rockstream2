@@ -106,15 +106,15 @@ pub(super) async fn command(a: &Authority, s: &mut State, c: Control) -> Outcome
             if s.delivering() && s.awaiting_retirement(super::subscription::now()?) {
                 return Ok(refused);
             }
+            if !a.admit_ms147_build(s.source_rows())? {
+                return Ok(refused);
+            }
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
             super::hit("before-build")?;
             if s.delivering() {
                 bounded("view admission", super::subscription::barrier(a)).await?;
             } else {
                 bounded("view checkpoint", checkpoint(&a.db)).await?;
-            }
-            if !a.admit_ms147_build(s.source_rows())? {
-                return Ok(refused);
             }
             if !bounded("build admission", a.admit_pending()).await? {
                 return Ok(refused);

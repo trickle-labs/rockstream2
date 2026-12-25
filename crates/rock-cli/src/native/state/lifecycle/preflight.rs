@@ -161,13 +161,13 @@ pub(in crate::native) fn preflight(
         if state.ms147 != Some(true) || state.ms146.is_some() {
             return Err("ms147 format mismatch".into());
         }
-        if let Some(seq) = state.sequence {
-            if seq == 0 || (seq == 1) != state.seed.is_some() {
-                return Err("invalid ms147 seed presence".into());
-            }
-            if seq == 1 && state.receipt.as_ref().is_some_and(|r| !r.2.is_empty()) {
-                return Err("unexpected ms147 seed receipt changes".into());
-            }
+        let seq = state.sequence.ok_or("missing ms147 sequence")?;
+        let receipt = state.receipt.as_ref().ok_or("missing ms147 receipt")?;
+        if seq == 0 || (seq == 1) != state.seed.is_some() {
+            return Err("invalid ms147 seed presence".into());
+        }
+        if seq == 1 && !receipt.2.is_empty() {
+            return Err("unexpected ms147 seed receipt changes".into());
         }
         if let Some(s) = state.seed.as_ref()
             && (s.count > source_rows
@@ -443,6 +443,26 @@ mod tests {
         assert!(accepted_ms147(&empty_seed));
         empty_seed[0]["seed"]["encoded_bytes"] = json!(1);
         assert!(!accepted_ms147(&empty_seed));
+
+        // Missing sequence or missing receipt is rejected in preflight on ms147.
+        let missing_seq = json!([{
+            "ms147": true,
+            "receipt": [1, 0, []],
+            "seed": {"count": 0, "encoded_bytes": 0, "digest": vec![2u8; 32]},
+            "overlap": {"r2": {}, "r3": {}, "r4": {}, "r5": {}},
+            "binding": {"gaps": []},
+            "lifecycle": {"rows": {}, "coverage_count": 0, "last": null}
+        }, [0, 0, 0]]);
+        assert!(!accepted_ms147(&missing_seq));
+        let missing_receipt = json!([{
+            "ms147": true,
+            "sequence": 1,
+            "seed": {"count": 0, "encoded_bytes": 0, "digest": vec![2u8; 32]},
+            "overlap": {"r2": {}, "r3": {}, "r4": {}, "r5": {}},
+            "binding": {"gaps": []},
+            "lifecycle": {"rows": {}, "coverage_count": 0, "last": null}
+        }, [0, 0, 0]]);
+        assert!(!accepted_ms147(&missing_receipt));
 
         // Legacy and ms146 reject ms147 flags and seed field.
         let mut ms146 = json!([{

@@ -99,11 +99,6 @@ pub(super) fn head_restore_work(bytes: usize) -> Outcome<usize> {
         .ok_or_else(|| "head work overflow".into())
 }
 
-#[cfg(test)]
-pub(super) fn record_restore_work(key_bytes: usize, value_bytes: usize) -> Outcome<usize> {
-    record_restore_work_with_steps(key_bytes, value_bytes, MAX_BTREE_COMPARE_STEPS)
-}
-
 pub(super) fn record_restore_work_for_format(
     key_bytes: usize,
     value_bytes: usize,
@@ -524,7 +519,7 @@ pub(super) fn seed_receipt_from_rows<'a>(
     let mut orders = 0usize;
     let mut context = digest::Context::new(&digest::SHA256);
     context.update(MS147_SEED_DOMAIN);
-    context.update(&(images.len() as u64).to_be_bytes());
+    context.update(&u64::try_from(images.len())?.to_be_bytes());
     let mut encoded_bytes = 0usize;
     let mut values = Vec::with_capacity(images.len());
     for image in images {
@@ -544,11 +539,11 @@ pub(super) fn seed_receipt_from_rows<'a>(
             .ok_or("MS-147 seed byte capacity")?;
         values.push((key, value));
     }
-    context.update(&(encoded_bytes as u64).to_be_bytes());
+    context.update(&u64::try_from(encoded_bytes)?.to_be_bytes());
     for (key, value) in values {
-        context.update(&(key.len() as u32).to_be_bytes());
+        context.update(&u32::try_from(key.len())?.to_be_bytes());
         context.update(&key);
-        context.update(&(value.len() as u32).to_be_bytes());
+        context.update(&u32::try_from(value.len())?.to_be_bytes());
         context.update(&value);
     }
     Ok(SeedReceipt {

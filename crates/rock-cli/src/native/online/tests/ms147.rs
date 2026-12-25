@@ -773,8 +773,28 @@ async fn ms147_cardinality_order_cap_byte_cap_and_ordinary_tx_bounds() -> Outcom
         let new_c = Row::C(*cid, heavier);
         assert_eq!(
             state
-                .apply_bound(&mut engine, &tx(2, vec![upd(old_c, new_c)]), SOURCE, 1)
+                .apply_bound(
+                    &mut engine,
+                    &tx(2, vec![upd(old_c.clone(), new_c.clone())]),
+                    SOURCE,
+                    1
+                )
                 .unwrap_err()
+                .to_string(),
+            "MS-147 source byte capacity"
+        );
+
+        // Cold restore also enforces the 65,536-byte live source cap (tampering customer 64 to push
+        // live bytes to 65,537 fails closed in State::restore_mode_for_request_inner).
+        let mut tamper = WriteBatch::new();
+        tamper.put(new_c.key(), serde_json::to_vec(&new_c)?);
+        append(&db, tamper).await?;
+        let mut cold_engine = make_engine(NativeFormat::Ms147, MS147_RECOVERY_WORK)?;
+        assert_eq!(
+            State::restore_mode_ms146(&db, &mut cold_engine, Some(5), NativeFormat::Ms147)
+                .await
+                .err()
+                .ok_or("expected cold live byte capacity error")?
                 .to_string(),
             "MS-147 source byte capacity"
         );
@@ -1196,6 +1216,12 @@ async fn ms147_direct_admission_1024_rows_replay_conflict_and_recovery() -> Outc
 
     // 1,025th row fails closed during apply_direct without mutating committed DB state.
     {
+        let mut probe_engine = make_engine(NativeFormat::Ms147, MS147_RECOVERY_WORK)?;
+        let mut probe_state =
+            State::restore_mode_ms146(&db, &mut probe_engine, Some(5), NativeFormat::Ms147).await?;
+        probe_engine
+            .counters
+            .set_work_budget(MS147_AGGREGATE_LIMITS.work);
         let extra = vec![Mutation::Insert {
             table: Table::Customers,
             id: 99_999,
@@ -1205,17 +1231,100 @@ async fn ms147_direct_admission_1024_rows_replay_conflict_and_recovery() -> Outc
         }];
         let bytes = serde_json::to_vec(&extra)?.len();
         let digest = mutation_digest(&extra)?;
-        let Check::Apply(prepared) = state.check_direct(1, req_seq + 1, digest, bytes, &extra)?
+        let Check::Apply(prepared) =
+            probe_state.check_direct(1, req_seq + 1, digest, bytes, &extra)?
         else {
             return Err("expected prepared 1025th".into());
         };
         assert_eq!(
-            state
-                .apply_direct(&mut engine, prepared)
+            probe_state
+                .apply_direct(&mut probe_engine, prepared)
                 .err()
                 .ok_or("expected 1025th failure")?
                 .to_string(),
             "source capacity"
+        );
+    }
+
+    // 33rd order via direct apply fails closed (even after deleting 1 customer so total <= 1,024).
+    {
+        let mut probe_engine = make_engine(NativeFormat::Ms147, MS147_RECOVERY_WORK)?;
+        let mut probe_state =
+            State::restore_mode_ms146(&db, &mut probe_engine, Some(5), NativeFormat::Ms147).await?;
+        probe_engine
+            .counters
+            .set_work_budget(MS147_AGGREGATE_LIMITS.work);
+        let over_order = vec![
+            Mutation::Delete {
+                table: Table::Customers,
+                id: 991,
+            },
+            Mutation::Insert {
+                table: Table::Orders,
+                id: 99_999,
+                region: None,
+                customer_id: Some(0),
+                amount: Some(2),
+            },
+        ];
+        let bytes = serde_json::to_vec(&over_order)?.len();
+        let digest = mutation_digest(&over_order)?;
+        let Check::Apply(prepared) =
+            probe_state.check_direct(1, req_seq + 1, digest, bytes, &over_order)?
+        else {
+            return Err("expected prepared 33rd order".into());
+        };
+        assert_eq!(
+            probe_state
+                .apply_direct(&mut probe_engine, prepared)
+                .err()
+                .ok_or("expected 33rd order failure")?
+                .to_string(),
+            "MS-147 order capacity"
+        );
+    }
+
+    // Pushing direct live source bytes past 65,536 via heavy escaped region fails closed.
+    {
+        let mut probe_engine = make_engine(NativeFormat::Ms147, MS147_RECOVERY_WORK)?;
+        let mut probe_state =
+            State::restore_mode_ms146(&db, &mut probe_engine, Some(5), NativeFormat::Ms147).await?;
+        probe_engine
+            .counters
+            .set_work_budget(MS147_AGGREGATE_LIMITS.work);
+        let heavy_region = "\u{1}".repeat(32);
+        let mut next_seq = req_seq;
+        let mut hit_byte_limit = false;
+        for chunk_idx in 1..6usize {
+            next_seq += 1;
+            let heavy: Vec<Mutation> = (0..32)
+                .map(|off| Mutation::Update {
+                    table: Table::Customers,
+                    id: (chunk_idx * 32 + off) as i64,
+                    region: Some(heavy_region.clone()),
+                    customer_id: None,
+                    amount: None,
+                })
+                .collect();
+            let bytes = serde_json::to_vec(&heavy)?.len();
+            let digest = mutation_digest(&heavy)?;
+            let Check::Apply(prepared) =
+                probe_state.check_direct(1, next_seq, digest, bytes, &heavy)?
+            else {
+                return Err("expected prepared heavy direct update".into());
+            };
+            match probe_state.apply_direct(&mut probe_engine, prepared) {
+                Ok(_) => {}
+                Err(err) => {
+                    assert_eq!(err.to_string(), "MS-147 source byte capacity");
+                    hit_byte_limit = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            hit_byte_limit,
+            "expected direct MS-147 live source byte cap refusal"
         );
     }
 
@@ -1407,6 +1516,15 @@ async fn ms147_cold_drain_with_real_env_selector_and_2b_recovery_budget() -> Out
         .ok_or("missing drain manifest")?;
     let mut drain_engine = make_engine(NativeFormat::Ms147, MS147_RECOVERY_WORK)?;
     drain_engine.counters.begin_work();
+    drain_engine
+        .counters
+        .charge_work(lifecycle::activation_work_for_format(
+            false,
+            NativeFormat::Ms147,
+        )?)?;
+    drain_engine.counters.charge_work(subscription::TURN_WORK)?;
+    let init = drain_engine.init_work()?;
+    drain_engine.counters.charge_work(init)?;
     let (verified, _) = recovery_tail::verify_with_versions(
         store.clone(),
         MS147_PATH,
@@ -1439,5 +1557,108 @@ async fn ms147_cold_drain_with_real_env_selector_and_2b_recovery_budget() -> Out
         Some(5),
     )
     .await?;
+    assert!(drain_engine.counters.work_spent() < MS147_RECOVERY_WORK);
+    Ok(())
+}
+
+#[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+#[test]
+fn ms147_native_format_env_selector_exercises_real_subscription_configuration() -> Outcome<()> {
+    const CHILD: &str = "ROCKSTREAM_MS147_ENV_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        use std::os::unix::fs::PermissionsExt;
+        let key_path =
+            std::env::temp_dir().join(format!("rockstream-ms147-key-{}.bin", std::process::id()));
+        std::fs::write(&key_path, [0x42u8; 32])?;
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))?;
+        let cred_paths: Vec<_> = (0..3)
+            .map(|idx| {
+                let p = std::env::temp_dir().join(format!(
+                    "rockstream-ms147-cred-{}-{idx}.txt",
+                    std::process::id()
+                ));
+                std::fs::write(&p, format!("secret-ms147-principal-{idx}-0000"))?;
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600))?;
+                Ok::<_, Box<dyn std::error::Error>>(p)
+            })
+            .collect::<Outcome<Vec<_>>>()?;
+        let wall_ms = u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_millis(),
+        )?;
+        let ticks = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+        let mono_ms = u64::try_from(ticks.tv_sec)?
+            .checked_mul(1000)
+            .and_then(|s| s.checked_add(u64::try_from(ticks.tv_nsec).ok()? / 1_000_000))
+            .ok_or("monotonic clock overflow")?;
+        let now_ms = wall_ms
+            .checked_sub(mono_ms)
+            .ok_or("clock origin underflow")?
+            .to_string();
+        let exe = std::env::current_exe()?;
+        let run_case = |mode: &str, ms146: Option<&str>| -> Outcome<std::process::Output> {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args([
+                "--exact",
+                "native::online::tests::ms147::ms147_native_format_env_selector_exercises_real_subscription_configuration",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env(CHILD, mode)
+            .env("ROCKSTREAM_NATIVE_MS120", "1")
+            .env("ROCKSTREAM_NATIVE_MS140", &key_path)
+            .env("ROCKSTREAM_NATIVE_TARGET", "sales")
+            .env("ROCKSTREAM_NATIVE_CLOCK_ORIGIN_MS", &now_ms)
+            .env(
+                "ROCKSTREAM_NATIVE_PRINCIPAL_0",
+                format!("file:{}", cred_paths[0].display()),
+            )
+            .env(
+                "ROCKSTREAM_NATIVE_PRINCIPAL_1",
+                format!("file:{}", cred_paths[1].display()),
+            )
+            .env(
+                "ROCKSTREAM_NATIVE_PRINCIPAL_2",
+                format!("file:{}", cred_paths[2].display()),
+            )
+            .env("ROCKSTREAM_NATIVE_MS147", "1");
+            if let Some(v) = ms146 {
+                cmd.env("ROCKSTREAM_NATIVE_MS146", v);
+            }
+            Ok(cmd.output()?)
+        };
+        let ok = run_case("ok", None)?;
+        let conflict = run_case("conflict", Some("1"))?;
+        let _ = std::fs::remove_file(&key_path);
+        for p in &cred_paths {
+            let _ = std::fs::remove_file(p);
+        }
+        assert!(
+            ok.status.success() && String::from_utf8_lossy(&ok.stdout).contains("1 passed"),
+            "ok child: {} {}",
+            String::from_utf8_lossy(&ok.stdout),
+            String::from_utf8_lossy(&ok.stderr)
+        );
+        assert!(
+            conflict.status.success()
+                && String::from_utf8_lossy(&conflict.stdout).contains("1 passed"),
+            "conflict child: {} {}",
+            String::from_utf8_lossy(&conflict.stdout),
+            String::from_utf8_lossy(&conflict.stderr)
+        );
+        return Ok(());
+    }
+
+    let mode = std::env::var(CHILD)?;
+    subscription::configure(Some(ApplicationQuery::Semi))?;
+    if mode == "ok" {
+        assert_eq!(
+            crate::native::native_format(Some(ApplicationQuery::Semi))?,
+            NativeFormat::Ms147
+        );
+    } else {
+        assert!(crate::native::native_format(Some(ApplicationQuery::Semi)).is_err());
+    }
     Ok(())
 }

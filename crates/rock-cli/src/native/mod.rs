@@ -622,7 +622,7 @@ async fn start(
         engine.counters.begin_work();
         engine
             .counters
-            .charge_work(state::lifecycle::activation_work(fresh)?)?;
+            .charge_work(state::lifecycle::activation_work_for_format(fresh, format)?)?;
         if subscription::enabled() {
             engine.counters.charge_work(subscription::TURN_WORK)?;
         }

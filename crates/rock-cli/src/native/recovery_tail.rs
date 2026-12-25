@@ -47,8 +47,18 @@ const MAX_HEAD_MISC_WORK: usize = MAX_BATCH_ROWS * MAX_HEAD_COMPARE_STEPS * 9
     + 2 * MAX_TX_CHANGES * MAX_HEAD_COMPARE_STEPS * (9 + 16)
     + MAX_TX_CHANGES * 512
     + 10_000;
+const MS147_HEAD_COMPARE_STEPS: usize = 44;
+const MS147_HEAD_MISC_WORK: usize = MS147_MAX_BATCH_ROWS * MS147_HEAD_COMPARE_STEPS * 9
+    + 2 * MAX_TX_CHANGES * MS147_HEAD_COMPARE_STEPS * (9 + 16)
+    + MAX_TX_CHANGES * 512
+    + 10_000;
+// Sequence-1 SeedReceipt verification sorts, canonical-encodes and SHA-256 hashes up to 1,024 rows / 64 KiB.
+const MS147_SEED_CHECK_WORK: usize = super::state::MS147_SOURCE_ROWS * MS147_HEAD_COMPARE_STEPS * 9
+    + 16 * super::state::MS147_SOURCE_BYTES;
 const MAX_BATCH_COMPARE_STEPS: usize =
     11 * (usize::BITS - (MAX_BATCH_ROWS - 1).leading_zeros()) as usize;
+const MS147_MAX_BATCH_COMPARE_STEPS: usize =
+    11 * (usize::BITS - (MS147_MAX_BATCH_ROWS - 1).leading_zeros()) as usize;
 const MAX_BINDING_COMPARE_STEPS: usize = 11 * (usize::BITS - 256usize.leading_zeros()) as usize;
 const MAX_BINDING_VALIDATE_WORK: usize = 256 * MAX_BINDING_COMPARE_STEPS * 48 + 20_000;
 // Rust 1.100.1 B=6 nodes split at most once per level; 48 bytes bounds one
@@ -236,10 +246,24 @@ fn count_head_maps(bytes: &[u8]) -> Outcome<usize> {
     Ok(count)
 }
 
+#[cfg(test)]
 fn head_recovery_work(bytes: usize, entries: usize) -> Outcome<usize> {
+    head_recovery_work_for_format(bytes, entries, super::NativeFormat::Legacy)
+}
+
+fn head_recovery_work_for_format(
+    bytes: usize,
+    entries: usize,
+    format: super::NativeFormat,
+) -> Outcome<usize> {
     if bytes > MAX_OVERLAP_HEAD || entries > MAX_HEAD_MAP_ITEMS {
         return Err("oversized WAL head".into());
     }
+    let misc = if format == super::NativeFormat::Ms147 {
+        MS147_HEAD_MISC_WORK
+    } else {
+        MAX_HEAD_MISC_WORK
+    };
     // At most 12 byte units cover the post-count phases: parse plus UTF-8 and
     // escaped scratch, owned string copies, canonical output and its growth,
     // output comparison, and source/boundary validation or error positioning.
@@ -252,7 +276,7 @@ fn head_recovery_work(bytes: usize, entries: usize) -> Outcome<usize> {
                 .checked_mul(MAX_HEAD_ENTRY_WORK)
                 .and_then(|m| n.checked_add(m))
         })
-        .and_then(|n| n.checked_add(MAX_HEAD_MISC_WORK))
+        .and_then(|n| n.checked_add(misc))
         .ok_or_else(|| "head work overflow".into())
 }
 
@@ -294,12 +318,27 @@ fn head_match_work(previous: usize, current: usize, seed: bool) -> Outcome<usize
         .ok_or_else(|| "head comparison work overflow".into())
 }
 
+#[cfg(test)]
 fn record_recovery_work(
     key_bytes: usize,
     value_bytes: usize,
     versions_seen: usize,
 ) -> Outcome<usize> {
-    let tree_work = version_entry_work(key_bytes, versions_seen)?;
+    record_recovery_work_for_format(
+        key_bytes,
+        value_bytes,
+        versions_seen,
+        super::NativeFormat::Legacy,
+    )
+}
+
+fn record_recovery_work_for_format(
+    key_bytes: usize,
+    value_bytes: usize,
+    versions_seen: usize,
+    format: super::NativeFormat,
+) -> Outcome<usize> {
+    let tree_work = version_entry_work_for_format(key_bytes, versions_seen, format)?;
     key_bytes
         .checked_add(value_bytes)
         .and_then(|n| n.checked_mul(5))
@@ -308,7 +347,16 @@ fn record_recovery_work(
         .ok_or_else(|| "record work overflow".into())
 }
 
+#[cfg(test)]
 fn version_entry_work(key_bytes: usize, versions_seen: usize) -> Outcome<usize> {
+    version_entry_work_for_format(key_bytes, versions_seen, super::NativeFormat::Legacy)
+}
+
+fn version_entry_work_for_format(
+    key_bytes: usize,
+    versions_seen: usize,
+    format: super::NativeFormat,
+) -> Outcome<usize> {
     let tree_work = version_tree_work(versions_seen)?;
     let compare_steps = u32::BITS
         .checked_sub(u32::try_from(versions_seen)?.leading_zeros())
@@ -317,12 +365,17 @@ fn version_entry_work(key_bytes: usize, versions_seen: usize) -> Outcome<usize> 
         .max(1)
         .checked_mul(11)
         .ok_or("record work overflow")?;
+    let batch_steps = if format == super::NativeFormat::Ms147 {
+        MS147_MAX_BATCH_COMPARE_STEPS
+    } else {
+        MAX_BATCH_COMPARE_STEPS
+    };
     key_bytes
         .checked_add(8)
         .and_then(|k| k.checked_mul(compare_steps))
         .and_then(|n| {
             key_bytes
-                .checked_mul(MAX_BATCH_COMPARE_STEPS)
+                .checked_mul(batch_steps)
                 .and_then(|m| n.checked_add(m))
         })
         .and_then(|n| n.checked_add(tree_work))
@@ -555,6 +608,7 @@ fn charge_record(
     row: &RowEntry,
     versions_seen: usize,
 ) -> Outcome<()> {
+    let format = path_format(path)?;
     if row.key == b"0head"[..] {
         match &row.value {
             ValueDeletable::Value(value) => {
@@ -565,12 +619,12 @@ fn charge_record(
                     counters.charge_read_work(head_preflight_work(value.len())?)?;
                 }
                 if online_path(path)? {
-                    let ms146 = ms146_path(path)?;
+                    let ms146 = format.keyed();
                     if let Some(counters) = work.as_deref_mut() {
                         counters.charge_read_work(head_preflight_work(value.len())?)?;
                         counters.charge_read_work(delivery_recovery_work(path, value.len())?)?;
                     }
-                    super::state::lifecycle::preflight::preflight(value, path_format(path)?)?;
+                    super::state::lifecycle::preflight::preflight(value, format)?;
                     if let Some(counters) = work.as_deref_mut() {
                         // Reverse up to 32 changes on 32 images and reconstruct up to 32 counts.
                         counters.charge_read_work(128 * MAX_HEAD_ENTRY_WORK + 32 * 32 * 32)?;
@@ -578,30 +632,43 @@ fn charge_record(
                             // Verification also deduplicates up to 32 projected keys.
                             counters.charge_read_work(32 * MAX_HEAD_ENTRY_WORK)?;
                         }
+                        if format == super::NativeFormat::Ms147 && row.seq == 1 {
+                            counters.charge_read_work(MS147_SEED_CHECK_WORK)?;
+                        }
                     }
                 }
                 let entries = count_head_maps(value)?;
                 check_head_map_count(path, entries)?;
                 if let Some(counters) = work.as_deref_mut() {
-                    counters.charge_read_work(head_recovery_work(value.len(), entries)?)?;
-                    counters.charge_read_work(version_entry_work(row.key.len(), versions_seen)?)?;
+                    counters.charge_read_work(head_recovery_work_for_format(
+                        value.len(),
+                        entries,
+                        format,
+                    )?)?;
+                    counters.charge_read_work(version_entry_work_for_format(
+                        row.key.len(),
+                        versions_seen,
+                        format,
+                    )?)?;
                 }
             }
             _ => {
                 if let Some(counters) = work.as_deref_mut() {
-                    counters.charge_read_work(record_recovery_work(
+                    counters.charge_read_work(record_recovery_work_for_format(
                         row.key.len(),
                         row.value.len(),
                         versions_seen,
+                        format,
                     )?)?;
                 }
             }
         }
     } else if let Some(counters) = work.as_deref_mut() {
-        counters.charge_read_work(record_recovery_work(
+        counters.charge_read_work(record_recovery_work_for_format(
             row.key.len(),
             row.value.len(),
             versions_seen,
+            format,
         )?)?;
     }
     Ok(())
@@ -974,15 +1041,6 @@ fn installation(path: &str) -> Outcome<&str> {
             .ok_or_else(|| "wrong direct store identity".into());
     }
     Ok(value)
-}
-
-pub(super) fn ms146_path(path: &str) -> Outcome<bool> {
-    if installation_suffix(path, "ms146-v1/") || installation_suffix(path, "ms147-v1/") {
-        Ok(true)
-    } else {
-        let _ = online_path(path)?;
-        Ok(false)
-    }
 }
 
 pub(super) fn path_format(path: &str) -> Outcome<super::NativeFormat> {
@@ -1820,8 +1878,14 @@ pub(super) mod tests {
     const PATH: &str = "ms110-v3/test";
 
     fn charge_ms147_selected_pass(counters: &mut Counters) -> Outcome<usize> {
+        let format = super::super::NativeFormat::Ms147;
         for versions_seen in 1..=ONLINE_VERSIONS {
-            counters.charge_read_work(record_recovery_work(18, 1_024, versions_seen)?)?;
+            counters.charge_read_work(record_recovery_work_for_format(
+                18,
+                1_024,
+                versions_seen,
+                format,
+            )?)?;
         }
         let mut worst_head_pass = 0usize;
         for (bytes, count) in [
@@ -1833,11 +1897,19 @@ pub(super) mod tests {
         ] {
             let per_head = head_preflight_work(bytes)?
                 .checked_mul(2)
-                .and_then(|n| n.checked_add(delivery_recovery_work("ms140-v2/test", bytes).ok()?))
+                .and_then(|n| {
+                    n.checked_add(delivery_recovery_work("ms147-v1/direct-test", bytes).ok()?)
+                })
                 .and_then(|n| n.checked_add(128 * MAX_HEAD_ENTRY_WORK + 32 * 32 * 32))
                 .and_then(|n| n.checked_add(32 * MAX_HEAD_ENTRY_WORK))
-                .and_then(|n| n.checked_add(head_recovery_work(bytes, 160).ok()?))
-                .and_then(|n| n.checked_add(version_entry_work(5, ONLINE_VERSIONS - 1).ok()?))
+                .and_then(|n| {
+                    n.checked_add(head_recovery_work_for_format(bytes, 160, format).ok()?)
+                })
+                .and_then(|n| {
+                    n.checked_add(
+                        version_entry_work_for_format(5, ONLINE_VERSIONS - 1, format).ok()?,
+                    )
+                })
                 .and_then(|n| n.checked_add((ONLINE_VERSIONS * 2).checked_mul(32)?))
                 .and_then(|n| n.checked_add(head_match_work(bytes, bytes, false).ok()?))
                 .ok_or("head recovery work overflow")?;
@@ -1849,36 +1921,39 @@ pub(super) mod tests {
         }
         counters.charge_read_work(worst_head_pass)?;
         for versions_seen in 1..=ONLINE_VERSIONS {
-            counters.charge_read_work(record_recovery_work(5, 80, versions_seen)?)?;
+            counters.charge_read_work(record_recovery_work_for_format(
+                5,
+                80,
+                versions_seen,
+                format,
+            )?)?;
         }
         counters.charge_read_work(48 << 20)?;
         Ok(worst_head_pass)
     }
 
     fn charge_ms147_recovery(counters: &mut Counters) -> Outcome<(usize, usize, usize)> {
+        let format = super::super::NativeFormat::Ms147;
         let first = charge_ms147_selected_pass(counters)?;
         let second = charge_ms147_selected_pass(counters)?;
         assert_eq!(first, second);
+        counters.charge_read_work(MS147_SEED_CHECK_WORK)?;
         counters.charge_read_work(2 * 197_751_198)?;
         let restore_records = 2_115usize
-            .checked_mul(super::super::state::record_restore_work(18, 1_024)?)
+            .checked_mul(super::super::state::record_restore_work_for_format(
+                18, 1_024, format,
+            )?)
             .ok_or("restore record work overflow")?;
         counters.charge_read_work(super::super::state::head_restore_work(96 << 10)?)?;
         counters.charge_read_work(restore_records)?;
         let lifecycle = super::super::state::lifecycle::ms147_progress_work(1_024, 4_000_000_000)?;
-        counters.charge_work(lifecycle)?;
-        counters.charge_work(super::super::state::lifecycle::activation_work(false)?)?;
+        let cleanup = super::super::state::lifecycle::ms147_cleanup_work()?;
+        // Production MS-147 activation_work_for_format(false, Ms147) funds lifecycle
+        // progress, 1,056-row depth-44 map work, 7 * ONLINE_HEAD, and 1,024-tombstone cleanup.
+        counters.charge_work(super::super::state::lifecycle::activation_work_for_format(
+            false, format,
+        )?)?;
         counters.charge_work(super::super::subscription::TURN_WORK)?;
-        let cleanup = 1_024usize
-            .checked_mul(super::super::state::record_restore_work(18, 0)?)
-            .and_then(|work| {
-                work.checked_add(super::super::state::head_restore_work(96 << 10).ok()?)
-            })
-            .and_then(|work| {
-                work.checked_add(super::super::state::record_restore_work(5, 80).ok()?)
-            })
-            .ok_or("MS-147 cleanup work overflow")?;
-        counters.charge_work(cleanup)?;
         Ok((first, lifecycle, cleanup))
     }
 

@@ -1995,7 +1995,17 @@ pub(in crate::native) fn ms147_state_reservation(rows: usize) -> Outcome<(usize,
 // At most 3 levels of 11 comparisons plus per-split moves (view.rs).
 const APPLY_WORK: usize = 2048 * (33 * 32 + 3 * 12 * 64 + 512);
 const VERIFY_WORK: usize = 128 * (33 * 32 + 3 * 12 * 64 + 512) + 1024 * 32;
-#[cfg(test)]
+// 1,056 transient rows fit four B=6 levels (44 comparison steps).
+const MS147_TREE_STEPS: usize = 44;
+const MS147_MAPS_WORK: usize = super::MS147_TRANSIENT_ROWS
+    * MAX_RESTORE_MAP_LOOKUPS_PER_ROW
+    * MS147_TREE_STEPS
+    * MAX_RESTORE_KEY_BYTES
+    + super::MS147_TRANSIENT_ROWS * MS147_TREE_STEPS * 48
+    + super::MS147_TRANSIENT_ROWS * MS147_TREE_STEPS * 9;
+const MS147_FRESH_NON_KERNEL_WORK: usize =
+    8_000_000 + MS147_MAPS_WORK + 16 * super::MS147_SOURCE_BYTES + 7 * ONLINE_HEAD;
+
 pub(in crate::native) fn ms147_progress_work(rows: usize, limit: usize) -> Outcome<usize> {
     const PROFILE_TURN: usize = 32;
     let work = rows
@@ -2013,8 +2023,28 @@ pub(in crate::native) fn ms147_progress_work(rows: usize, limit: usize) -> Outco
     }
     Ok(work)
 }
+
+pub(in crate::native) fn ms147_cleanup_work() -> Outcome<usize> {
+    super::MS147_SOURCE_ROWS
+        .checked_mul(super::record_restore_work_for_format(
+            18,
+            0,
+            crate::native::NativeFormat::Ms147,
+        )?)
+        .and_then(|work| work.checked_add(super::head_restore_work(ONLINE_HEAD).ok()?))
+        .and_then(|work| {
+            work.checked_add(
+                super::record_restore_work_for_format(5, 80, crate::native::NativeFormat::Ms147)
+                    .ok()?,
+            )
+        })
+        .ok_or_else(|| "MS-147 cleanup work overflow".into())
+}
+
 const _: () = {
-    use crate::native::{LIMITS, MS110_LIMITS};
+    use crate::native::{
+        LIMITS, MS110_LIMITS, MS147_AGGREGATE_LIMITS, MS147_LIMITS, subscription::TURN_WORK,
+    };
     // MS-130 replaces one map per copy. A vector edit moves up to 32
     // 64-byte slots and compares up to six 48-byte keys. Stage at most
     // 64 changes to the key set, 64 image and 192 index edits, 320 probes,
@@ -2028,8 +2058,38 @@ const _: () = {
     assert!(MAP_BYTES + 2 * MS110_LIMITS.bytes <= LIMITS.bytes);
     assert!((ROWS.div_ceil(TURN) + TAIL) * APPLY_WORK + 2 * VERIFY_WORK <= LIMITS.work);
     assert!(APPLY_WORK + 2 * MS110_LIMITS.work + 8_000_000 <= LIMITS.work);
+    // MS-147 fresh operation contract: 2 * 1.5B kernels + <= 1B non-kernel <= 4B aggregate.
+    assert!(MS147_FRESH_NON_KERNEL_WORK + TURN_WORK <= 1_000_000_000);
+    assert!(
+        2 * MS147_LIMITS.work + MS147_FRESH_NON_KERNEL_WORK + TURN_WORK
+            <= MS147_AGGREGATE_LIMITS.work
+    );
 };
+
+#[cfg(test)]
 pub(in crate::native) fn activation_work(fresh: bool) -> Outcome<usize> {
+    activation_work_for_format(fresh, crate::native::NativeFormat::Legacy)
+}
+
+pub(in crate::native) fn activation_work_for_format(
+    fresh: bool,
+    format: crate::native::NativeFormat,
+) -> Outcome<usize> {
+    if format == crate::native::NativeFormat::Ms147 {
+        if fresh {
+            return Ok(MS147_FRESH_NON_KERNEL_WORK);
+        }
+        let lifecycle = ms147_progress_work(
+            super::MS147_SOURCE_ROWS,
+            crate::native::MS147_AGGREGATE_LIMITS.work,
+        )?;
+        let cleanup = ms147_cleanup_work()?;
+        return lifecycle
+            .checked_add(MS147_MAPS_WORK)
+            .and_then(|work| work.checked_add(7 * ONLINE_HEAD))
+            .and_then(|work| work.checked_add(cleanup))
+            .ok_or_else(|| "MS-147 activation work overflow".into());
+    }
     if fresh {
         return Ok(8_000_000);
     }
