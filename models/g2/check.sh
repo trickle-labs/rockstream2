@@ -36,6 +36,15 @@ trap 'rm -rf "$work"' EXIT
     diff -u "$models/native.traces" native.traces
     "$quint" verify "$models/native.qnt" --max-steps 14 --invariant safe \
         --apalache-version 0.63.0
+    "$quint" test "$models/reconstruction.qnt" --backend typescript --seed 557 \
+        --out-itf 'reconstruction-{test}.json'
+    for case in full lost absent omit delete overwrite early double fence local; do
+        test -s "reconstruction-${case}Test.json" || { echo "missing reconstruction case: $case" >&2; exit 1; }
+    done
+    python3 "$models/reconstruction.py" > reconstruction.traces
+    diff -u "$models/reconstruction.traces" reconstruction.traces
+    "$quint" verify "$models/reconstruction.qnt" --invariant safe --max-steps 12 \
+        --apalache-version 0.63.0
     for model in replacement maintenance; do
         "$quint" test "$models/$model.qnt" --backend typescript --seed 557 --out-itf "${model}-{test}.json"
         "$quint" run "$models/$model.qnt" --backend typescript --invariant safe \

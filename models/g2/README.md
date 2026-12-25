@@ -194,6 +194,60 @@ trace schedules distinguish resumable delivery, expiry, replay and collection
 behavior; they do not establish the missing production implementation or any
 MS-140/G3a qualification.
 
+## MS-146 reconstruction pilot (proposed)
+
+[MS-145](../../docs/planning/ms145.md) recommended investigating affected-key
+persistence. This pilot specifies a comparison for that investigation. It
+does not select a format, authorize MS-146 or change an accepted profile.
+
+[reconstruction.qnt](reconstruction.qnt) checks one fixed history over three
+keys. Zero means absence. A and B represent one group and C another, with
+both healthy. Insert A=1 and B=2, insert C=3, increment A and delete B,
+delete A and update C=1, then reinsert A=1 and B=3. At each cut the model
+compares a dirty-key overlay to independently enumerated full images.
+The [projector](reconstruction.py) also replays a separate ordered list of
+edits from empty for every directed observation. The [fixture](reconstruction.traces)
+records event, committed cut, acknowledged cut and durable A, B, C.
+
+| Boundary | Check |
+| --- | --- |
+| prepare → commit | Model the single [ADR 0024](../../docs/adr/0024-object-native-commit.md) batch as the linearization point. Untouched keys survive and every affected key changes together (INV-01–03). |
+| confirm → ack | Only a ready image at the confirmed cut may advance source feedback. A retry of the last committed identity has no additional effect (INV-02, INV-05). |
+| crash → recover | Clear local images. A successor reconstructs from the durable image alone (PI-01). A pre-commit stop resolves absent and a lost response after commit resolves present. |
+| handoff | Assume the native model's drain and exclusion conditions. One successor may take over. A stale attempt cannot publish across the handoff (INV-04). |
+
+The formal lane runs three directed schedules (full reopen, lost reply,
+aborted write and stale retry), checks the projected traces and uses Apalache
+to check normal interleavings through 12 transitions. The full directed
+history takes 18 transitions. For the longer symbolic check, run from this
+directory with the locked Quint and the repository's verified Apalache cache:
+
+```sh
+quint verify reconstruction.qnt --invariant safe --max-steps 18 --apalache-version 0.63.0
+```
+
+Seven separate controls must violate their intended predicates: missing
+dirty key, omitted deletion, lost untouched keys, premature feedback,
+duplicate effect, stale publication with correct rows, and reopen from
+discarded local state. These actions are excluded from normal exploration.
+The abstraction assumes atomic storage and reads an already materialized
+remote image. It cannot establish SQL semantics, native exclusion, physical
+durability, compaction safety, bounded resource use or Rust conformance.
+
+### Proposed acceptance evidence for affected-key persistence
+
+Before accepting a candidate, map each event to the real Rust guard and
+commit boundary. Replay the three schedules against the candidate using
+fresh processes and empty local storage on reopen. Compare the warm result,
+remote-only reopen and independent full replay at the same cut, including
+receipts and feedback. Compare supported SQL results to PostgreSQL at
+matching transaction boundaries. Include deletion and reinsert, ambiguous
+completion, a stale predecessor and any reclamation that can affect reopen.
+Retain minimized failing histories. Reject any mismatch or dependence on
+local state, regardless of write savings. Measure warm write bytes and cold
+reconstruction work separately against the accepted baseline and resource
+limits. These implementation checks remain open until a candidate exists.
+
 ## M2 publication
 
 [ADR 0004](../../docs/adr/0004-arrangement-storage.md) selects a durable
