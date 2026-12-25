@@ -4,7 +4,7 @@ use object_store::{ObjectStore, path::Path};
 use rock_core::{Epoch, Row as EngineRow, Value};
 use rock_engine::Limits;
 use slatedb::CompactorBuilder;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 const PROBE_PATH: &str = "ms147-gate1/probe";
@@ -13,7 +13,7 @@ const SALES_ROWS: usize = 32;
 const PAIRED_ROWS: usize = 32;
 
 #[test]
-fn ms147_gate1_batch_and_version_counts() {
+fn ms147_gate1_batch_and_version_counts() -> Outcome<()> {
     let seed = SOURCE_ROWS + SALES_ROWS + PAIRED_ROWS + 3;
     let b_control = SOURCE_ROWS + 1;
     let inline_cancel_calls = SOURCE_ROWS + 32 * 2 + 64 + PAIRED_ROWS + 1;
@@ -35,6 +35,19 @@ fn ms147_gate1_batch_and_version_counts() {
     let after_three = seed_versions + inline_cycle * 3;
     assert!(after_two <= 8_192);
     assert!(after_three > 8_192);
+    let mut versions = crate::native::recovery_tail::ProfileVersionLedger::from_verified(8_192)?;
+    versions.reserve(seed_versions)?;
+    versions.reserve(129)?;
+    versions.reserve(1)?;
+    versions.reserve(3 * 129 + inline_cancel_wal)?;
+    assert!(versions.reserve(8_192).is_err());
+    let mut two_cycles = crate::native::recovery_tail::ProfileVersionLedger::from_verified(8_192)?;
+    two_cycles.reserve(seed_versions)?;
+    two_cycles.reserve(inline_cycle)?;
+    two_cycles.reserve(inline_cycle)?;
+    assert_eq!(two_cycles.remaining(), 8_192 - after_two);
+    assert!(two_cycles.reserve(inline_cycle).is_err());
+    assert!(crate::native::recovery_tail::ProfileVersionLedger::from_verified(8_193).is_err());
     eprintln!(
         "version_debt_seed={seed_versions} control_cycle={control_cycle} \
          inline_cycle={inline_cycle} \
@@ -69,10 +82,112 @@ fn ms147_gate1_batch_and_version_counts() {
     const APPLY_WORK: usize = 2_048 * (33 * 32 + 3 * 12 * 64 + 512);
     const VERIFY_WORK: usize = 128 * (33 * 32 + 3 * 12 * 64 + 512) + 1_024 * 32;
     const TAIL: usize = 4;
+    assert!((SOURCE_ROWS.div_ceil(TURN) + TAIL) * APPLY_WORK + 2 * VERIFY_WORK <= 4_000_000_000);
+    Ok(())
+}
+
+fn apply_profile_rows(view: &mut crate::native::view::View, rows: &[Row]) -> Outcome<()> {
+    for chunk in rows.chunks(32) {
+        let changes = chunk
+            .iter()
+            .cloned()
+            .map(|new| Change {
+                old: None,
+                new: Some(new),
+                note: None,
+            })
+            .collect::<Vec<_>>();
+        view.apply(&changes)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn ms147_gate2_indexed_lifecycle_and_output_boundaries() -> Outcome<()> {
+    use crate::native::view::Plan;
+    use rock_sql::ApplicationQuery;
+
+    for parent in [None, Some(Plan::Scan), Some(Plan::Indexed)] {
+        assert_eq!(
+            crate::native::state::lifecycle::ms147_target_plan(parent),
+            Plan::Indexed
+        );
+    }
+    let lifecycle_work =
+        crate::native::state::lifecycle::ms147_progress_work(1_024, 4_000_000_000)?;
     assert!(
-        (SOURCE_ROWS.div_ceil(TURN) + TAIL) * APPLY_WORK + 2 * VERIFY_WORK
-            <= 4_000_000_000
+        crate::native::state::lifecycle::ms147_progress_work(1_024, lifecycle_work - 1).is_err()
     );
+
+    let rows = source_fixture(0, 0);
+    let expected: BTreeMap<_, _> = rows.iter().map(|row| (row.key(), row.clone())).collect();
+    let mut view = crate::native::view::View::new_profile(Plan::Indexed, 1_024);
+    apply_profile_rows(&mut view, &rows)?;
+    view.verify(&expected)?;
+    let mut over = rows;
+    over.push(Row::C(10_000, "extra".into()));
+    let mut overfull = crate::native::view::View::new_profile(Plan::Indexed, 1_024);
+    assert!(apply_profile_rows(&mut overfull, &over).is_err());
+
+    let exact_not_in: Vec<Row> = (0..32)
+        .map(|id| Row::C(id, format!("R{id:031}")))
+        .chain((0..992).map(|id| Row::O(20_000 + id, 0, 2)))
+        .collect();
+    let expected: BTreeMap<_, _> = exact_not_in
+        .iter()
+        .map(|row| (row.key(), row.clone()))
+        .collect();
+    let mut not_in = crate::native::view::View::profile_application(
+        Plan::Indexed,
+        ApplicationQuery::NotIn,
+        1_024,
+    );
+    apply_profile_rows(&mut not_in, &exact_not_in)?;
+    not_in.verify(&expected)?;
+
+    let over_output: Vec<Row> = (0..34).map(|id| Row::C(id, format!("R{id:031}"))).collect();
+    let mut over_output_view = crate::native::view::View::profile_application(
+        Plan::Indexed,
+        ApplicationQuery::NotIn,
+        1_024,
+    );
+    assert!(apply_profile_rows(&mut over_output_view, &over_output).is_err());
+    Ok(())
+}
+
+fn source_fixture(escaped_replacements: usize, short_replacements: usize) -> Vec<Row> {
+    let mut regions = vec!['R'; 992 * 32];
+    for slot in regions.iter_mut().take(escaped_replacements) {
+        *slot = '\u{1}';
+    }
+    for slot in regions
+        .iter_mut()
+        .skip(escaped_replacements)
+        .take(short_replacements)
+    {
+        *slot = '\n';
+    }
+    (0..992)
+        .map(|id| {
+            Row::C(
+                id,
+                regions[id as usize * 32..id as usize * 32 + 32]
+                    .iter()
+                    .collect(),
+            )
+        })
+        .chain((0..32).map(|id| Row::O(10_000 + id, id, 2)))
+        .collect()
+}
+
+fn source_bytes(rows: &[Row]) -> Outcome<usize> {
+    rows.iter().try_fold(0usize, |total, row| {
+        let encoded = serde_json::to_vec(row)?;
+        total
+            .checked_add(row.key().len())
+            .and_then(|n| n.checked_add(encoded.len()))
+            .ok_or("MS-147 source bytes".into())
+    })
 }
 
 #[test]
@@ -212,14 +327,11 @@ fn ms147_gate1_native_plan_work() -> Outcome<()> {
     );
     assert!(sales_state.0 <= 1_184 && sales_state.1 < 8 << 20);
     assert!(filtered_state.0 <= 1_184 && filtered_state.1 < 8 << 20);
-    let aggregate_byte_reservation =
-        2 * (8 << 20)
-            + 4 * 1_024 * 512
-            + 4 * 1_024 * 864
-            + (2 << 20)
-            + 4 * (512 << 10)
-            + (4 << 20);
-    assert!(aggregate_byte_reservation < 32 << 20);
+    assert_eq!(
+        crate::native::state::lifecycle::ms147_state_reservation(7_392)?,
+        (7_392, 237 * (1 << 17))
+    );
+    assert!(crate::native::state::lifecycle::ms147_state_reservation(7_393).is_err());
     assert_eq!(
         sales
             .current_results()
@@ -542,10 +654,7 @@ fn ms147_gate1_native_all_positive_and_skew() -> Outcome<()> {
         .flat_map(|(id, (old, _))| {
             let new = EngineRow::new(
                 &schemas[0].image,
-                vec![
-                    Value::BigInt(id as i64),
-                    Value::Text(format!("M{id:031}")),
-                ],
+                vec![Value::BigInt(id as i64), Value::Text(format!("M{id:031}"))],
             )
             .unwrap();
             [(old.clone(), -1), (new, 1)]
@@ -614,10 +723,7 @@ fn ms147_gate1_native_all_positive_and_skew() -> Outcome<()> {
         .flat_map(|(id, (old, _))| {
             let new = EngineRow::new(
                 &schemas[0].image,
-                vec![
-                    Value::BigInt(id as i64),
-                    Value::Text(format!("M{id:031}")),
-                ],
+                vec![Value::BigInt(id as i64), Value::Text(format!("M{id:031}"))],
             )
             .unwrap();
             [(old.clone(), -1), (new, 1)]
@@ -641,20 +747,10 @@ fn ms147_gate1_native_all_positive_and_skew() -> Outcome<()> {
         })
         .collect::<Vec<_>>();
     mixed_sales
-        .apply_bounded_work(
-            Epoch(1),
-            &mixed_customers,
-            &mixed_orders,
-            limits.work,
-        )
+        .apply_bounded_work(Epoch(1), &mixed_customers, &mixed_orders, limits.work)
         .map_err(|e| format!("mixed sales update: {e:?}"))?;
     mixed_filtered
-        .apply_bounded_work(
-            Epoch(1),
-            &mixed_customers,
-            &mixed_orders,
-            limits.work,
-        )
+        .apply_bounded_work(Epoch(1), &mixed_customers, &mixed_orders, limits.work)
         .map_err(|e| format!("mixed filtered update: {e:?}"))?;
     let mixed_work = mixed_sales
         .last_work()
@@ -742,10 +838,7 @@ async fn flush_bytes(
         let handle = db.write(seed).await?;
         db.flush().await?;
         handle.await_durable().await?;
-        db.flush_with_options(FlushOptions {
-            flush_type: FlushType::MemTable,
-        })
-        .await?;
+        profile_build_checkpoint(&db).await?;
     }
     let mut batch = WriteBatch::new();
     batch.put(b"0head", vec![b'h'; 96 << 10]);
@@ -784,10 +877,9 @@ async fn flush_bytes(
     let handle = db.write(batch).await?;
     db.flush().await?;
     handle.await_durable().await?;
-    db.flush_with_options(FlushOptions {
-        flush_type: FlushType::MemTable,
-    })
-    .await?;
+    if pending_tail {
+        profile_build_checkpoint(&db).await?;
+    }
     if pending_tail {
         for tail in 0..4 {
             let mut data = WriteBatch::new();
@@ -806,10 +898,7 @@ async fn flush_bytes(
             let handle = db.write(data).await?;
             db.flush().await?;
             handle.await_durable().await?;
-            db.flush_with_options(FlushOptions {
-                flush_type: FlushType::MemTable,
-            })
-            .await?;
+            checkpoint(&db).await?;
         }
     }
     db.flush_with_options(FlushOptions {
@@ -837,6 +926,131 @@ async fn flush_bytes(
     }
     db.close().await?;
     Ok((max_l0, max_wal))
+}
+
+async fn flush_exact_source(
+    store: Arc<InMemory>,
+    path: &str,
+    rows: &[Row],
+) -> Outcome<(usize, usize)> {
+    const SOURCE_BYTES_MAX: usize = 64 << 10;
+    if source_bytes(rows)? > SOURCE_BYTES_MAX {
+        return Err("MS-147 source bytes".into());
+    }
+    let db = Db::builder(path.to_owned(), store.clone())
+        .with_settings(Settings {
+            compactor_options: None,
+            garbage_collector_options: None,
+            flush_interval: None,
+            ..Default::default()
+        })
+        .build()
+        .await?;
+    let mut seed = WriteBatch::new();
+    seed.put(b"0head", vec![b's'; 16 << 10]);
+    for row in rows {
+        seed.put(row.key(), serde_json::to_vec(row)?);
+    }
+    let handle = db.write(seed).await?;
+    db.flush().await?;
+    handle.await_durable().await?;
+    profile_build_checkpoint(&db).await?;
+
+    let mut snapshot = WriteBatch::new();
+    snapshot.put(b"0head", vec![b'h'; 96 << 10]);
+    for row in rows {
+        snapshot.put(
+            crate::native::state::lifecycle::snapshot_key(1, row.key()),
+            serde_json::to_vec(row)?,
+        );
+    }
+    let handle = db.write(snapshot).await?;
+    db.flush().await?;
+    handle.await_durable().await?;
+    profile_build_checkpoint(&db).await?;
+    for tail in 0..4 {
+        let mut batch = WriteBatch::new();
+        for id in 0..32 {
+            let row = Row::C(id, format!("T{tail}{id:030}"));
+            batch.put(row.key(), serde_json::to_vec(&row)?);
+        }
+        batch.put(b"0head", vec![b'h'; 96 << 10]);
+        let handle = db.write(batch).await?;
+        db.flush().await?;
+        handle.await_durable().await?;
+        checkpoint(&db).await?;
+    }
+    let mut cancel = WriteBatch::new();
+    cancel.put(b"0head", vec![b'c'; 96 << 10]);
+    for row in rows {
+        cancel.delete(crate::native::state::lifecycle::snapshot_key(1, row.key()));
+    }
+    let handle = db.write(cancel).await?;
+    db.flush().await?;
+    handle.await_durable().await?;
+    checkpoint(&db).await?;
+    db.flush_with_options(FlushOptions {
+        flush_type: FlushType::MemTable,
+    })
+    .await?;
+    db.close().await?;
+
+    let objects: Vec<_> = store.list(Some(&Path::from(path))).try_collect().await?;
+    let (mut max_l0, mut max_wal) = (0usize, 0usize);
+    for item in objects {
+        let size = usize::try_from(item.size).map_err(|_| "probe object size")?;
+        if item.location.as_ref().contains("wal/") {
+            max_wal = max_wal.max(size);
+        } else if item.location.as_ref().ends_with(".sst") {
+            max_l0 = max_l0.max(size);
+        }
+    }
+
+    let reopened = Db::builder(path.to_owned(), store)
+        .with_settings(Settings {
+            compactor_options: None,
+            garbage_collector_options: None,
+            flush_interval: None,
+            ..Default::default()
+        })
+        .build()
+        .await?;
+    let mut scan = reopened.scan(..).await?;
+    let mut source_rows = 0usize;
+    while let Some(entry) = scan.next().await? {
+        if matches!(entry.key.as_ref().first(), Some(b'C' | b'O')) {
+            source_rows += 1;
+        }
+        assert!(!entry.key.starts_with(b"B"));
+    }
+    assert_eq!(source_rows, SOURCE_ROWS);
+    reopened.close().await?;
+    Ok((max_l0, max_wal))
+}
+
+#[tokio::test]
+async fn ms147_gate2_exact_source_and_physical_boundary() -> Outcome<()> {
+    let exact = source_fixture(2_046, 2);
+    let over = source_fixture(2_046, 3);
+    assert_eq!(source_bytes(&exact)?, 64 << 10);
+    assert_eq!(source_bytes(&over)?, (64 << 10) + 1);
+    let store = Arc::new(InMemory::new());
+    let error = flush_exact_source(store.clone(), "ms147-gate2/refuse", &over)
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "MS-147 source bytes");
+    assert!(
+        store
+            .list(Some(&Path::from("ms147-gate2/refuse")))
+            .try_collect::<Vec<_>>()
+            .await?
+            .is_empty()
+    );
+    let (l0, wal) = flush_exact_source(store, "ms147-gate2/exact", &exact).await?;
+    eprintln!("exact_source_l0={l0} exact_source_wal={wal}");
+    assert!(l0 < 256 << 10);
+    assert!(wal < 512 << 10);
+    Ok(())
 }
 
 #[tokio::test]
@@ -882,6 +1096,14 @@ async fn ms147_gate2_open_compaction_bytes() -> Outcome<()> {
         .build()
         .await?;
 
+    let mut prior = WriteBatch::new();
+    prior.put(b"0head", vec![b'p'; 16 << 10]);
+    prior.put(b"Pprior", b"prior");
+    let handle = db.write(prior).await?;
+    db.flush().await?;
+    handle.await_durable().await?;
+    profile_build_checkpoint(&db).await?;
+
     let mut seed = WriteBatch::new();
     seed.put(b"0head", vec![b'h'; 16 << 10]);
     for id in 0..992 {
@@ -902,10 +1124,7 @@ async fn ms147_gate2_open_compaction_bytes() -> Outcome<()> {
     let handle = db.write(seed).await?;
     db.flush().await?;
     handle.await_durable().await?;
-    db.flush_with_options(FlushOptions {
-        flush_type: FlushType::MemTable,
-    })
-    .await?;
+    profile_build_checkpoint(&db).await?;
 
     let mut snapshot = WriteBatch::new();
     snapshot.put(b"0head", vec![b'h'; 96 << 10]);
@@ -926,12 +1145,9 @@ async fn ms147_gate2_open_compaction_bytes() -> Outcome<()> {
     let handle = db.write(snapshot).await?;
     db.flush().await?;
     handle.await_durable().await?;
-    db.flush_with_options(FlushOptions {
-        flush_type: FlushType::MemTable,
-    })
-    .await?;
+    profile_build_checkpoint(&db).await?;
 
-    for tail in 0..2 {
+    for tail in 0..4 {
         let mut batch = WriteBatch::new();
         for id in 0..32 {
             let row = Row::C(id as i64, format!("R{:031}", id + tail));
@@ -941,11 +1157,9 @@ async fn ms147_gate2_open_compaction_bytes() -> Outcome<()> {
         let handle = db.write(batch).await?;
         db.flush().await?;
         handle.await_durable().await?;
-        db.flush_with_options(FlushOptions {
-            flush_type: FlushType::MemTable,
-        })
-        .await?;
+        checkpoint(&db).await?;
     }
+    assert_eq!(db.manifest().l0().len(), 4);
     db.close().await?;
 
     let before: HashSet<_> = store

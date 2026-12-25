@@ -21,6 +21,15 @@ pub(super) async fn checkpoint(db: &slatedb::Db) -> Outcome<()> {
     Ok(())
 }
 
+#[cfg(test)]
+pub(super) async fn profile_build_checkpoint(db: &slatedb::Db) -> Outcome<()> {
+    db.flush_with_options(slatedb::config::FlushOptions {
+        flush_type: slatedb::config::FlushType::MemTable,
+    })
+    .await?;
+    Ok(())
+}
+
 async fn commit(a: &Authority, s: &State, kind: BatchKind) -> Outcome<()> {
     let (batch, rows, head_bytes, put_bytes) = s.control_batch_measured()?;
     bounded("view commit", a.commit(batch, kind, rows)).await?;

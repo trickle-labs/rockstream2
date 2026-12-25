@@ -105,10 +105,7 @@ impl Intent {
     fn target(&self) -> Selected {
         Selected {
             generation: Generation(self.id.0),
-            plan: match self.parent.map(|p| p.plan) {
-                Some(Plan::Scan) => Plan::Indexed,
-                _ => Plan::Scan,
-            },
+            plan: Self::target_plan(self.parent.map(|p| p.plan), false),
         }
     }
     fn active(&self) -> Option<Selected> {
@@ -118,6 +115,22 @@ impl Intent {
             Phase::Dropped => None,
         }
     }
+
+    fn target_plan(parent: Option<Plan>, ms147: bool) -> Plan {
+        if ms147 {
+            Plan::Indexed
+        } else {
+            match parent {
+                Some(Plan::Scan) => Plan::Indexed,
+                _ => Plan::Scan,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(in crate::native) fn ms147_target_plan(parent: Option<Plan>) -> Plan {
+    Intent::target_plan(parent, true)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1744,9 +1757,48 @@ const RESULT_ROWS: usize = (14 + 2) * ROWS;
 // one session, four heads and temporary maps, queue and codecs.
 const MAP_BYTES: usize =
     4 * MAX_RECORD * STATE_ROWS + crate::native::MAX_PIN_BYTES + 4 * MAX_OVERLAP_HEAD + (4 << 20);
+const MS147_KERNEL_ROWS: usize = 1_184;
+const MS147_NATIVE_ROWS: usize = 4 * 1_024;
+const MS147_FIXED_ROWS: usize = (4 + 4 + 14 + 6 + 1) * ROWS;
+const MS147_STATE_ROWS: usize = 2 * MS147_KERNEL_ROWS + MS147_NATIVE_ROWS + MS147_FIXED_ROWS;
+const MS147_STATE_BYTES: usize = 2 * (8 << 20)
+    + MS147_NATIVE_ROWS * 512
+    + MS147_FIXED_ROWS * 4 * MAX_RECORD
+    + crate::native::MAX_PIN_BYTES
+    + 4 * (512 << 10)
+    + (4 << 20);
+const _: () = assert!(MS147_STATE_ROWS == 7_392);
+const _: () = assert!(MS147_STATE_BYTES == 237 * (1 << 17));
+const _: () = assert!(MS147_STATE_BYTES < 32 << 20);
+#[cfg(test)]
+pub(in crate::native) fn ms147_state_reservation(rows: usize) -> Outcome<(usize, usize)> {
+    if rows > MS147_STATE_ROWS {
+        return Err("MS-147 aggregate state rows".into());
+    }
+    Ok((MS147_STATE_ROWS, MS147_STATE_BYTES))
+}
+
 // At most 3 levels of 11 comparisons plus per-split moves (view.rs).
 const APPLY_WORK: usize = 2048 * (33 * 32 + 3 * 12 * 64 + 512);
 const VERIFY_WORK: usize = 128 * (33 * 32 + 3 * 12 * 64 + 512) + 1024 * 32;
+#[cfg(test)]
+pub(in crate::native) fn ms147_progress_work(rows: usize, limit: usize) -> Outcome<usize> {
+    const PROFILE_TURN: usize = 32;
+    let work = rows
+        .div_ceil(PROFILE_TURN)
+        .checked_add(TAIL)
+        .and_then(|turns| turns.checked_mul(APPLY_WORK))
+        .and_then(|work| {
+            VERIFY_WORK
+                .checked_mul(2)
+                .and_then(|verify| work.checked_add(verify))
+        })
+        .ok_or("MS-147 lifecycle work overflow")?;
+    if work > limit {
+        return Err("MS-147 lifecycle work limit".into());
+    }
+    Ok(work)
+}
 const _: () = {
     use crate::native::{LIMITS, MS110_LIMITS};
     // MS-130 replaces one map per copy. A vector edit moves up to 32

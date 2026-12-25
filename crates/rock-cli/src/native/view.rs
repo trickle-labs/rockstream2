@@ -70,7 +70,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_CURRENT_ROWS: usize = 32;
 const MAX_CHANGES: usize = 32;
-const MAX_TRANSIENT_ROWS: usize = MAX_CURRENT_ROWS + MAX_CHANGES;
 const MAX_NOTE_BYTES: usize = 16 * 1024;
 
 type Images = BTreeMap<[u8; 9], Row>;
@@ -91,6 +90,8 @@ pub(super) struct View {
     counts: BTreeMap<String, i64>,
     pub(super) app: Option<Application>,
     pub(super) access: Access,
+    #[cfg(test)]
+    profile_rows: usize,
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize)]
@@ -115,6 +116,10 @@ impl View {
     }
 
     pub(super) fn new(plan: Plan) -> Self {
+        Self::new_with_rows(plan, MAX_CURRENT_ROWS)
+    }
+
+    fn new_with_rows(plan: Plan, _rows: usize) -> Self {
         Self {
             plan,
             images: BTreeMap::new(),
@@ -122,7 +127,21 @@ impl View {
             counts: BTreeMap::new(),
             app: None,
             access: Access::default(),
+            #[cfg(test)]
+            profile_rows: _rows,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_profile(plan: Plan, rows: usize) -> Self {
+        Self::new_with_rows(plan, rows)
+    }
+
+    fn current_rows(&self) -> usize {
+        #[cfg(test)]
+        return self.profile_rows;
+        #[cfg(not(test))]
+        return MAX_CURRENT_ROWS;
     }
 
     /// Apply one ordered source transaction atomically to this private view.
@@ -132,7 +151,7 @@ impl View {
         if changes.len() > MAX_CHANGES {
             return Err("view change limit".into());
         }
-        if self.images.len() > MAX_CURRENT_ROWS {
+        if self.images.len() > self.current_rows() {
             return Err("view current image limit".into());
         }
         if !matches!(
@@ -226,7 +245,7 @@ impl View {
                 }
             }
             if let Some(new) = &change.new {
-                if staged_len >= MAX_TRANSIENT_ROWS {
+                if staged_len >= self.current_rows() + MAX_CHANGES {
                     return Err("view transient image limit".into());
                 }
                 let key = new.key();
@@ -267,7 +286,7 @@ impl View {
             }
         }
 
-        if staged_len > MAX_CURRENT_ROWS {
+        if staged_len > self.current_rows() {
             return Err("view current image limit".into());
         }
 
@@ -441,7 +460,8 @@ impl View {
     /// Reconstruct from canonical full images using an independent nested-loop
     /// join, including unmatched orders, and compare every maintained structure.
     pub(super) fn verify(&self, images: &BTreeMap<[u8; 9], Row>) -> Outcome<()> {
-        if images.len() > MAX_CURRENT_ROWS || self.images.len() > MAX_CURRENT_ROWS {
+        let row_limit = self.current_rows();
+        if images.len() > row_limit || self.images.len() > row_limit {
             return Err("view verification image limit".into());
         }
 
@@ -462,9 +482,9 @@ impl View {
             return Err("view canonical images differ".into());
         }
         if let Some(app) = &self.app {
-            app.verify(images.values())?;
+            app.verify_profile(images.values(), row_limit)?;
         } else {
-            Self::verify_counts(images.values(), &self.counts)?;
+            Self::verify_counts_profile(images.values(), &self.counts, row_limit)?;
         }
         match (&self.order_index, self.plan) {
             (Some(index), Plan::Indexed) if *index == expected_index => {}
@@ -478,7 +498,15 @@ impl View {
         images: impl ExactSizeIterator<Item = &'a Row> + Clone,
         counts: &BTreeMap<String, i64>,
     ) -> Outcome<()> {
-        if images.len() > MAX_CURRENT_ROWS {
+        Self::verify_counts_profile(images, counts, MAX_CURRENT_ROWS)
+    }
+
+    fn verify_counts_profile<'a>(
+        images: impl ExactSizeIterator<Item = &'a Row> + Clone,
+        counts: &BTreeMap<String, i64>,
+        row_limit: usize,
+    ) -> Outcome<()> {
+        if images.len() > row_limit {
             return Err("view verification image limit".into());
         }
         let mut expected = BTreeMap::new();
