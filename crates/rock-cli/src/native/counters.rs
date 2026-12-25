@@ -84,11 +84,10 @@ struct Replacement {
     complete: bool,
 }
 
-#[derive(Default)]
 pub(super) struct Counters {
+    work_budget: usize,
     replacement: Option<Replacement>,
     replacement_work_remaining: Option<usize>,
-    #[cfg(test)]
     replacement_work_budget: Option<usize>,
     unfiltered: Access,
     filtered: Access,
@@ -106,9 +105,41 @@ pub(super) struct Counters {
     control_commits: usize,
 }
 
+impl Default for Counters {
+    fn default() -> Self {
+        Self {
+            work_budget: super::LIMITS.work,
+            replacement: None,
+            replacement_work_remaining: None,
+            replacement_work_budget: None,
+            unfiltered: Access::default(),
+            filtered: Access::default(),
+            source_map_accesses: 0,
+            result_map_accesses: [0; 7],
+            read_state_rows: 0,
+            read_copied_rows: 0,
+            recovery_source_rows: 0,
+            recovery_result_rows: 0,
+            head_serialized_bytes: 0,
+            data_put_bytes: 0,
+            data_commits: 0,
+            control_serialized_bytes: 0,
+            control_put_bytes: 0,
+            control_commits: 0,
+        }
+    }
+}
+
 impl Counters {
+    pub(super) fn with_work_budget(work_budget: usize) -> Self {
+        Self {
+            work_budget,
+            ..Self::default()
+        }
+    }
+
     pub fn begin_work(&mut self) {
-        self.begin_work_with_limit(super::LIMITS.work);
+        self.begin_work_with_limit(self.work_budget);
     }
 
     #[cfg(test)]
@@ -119,10 +150,7 @@ impl Counters {
     fn begin_work_with_limit(&mut self, limit: usize) {
         if self.replacement_work_remaining.is_none() {
             self.replacement_work_remaining = Some(limit);
-            #[cfg(test)]
-            {
-                self.replacement_work_budget = Some(limit);
-            }
+            self.replacement_work_budget = Some(limit);
         }
     }
 
@@ -150,10 +178,7 @@ impl Counters {
 
     pub fn work_spent(&self) -> usize {
         self.replacement_work_remaining.map_or(0, |remaining| {
-            #[cfg(test)]
             let budget = self.replacement_work_budget.unwrap_or(super::LIMITS.work);
-            #[cfg(not(test))]
-            let budget = super::LIMITS.work;
             budget - remaining
         })
     }
@@ -217,10 +242,7 @@ impl Counters {
 
     pub fn finish_activation(&mut self) {
         self.replacement_work_remaining = None;
-        #[cfg(test)]
-        {
-            self.replacement_work_budget = None;
-        }
+        self.replacement_work_budget = None;
         if let Some(r) = &mut self.replacement {
             if r.maps.is_some() {
                 r.complete = true;

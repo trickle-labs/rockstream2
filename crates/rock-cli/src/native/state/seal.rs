@@ -44,6 +44,7 @@ fn bounded_json(value: &impl Serialize, capacity: usize, prefix: &[u8]) -> Outco
 
 const DOMAIN: &[u8] = b"rockstream/ms140/head/v2\0";
 const MS146_DOMAIN: &[u8] = b"rockstream/ms146/head/v1\0";
+const MS147_DOMAIN: &[u8] = b"rockstream/ms147/head/v1\0";
 const DATA: usize = 52 << 10;
 pub(super) const DELIVERY: usize = 5 * 8192 + 4096 - 160;
 
@@ -53,7 +54,13 @@ impl State {
     }
 
     fn seal_domain(&self) -> &'static [u8] {
-        if self.ms146() { MS146_DOMAIN } else { DOMAIN }
+        if self.ms147() {
+            MS147_DOMAIN
+        } else if self.ms146() {
+            MS146_DOMAIN
+        } else {
+            DOMAIN
+        }
     }
 
     fn authenticated_bytes(&self, sizes: [usize; 3]) -> Outcome<Vec<u8>> {

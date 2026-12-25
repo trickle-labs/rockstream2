@@ -90,7 +90,6 @@ pub(super) struct View {
     counts: BTreeMap<String, i64>,
     pub(super) app: Option<Application>,
     pub(super) access: Access,
-    #[cfg(test)]
     profile_rows: usize,
 }
 
@@ -119,7 +118,7 @@ impl View {
         Self::new_with_rows(plan, MAX_CURRENT_ROWS)
     }
 
-    fn new_with_rows(plan: Plan, _rows: usize) -> Self {
+    fn new_with_rows(plan: Plan, rows: usize) -> Self {
         Self {
             plan,
             images: BTreeMap::new(),
@@ -127,21 +126,16 @@ impl View {
             counts: BTreeMap::new(),
             app: None,
             access: Access::default(),
-            #[cfg(test)]
-            profile_rows: _rows,
+            profile_rows: rows,
         }
     }
 
-    #[cfg(test)]
     pub(super) fn new_profile(plan: Plan, rows: usize) -> Self {
         Self::new_with_rows(plan, rows)
     }
 
     fn current_rows(&self) -> usize {
-        #[cfg(test)]
-        return self.profile_rows;
-        #[cfg(not(test))]
-        return MAX_CURRENT_ROWS;
+        self.profile_rows
     }
 
     /// Apply one ordered source transaction atomically to this private view.

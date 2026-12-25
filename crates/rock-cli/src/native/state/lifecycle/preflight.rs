@@ -1,5 +1,5 @@
 //! Bounded structural pass before decoding an online WAL head into State.
-use super::{ONLINE_HEAD, Outcome, ROWS, TAIL, bounded_sequence};
+use super::{ONLINE_HEAD, Outcome, Plan, ROWS, TAIL, bounded_sequence};
 use serde::Deserialize;
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 use std::fmt;
@@ -38,12 +38,16 @@ fn bounded_opt_seq<'de, D: serde::Deserializer<'de>>(
 }
 
 #[derive(Deserialize)]
-struct Head(StateHead, IgnoredAny);
+struct Head(StateHead, [usize; 3]);
 
 #[derive(Deserialize)]
 struct StateHead {
     #[serde(default)]
     ms146: Option<bool>,
+    #[serde(default)]
+    ms147: Option<bool>,
+    #[serde(default)]
+    seed: Option<SeedReceipt>,
     #[serde(default)]
     overlap: Option<Overlap>,
     #[serde(default)]
@@ -52,6 +56,14 @@ struct StateHead {
     lifecycle: Option<Lifecycle>,
     #[serde(default)]
     delivery: Option<super::super::delivery::Delivery>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SeedReceipt {
+    count: usize,
+    encoded_bytes: usize,
+    digest: [u8; 32],
 }
 
 const MAX_DELIVERY_BYTES: usize = super::super::seal::DELIVERY;
@@ -91,6 +103,8 @@ struct Lifecycle {
 #[derive(Deserialize)]
 struct Intent {
     phase: Phase,
+    #[serde(default)]
+    profile_plan: Option<Plan>,
 }
 
 #[derive(Deserialize)]
@@ -118,19 +132,36 @@ struct Delta {
     changes: Vec<IgnoredAny>,
 }
 
-pub(in crate::native) fn preflight(bytes: &[u8], ms146: bool) -> Outcome<()> {
+pub(in crate::native) fn preflight(
+    bytes: &[u8],
+    format: crate::native::NativeFormat,
+) -> Outcome<()> {
     if bytes.len() > ONLINE_HEAD {
         return Err("oversized online head".into());
     }
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-    let Head(state, _) = Head::deserialize(&mut deserializer)?;
+    let Head(state, counts) = Head::deserialize(&mut deserializer)?;
     deserializer.end()?;
-    if ms146 {
-        if state.ms146 != Some(true) {
+    let source_rows = format.source_rows();
+    if counts[0] > source_rows || counts[1..].iter().any(|&n| n > ROWS) {
+        return Err("WAL head state capacity".into());
+    }
+    if format == crate::native::NativeFormat::Ms147 {
+        if state.ms147 != Some(true) || state.ms146.is_some() {
+            return Err("ms147 format mismatch".into());
+        }
+        let seed = state.seed.as_ref();
+        if seed.is_some_and(|s| {
+            s.count > source_rows || s.encoded_bytes > 64 << 10 || s.digest == [0; 32]
+        }) {
+            return Err("invalid ms147 seed receipt".into());
+        }
+    } else if format == crate::native::NativeFormat::Ms146 {
+        if state.ms146 != Some(true) || state.ms147.is_some() || state.seed.is_some() {
             return Err("ms146 format mismatch".into());
         }
-    } else if state.ms146.is_some() {
-        return Err("unexpected ms146 flag".into());
+    } else if state.ms146.is_some() || state.ms147.is_some() || state.seed.is_some() {
+        return Err("unexpected keyed state format".into());
     }
     let Some(lifecycle) = state.lifecycle else {
         return Err("head has no online lifecycle".into());
@@ -141,10 +172,11 @@ pub(in crate::native) fn preflight(bytes: &[u8], ms146: bool) -> Outcome<()> {
     {
         return Err("online binding gaps".into());
     }
-    if ms146 {
-        if lifecycle.coverage.is_some() || lifecycle.coverage_count.is_none_or(|count| count > ROWS)
+    if format.keyed() {
+        if lifecycle.coverage.is_some()
+            || lifecycle.coverage_count.is_none_or(|count| count > source_rows)
         {
-            return Err("invalid ms146 coverage".into());
+            return Err("invalid keyed coverage".into());
         }
     } else if lifecycle.coverage_count.is_some()
         || lifecycle.coverage.as_ref().is_some_and(|c| c.len() > ROWS)
@@ -160,12 +192,17 @@ pub(in crate::native) fn preflight(bytes: &[u8], ms146: bool) -> Outcome<()> {
     {
         return Err("delivery record capacity".into());
     }
+    let has_intent = lifecycle.last.is_some();
+    let profile_plan = lifecycle.last.as_ref().and_then(|intent| intent.profile_plan);
     if let Some(Intent {
         phase: Phase::Pending(build),
+        ..
     }) = lifecycle.last
     {
-        let valid_snapshot = if ms146 {
-            build.snapshot.is_none() && build.snapshot_count.is_some_and(|count| count <= ROWS)
+        let valid_snapshot = if format.keyed() {
+            build.snapshot.is_none()
+                && build.snapshot_count
+                    .is_some_and(|count| count <= source_rows)
         } else {
             build.snapshot_count.is_none()
                 && build.snapshot.as_ref().is_some_and(|s| s.len() <= ROWS)
@@ -179,6 +216,16 @@ pub(in crate::native) fn preflight(bytes: &[u8], ms146: bool) -> Outcome<()> {
         {
             return Err("online build capacity".into());
         }
+    }
+    if lifecycle.coverage.is_some() && profile_plan.is_some() {
+        return Err("invalid legacy lifecycle profile plan".into());
+    }
+    if has_intent && format == crate::native::NativeFormat::Ms147 {
+        if profile_plan != Some(Plan::Indexed) {
+            return Err("ms147 lifecycle plan".into());
+        }
+    } else if profile_plan.is_some() {
+        return Err("unexpected lifecycle profile plan".into());
     }
     Ok(())
 }

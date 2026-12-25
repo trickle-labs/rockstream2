@@ -88,6 +88,24 @@ const DELIVERY_LIMITS: Limits = Limits {
     ..MS110_LIMITS
 };
 
+const MS147_LIMITS: Limits = Limits {
+    input_rows: 1_024,
+    state_rows: 1_184,
+    output_rows: 64,
+    bytes: 8 << 20,
+    work: 1_500_000_000,
+};
+
+const MS147_AGGREGATE_LIMITS: Limits = Limits {
+    input_rows: 1_024,
+    state_rows: 7_392,
+    output_rows: 1_024,
+    bytes: 32 << 20,
+    work: 4_000_000_000,
+};
+
+const MS147_RECOVERY_WORK: usize = 2_000_000_000;
+
 const LIMITS: Limits = Limits {
     input_rows: state::MAX_ROWS,
     state_rows: 2048,
@@ -95,6 +113,42 @@ const LIMITS: Limits = Limits {
     bytes: 32 * 1024 * 1024,
     work: 100_000_000,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NativeFormat {
+    Legacy,
+    Ms146,
+    Ms147,
+}
+
+impl NativeFormat {
+    pub(super) fn keyed(self) -> bool {
+        matches!(self, Self::Ms146 | Self::Ms147)
+    }
+
+    pub(super) fn source_rows(self) -> usize {
+        match self {
+            Self::Ms147 => 1_024,
+            _ => lifecycle_source_rows(self),
+        }
+    }
+}
+
+fn lifecycle_source_rows(format: NativeFormat) -> usize {
+    if format.keyed() {
+        state::lifecycle::ROWS
+    } else {
+        state::MAX_ROWS
+    }
+}
+
+fn aggregate_limits(format: NativeFormat) -> Limits {
+    if format == NativeFormat::Ms147 {
+        MS147_AGGREGATE_LIMITS
+    } else {
+        LIMITS
+    }
+}
 
 fn construct_after_seed<T>(
     counters: &mut counters::Counters,
@@ -284,6 +338,7 @@ fn online_prefix(path: &str) -> bool {
         || path.starts_with("ms130-v1/")
         || path.starts_with("ms140-v2/")
         || path.starts_with("ms146-v1/")
+        || path.starts_with("ms147-v1/")
 }
 
 pub(super) fn parse_ms146_profile(
@@ -309,6 +364,44 @@ pub(super) fn ms146_profile(query: Option<rock_sql::ApplicationQuery>) -> Outcom
         subscription::enabled(),
         query.is_some(),
     )
+}
+
+pub(super) fn parse_ms147_profile(
+    value: std::result::Result<String, env::VarError>,
+    delivering: bool,
+    has_query: bool,
+    ms146: std::result::Result<String, env::VarError>,
+) -> Outcome<bool> {
+    match value {
+        Err(env::VarError::NotPresent) => Ok(false),
+        Ok(value) if value == "1" => {
+            if !delivering
+                || !has_query
+                || !matches!(ms146, Err(env::VarError::NotPresent))
+            {
+                return Err("invalid ms147 profile".into());
+            }
+            Ok(true)
+        }
+        _ => Err("invalid ms147 profile".into()),
+    }
+}
+
+fn native_format(query: Option<rock_sql::ApplicationQuery>) -> Outcome<NativeFormat> {
+    let ms147 = parse_ms147_profile(
+        env::var("ROCKSTREAM_NATIVE_MS147"),
+        subscription::enabled(),
+        query.is_some(),
+        env::var("ROCKSTREAM_NATIVE_MS146"),
+    )?;
+    if ms147 {
+        return Ok(NativeFormat::Ms147);
+    }
+    Ok(if ms146_profile(query)? {
+        NativeFormat::Ms146
+    } else {
+        NativeFormat::Legacy
+    })
 }
 
 fn application_query(
@@ -476,18 +569,19 @@ async fn start(
     let (plan, schemas) = super::w1g_profile()?;
     let query = application_query(&schemas)?;
     subscription::configure(query)?;
-    let ms146 = ms146_profile(query)?;
+    let format = native_format(query)?;
+    let keyed = format.keyed();
     let direct = direct::configured(query)?;
     if direct && (overlap != Some(5) || replacement.is_some()) {
         return Err("invalid direct profile".into());
     }
-    if ms146 && (overlap != Some(5) || replacement.is_some()) {
-        return Err("invalid ms146 profile".into());
+    if keyed && (overlap != Some(5) || replacement.is_some()) {
+        return Err("invalid keyed profile".into());
     }
     let new_engine = |limits| -> Outcome<Engine<'_>> {
         Ok(Engine {
             sales: JoinCountEngine::new(&plan, limits).map_err(|_| "W1-G plan")?,
-            counters: counters::Counters::default(),
+            counters: counters::Counters::with_work_budget(aggregate_limits(format).work),
             filtered: if overlap == Some(5) {
                 Some(JoinCountEngine::new(&plan, limits).map_err(|_| "W1-G plan")?)
             } else {
@@ -496,7 +590,9 @@ async fn start(
             schemas: schemas.clone(),
         })
     };
-    let limits = if subscription::enabled() {
+    let limits = if format == NativeFormat::Ms147 {
+        MS147_LIMITS
+    } else if subscription::enabled() {
         DELIVERY_LIMITS
     } else if online_profile()? || env::var("ROCKSTREAM_NATIVE_MS110").as_deref() == Ok("1") {
         MS110_LIMITS
@@ -551,7 +647,7 @@ async fn start(
                     bytes: 0,
                     changes: Vec::new(),
                 },
-                direct::source_identity(bucket, ms146),
+                direct::source_identity_for_format(bucket, format),
             )
         } else {
             let (source, tx, id) = if authority.ms110() {
@@ -573,8 +669,10 @@ async fn start(
         if subscription::enabled() {
             state.init_delivery(bucket)?;
         }
-        if ms146 {
+        if format == NativeFormat::Ms146 {
             state.init_ms146()?;
+        } else if format == NativeFormat::Ms147 {
+            state.init_ms147()?;
         }
         if direct {
             state.init_direct(bucket)?;
@@ -591,14 +689,14 @@ async fn start(
                         &mut engine,
                         Some(mode),
                         request,
-                        ms146,
+                        format,
                     ),
                 )
                 .await?
             } else {
                 bounded(
                     "State::restore",
-                    State::restore_overlap_ms146(&authority.db, &mut engine, mode, ms146),
+                    State::restore_overlap_ms146(&authority.db, &mut engine, mode, format),
                 )
                 .await?
             }
@@ -611,7 +709,7 @@ async fn start(
                         &mut engine,
                         None,
                         request,
-                        ms146,
+                        format,
                     ),
                 )
                 .await?
@@ -620,7 +718,7 @@ async fn start(
             }
         };
         if state.delivering() != subscription::enabled()
-            || state.ms146() != ms146
+            || state.format()? != format
             || state.application_query() != query
             || state.online() != online
             || state.direct_mode() != direct

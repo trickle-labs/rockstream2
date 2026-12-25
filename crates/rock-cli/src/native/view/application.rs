@@ -715,7 +715,6 @@ impl View {
         }
     }
 
-    #[cfg(test)]
     pub(in crate::native) fn profile_application(
         plan: Plan,
         query: ApplicationQuery,

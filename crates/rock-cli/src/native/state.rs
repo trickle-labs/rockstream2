@@ -7,6 +7,7 @@ use rock_core::{
 };
 use rock_engine::JoinCountEngine;
 use rock_meta::RelationSchema;
+use ring::digest;
 use serde_json::{from_slice, json, to_vec};
 use slatedb::{Db, WriteBatch};
 use std::collections::{BTreeMap, BTreeSet};
@@ -31,8 +32,9 @@ pub(super) struct Request {
 
 pub(super) const MAX_ROWS: usize = 256;
 pub(super) const MAX_TX_CHANGES: usize = 32;
+const MS147_SOURCE_ROWS: usize = 1_024;
 // A valid transaction can add each changed key before removing its old rows.
-const MAX_TRANSIENT_ROWS: usize = MAX_ROWS + MAX_TX_CHANGES;
+const MAX_TRANSIENT_ROWS: usize = MS147_SOURCE_ROWS + MAX_TX_CHANGES;
 const HYDRATION_BATCH: usize = 8;
 const CATALOG: &str = "ms105-1/w1g-1/sales-1/orders-1:amount,cast(amount as numeric(4,2))";
 const OVERLAP_CATALOG: &str =
@@ -47,7 +49,9 @@ const OVERLAP_SQL: &str = concat!(
 const MAX_HEAD: usize = 32 * 1024;
 pub(super) const MAX_OVERLAP_HEAD: usize = 512 * 1024;
 const MAX_RECORD: usize = 1024;
-const MAX_COMMIT_ROWS: usize = super::recovery_tail::MAX_BATCH_ROWS;
+const MAX_COMMIT_ROWS: usize = super::recovery_tail::MS147_MAX_BATCH_ROWS;
+const MS147_SOURCE_BYTES: usize = 64 << 10;
+const MS147_SEED_DOMAIN: &[u8] = b"rockstream/ms147/seed/v1\0";
 
 pub(super) fn count_batch_row(rows: &mut usize) -> Outcome<()> {
     let next = rows.checked_add(1).ok_or("batch row count")?;
@@ -381,10 +385,14 @@ pub(super) struct Sequence(pub u64);
 pub(super) struct State {
     #[serde(default, skip_serializing_if = "is_false")]
     ms146: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    ms147: bool,
     pub cut: SourceEnd,
     pub sequence: Sequence,
     #[serde(deserialize_with = "bounded_receipt")]
     receipt: (SourceEnd, u32, Vec<Change>),
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seed: Option<SeedReceipt>,
     orders_cut: SourceEnd,
     // The only deterministic failure in this definition is 22003. Rebuild required.
     pub failed: Option<SourceEnd>,
@@ -412,6 +420,14 @@ pub(super) struct State {
     sales: BTreeMap<String, (i64, String)>,
     #[serde(skip)]
     paired: BTreeMap<i64, (i64, i64)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SeedReceipt {
+    count: usize,
+    encoded_bytes: usize,
+    digest: [u8; 32],
 }
 
 #[derive(Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -456,9 +472,74 @@ impl Row {
     }
 }
 
+fn seed_receipt_from_rows<'a>(rows: impl IntoIterator<Item = &'a Row>) -> Outcome<SeedReceipt> {
+    let mut images: Vec<_> = rows.into_iter().collect();
+    images.sort_unstable_by_key(|row| row.key());
+    if images.len() > MS147_SOURCE_ROWS
+        || images.windows(2).any(|pair| pair[0].key() >= pair[1].key())
+    {
+        return Err("MS-147 seed row capacity".into());
+    }
+    let count = images.len();
+    let mut context = digest::Context::new(&digest::SHA256);
+    context.update(MS147_SEED_DOMAIN);
+    context.update(&(images.len() as u64).to_be_bytes());
+    let mut encoded_bytes = 0usize;
+    let mut values = Vec::with_capacity(images.len());
+    for image in images {
+        image.validate()?;
+        let key = image.key();
+        let value = to_vec(image)?;
+        encoded_bytes = encoded_bytes
+            .checked_add(key.len())
+            .and_then(|n| n.checked_add(value.len()))
+            .filter(|&bytes| bytes <= MS147_SOURCE_BYTES)
+            .ok_or("MS-147 seed byte capacity")?;
+        values.push((key, value));
+    }
+    context.update(&(encoded_bytes as u64).to_be_bytes());
+    for (key, value) in values {
+        context.update(&(key.len() as u32).to_be_bytes());
+        context.update(&key);
+        context.update(&(value.len() as u32).to_be_bytes());
+        context.update(&value);
+    }
+    Ok(SeedReceipt {
+        count,
+        encoded_bytes,
+        digest: context.finish().as_ref().try_into()?,
+    })
+}
+
+fn seed_receipt(changes: &[Change]) -> Outcome<SeedReceipt> {
+    let rows = changes
+        .iter()
+        .map(|change| {
+            if change.old.is_some() || change.note.is_some() {
+                return Err("MS-147 initial preimage".into());
+            }
+            change.new.as_ref().ok_or("MS-147 empty mutation".into())
+        })
+        .collect::<Outcome<Vec<_>>>()?;
+    seed_receipt_from_rows(rows)
+}
+
 impl State {
     pub(in crate::native) fn ms146(&self) -> bool {
-        self.ms146
+        self.ms146 || self.ms147
+    }
+
+    pub(in crate::native) fn format(&self) -> Outcome<super::NativeFormat> {
+        match (self.ms146, self.ms147) {
+            (false, false) => Ok(super::NativeFormat::Legacy),
+            (true, false) => Ok(super::NativeFormat::Ms146),
+            (false, true) => Ok(super::NativeFormat::Ms147),
+            (true, true) => Err("invalid keyed state format".into()),
+        }
+    }
+
+    pub(in crate::native) fn ms147(&self) -> bool {
+        self.ms147
     }
 
     pub(in crate::native) fn init_ms146(&mut self) -> Outcome<()> {
@@ -466,6 +547,7 @@ impl State {
             || !self.delivering()
             || self.application_query().is_none()
             || self.direct.is_some()
+            || self.ms147
         {
             return Err("invalid ms146 initialization".into());
         }
@@ -474,8 +556,38 @@ impl State {
         Ok(())
     }
 
+    pub(in crate::native) fn init_ms147(&mut self) -> Outcome<()> {
+        if self.sequence.0 != 0
+            || !self.delivering()
+            || self.application_query().is_none()
+            || self.direct.is_some()
+            || self.ms146
+        {
+            return Err("invalid ms147 initialization".into());
+        }
+        self.ms147 = true;
+        self.init_ms146_lifecycle()?;
+        Ok(())
+    }
+
+    pub(super) fn source_limit(&self) -> usize {
+        if self.ms147 {
+            MS147_SOURCE_ROWS
+        } else if self.delivering() {
+            lifecycle::ROWS
+        } else {
+            MAX_ROWS
+        }
+    }
+
     fn catalog_name(&self, name: &str) -> String {
-        if self.ms146 {
+        if self.ms147 {
+            format!(
+                "{name}/ms147-v1/{}/{:?}",
+                self.application_query().map_or(0, |q| q.id()),
+                crate::native::subscription::target()
+            )
+        } else if self.ms146 {
             format!(
                 "{name}/ms146-v1/{}/{:?}",
                 self.application_query().map_or(0, |q| q.id()),
@@ -573,9 +685,21 @@ impl State {
             || (self.cut.0 == snapshot) != initial
             || (*xid == 0) != initial
             || (!initial && changes.is_empty())
-            || changes.len() > MAX_TX_CHANGES
+            || (!self.ms147 && changes.len() > MAX_TX_CHANGES)
+            || self.ms147 && (!initial && changes.len() > MAX_TX_CHANGES)
+            || self.ms147 && self.seed.is_some() != initial
+            || !self.ms147 && self.seed.is_some()
         {
             return Err("invalid boundary receipt".into());
+        }
+        if self.ms147 && initial && !changes.is_empty() {
+            return Err("unexpected MS-147 seed receipt changes".into());
+        }
+        if self.ms147 && initial {
+            let seed = self.seed.as_ref().ok_or("missing MS-147 seed receipt")?;
+            if seed.count > MS147_SOURCE_ROWS || seed.encoded_bytes > MS147_SOURCE_BYTES {
+                return Err("MS-147 seed receipt capacity".into());
+            }
         }
         if self.delivering() {
             Self::check_delivery_notes(changes)?;
@@ -617,7 +741,17 @@ impl State {
     // discards both maps and engine before selecting another read or input.
     pub fn apply(&mut self, engine: &mut Engine<'_>, tx: &Tx) -> Outcome<WriteBatch> {
         if self.source.starts_with("ms110:") {
-            if self.sequence.0 != 0 || tx.bytes > 16 * 1024 || tx.changes.len() > MAX_TX_CHANGES {
+            let initial_bytes = if self.ms147 {
+                MS147_SOURCE_BYTES
+            } else {
+                16 * 1024
+            };
+            let initial_rows = if self.ms147 {
+                MS147_SOURCE_ROWS
+            } else {
+                MAX_TX_CHANGES
+            };
+            if self.sequence.0 != 0 || tx.bytes > initial_bytes || tx.changes.len() > initial_rows {
                 return Err("invalid initial binding or snapshot".into());
             }
             self.binding = Some(Binding::initial(&self.source)?);
@@ -647,7 +781,12 @@ impl State {
             self.sequence.0 != 0 && self.mapping_version() == 2,
         )?;
         if self.sequence.0 != 0 && tx.lsn == self.cut {
-            return if tx.xid == self.receipt.1 && tx.changes == self.receipt.2 {
+            let same = if self.ms147 && self.sequence.0 == 1 {
+                seed_receipt(&tx.changes).is_ok_and(|seed| Some(seed) == self.seed)
+            } else {
+                tx.changes == self.receipt.2
+            };
+            return if tx.xid == self.receipt.1 && same {
                 Ok(batch)
             } else {
                 Err("conflicting replay".into())
@@ -659,7 +798,19 @@ impl State {
         let parent = self.cut;
         self.cut = tx.lsn;
         self.sequence.0 = self.sequence.0.checked_add(1).ok_or("sequence overflow")?;
-        self.receipt = (tx.lsn, tx.xid, tx.changes.clone());
+        self.receipt = (
+            tx.lsn,
+            tx.xid,
+            if self.ms147 && self.sequence.0 == 1 {
+                self.seed = Some(seed_receipt(&tx.changes)?);
+                Vec::new()
+            } else {
+                if self.ms147 {
+                    self.seed = None;
+                }
+                tx.changes.clone()
+            },
+        );
         self.validate_boundary()?;
         if parent.0 == 0 && prior.is_none() {
             let (catalog, sql) = if self.overlap.is_some() {
@@ -698,8 +849,7 @@ impl State {
                 touched.insert(*id);
             }
         }
-        if self.images.len() > MAX_ROWS || self.delivering() && self.images.len() > lifecycle::ROWS
-        {
+        if self.images.len() > self.source_limit() {
             return Err("source capacity".into());
         }
         let delta = engine.advance(&tx.changes)?.to_vec();
@@ -957,21 +1107,37 @@ impl State {
     }
 
     pub async fn restore(db: &Db, engine: &mut Engine<'_>) -> Outcome<Self> {
-        Self::restore_mode_for_request_inner(db, engine, None, None, false, false).await
+        Self::restore_mode_for_request_inner(
+            db,
+            engine,
+            None,
+            None,
+            false,
+            super::NativeFormat::Legacy,
+        )
+        .await
     }
 
     #[cfg(test)]
     pub async fn restore_mode(db: &Db, engine: &mut Engine<'_>, mode: Option<u8>) -> Outcome<Self> {
-        Self::restore_mode_for_request_inner(db, engine, mode, None, false, false).await
+        Self::restore_mode_for_request_inner(
+            db,
+            engine,
+            mode,
+            None,
+            false,
+            super::NativeFormat::Legacy,
+        )
+        .await
     }
 
     pub async fn restore_mode_ms146(
         db: &Db,
         engine: &mut Engine<'_>,
         mode: Option<u8>,
-        ms146: bool,
+        format: super::NativeFormat,
     ) -> Outcome<Self> {
-        Self::restore_mode_for_request_inner(db, engine, mode, None, false, ms146).await
+        Self::restore_mode_for_request_inner(db, engine, mode, None, false, format).await
     }
 
     #[cfg(test)]
@@ -981,7 +1147,15 @@ impl State {
         mode: Option<u8>,
         request: Option<&Request>,
     ) -> Outcome<Self> {
-        Self::restore_mode_for_request_inner(db, engine, mode, request, false, false).await
+        Self::restore_mode_for_request_inner(
+            db,
+            engine,
+            mode,
+            request,
+            false,
+            super::NativeFormat::Legacy,
+        )
+        .await
     }
 
     pub(super) async fn restore_mode_for_request_precharged(
@@ -989,9 +1163,17 @@ impl State {
         engine: &mut Engine<'_>,
         mode: Option<u8>,
         request: &Request,
-        ms146: bool,
+        format: super::NativeFormat,
     ) -> Outcome<Self> {
-        Self::restore_mode_for_request_inner(db, engine, mode, Some(request), true, ms146).await
+        Self::restore_mode_for_request_inner(
+            db,
+            engine,
+            mode,
+            Some(request),
+            true,
+            format,
+        )
+        .await
     }
 
     async fn restore_mode_for_request_inner(
@@ -1000,7 +1182,7 @@ impl State {
         mode: Option<u8>,
         request: Option<&Request>,
         init_precharged: bool,
-        ms146: bool,
+        format: super::NativeFormat,
     ) -> Outcome<Self> {
         let precharged_work = if request.is_some() {
             if !init_precharged {
@@ -1021,7 +1203,7 @@ impl State {
             return Err("invalid head".into());
         }
         let (mut state, counts): (Self, [usize; 3]) = from_slice(&head.value)?;
-        if state.ms146 != ms146 {
+        if state.format()? != format {
             return Err("incompatible store format".into());
         }
         if state.overlap.as_ref().map(|o| o.mode) != mode {
@@ -1060,7 +1242,8 @@ impl State {
                 .hydration_work(precharged_work.ok_or("missing restore precharge")?)?;
         }
         let mut owner = None;
-        let expected_snapshot = if ms146 {
+        let keyed = format.keyed();
+        let expected_snapshot = if keyed {
             state
                 .pending_snapshot_count()
                 .map(|count| (state.lifecycle_operation_id(), count))
@@ -1101,7 +1284,7 @@ impl State {
                     }
                     state.source = source;
                 }
-                [b'B', ..] if ms146 => {
+                [b'B', ..] if keyed => {
                     let Some((expected_op, expected_count)) = expected_snapshot else {
                         return Err("unexpected build snapshot record".into());
                     };
@@ -1152,7 +1335,7 @@ impl State {
         if state.counts() != counts {
             return Err("missing state".into());
         }
-        if ms146 {
+        if keyed {
             state.restore_ms146_snapshot(actual_snapshot)?;
         }
         if state.direct_mode() {
@@ -1182,9 +1365,9 @@ impl State {
         db: &Db,
         engine: &mut Engine<'_>,
         mode: u8,
-        ms146: bool,
+        format: super::NativeFormat,
     ) -> Outcome<Self> {
-        Self::restore_mode_ms146(db, engine, Some(mode), ms146).await
+        Self::restore_mode_ms146(db, engine, Some(mode), format).await
     }
 
     #[cfg(test)]
@@ -1199,6 +1382,13 @@ impl State {
 
     // Reverse the complete receipt before applying the committed row limit.
     fn verify_receipt(&self, mut prior: BTreeMap<[u8; 9], Row>) -> Outcome<()> {
+        if self.ms147 && self.sequence.0 == 1 {
+            let actual = seed_receipt_from_rows(prior.values())?;
+            if self.seed.as_ref() != Some(&actual) || !self.receipt.2.is_empty() {
+                return Err("MS-147 seed receipt".into());
+            }
+            return Ok(());
+        }
         for change in self.receipt.2.iter().rev() {
             if let Some(row) = &change.new
                 && prior.remove(&row.key()).as_ref() != Some(row)
@@ -1209,11 +1399,7 @@ impl State {
                 restore_receipt_preimage(&mut prior, row)?;
             }
         }
-        let limit = if self.online() {
-            lifecycle::ROWS
-        } else {
-            MAX_ROWS
-        };
+        let limit = self.source_limit();
         if prior.len() > limit || (self.sequence.0 == 1 && !prior.is_empty()) {
             return Err("receipt parent".into());
         }

@@ -8,6 +8,8 @@ use serde_json::Value as Json;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(in crate::native) const ROWS: usize = 32;
+const MS147_SOURCE_ROWS: usize = 1_024;
+const MS147_TURN: usize = 32;
 const TAIL: usize = 4;
 const TURN: usize = 4;
 const WINDOW_MS: u64 = 20_000;
@@ -100,25 +102,18 @@ struct Intent {
     parent: Option<Selected>,
     start: Boundary,
     phase: Phase,
-    #[cfg(test)]
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     profile_plan: Option<Plan>,
 }
 impl Intent {
     fn target(&self) -> Selected {
-        #[cfg(test)]
         let ms147 = self.profile_plan.is_some();
-        #[cfg(not(test))]
-        let ms147 = false;
         self.target_with_profile(ms147)
     }
     fn target_with_profile(&self, ms147: bool) -> Selected {
-        #[cfg(test)]
         let plan = self
             .profile_plan
             .unwrap_or_else(|| Self::target_plan(self.parent.map(|p| p.plan), ms147));
-        #[cfg(not(test))]
-        let plan = Self::target_plan(self.parent.map(|p| p.plan), ms147);
         Selected {
             generation: Generation(self.id.0),
             plan,
@@ -497,7 +492,7 @@ impl State {
             .lifecycle
             .as_ref()
             .ok_or("missing previous lifecycle")?;
-        if self.ms146 != prior.ms146
+        if (self.ms146, self.ms147) != (prior.ms146, prior.ms147)
             || l.query() != prev.query()
             || l.before.revision < prev.revision
             || l.source_revision < prev.source_revision
@@ -515,7 +510,7 @@ impl State {
         } else {
             self.delivery_follows(prior, "gap")
                 && self.follows_source(prior, prev, l)
-                && l.follows(prev, prior.boundary(), self.ms146)
+                && l.follows(prev, prior.boundary(), self.ms146())
         };
         if !valid {
             return Err("discontinuous selected head".into());
@@ -532,7 +527,7 @@ impl State {
 
     pub(in crate::native) fn pending_snapshot_count(&self) -> Option<usize> {
         let l = self.lifecycle.as_ref()?;
-        l.pending()?.snapshot_len(self.ms146)
+        l.pending()?.snapshot_len(self.ms146())
     }
 
     pub(in crate::native) fn lifecycle_transition_state(
@@ -551,7 +546,7 @@ impl State {
             l.before.pending,
             pending.is_some(),
             l.id().0,
-            pending.and_then(|b| b.snapshot_len(self.ms146)),
+            pending.and_then(|b| b.snapshot_len(self.ms146())),
             pending.is_some_and(|b| b.tail.is_empty()),
             inline_cancel,
         ))
@@ -561,7 +556,7 @@ impl State {
         let Some(l) = &self.lifecycle else {
             return Ok(());
         };
-        let coverage_ok = if self.ms146 {
+        let coverage_ok = if self.ms146() {
             l.coverage.is_none() && l.coverage_count == Some(self.images.len())
         } else {
             l.coverage_count.is_none()
@@ -572,7 +567,7 @@ impl State {
         if !coverage_ok || l.active().map(|a| a.plan) != l.live.as_ref().map(View::plan) {
             return Err("wrong live continuation".into());
         }
-        if self.ms146
+        if self.ms146()
             && let Some(b) = l.pending()
         {
             let actual: Vec<Row> = self.images.values().cloned().collect();
@@ -603,17 +598,11 @@ struct Scratch {
     verified: Option<(u64, Operation, Boundary)>,
 }
 
-#[cfg(test)]
 fn profile_view(plan: Plan, query: Option<ApplicationQuery>, rows: usize) -> Outcome<View> {
     Ok(match query {
         Some(query) => View::profile_application(plan, query, rows),
         None => View::new_profile(plan, rows),
     })
-}
-
-#[cfg(not(test))]
-fn profile_view(_: Plan, _: Option<ApplicationQuery>, _: usize) -> Outcome<View> {
-    Err("MS-147 profile unavailable".into())
 }
 
 fn clock() -> Option<u64> {
@@ -686,7 +675,7 @@ impl Build {
         if self.started_ms.checked_add(WINDOW_MS).is_none() {
             return Err("invalid build snapshot".into());
         }
-        if state.ms146 {
+        if state.ms146() {
             if self.snapshot.is_some() || self.snapshot_count.is_none_or(|n| n > row_limit) {
                 return Err("invalid build snapshot".into());
             }
@@ -912,11 +901,11 @@ impl State {
         let Some(l) = &mut self.lifecycle else {
             return Ok(());
         };
-        if self.images.len() > ROWS || self.receipt.2.len() > ROWS {
+        if self.images.len() > self.source_limit() || self.receipt.2.len() > ROWS {
             return Err("online source capacity".into());
         }
         l.begin(true)?;
-        if self.ms146 {
+        if self.ms146() {
             l.coverage = None;
             l.coverage_count = Some(self.images.len());
         } else {
@@ -962,7 +951,14 @@ impl State {
             return Ok(());
         };
         if let Some(active) = l.active() {
-            let mut view = View::bound(active.plan, l.query());
+            let mut view = if self.ms147 {
+                match l.query() {
+                    Some(query) => View::profile_application(active.plan, query, self.source_limit()),
+                    None => View::new_profile(active.plan, self.source_limit()),
+                }
+            } else {
+                View::bound(active.plan, l.query())
+            };
             view.apply(&inserts(self.images.values().cloned()))?;
             l.live = Some(view);
         }
@@ -975,7 +971,7 @@ impl State {
     // validate_lifecycle and seal checks remain mandatory on every head.
     pub(in crate::native) fn validate_recovered_head(&self, sizes: [usize; 3]) -> Outcome<()> {
         self.validate_lifecycle(sizes)?;
-        if !self.ms146
+        if !self.ms146()
             && let Some(l) = &self.lifecycle
         {
             let coverage = l.coverage.as_deref().ok_or("missing legacy coverage")?;
@@ -1035,10 +1031,10 @@ impl State {
     }
 
     pub(in crate::native) fn validate_lifecycle(&self, sizes: [usize; 3]) -> Outcome<()> {
-        self.validate_lifecycle_with_rows(sizes, ROWS)
+        self.validate_lifecycle_with_rows(sizes, self.source_limit())
     }
     fn validate_lifecycle_with_rows(&self, sizes: [usize; 3], row_limit: usize) -> Outcome<()> {
-        if self.ms146 && (!self.delivering() || self.application_query().is_none()) {
+        if self.ms146() && (!self.delivering() || self.application_query().is_none()) {
             return Err("ms146 requires delivery application profile".into());
         }
         if !self.delivering()
@@ -1056,7 +1052,7 @@ impl State {
             end: self.online_seed()?,
             xid: 0,
         };
-        let coverage_valid = if self.ms146 {
+        let coverage_valid = if self.ms146() {
             l.coverage.is_none() && l.coverage_count == Some(sizes[0])
         } else {
             l.coverage_count.is_none()
@@ -1085,7 +1081,8 @@ impl State {
                     .is_some_and(|f| !self.valid_failure(true, o.r3_cut, f))
             })
             || !coverage_valid
-            || sizes.into_iter().any(|n| n > row_limit)
+            || sizes[0] > row_limit
+            || sizes[1..].iter().any(|&n| n > ROWS)
             || l.rows.len() > ROWS
             || (l.active().is_none() && !l.empty_result())
             || (l.app.is_some() && (!l.rows.is_empty() || self.overlap.is_none()))
@@ -1094,6 +1091,13 @@ impl State {
                     || [o.r2.len(), o.r3.len(), o.r4.len(), o.r5.len()]
                         .into_iter()
                         .any(|n| n > ROWS)
+            })
+            || l.last.as_ref().is_some_and(|intent| {
+                if self.ms147 {
+                    intent.profile_plan != Some(Plan::Indexed)
+                } else {
+                    intent.profile_plan.is_some()
+                }
             })
         {
             return Err("invalid online binding".into());
@@ -1107,7 +1111,7 @@ impl State {
             let at = match &r.phase {
                 Phase::Pending(b) => {
                     b.validate_with_rows(r.start, self, row_limit)?;
-                    if !self.ms146 {
+                    if !self.ms146() {
                         let snap = b.snapshot.as_deref().ok_or("missing build snapshot")?;
                         let cov = l.coverage.as_deref().ok_or("missing legacy coverage")?;
                         if !replay(snap, b.tail.iter().map(|d| d.changes.as_slice()), cov) {
@@ -1167,7 +1171,7 @@ impl Boundary {
 }
 impl State {
     fn same_source(&self, prior: &Self, a: &Lifecycle, b: &Lifecycle) -> bool {
-        let same_coverage = if self.ms146 {
+        let same_coverage = if self.ms146() {
             b.coverage.is_none()
                 && a.coverage.is_none()
                 && b.coverage_count.is_some()
@@ -1178,7 +1182,7 @@ impl State {
                 && b.coverage.is_some()
                 && b.coverage == a.coverage
         };
-        self.ms146 == prior.ms146
+        (self.ms146, self.ms147) == (prior.ms146, prior.ms147)
             && a.query() == b.query()
             && b.source_revision == a.source_revision
             && same_coverage
@@ -1193,7 +1197,7 @@ impl State {
     }
 
     fn follows_source(&self, prior: &Self, a: &Lifecycle, b: &Lifecycle) -> bool {
-        if self.ms146 != prior.ms146 {
+        if (self.ms146, self.ms147) != (prior.ms146, prior.ms147) {
             return false;
         }
         let Some(advance) = self.sequence.0.checked_sub(prior.sequence.0) else {
@@ -1251,7 +1255,7 @@ impl State {
         if advance != 1 {
             return true;
         }
-        if self.ms146 {
+        if self.ms146() {
             matches!(
                 (a.coverage_count, b.coverage_count),
                 (Some(prev), Some(next)) if checked_apply_delta(prev, &self.receipt.2, next)
@@ -1271,7 +1275,7 @@ impl State {
         let (Some(a), Some(b)) = (&prior.lifecycle, &self.lifecycle) else {
             return false;
         };
-        if self.ms146 != prior.ms146
+        if (self.ms146, self.ms147) != (prior.ms146, prior.ms147)
             || b.before != a.parent()
             || b.delivery_revision != a.delivery_revision
             || a.active() == b.active() && a.replaced_plan != b.replaced_plan
@@ -1303,7 +1307,7 @@ impl State {
             && match &new.phase {
                 Phase::Pending(build) => {
                     build.tail.is_empty()
-                        && build.snapshot_len(self.ms146) == Some(self.wal_sizes[0])
+                        && build.snapshot_len(self.ms146()) == Some(self.wal_sizes[0])
                         && a.same_result(b)
                 }
                 Phase::Dropped => new.parent.is_some() && b.empty_result(),
@@ -1315,7 +1319,7 @@ impl State {
         let (Some(a), Some(b)) = (&prior.lifecycle, &self.lifecycle) else {
             return false;
         };
-        self.ms146 == prior.ms146
+        (self.ms146, self.ms147) == (prior.ms146, prior.ms147)
             && b.before == a.parent()
             && b.revision > a.revision
             && b.source_revision == a.source_revision
@@ -1332,9 +1336,10 @@ impl State {
 
     pub(super) fn matches_extension(&self, prior: &Self) -> bool {
         let (Some(a), Some(b)) = (&prior.lifecycle, &self.lifecycle) else {
-            return self.online() == prior.online() && self.ms146 == prior.ms146;
+            return self.online() == prior.online()
+                && (self.ms146, self.ms147) == (prior.ms146, prior.ms147);
         };
-        let coverage_step = if self.ms146 {
+        let coverage_step = if self.ms146() {
             matches!(
                 (a.coverage_count, b.coverage_count),
                 (Some(prev), Some(next)) if checked_apply_delta(prev, &self.receipt.2, next)
@@ -1346,7 +1351,7 @@ impl State {
                     if replay(prev, std::iter::once(self.receipt.2.as_slice()), next)
             )
         };
-        if self.ms146 != prior.ms146
+        if (self.ms146, self.ms147) != (prior.ms146, prior.ms147)
             || a.query() != b.query()
             || a.replaced_plan != b.replaced_plan
             || b.before != a.parent()
@@ -1375,7 +1380,7 @@ impl State {
                 }) && *at == self.boundary()
             }
             Phase::Pending(after) => {
-                after.extends(before, self.ms146)
+                after.extends(before, self.ms146())
                     && after.tail.split_last().is_some_and(|(last, prefix)| {
                         prefix.len() == before.tail.len()
                             && last.parent == prior.cut
@@ -1507,7 +1512,7 @@ impl State {
         profile: Option<(usize, usize)>,
     ) -> Outcome<()> {
         let point = self.boundary();
-        let ms146 = self.ms146;
+        let ms146 = self.ms146();
         let l = self.lifecycle.as_mut().ok_or("no lifecycle")?;
         let r = l.last.as_ref().ok_or("no operation")?;
         let Phase::Pending(b) = &r.phase else {
@@ -1579,7 +1584,8 @@ impl State {
         Err("catchup limit".into())
     }
     pub(in crate::native) fn run_step(&mut self, epoch: u64, drain: bool) -> Outcome<bool> {
-        self.run_step_with_profile(epoch, drain, None)
+        let profile = self.ms147.then_some((MS147_SOURCE_ROWS, MS147_TURN));
+        self.run_step_with_profile(epoch, drain, profile)
     }
     fn run_step_with_profile(
         &mut self,
@@ -1631,7 +1637,7 @@ impl State {
     }
 
     pub(in crate::native) fn select(&mut self, cmd: Control, epoch: u64) -> Outcome<()> {
-        self.select_with_profile(cmd, epoch, false)
+        self.select_with_profile(cmd, epoch, self.ms147)
     }
     fn select_with_profile(&mut self, cmd: Control, epoch: u64, ms147: bool) -> Outcome<()> {
         if !matches!(self.decide(cmd, epoch), Decision::Start | Decision::Finish) {
@@ -1653,7 +1659,7 @@ impl State {
                         app.clear();
                     }
                     Phase::Dropped
-                } else if self.ms146 {
+                } else if self.ms146() {
                     l.snapshot = self.images.values().cloned().collect();
                     Phase::Pending(Build {
                         started_ms: clock().ok_or("clock unavailable")?,
@@ -1674,7 +1680,6 @@ impl State {
                     parent,
                     start: at,
                     phase,
-                    #[cfg(test)]
                     profile_plan: ms147.then_some(Plan::Indexed),
                 });
             }
@@ -1807,7 +1812,7 @@ impl State {
         batch: &mut WriteBatch,
         batch_rows: &mut usize,
     ) -> Outcome<()> {
-        if !self.ms146 {
+        if !self.ms146() {
             return Ok(());
         }
         let Some(l) = &self.lifecycle else {
@@ -1819,7 +1824,7 @@ impl State {
         let op_id = l.id().0;
         if op_id == 0
             || l.before.operation != l.id()
-            || l.snapshot.len() > ROWS
+            || l.snapshot.len() > self.source_limit()
             || l.snapshot.windows(2).any(|w| w[0].key() >= w[1].key())
         {
             return Err("invalid snapshot tombstone handoff".into());
@@ -1845,7 +1850,7 @@ impl State {
         let mut put_bytes = head_bytes;
         count_batch_row(&mut batch_rows)?;
         batch.put(b"0head", bytes);
-        if self.ms146
+        if self.ms146()
             && let Some(l) = &self.lifecycle
         {
             if !l.before.pending
@@ -1855,7 +1860,7 @@ impl State {
                 if op_id == 0
                     || !b.tail.is_empty()
                     || Some(l.snapshot.len()) != b.snapshot_count
-                    || l.snapshot.len() > ROWS
+                    || l.snapshot.len() > self.source_limit()
                     || l.snapshot.windows(2).any(|w| w[0].key() >= w[1].key())
                 {
                     return Err("invalid build snapshot batch".into());

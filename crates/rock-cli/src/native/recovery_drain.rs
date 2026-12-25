@@ -257,17 +257,17 @@ async fn flush_owner(
     if db.snapshot()?.seq() != replayed {
         return Err("incomplete WAL replay".into());
     }
-    let ms146 = recovery_tail::ms146_path(path)?;
-    let state = State::restore_mode_ms146(db, engine, mode, ms146).await?;
+    let format = recovery_tail::path_format(path)?;
+    let state = State::restore_mode_ms146(db, engine, mode, format).await?;
     if state.binding_source().is_none()
         || state.online() != super::online_prefix(path)
-        || state.ms146() != ms146
+        || state.format()? != format
         || state.application_query() != super::application_query(&engine.schemas)?
     {
         return Err("source format mismatch".into());
     }
     drop(state);
-    let images = recovery_tail::capture(db, ms146).await?;
+    let images = recovery_tail::capture(db, format.keyed()).await?;
     // A run of empty fences alone cannot freeze a memtable. Advance just
     // the owner, leaving every input and publication key unchanged.
     let owner = db.get(b"owner").await?.ok_or("missing prior owner")?;

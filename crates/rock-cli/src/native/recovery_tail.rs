@@ -21,6 +21,7 @@ const MAX_BYTES: u64 = 48 << 20;
 const MAX_WAL_BYTES: u64 = 1 << 20;
 // Three external indexed maps, the head, catalog and owner.
 pub(super) const MAX_BATCH_ROWS: usize = 3 * MAX_ROWS + 3;
+pub(super) const MS147_MAX_BATCH_ROWS: usize = 1_185;
 // Rust 1.100.1 B-trees have at most three levels and eleven comparisons per level here.
 const MAX_HEAD_COMPARE_STEPS: usize = 33;
 const MAX_LEGACY_HEAD_MAP_ITEMS: usize = 4 * MAX_ROWS;
@@ -550,7 +551,7 @@ fn charge_record(
                         counters.charge_read_work(head_preflight_work(value.len())?)?;
                         counters.charge_read_work(delivery_recovery_work(path, value.len())?)?;
                     }
-                    super::state::lifecycle::preflight::preflight(value, ms146)?;
+                    super::state::lifecycle::preflight::preflight(value, path_format(path)?)?;
                     if let Some(counters) = work.as_deref_mut() {
                         // Reverse up to 32 changes on 32 images and reconstruct up to 32 counts.
                         counters.charge_read_work(128 * MAX_HEAD_ENTRY_WORK + 32 * 32 * 32)?;
@@ -921,9 +922,13 @@ fn installation(path: &str) -> Outcome<&str> {
         .or_else(|| path.strip_prefix("ms130-v1/"))
         .or_else(|| path.strip_prefix("ms140-v2/"))
         .or_else(|| path.strip_prefix("ms146-v1/"))
+        .or_else(|| path.strip_prefix("ms147-v1/"))
         .filter(|installation| !installation.is_empty() && !installation.contains('/'))
         .ok_or("wrong store identity")?;
-    if path.starts_with("ms140-v2/direct-") || path.starts_with("ms146-v1/direct-") {
+    if path.starts_with("ms140-v2/direct-")
+        || path.starts_with("ms146-v1/direct-")
+        || path.starts_with("ms147-v1/direct-")
+    {
         return value
             .strip_prefix("direct-")
             .filter(|installation| !installation.is_empty())
@@ -933,11 +938,22 @@ fn installation(path: &str) -> Outcome<&str> {
 }
 
 pub(super) fn ms146_path(path: &str) -> Outcome<bool> {
-    if installation_suffix(path, "ms146-v1/") {
+    if installation_suffix(path, "ms146-v1/") || installation_suffix(path, "ms147-v1/") {
         Ok(true)
     } else {
         let _ = online_path(path)?;
         Ok(false)
+    }
+}
+
+pub(super) fn path_format(path: &str) -> Outcome<super::NativeFormat> {
+    if installation_suffix(path, "ms147-v1/") {
+        Ok(super::NativeFormat::Ms147)
+    } else if installation_suffix(path, "ms146-v1/") {
+        Ok(super::NativeFormat::Ms146)
+    } else {
+        let _ = online_path(path)?;
+        Ok(super::NativeFormat::Legacy)
     }
 }
 
@@ -948,6 +964,7 @@ fn online_path(path: &str) -> Outcome<bool> {
         || installation_suffix(path, "ms130-v1/")
         || installation_suffix(path, "ms140-v2/")
         || installation_suffix(path, "ms146-v1/")
+        || installation_suffix(path, "ms147-v1/")
     {
         Ok(true)
     } else {

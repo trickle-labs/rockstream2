@@ -10,6 +10,8 @@ const GEN_DOMAIN: &[u8] = b"rockstream/ms140/direct-generation/v1\0";
 const WRITE_DOMAIN: &[u8] = b"rockstream/ms140/direct-write/v1\0";
 const MS146_GEN_DOMAIN: &[u8] = b"rockstream/ms146/direct-generation/v1\0";
 const MS146_WRITE_DOMAIN: &[u8] = b"rockstream/ms146/direct-write/v1\0";
+const MS147_GEN_DOMAIN: &[u8] = b"rockstream/ms147/direct-generation/v1\0";
+const MS147_WRITE_DOMAIN: &[u8] = b"rockstream/ms147/direct-write/v1\0";
 const MAX_MUTATIONS: usize = 32;
 const MAX_BYTES: usize = 16 * 1024;
 const MAX_FRAME: usize = MAX_BYTES + 512;
@@ -66,6 +68,16 @@ pub(super) fn source_identity(installation: &str, ms146: bool) -> String {
     }
 }
 
+pub(super) fn source_identity_for_format(
+    installation: &str,
+    format: super::NativeFormat,
+) -> String {
+    match format {
+        super::NativeFormat::Ms147 => format!("direct-ms147:{installation}:1"),
+        _ => source_identity(installation, format.keyed()),
+    }
+}
+
 pub(super) fn generation_token(
     installation: &str,
     generation: u64,
@@ -85,6 +97,23 @@ fn generation_payload(installation: &str, generation: u64, ms146: bool) -> Vec<u
     append_string(&mut payload, installation);
     payload.extend_from_slice(&generation.to_be_bytes());
     payload
+}
+
+fn generation_payload_for_format(
+    installation: &str,
+    generation: u64,
+    format: super::NativeFormat,
+) -> Vec<u8> {
+    if format == super::NativeFormat::Ms147 {
+        let mut payload =
+            Vec::with_capacity(MS147_GEN_DOMAIN.len() + installation.len() + 16);
+        payload.extend_from_slice(MS147_GEN_DOMAIN);
+        append_string(&mut payload, installation);
+        payload.extend_from_slice(&generation.to_be_bytes());
+        payload
+    } else {
+        generation_payload(installation, generation, format.keyed())
+    }
 }
 
 fn check_generation(token: &str, installation: &str, generation: u64, ms146: bool) -> Outcome<()> {
@@ -151,6 +180,27 @@ fn receipt_payload(
     };
     let mut payload = Vec::with_capacity(domain.len() + installation.len() + 96);
     payload.extend_from_slice(domain);
+    append_string(&mut payload, installation);
+    payload.extend_from_slice(&generation.to_be_bytes());
+    payload.extend_from_slice(&receipt.sequence.to_be_bytes());
+    payload.extend_from_slice(&receipt.parent.0.to_be_bytes());
+    payload.extend_from_slice(&receipt.cut.0.to_be_bytes());
+    payload.extend_from_slice(&receipt.xid.to_be_bytes());
+    payload.extend_from_slice(&receipt.digest);
+    payload
+}
+
+fn receipt_payload_for_format(
+    installation: &str,
+    generation: u64,
+    receipt: &direct_state::Receipt,
+    format: super::NativeFormat,
+) -> Vec<u8> {
+    if format != super::NativeFormat::Ms147 {
+        return receipt_payload(installation, generation, receipt, format.keyed());
+    }
+    let mut payload = Vec::with_capacity(MS147_WRITE_DOMAIN.len() + installation.len() + 96);
+    payload.extend_from_slice(MS147_WRITE_DOMAIN);
     append_string(&mut payload, installation);
     payload.extend_from_slice(&generation.to_be_bytes());
     payload.extend_from_slice(&receipt.sequence.to_be_bytes());
