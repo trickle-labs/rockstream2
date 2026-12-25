@@ -177,7 +177,7 @@ pub(super) fn writer_settings(ms110: bool, path: &str) -> Settings {
 // that could compete with the mandatory owner flush or terminal WAL.
 struct OnlineScheduler(Box<dyn CompactionScheduler>);
 
-struct OnlineSupplier;
+pub(super) struct OnlineSupplier;
 
 #[cfg(test)]
 mod compaction_test;

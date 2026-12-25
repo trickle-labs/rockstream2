@@ -57,9 +57,22 @@ fn ms147_gate1_batch_and_version_counts() {
     };
     let ascii_bytes = encoded_bytes(&ascii);
     let escaped_bytes = encoded_bytes(&escaped);
+    const SOURCE_BYTES_MAX: usize = 64 << 10;
+    let source_bytes_admitted = |bytes: &[u8]| bytes.len() <= SOURCE_BYTES_MAX;
     eprintln!("ascii_source_bytes={ascii_bytes} escaped_source_bytes={escaped_bytes}");
-    assert!(ascii_bytes < 64 << 10);
-    assert!(escaped_bytes > 64 << 10);
+    assert!(ascii_bytes < SOURCE_BYTES_MAX);
+    assert!(escaped_bytes > SOURCE_BYTES_MAX);
+    assert!(source_bytes_admitted(&vec![0; SOURCE_BYTES_MAX]));
+    assert!(!source_bytes_admitted(&vec![0; SOURCE_BYTES_MAX + 1]));
+
+    const TURN: usize = 32;
+    const APPLY_WORK: usize = 2_048 * (33 * 32 + 3 * 12 * 64 + 512);
+    const VERIFY_WORK: usize = 128 * (33 * 32 + 3 * 12 * 64 + 512) + 1_024 * 32;
+    const TAIL: usize = 4;
+    assert!(
+        (SOURCE_ROWS.div_ceil(TURN) + TAIL) * APPLY_WORK + 2 * VERIFY_WORK
+            <= 4_000_000_000
+    );
 }
 
 #[test]
@@ -200,7 +213,12 @@ fn ms147_gate1_native_plan_work() -> Outcome<()> {
     assert!(sales_state.0 <= 1_184 && sales_state.1 < 8 << 20);
     assert!(filtered_state.0 <= 1_184 && filtered_state.1 < 8 << 20);
     let aggregate_byte_reservation =
-        2 * (8 << 20) + 4 * 1_024 * 512 + (2 << 20) + 4 * (512 << 10) + (4 << 20);
+        2 * (8 << 20)
+            + 4 * 1_024 * 512
+            + 4 * 1_024 * 864
+            + (2 << 20)
+            + 4 * (512 << 10)
+            + (4 << 20);
     assert!(aggregate_byte_reservation < 32 << 20);
     assert_eq!(
         sales
@@ -401,7 +419,7 @@ fn ms147_gate1_native_all_positive_and_skew() -> Outcome<()> {
         state_rows: 1_184,
         output_rows: 64,
         bytes: 8 << 20,
-        work: 4_000_000_000,
+        work: 1_500_000_000,
     };
     let customers: Vec<_> = (0..992)
         .map(|id| {
@@ -506,6 +524,184 @@ fn ms147_gate1_native_all_positive_and_skew() -> Outcome<()> {
     );
     assert!(sales.last_work() < limits.work);
     assert!(filtered.last_work() < limits.work);
+
+    let mut moved_sales =
+        JoinCountEngine::new(&plan, limits).map_err(|e| format!("move sales plan: {e:?}"))?;
+    let mut moved_filtered =
+        JoinCountEngine::new(&plan, limits).map_err(|e| format!("move filtered plan: {e:?}"))?;
+    moved_sales
+        .apply_bounded_work(Epoch(0), &customers, &orders, limits.work)
+        .map_err(|e| format!("move sales seed: {e:?}"))?;
+    moved_filtered
+        .apply_bounded_work(Epoch(0), &customers, &orders, limits.work)
+        .map_err(|e| format!("move filtered seed: {e:?}"))?;
+    let customer_moves = customers
+        .iter()
+        .take(32)
+        .enumerate()
+        .flat_map(|(id, (old, _))| {
+            let new = EngineRow::new(
+                &schemas[0].image,
+                vec![
+                    Value::BigInt(id as i64),
+                    Value::Text(format!("M{id:031}")),
+                ],
+            )
+            .unwrap();
+            [(old.clone(), -1), (new, 1)]
+        })
+        .collect::<Vec<_>>();
+    moved_sales
+        .apply_bounded_work(Epoch(1), &customer_moves, &Vec::new(), limits.work)
+        .map_err(|e| format!("move sales: {e:?}"))?;
+    moved_filtered
+        .apply_bounded_work(Epoch(1), &customer_moves, &Vec::new(), limits.work)
+        .map_err(|e| format!("move filtered: {e:?}"))?;
+    let moved_work = moved_sales
+        .last_work()
+        .checked_add(moved_filtered.last_work())
+        .ok_or("all-positive move work overflow")?;
+    eprintln!(
+        "native_all_positive_region_move_sales_work={} filtered_work={} total={moved_work}",
+        moved_sales.last_work(),
+        moved_filtered.last_work()
+    );
+    let moved_expected = (0..32)
+        .map(|id| {
+            (
+                EngineRow::new(
+                    plan.schema(),
+                    vec![
+                        Value::Text(format!("M{id:031}")),
+                        Value::BigInt(1),
+                        Value::Numeric(
+                            rock_core::scaled_numeric::ScaledNumeric::new(2.into(), 2).unwrap(),
+                        ),
+                    ],
+                )
+                .unwrap(),
+                1,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        moved_sales
+            .current_results()
+            .map_err(|e| format!("move sales results: {e:?}"))?,
+        moved_expected
+    );
+    assert_eq!(
+        moved_filtered
+            .current_results()
+            .map_err(|e| format!("move filtered results: {e:?}"))?,
+        moved_expected
+    );
+
+    let mut mixed_sales =
+        JoinCountEngine::new(&plan, limits).map_err(|e| format!("mixed sales plan: {e:?}"))?;
+    let mut mixed_filtered =
+        JoinCountEngine::new(&plan, limits).map_err(|e| format!("mixed filtered plan: {e:?}"))?;
+    mixed_sales
+        .apply_bounded_work(Epoch(0), &customers, &orders, limits.work)
+        .map_err(|e| format!("mixed sales seed: {e:?}"))?;
+    mixed_filtered
+        .apply_bounded_work(Epoch(0), &customers, &orders, limits.work)
+        .map_err(|e| format!("mixed filtered seed: {e:?}"))?;
+    let mixed_customers = customers
+        .iter()
+        .take(16)
+        .enumerate()
+        .flat_map(|(id, (old, _))| {
+            let new = EngineRow::new(
+                &schemas[0].image,
+                vec![
+                    Value::BigInt(id as i64),
+                    Value::Text(format!("M{id:031}")),
+                ],
+            )
+            .unwrap();
+            [(old.clone(), -1), (new, 1)]
+        })
+        .collect::<Vec<_>>();
+    let mixed_orders = orders
+        .iter()
+        .enumerate()
+        .skip(16)
+        .flat_map(|(id, (old, _))| {
+            let new = EngineRow::new(
+                &schemas[1].image,
+                vec![
+                    Value::BigInt(10_000 + id as i64),
+                    Value::BigInt(id as i64),
+                    Value::Decimal(amount),
+                ],
+            )
+            .unwrap();
+            [(old.clone(), -1), (new, 1)]
+        })
+        .collect::<Vec<_>>();
+    mixed_sales
+        .apply_bounded_work(
+            Epoch(1),
+            &mixed_customers,
+            &mixed_orders,
+            limits.work,
+        )
+        .map_err(|e| format!("mixed sales update: {e:?}"))?;
+    mixed_filtered
+        .apply_bounded_work(
+            Epoch(1),
+            &mixed_customers,
+            &mixed_orders,
+            limits.work,
+        )
+        .map_err(|e| format!("mixed filtered update: {e:?}"))?;
+    let mixed_work = mixed_sales
+        .last_work()
+        .checked_add(mixed_filtered.last_work())
+        .ok_or("mixed work overflow")?;
+    eprintln!(
+        "native_mixed_32_change_sales_work={} filtered_work={} total={mixed_work}",
+        mixed_sales.last_work(),
+        mixed_filtered.last_work()
+    );
+    let mut mixed_expected = Vec::new();
+    for id in 0..32 {
+        let region = if id < 16 {
+            format!("M{id:031}")
+        } else {
+            format!("R{id:031}")
+        };
+        mixed_expected.push((
+            EngineRow::new(
+                plan.schema(),
+                vec![
+                    Value::Text(region),
+                    Value::BigInt(1),
+                    Value::Numeric(
+                        rock_core::scaled_numeric::ScaledNumeric::new(2.into(), 2).unwrap(),
+                    ),
+                ],
+            )
+            .unwrap(),
+            1,
+        ));
+    }
+    mixed_expected.sort();
+    assert_eq!(
+        mixed_sales
+            .current_results()
+            .map_err(|e| format!("mixed sales results: {e:?}"))?,
+        mixed_expected
+    );
+    assert_eq!(
+        mixed_filtered
+            .current_results()
+            .map_err(|e| format!("mixed filtered results: {e:?}"))?,
+        mixed_expected
+    );
+    assert!(mixed_sales.last_work() < limits.work);
+    assert!(mixed_filtered.last_work() < limits.work);
     Ok(())
 }
 
@@ -525,6 +721,32 @@ async fn flush_bytes(
         })
         .build()
         .await?;
+    if pending_tail {
+        let mut seed = WriteBatch::new();
+        seed.put(b"0head", vec![b's'; 16 << 10]);
+        for id in 0..992 {
+            let row = Row::C(id as i64, region.clone());
+            seed.put(row.key(), serde_json::to_vec(&row)?);
+        }
+        for id in 0..32 {
+            let row = Row::O(10_000 + id as i64, id as i64, 2);
+            seed.put(row.key(), serde_json::to_vec(&row)?);
+            seed.put(
+                format!("S{:032}", id),
+                b"{\"count\":1,\"sum\":\"2\"}".as_slice(),
+            );
+            let mut paired = [b'P'; 9];
+            paired[1..].copy_from_slice(&(id as i64).to_be_bytes());
+            seed.put(paired, [2, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0]);
+        }
+        let handle = db.write(seed).await?;
+        db.flush().await?;
+        handle.await_durable().await?;
+        db.flush_with_options(FlushOptions {
+            flush_type: FlushType::MemTable,
+        })
+        .await?;
+    }
     let mut batch = WriteBatch::new();
     batch.put(b"0head", vec![b'h'; 96 << 10]);
     if chunked {
@@ -560,11 +782,12 @@ async fn flush_bytes(
         }
     }
     let handle = db.write(batch).await?;
+    db.flush().await?;
+    handle.await_durable().await?;
     db.flush_with_options(FlushOptions {
         flush_type: FlushType::MemTable,
     })
     .await?;
-    handle.await_durable().await?;
     if pending_tail {
         for tail in 0..4 {
             let mut data = WriteBatch::new();
@@ -581,13 +804,18 @@ async fn flush_bytes(
             }
             data.put(b"0head", vec![b'h'; tail_head_bytes]);
             let handle = db.write(data).await?;
+            db.flush().await?;
+            handle.await_durable().await?;
             db.flush_with_options(FlushOptions {
                 flush_type: FlushType::MemTable,
             })
             .await?;
-            handle.await_durable().await?;
         }
     }
+    db.flush_with_options(FlushOptions {
+        flush_type: FlushType::MemTable,
+    })
+    .await?;
     let objects: Vec<_> = store
         .list(Some(&Path::from(PROBE_PATH)))
         .try_collect()
@@ -602,10 +830,8 @@ async fn flush_bytes(
             if location.contains("wal/") {
                 max_wal = max_wal.max(size);
             }
-            if !location.contains("wal/") {
-                if location.ends_with(".sst") {
-                    max_l0 = max_l0.max(size);
-                }
+            if !location.contains("wal/") && location.ends_with(".sst") {
+                max_l0 = max_l0.max(size);
             }
         }
     }
@@ -640,6 +866,7 @@ async fn ms147_gate1_slate_sst_bytes() -> Outcome<()> {
     assert!(chunked_escaped < 256 << 10);
     assert!(pending_ascii_32k < 256 << 10);
     assert!(pending_ascii_32k_wal < 512 << 10);
+    assert!(pending_ascii_96k < 256 << 10);
     assert!(pending_ascii_96k_wal < 512 << 10);
     Ok(())
 }
@@ -647,7 +874,7 @@ async fn ms147_gate1_slate_sst_bytes() -> Outcome<()> {
 #[tokio::test]
 async fn ms147_gate2_open_compaction_bytes() -> Outcome<()> {
     let store = Arc::new(InMemory::new());
-    let path = "ms147-probe/open";
+    let path = "ms146-v1/ms147-open";
     let mut settings = crate::native::db::writer_settings(true, path);
     settings.compactor_options = None;
     let db = Db::builder(path.to_owned(), store.clone())
@@ -664,16 +891,24 @@ async fn ms147_gate2_open_compaction_bytes() -> Outcome<()> {
     for id in 0..32 {
         let row = Row::O(10_000 + id as i64, id as i64, 2);
         seed.put(row.key(), serde_json::to_vec(&row)?);
+        seed.put(
+            format!("S{:032}", id),
+            b"{\"count\":1,\"sum\":\"2\"}".as_slice(),
+        );
+        let mut paired = [b'P'; 9];
+        paired[1..].copy_from_slice(&(id as i64).to_be_bytes());
+        seed.put(paired, [2, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0]);
     }
     let handle = db.write(seed).await?;
+    db.flush().await?;
+    handle.await_durable().await?;
     db.flush_with_options(FlushOptions {
         flush_type: FlushType::MemTable,
     })
     .await?;
-    handle.await_durable().await?;
 
     let mut snapshot = WriteBatch::new();
-    snapshot.put(b"0head", vec![b'h'; 16 << 10]);
+    snapshot.put(b"0head", vec![b'h'; 96 << 10]);
     for id in 0..992 {
         let row = Row::C(id as i64, "R".repeat(32));
         snapshot.put(
@@ -689,11 +924,12 @@ async fn ms147_gate2_open_compaction_bytes() -> Outcome<()> {
         );
     }
     let handle = db.write(snapshot).await?;
+    db.flush().await?;
+    handle.await_durable().await?;
     db.flush_with_options(FlushOptions {
         flush_type: FlushType::MemTable,
     })
     .await?;
-    handle.await_durable().await?;
 
     for tail in 0..2 {
         let mut batch = WriteBatch::new();
@@ -701,13 +937,14 @@ async fn ms147_gate2_open_compaction_bytes() -> Outcome<()> {
             let row = Row::C(id as i64, format!("R{:031}", id + tail));
             batch.put(row.key(), serde_json::to_vec(&row)?);
         }
-        batch.put(b"0head", vec![b'h'; 16 << 10]);
+        batch.put(b"0head", vec![b'h'; 96 << 10]);
         let handle = db.write(batch).await?;
+        db.flush().await?;
+        handle.await_durable().await?;
         db.flush_with_options(FlushOptions {
             flush_type: FlushType::MemTable,
         })
         .await?;
-        handle.await_durable().await?;
     }
     db.close().await?;
 
@@ -723,7 +960,9 @@ async fn ms147_gate2_open_compaction_bytes() -> Outcome<()> {
         .compactor_options
         .take()
         .ok_or("missing compactor options")?;
-    let compactor = CompactorBuilder::new(path.to_owned(), store.clone()).with_options(options);
+    let compactor = CompactorBuilder::new(path.to_owned(), store.clone())
+        .with_options(options)
+        .with_scheduler_supplier(Arc::new(crate::native::db::OnlineSupplier));
     let reopened = Db::builder(path.to_owned(), store.clone())
         .with_settings(reopen_settings)
         .with_compactor_builder(compactor)

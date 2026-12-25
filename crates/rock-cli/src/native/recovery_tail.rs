@@ -1638,20 +1638,39 @@ pub(super) mod tests {
                     .ok_or("selected head work overflow")?,
             );
         }
+        let mut owner_work = 0usize;
+        for versions_seen in 1..=ONLINE_VERSIONS {
+            owner_work = owner_work
+                .checked_add(record_recovery_work(5, 80, versions_seen)?)
+                .ok_or("owner recovery work overflow")?;
+        }
         one_selected_pass = one_selected_pass
             .checked_add(worst_head_pass)
+            .and_then(|n| n.checked_add(owner_work))
+            .and_then(|n| n.checked_add(48 << 20))
             .ok_or("selected total work overflow")?;
+        let restore_records = 2_115usize
+            .checked_mul(super::super::state::record_restore_work(18, 1_024)?)
+            .ok_or("restore record work overflow")?;
+        let restore_fixed = super::super::state::head_restore_work(96 << 10)?
+            .checked_add(restore_records)
+            .and_then(|n| n.checked_add(super::super::state::lifecycle::activation_work(false).ok()?))
+            .and_then(|n| n.checked_add(super::super::subscription::TURN_WORK))
+            .and_then(|n| n.checked_add(100_000_000))
+            .ok_or("restore fixed work overflow")?;
         let dual_kernel_hydration = 395_502_396usize;
         let total = one_selected_pass
             .checked_mul(2)
             .and_then(|work| work.checked_add(dual_kernel_hydration))
+            .and_then(|work| work.checked_add(restore_fixed))
             .ok_or("recovery drain work overflow")?;
         eprintln!(
             "one_selected_pass_work={one_selected_pass} worst_head_pass={worst_head_pass} \
+             restore_fixed={restore_fixed} \
              dual_kernel_hydration={dual_kernel_hydration} \
              double_selected_with_hydration={total}"
         );
-        assert!(total < 4_000_000_000);
+        assert!(total < 2_000_000_000);
         Ok(())
     }
 
