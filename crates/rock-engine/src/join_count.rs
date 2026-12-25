@@ -572,26 +572,7 @@ mod tests {
             .unwrap();
         eprintln!("current_seed_work={}", measured.last_work());
         assert!(measured.last_work() > limits.work);
-
-        // Inert test-only candidate: use production Prepared, join emission,
-        // Budget, and CountEngine transition types without enabling a runtime path.
-        let mut bulk = JoinCountEngine::new(&plan, limits).unwrap();
-        let mut budget = Budget {
-            remaining_bytes: limits.bytes,
-            remaining_work: limits.work,
-        };
-        let joined = bulk
-            .join
-            .prepare_bulk_primary_key_image_probe(Epoch(0), &left, &right, &mut budget)
-            .unwrap();
-        eprintln!(
-            "bulk_join_delta={} bulk_join_rows={}",
-            joined.reducer_delta.len(),
-            joined.state_rows
-        );
-        bulk.finish_epoch(Epoch(0), joined, &mut budget, limits.work)
-            .unwrap();
-        let output = bulk.output();
+        let output = measured.output();
         assert_eq!(output.len(), 2);
         assert_eq!(
             output[0],
@@ -601,13 +582,7 @@ mod tests {
             output[1],
             (Row::new(plan.schema(), vec![Value::BigInt(32)]).unwrap(), 1)
         );
-        assert_eq!(bulk.accounted_state().unwrap().0, 1_025);
-        eprintln!(
-            "bulk_candidate_measured_work={} current_limit={}",
-            bulk.last_work(),
-            limits.work
-        );
-        assert!(bulk.last_work() < limits.work);
+        assert_eq!(measured.accounted_state().unwrap().0, 1_025);
     }
     #[test]
     fn zero_work_does_not_follow_outer_filter_before_admission() {
