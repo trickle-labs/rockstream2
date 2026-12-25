@@ -1606,6 +1606,28 @@ pub(super) mod tests {
 
     const PATH: &str = "ms110-v3/test";
 
+    #[test]
+    fn ms147_gate2_worst_recovery_work_probe() -> Outcome<()> {
+        let mut one_selected_pass = 0usize;
+        for versions_seen in 1..=ONLINE_VERSIONS {
+            one_selected_pass = one_selected_pass
+                .checked_add(record_recovery_work(18, 1_024, versions_seen)?)
+                .ok_or("recovery work probe overflow")?;
+        }
+        let dual_kernel_hydration = 395_502_396usize;
+        let total = one_selected_pass
+            .checked_mul(2)
+            .and_then(|work| work.checked_add(dual_kernel_hydration))
+            .ok_or("recovery drain work overflow")?;
+        eprintln!(
+            "one_selected_pass_work={one_selected_pass} \
+             dual_kernel_hydration={dual_kernel_hydration} \
+             double_selected_with_hydration={total}"
+        );
+        assert!(total < 4_000_000_000);
+        Ok(())
+    }
+
     async fn open(store: Arc<dyn ObjectStore>) -> Outcome<Db> {
         Ok(Db::builder(PATH, store)
             .with_settings(Settings {
