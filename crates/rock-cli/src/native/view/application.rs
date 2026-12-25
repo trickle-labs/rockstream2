@@ -122,6 +122,16 @@ impl Application {
         self.rows.is_empty() && self.totals.is_empty()
     }
 
+    #[cfg(test)]
+    pub(super) fn fill_rows_to_limit(&mut self) {
+        let mut i = 100usize;
+        while self.rows.len() < MAX_CURRENT_ROWS {
+            self.rows.push((Output::Region(format!("F{i}")), 1));
+            i += 1;
+        }
+        self.rows.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+
     pub(in crate::native) fn cells(&self) -> Vec<(Vec<Value>, i64)> {
         self.rows.iter().map(|(r, w)| (r.cells(), *w)).collect()
     }
@@ -313,7 +323,10 @@ impl Application {
         Ok(())
     }
 
-    fn not_in_flags(source: &View, access: &mut Access) -> Outcome<(bool, bool)> {
+    pub(in crate::native) fn not_in_flags(
+        source: &View,
+        access: &mut Access,
+    ) -> Outcome<(bool, bool)> {
         if let Some(index) = &source.order_index {
             access.probes = access.probes.checked_add(1).ok_or("NOT IN null probe")?;
             Ok((
@@ -335,31 +348,6 @@ impl Application {
             }
             Ok((has_orders, has_null))
         }
-    }
-
-    pub(in crate::native) fn include_not_in_global_changes(
-        &self,
-        before: &View,
-        after: &View,
-        keys: &mut BTreeSet<i64>,
-        access: &mut Access,
-    ) -> Outcome<()> {
-        if self.query != NotIn
-            || Self::not_in_flags(before, access)? == Self::not_in_flags(after, access)?
-        {
-            return Ok(());
-        }
-        for source in [before, after] {
-            access.visits = access
-                .visits
-                .checked_add(source.images.len())
-                .ok_or("NOT IN customer scan visits")?;
-            keys.extend(source.images.values().filter_map(|row| match row {
-                Row::C(id, _) => Some(*id),
-                Row::O(..) => None,
-            }));
-        }
-        Ok(())
     }
 
     fn not_in_endpoint(
