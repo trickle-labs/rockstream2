@@ -122,6 +122,16 @@ impl Application {
         self.rows.is_empty() && self.totals.is_empty()
     }
 
+    #[cfg(test)]
+    pub(super) fn fill_rows_to_limit(&mut self) {
+        let mut i = 100usize;
+        while self.rows.len() < MAX_CURRENT_ROWS {
+            self.rows.push((Output::Region(format!("F{i}")), 1));
+            i += 1;
+        }
+        self.rows.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+
     pub(in crate::native) fn cells(&self) -> Vec<(Vec<Value>, i64)> {
         self.rows.iter().map(|(r, w)| (r.cells(), *w)).collect()
     }

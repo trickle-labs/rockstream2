@@ -853,6 +853,14 @@ fn fixed_update_separates_bucket_visits_from_whole_image_copies() -> Outcome<()>
                     (Plan::Indexed, _) => 2 * usize::try_from(matches)?,
                 };
                 assert_eq!(view.access.copied_images, 0);
+                // Affected-key staging clones only the touched row (new + undo + apply;
+                // NotIn adds one pre-check apply and rollback), never unrelated images.
+                let expected_clones = if query == ApplicationQuery::NotIn {
+                    5
+                } else {
+                    3
+                };
+                assert_eq!(view.access.staged_row_clones, expected_clones);
                 assert_eq!(view.access.visits, expected);
                 if query == ApplicationQuery::NotIn {
                     let probes = match plan {
@@ -875,7 +883,7 @@ fn fixed_update_separates_bucket_visits_from_whole_image_copies() -> Outcome<()>
 }
 
 #[test]
-fn failed_apply_leaves_view_unchanged_without_cloning() -> Outcome<()> {
+fn failed_apply_validation_leaves_view_unchanged_without_cloning() -> Outcome<()> {
     for plan in [Plan::Scan, Plan::Indexed] {
         let mut view = View::application(plan, ApplicationQuery::RegionalSales);
         view.apply(&[
@@ -884,7 +892,8 @@ fn failed_apply_leaves_view_unchanged_without_cloning() -> Outcome<()> {
             change(None, Some(Row::O(1, 1, 100))),
         ])?;
         let before = view.clone();
-        // Valid first mutation followed by invalid old image must roll back completely.
+        // Validation-loop failures: invalid old image and duplicate insert.
+        // Post-apply rollback paths are exercised directly in view.rs unit tests.
         let err = view.apply(&[
             change(Some(Row::O(1, 1, 100)), Some(Row::O(1, 1, 200))),
             change(
@@ -894,7 +903,6 @@ fn failed_apply_leaves_view_unchanged_without_cloning() -> Outcome<()> {
         ]);
         assert!(err.is_err());
         assert_eq!(view, before);
-        // Valid mutation followed by duplicate insert must also leave view intact.
         let dup = view.apply(&[
             change(
                 Some(Row::C(1, "West".into())),
