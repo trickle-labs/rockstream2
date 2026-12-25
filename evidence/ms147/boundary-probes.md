@@ -49,7 +49,7 @@ cargo test -p rock-cli --locked --offline \
 
 This probe does not prove:
 
-- exact kernel `init_work`/state bytes, the 1.5B/3B proposal's complete recovery margin, and first post-cold update parity under full native `Engine` conversion;
+- exact kernel `init_work`/state bytes and complete 1.5B/3B recovery margin through full native `Engine` conversion; the direct `JoinCountEngine` probe currently owns the measured seed, cold and legal-update evidence;
 - complete `recovery_tail` plus double-`selected()` work under the proposed aggregate profile ceiling;
 - open/compaction bytes for live C/O plus B state;
 - prospective version-ledger integration with SlateDB manifests and `ONLINE_L0 = 4`;
