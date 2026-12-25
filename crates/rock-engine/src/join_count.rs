@@ -576,8 +576,8 @@ mod tests {
         );
         assert!(measured.last_work() > limits.work);
 
-        // Inert candidate: measure a sorted/BTree bulk build without enabling
-        // any production format or bypassing engine admission.
+        // Inert hand-formula candidate. The sort executes, but comparisons are
+        // not instrumented and this does not construct or verify production state.
         let mut left_bulk = left
             .iter()
             .map(|(row, _)| {
@@ -601,7 +601,7 @@ mod tests {
         let bulk_work = (left_bulk.len() + right_bulk.len()) * depth * 11 * candidate_compare_bytes;
         let joined_work = left_bulk.len() + right_bulk.len() + 32;
         eprintln!(
-            "bulk_candidate_work={} current_limit={}",
+            "bulk_candidate_hand_work={} current_limit={}",
             bulk_work + joined_work,
             limits.work
         );

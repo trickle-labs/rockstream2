@@ -23,18 +23,18 @@ fn ms147_gate1_batch_and_version_counts() {
     assert_eq!(capture_with_owner, 2_115);
     assert!(capture_with_owner * 2 < 8_192);
     let max_ordinary_versions = 32 + 64 + PAIRED_ROWS + 1;
-    let seed_versions = seed;
-    let b_cycle_reservation = SOURCE_ROWS * 2 + 4 * max_ordinary_versions;
-    let after_one = seed_versions + b_cycle_reservation;
-    let after_two = after_one + b_cycle_reservation;
-    let after_three = after_two + b_cycle_reservation;
+    let seed_versions = seed - 1;
+    let control_cycle = b_control * 2 + 4 * max_ordinary_versions;
+    let inline_cycle = b_control + 4 * max_ordinary_versions + inline_cancel_wal;
+    let after_two = seed_versions + inline_cycle * 2;
+    let after_three = seed_versions + inline_cycle * 3;
     assert!(after_two <= 8_192);
     assert!(after_three > 8_192);
     eprintln!(
-        "version_debt_seed={seed_versions} cycle={b_cycle_reservation} \
+        "version_debt_seed={seed_versions} control_cycle={control_cycle} \
+         inline_cycle={inline_cycle} \
          after_two={after_two} after_three={after_three}"
     );
-    assert!(10_000 > 8_192);
 
     let ascii = "R".repeat(32);
     let escaped = "\u{1}".repeat(32);
@@ -88,7 +88,7 @@ async fn flush_bytes(region: String, chunked: bool) -> Outcome<(usize, usize)> {
             let mut key = vec![b'B'];
             key.extend_from_slice(&1u64.to_be_bytes());
             key.extend_from_slice(&(index as u32).to_be_bytes());
-            batch.put(key, chunk.to_vec());
+            batch.put(key, chunk);
         }
     } else {
         for id in 0..992 {
