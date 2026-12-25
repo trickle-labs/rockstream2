@@ -1614,13 +1614,40 @@ pub(super) mod tests {
                 .checked_add(record_recovery_work(18, 1_024, versions_seen)?)
                 .ok_or("recovery work probe overflow")?;
         }
+        let mut worst_head_pass = 0usize;
+        for (bytes, count) in [
+            (8 << 10, 128usize),
+            (16 << 10, 64),
+            (32 << 10, 32),
+            (64 << 10, 16),
+            (96 << 10, 10),
+        ] {
+            let per_head = head_preflight_work(bytes)?
+                .checked_mul(2)
+                .and_then(|n| n.checked_add(delivery_recovery_work("ms140-v2/test", bytes).ok()?))
+                .and_then(|n| n.checked_add(128 * MAX_HEAD_ENTRY_WORK + 32 * 32 * 32))
+                .and_then(|n| n.checked_add(32 * MAX_HEAD_ENTRY_WORK))
+                .and_then(|n| n.checked_add(head_recovery_work(bytes, 160).ok()?))
+                .and_then(|n| n.checked_add(version_entry_work(5, ONLINE_VERSIONS - 1).ok()?))
+                .and_then(|n| n.checked_add((ONLINE_VERSIONS * 2).checked_mul(32)?))
+                .and_then(|n| n.checked_add(head_match_work(bytes, bytes, false).ok()?))
+                .ok_or("head recovery work overflow")?;
+            worst_head_pass = worst_head_pass.max(
+                per_head
+                    .checked_mul(count)
+                    .ok_or("selected head work overflow")?,
+            );
+        }
+        one_selected_pass = one_selected_pass
+            .checked_add(worst_head_pass)
+            .ok_or("selected total work overflow")?;
         let dual_kernel_hydration = 395_502_396usize;
         let total = one_selected_pass
             .checked_mul(2)
             .and_then(|work| work.checked_add(dual_kernel_hydration))
             .ok_or("recovery drain work overflow")?;
         eprintln!(
-            "one_selected_pass_work={one_selected_pass} \
+            "one_selected_pass_work={one_selected_pass} worst_head_pass={worst_head_pass} \
              dual_kernel_hydration={dual_kernel_hydration} \
              double_selected_with_hydration={total}"
         );

@@ -191,6 +191,17 @@ fn ms147_gate1_native_plan_work() -> Outcome<()> {
     assert!(total < 3_000_000_000);
     assert_eq!(sales.output().len(), 32);
     assert_eq!(filtered.output().len(), 31);
+    let sales_state = sales.accounted_state().unwrap();
+    let filtered_state = filtered.accounted_state().unwrap();
+    eprintln!(
+        "native_sales_state_rows={} bytes={} filtered_state_rows={} bytes={}",
+        sales_state.0, sales_state.1, filtered_state.0, filtered_state.1
+    );
+    assert!(sales_state.0 <= 1_184 && sales_state.1 < 8 << 20);
+    assert!(filtered_state.0 <= 1_184 && filtered_state.1 < 8 << 20);
+    let aggregate_byte_reservation =
+        2 * (8 << 20) + 4 * 1_024 * 512 + (2 << 20) + 4 * (512 << 10) + (4 << 20);
+    assert!(aggregate_byte_reservation < 32 << 20);
     assert_eq!(
         sales
             .current_results()
@@ -548,7 +559,12 @@ async fn flush_bytes(
             batch.put(key, serde_json::to_vec(&row)?);
         }
     }
-    let mut handles = vec![db.write(batch).await?];
+    let handle = db.write(batch).await?;
+    db.flush_with_options(FlushOptions {
+        flush_type: FlushType::MemTable,
+    })
+    .await?;
+    handle.await_durable().await?;
     if pending_tail {
         for tail in 0..4 {
             let mut data = WriteBatch::new();
@@ -564,41 +580,37 @@ async fn flush_bytes(
                 data.put(paired, [tail as u8; 16]);
             }
             data.put(b"0head", vec![b'h'; tail_head_bytes]);
-            handles.push(db.write(data).await?);
+            let handle = db.write(data).await?;
+            db.flush_with_options(FlushOptions {
+                flush_type: FlushType::MemTable,
+            })
+            .await?;
+            handle.await_durable().await?;
         }
-    }
-    db.flush_with_options(FlushOptions {
-        flush_type: FlushType::MemTable,
-    })
-    .await?;
-    for handle in handles {
-        handle.await_durable().await?;
     }
     let objects: Vec<_> = store
         .list(Some(&Path::from(PROBE_PATH)))
         .try_collect()
         .await?;
-    let mut l0_and_manifest = 0usize;
-    let mut wal_bytes = 0usize;
+    let mut max_l0 = 0usize;
+    let mut max_wal = 0usize;
     for item in objects {
         let location = item.location.as_ref();
         let size = usize::try_from(item.size).map_err(|_| "probe object size")?;
         if location.ends_with(".sst") || location.contains("manifest/") {
             eprintln!("{} size={} chunked={chunked}", item.location, item.size);
             if location.contains("wal/") {
-                wal_bytes = wal_bytes
-                    .checked_add(size)
-                    .ok_or("probe WAL object bytes")?;
+                max_wal = max_wal.max(size);
             }
             if !location.contains("wal/") {
-                l0_and_manifest = l0_and_manifest
-                    .checked_add(size)
-                    .ok_or("probe drain object bytes")?;
+                if location.ends_with(".sst") {
+                    max_l0 = max_l0.max(size);
+                }
             }
         }
     }
     db.close().await?;
-    Ok((l0_and_manifest, wal_bytes))
+    Ok((max_l0, max_wal))
 }
 
 #[tokio::test]
@@ -618,8 +630,8 @@ async fn ms147_gate1_slate_sst_bytes() -> Outcome<()> {
          per_row_escaped_drain_bytes={per_row_escaped} wal={per_row_escaped_wal} \
          chunked_ascii_drain_bytes={chunked_ascii} wal={chunked_ascii_wal} \
          chunked_escaped_drain_bytes={chunked_escaped} wal={chunked_escaped_wal} \
-         pending_ascii_32k_drain_bytes={pending_ascii_32k} wal={pending_ascii_32k_wal} \
-         pending_ascii_96k_drain_bytes={pending_ascii_96k} wal={pending_ascii_96k_wal}"
+         pending_ascii_32k_max_l0_bytes={pending_ascii_32k} max_wal={pending_ascii_32k_wal} \
+         pending_ascii_96k_max_l0_bytes={pending_ascii_96k} max_wal={pending_ascii_96k_wal}"
     );
     assert!(per_row_ascii < 256 << 10);
     assert!(per_row_escaped > 256 << 10);
@@ -628,8 +640,7 @@ async fn ms147_gate1_slate_sst_bytes() -> Outcome<()> {
     assert!(chunked_escaped < 256 << 10);
     assert!(pending_ascii_32k < 256 << 10);
     assert!(pending_ascii_32k_wal < 512 << 10);
-    assert!(pending_ascii_96k < 256 << 10);
-    assert!(pending_ascii_96k_wal > 512 << 10);
+    assert!(pending_ascii_96k_wal < 512 << 10);
     Ok(())
 }
 

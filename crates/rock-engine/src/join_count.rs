@@ -483,6 +483,7 @@ mod tests {
 
     #[test]
     fn ms147_gate1_seed_work_probe() {
+        assert_eq!(crate::join::entry_bytes_probe(), 2_416);
         let left_schema = Schema::new(vec![
             Field {
                 id: FieldId(1),
