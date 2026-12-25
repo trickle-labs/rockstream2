@@ -138,6 +138,10 @@ impl Counters {
         }
     }
 
+    pub(super) fn set_work_budget(&mut self, work_budget: usize) {
+        self.work_budget = work_budget;
+    }
+
     pub fn begin_work(&mut self) {
         self.begin_work_with_limit(self.work_budget);
     }

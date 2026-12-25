@@ -21,7 +21,6 @@ pub(super) async fn checkpoint(db: &slatedb::Db) -> Outcome<()> {
     Ok(())
 }
 
-#[cfg(test)]
 pub(super) async fn profile_build_checkpoint(db: &slatedb::Db) -> Outcome<()> {
     db.flush_with_options(slatedb::config::FlushOptions {
         flush_type: slatedb::config::FlushType::MemTable,
@@ -53,7 +52,11 @@ pub(super) async fn cancel(a: &Authority, s: &mut State, reason: Reason) -> Outc
 
 pub(super) async fn recover(a: &Authority, s: &mut State) -> Outcome<()> {
     if s.pending() {
-        let funded = bounded("recover build", a.admit_pending()).await?;
+        let funded = bounded("recover build", a.admit_pending()).await?
+            && a.admit_ms147_pending_extension(
+                s.pending_tail_len().unwrap_or(0),
+                s.pending_snapshot_count().unwrap_or(0),
+            )?;
         if s.expired() || !funded {
             s.abort_view(if s.expired() {
                 Reason::Timeout
@@ -110,20 +113,32 @@ pub(super) async fn command(a: &Authority, s: &mut State, c: Control) -> Outcome
             } else {
                 bounded("view checkpoint", checkpoint(&a.db)).await?;
             }
+            if !a.admit_ms147_build(s.source_rows())? {
+                return Ok(refused);
+            }
             if !bounded("build admission", a.admit_pending()).await? {
                 return Ok(refused);
             }
             s.select(c, a.epoch)?;
             commit(a, s, BatchKind::Build).await?;
+            if s.ms147() {
+                bounded("ms147 build checkpoint", profile_build_checkpoint(&a.db)).await?;
+                a.check()?;
+            }
         }
         Decision::Finish => {
             if s.pending() {
                 a.terminal_wal()?;
-            } else if s.delivering() {
-                bounded("drop admission", super::subscription::barrier(a)).await?;
             } else {
-                bounded("drop admission", a.admit()).await?;
-                bounded("view checkpoint", checkpoint(&a.db)).await?;
+                if !a.admit_ms147_control()? {
+                    return Ok(refused);
+                }
+                if s.delivering() {
+                    bounded("drop admission", super::subscription::barrier(a)).await?;
+                } else {
+                    bounded("drop admission", a.admit()).await?;
+                    bounded("view checkpoint", checkpoint(&a.db)).await?;
+                }
             }
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
             if matches!(c, Control::Activate(..)) {

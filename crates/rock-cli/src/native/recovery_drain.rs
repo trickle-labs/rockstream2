@@ -267,7 +267,7 @@ async fn flush_owner(
         return Err("source format mismatch".into());
     }
     drop(state);
-    let images = recovery_tail::capture(db, format.keyed()).await?;
+    let images = recovery_tail::capture(db, format).await?;
     // A run of empty fences alone cannot freeze a memtable. Advance just
     // the owner, leaving every input and publication key unchanged.
     let owner = db.get(b"owner").await?.ok_or("missing prior owner")?;

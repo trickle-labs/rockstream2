@@ -126,19 +126,34 @@ impl NativeFormat {
         matches!(self, Self::Ms146 | Self::Ms147)
     }
 
-    pub(super) fn source_rows(self) -> usize {
+    pub(super) fn online_source_rows(self) -> usize {
         match self {
-            Self::Ms147 => 1_024,
-            _ => lifecycle_source_rows(self),
+            Self::Ms147 => state::MS147_SOURCE_ROWS,
+            Self::Legacy | Self::Ms146 => state::lifecycle::ROWS,
         }
     }
-}
 
-fn lifecycle_source_rows(format: NativeFormat) -> usize {
-    if format.keyed() {
-        state::lifecycle::ROWS
-    } else {
-        state::MAX_ROWS
+    pub(super) fn max_state_rows(self, online: bool) -> usize {
+        match self {
+            Self::Ms147 => state::MS147_SOURCE_ROWS,
+            Self::Ms146 => state::lifecycle::ROWS,
+            Self::Legacy if online => state::lifecycle::ROWS,
+            Self::Legacy => state::MAX_ROWS,
+        }
+    }
+
+    pub(super) fn max_batch_rows(self) -> usize {
+        match self {
+            Self::Ms147 => recovery_tail::MS147_MAX_BATCH_ROWS,
+            Self::Legacy | Self::Ms146 => recovery_tail::MAX_BATCH_ROWS,
+        }
+    }
+
+    pub(super) fn max_capture_rows(self) -> usize {
+        match self {
+            Self::Ms147 => recovery_tail::MS147_MAX_CAPTURE_ROWS,
+            Self::Legacy | Self::Ms146 => recovery_tail::MAX_BATCH_ROWS - 1,
+        }
     }
 }
 
@@ -375,10 +390,7 @@ pub(super) fn parse_ms147_profile(
     match value {
         Err(env::VarError::NotPresent) => Ok(false),
         Ok(value) if value == "1" => {
-            if !delivering
-                || !has_query
-                || !matches!(ms146, Err(env::VarError::NotPresent))
-            {
+            if !delivering || !has_query || !matches!(ms146, Err(env::VarError::NotPresent)) {
                 return Err("invalid ms147 profile".into());
             }
             Ok(true)
@@ -387,7 +399,7 @@ pub(super) fn parse_ms147_profile(
     }
 }
 
-fn native_format(query: Option<rock_sql::ApplicationQuery>) -> Outcome<NativeFormat> {
+pub(super) fn native_format(query: Option<rock_sql::ApplicationQuery>) -> Outcome<NativeFormat> {
     let ms147 = parse_ms147_profile(
         env::var("ROCKSTREAM_NATIVE_MS147"),
         subscription::enabled(),
@@ -578,10 +590,15 @@ async fn start(
     if keyed && (overlap != Some(5) || replacement.is_some()) {
         return Err("invalid keyed profile".into());
     }
-    let new_engine = |limits| -> Outcome<Engine<'_>> {
+    let startup_work_budget = if format == NativeFormat::Ms147 && !fresh {
+        MS147_RECOVERY_WORK
+    } else {
+        aggregate_limits(format).work
+    };
+    let new_engine = |limits, work_budget| -> Outcome<Engine<'_>> {
         Ok(Engine {
             sales: JoinCountEngine::new(&plan, limits).map_err(|_| "W1-G plan")?,
-            counters: counters::Counters::with_work_budget(aggregate_limits(format).work),
+            counters: counters::Counters::with_work_budget(work_budget),
             filtered: if overlap == Some(5) {
                 Some(JoinCountEngine::new(&plan, limits).map_err(|_| "W1-G plan")?)
             } else {
@@ -599,7 +616,7 @@ async fn start(
     } else {
         LIMITS
     };
-    let mut engine = new_engine(limits)?;
+    let mut engine = new_engine(limits, startup_work_budget)?;
     let online = online_profile()?;
     if online {
         engine.counters.begin_work();
@@ -647,11 +664,11 @@ async fn start(
                     bytes: 0,
                     changes: Vec::new(),
                 },
-                direct::source_identity_for_format(bucket, format),
+                direct::source_identity(bucket, format),
             )
         } else {
             let (source, tx, id) = if authority.ms110() {
-                Source::bootstrap_native(snapshot_gate)?
+                Source::bootstrap_native_for_format(format, snapshot_gate)?
             } else {
                 Source::bootstrap(snapshot_gate)?
             };
@@ -745,11 +762,15 @@ async fn start(
     if online {
         state.record_activation_work(engine.counters.work_spent())?;
         engine.counters.finish_activation();
+        engine
+            .counters
+            .set_work_budget(aggregate_limits(format).work);
     }
     let seed_rows = state.batch_rows();
+    let seed_wal_rows = state.wal_rows();
     bounded(
         "authority.commit",
-        authority.commit(seed, BatchKind::Owner, seed_rows),
+        authority.commit_with_wal_rows(seed, BatchKind::Owner, seed_rows, seed_wal_rows),
     )
     .await?;
     bounded("authority.activate", authority.activate()).await?;
@@ -771,7 +792,9 @@ async fn start(
         let init_work = engine.init_work()?;
         let mut counters = std::mem::take(&mut engine.counters);
         drop(engine);
-        engine = construct_after_seed(&mut counters, init_work, || new_engine(limits))?;
+        engine = construct_after_seed(&mut counters, init_work, || {
+            new_engine(limits, aggregate_limits(format).work)
+        })?;
         if engine.take_init_work()? != init_work {
             return Err("engine initialization work changed".into());
         }
@@ -971,7 +994,7 @@ async fn serve(
                 "generation_token":direct::generation_token(
                     state.direct_installation().ok_or("missing direct installation")?,
                     state.direct_generation()?,
-                    state.ms146(),
+                    state.format()?,
                 )?,
             })
         } else {
@@ -1173,17 +1196,27 @@ async fn serve(
                 return Err("pending timeout".into());
             }
 
-            if state.pending() && !bounded("extend build", authority.admit_pending()).await? {
-                state.abort_view(state::lifecycle::Reason::Capacity)?;
-                let (batch, rows, head_bytes, put_bytes) = state.control_batch_measured()?;
-                bounded(
-                    "cancel under pressure",
-                    authority.commit(batch, BatchKind::Cancel, rows),
-                )
-                .await?;
-                authority.record_control_bytes(head_bytes, put_bytes)?;
+            if state.pending() {
+                let pending_ok = bounded("extend build", authority.admit_pending()).await?
+                    && authority.admit_ms147_pending_extension(
+                        state.pending_tail_len().unwrap_or(0),
+                        state.pending_snapshot_count().unwrap_or(0),
+                    )?;
+                if !pending_ok {
+                    state.abort_view(state::lifecycle::Reason::Capacity)?;
+                    let (batch, rows, head_bytes, put_bytes) = state.control_batch_measured()?;
+                    bounded(
+                        "cancel under pressure",
+                        authority.commit(batch, BatchKind::Cancel, rows),
+                    )
+                    .await?;
+                    authority.record_control_bytes(head_bytes, put_bytes)?;
+                }
             }
             if !state.pending() {
+                if !authority.admit_ms147_ordinary_data()? {
+                    return Err("MS-147 recovery version reserve".into());
+                }
                 if state.delivering() {
                     bounded("source admission", subscription::barrier(authority)).await?;
                 } else {
@@ -1208,9 +1241,10 @@ async fn serve(
             }
             // No selection or feedback between private evaluation and durable commit.
             let batch_rows = state.batch_rows();
+            let wal_rows = state.wal_rows();
             bounded(
                 "authority.commit",
-                authority.commit(batch, BatchKind::Data, batch_rows),
+                authority.commit_with_wal_rows(batch, BatchKind::Data, batch_rows, wal_rows),
             )
             .await?;
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]

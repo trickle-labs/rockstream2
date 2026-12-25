@@ -1984,44 +1984,44 @@ impl Budget {
         } else {
             post_owner_tail.saturating_sub(u64::try_from(current.objects)?)
         };
+        let max_batch_rows = {
+            let ledger = self.ledger.lock().map_err(|_| "storage accounting")?;
+            super::recovery_tail::prefix_max_batch_rows(&ledger.prefix)
+        };
         let successor_ids = if terminal {
             None
         } else if low_stock {
             Some(IdDemand::low_successor_for_tail(
-                super::recovery_tail::MAX_BATCH_ROWS,
+                max_batch_rows,
                 post_owner_tail,
                 cleanup_manifest,
             )?)
         } else if maintenance {
             if files > 66 {
-                Some(IdDemand::high(
-                    super::recovery_tail::MAX_BATCH_ROWS,
-                    post_owner_tail,
-                    0,
-                )?)
+                Some(IdDemand::high(max_batch_rows, post_owner_tail, 0)?)
             } else if prior_continuation == super::recovery_tail::Continuation::High {
                 Some(IdDemand::low_for_tail_with_cleanup(
-                    super::recovery_tail::MAX_BATCH_ROWS,
+                    max_batch_rows,
                     post_owner_tail,
                     false,
                 )?)
             } else {
                 Some(IdDemand::low_successor_for_tail(
-                    super::recovery_tail::MAX_BATCH_ROWS,
+                    max_batch_rows,
                     post_owner_tail,
                     false,
                 )?)
             }
         } else if fresh {
             Some(IdDemand::normal_for_tail_with_cleanup(
-                super::recovery_tail::MAX_BATCH_ROWS,
+                max_batch_rows,
                 ready_tail,
                 64,
                 cleanup_manifest,
             )?)
         } else if (63..=66).contains(&files) {
             Some(IdDemand::normal_for_tail_with_cleanup(
-                super::recovery_tail::MAX_BATCH_ROWS,
+                max_batch_rows,
                 ready_tail,
                 files,
                 cleanup_manifest,
@@ -2031,7 +2031,7 @@ impl Budget {
             LOW_DRAIN_TAIL | LOW_REOPEN_TAIL | LOW_AFTER_DRAIN_TAIL
         ) {
             Some(IdDemand::low_for_tail_with_cleanup(
-                super::recovery_tail::MAX_BATCH_ROWS,
+                max_batch_rows,
                 ready_tail,
                 false,
             )?)
@@ -2309,7 +2309,8 @@ impl Budget {
                 return Err("wrong budget profile".into());
             }
             let id = next.ok_or("missing pending slot")?;
-            if !pending_fits(effective, replay, ledger.ids)? {
+            let max_batch_rows = super::recovery_tail::prefix_max_batch_rows(&ledger.prefix);
+            if !pending_fits(effective, replay, ledger.ids, max_batch_rows)? {
                 // Cancellation only. No budget replenishment.
                 ledger.append = Append::Batch {
                     id,
@@ -2345,7 +2346,12 @@ impl Budget {
 // sentinel), cleanup and stock admission (7 grants). A successful drain
 // clears the suffix. Through 56 + pending + terminal + two failed opens
 // the next stock activation never enters the 63–64 higher reserve.
-fn pending_fits(effective: Cost, replay: u64, ids: Option<IdLedger>) -> Outcome<bool> {
+fn pending_fits(
+    effective: Cost,
+    replay: u64,
+    ids: Option<IdLedger>,
+    max_batch_rows: usize,
+) -> Outcome<bool> {
     const OPEN: Cost = Cost {
         objects: OPEN_WORK.objects + ONLINE_GC.objects + 2,
         bytes: OPEN_WORK.bytes + ONLINE_GC.bytes + ONLINE_WAL,
@@ -2385,7 +2391,7 @@ fn pending_fits(effective: Cost, replay: u64, ids: Option<IdLedger>) -> Outcome<
     let mut ids = ids.ok_or("missing online identifiers")?;
     // Require a full fresh horizon beyond these attempts, independently
     // for every physical counter. Preserve the accepted Low successor.
-    let max = super::recovery_tail::MAX_BATCH_ROWS;
+    let max = max_batch_rows;
     let successor = IdDemand::fresh(max)?.mul(2)?;
     if ids.reserve_successor(successor).is_none() {
         return Ok(false);
@@ -7264,11 +7270,12 @@ mod online_tests {
 
     #[test]
     fn projection_includes_pending_append_close_recovery_and_failed_deletes() -> Outcome<()> {
+        let rows = super::super::recovery_tail::MAX_BATCH_ROWS;
         let limit = Cost {
             objects: 26,
             bytes: 13 * MIB / 4 - 1,
         };
-        assert!(pending_fits(limit, 56, Some(ids()?))?);
+        assert!(pending_fits(limit, 56, Some(ids()?), rows)?);
         for cost in [
             Cost {
                 objects: 27,
@@ -7283,9 +7290,9 @@ mod online_tests {
                 bytes: 0,
             },
         ] {
-            assert!(!pending_fits(cost, 56, Some(ids()?))?);
+            assert!(!pending_fits(cost, 56, Some(ids()?), rows)?);
         }
-        assert!(!pending_fits(limit, 57, Some(ids()?))?);
+        assert!(!pending_fits(limit, 57, Some(ids()?), rows)?);
         assert!(
             pending_fits(
                 Cost {
@@ -7293,21 +7300,23 @@ mod online_tests {
                     bytes: 0
                 },
                 0,
-                Some(ids()?)
+                Some(ids()?),
+                rows,
             )
             .is_err()
         );
-        assert!(pending_fits(limit, 0, None).is_err());
+        assert!(pending_fits(limit, 0, None, rows).is_err());
         Ok(())
     }
 
     #[test]
     fn pending_needs_two_wal_ids_and_successor_per_counter() -> Outcome<()> {
+        let rows = super::super::recovery_tail::MAX_BATCH_ROWS;
         let mut ledger = ids()?;
         ledger.spendable.wal = 2;
-        assert!(pending_fits(Cost::default(), 0, Some(ledger))?);
+        assert!(pending_fits(Cost::default(), 0, Some(ledger), rows)?);
         ledger.spendable.wal = 1;
-        assert!(!pending_fits(Cost::default(), 0, Some(ledger))?);
+        assert!(!pending_fits(Cost::default(), 0, Some(ledger), rows)?);
         // Component-wise independent values from the stage counts at
         // MAX_BATCH_ROWS=771. Headroom excludes the 128 WAL lookup guard.
         let mut exact = ids()?;
@@ -7320,7 +7329,7 @@ mod online_tests {
             wal: 3 * 305,
             sorted_run: 3 * 8019,
         };
-        assert!(pending_fits(Cost::default(), 0, Some(exact))?);
+        assert!(pending_fits(Cost::default(), 0, Some(exact), rows)?);
         for i in 0..7 {
             let mut short = exact;
             let r = &mut short.remaining;
@@ -7333,7 +7342,7 @@ mod online_tests {
                 &mut r.wal,
                 &mut r.sorted_run,
             ][i] -= 1;
-            assert!(!pending_fits(Cost::default(), 0, Some(short))?);
+            assert!(!pending_fits(Cost::default(), 0, Some(short), rows)?);
         }
         let mut current = ids()?;
         current.spendable = IdSpend {
@@ -7344,7 +7353,7 @@ mod online_tests {
             sorted_run: 134,
             ..Default::default()
         };
-        assert!(pending_fits(Cost::default(), 0, Some(current))?);
+        assert!(pending_fits(Cost::default(), 0, Some(current), rows)?);
         for i in 0..5 {
             let mut short = current;
             let r = &mut short.spendable;
@@ -7355,7 +7364,7 @@ mod online_tests {
                 &mut r.wal,
                 &mut r.sorted_run,
             ][i] -= 1;
-            assert!(!pending_fits(Cost::default(), 0, Some(short))?);
+            assert!(!pending_fits(Cost::default(), 0, Some(short), rows)?);
         }
         Ok(())
     }

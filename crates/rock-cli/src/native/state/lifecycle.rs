@@ -419,7 +419,7 @@ impl Build {
     }
 }
 
-fn checked_apply_delta(prev: usize, changes: &[Change], next: usize) -> bool {
+fn checked_apply_delta(prev: usize, changes: &[Change], next: usize, row_limit: usize) -> bool {
     let Ok(mut acc) = i64::try_from(prev) else {
         return false;
     };
@@ -436,7 +436,7 @@ fn checked_apply_delta(prev: usize, changes: &[Change], next: usize) -> bool {
         }
         acc = updated;
     }
-    usize::try_from(acc) == Ok(next) && next <= ROWS
+    usize::try_from(acc) == Ok(next) && next <= row_limit
 }
 
 // Validate all old images, including unmatched orders, against retained coverage.
@@ -445,8 +445,17 @@ fn replay<'a>(
     transactions: impl Iterator<Item = &'a [Change]>,
     expected: &[Row],
 ) -> bool {
+    replay_with_limit(rows, transactions, expected.iter(), ROWS)
+}
+
+fn replay_with_limit<'a, 'b>(
+    rows: &'a [Row],
+    transactions: impl Iterator<Item = &'a [Change]>,
+    expected: impl Iterator<Item = &'b Row>,
+    row_limit: usize,
+) -> bool {
     let mut images: BTreeMap<_, _> = rows.iter().map(|r| (r.key(), r)).collect();
-    if images.len() != rows.len() {
+    if images.len() != rows.len() || images.len() > row_limit {
         return false;
     }
     for changes in transactions {
@@ -462,7 +471,7 @@ fn replay<'a>(
                 return false;
             }
         }
-        if images.len() > ROWS {
+        if images.len() > row_limit {
             return false;
         }
     }
@@ -530,6 +539,11 @@ impl State {
         l.pending()?.snapshot_len(self.ms146())
     }
 
+    pub(in crate::native) fn pending_tail_len(&self) -> Option<usize> {
+        let l = self.lifecycle.as_ref()?;
+        Some(l.pending()?.tail.len())
+    }
+
     pub(in crate::native) fn lifecycle_transition_state(
         &self,
     ) -> Option<(bool, bool, u64, Option<usize>, bool, bool)> {
@@ -569,18 +583,16 @@ impl State {
         }
         if self.ms146()
             && let Some(b) = l.pending()
-        {
-            let actual: Vec<Row> = self.images.values().cloned().collect();
-            if Some(l.snapshot.len()) != b.snapshot_count
+            && (Some(l.snapshot.len()) != b.snapshot_count
                 || l.snapshot.windows(2).any(|w| w[0].key() >= w[1].key())
-                || !replay(
+                || !replay_with_limit(
                     &l.snapshot,
                     b.tail.iter().map(|d| d.changes.as_slice()),
-                    &actual,
-                )
-            {
-                return Err("wrong live build snapshot".into());
-            }
+                    self.images.values(),
+                    self.source_limit(),
+                ))
+        {
+            return Err("wrong live build snapshot".into());
         }
         if let Some(live) = &l.live {
             live.verify(&self.images)?;
@@ -753,15 +765,26 @@ impl State {
         Ok(())
     }
     pub(super) fn restore_ms146_snapshot(&mut self, actual: Vec<Row>) -> Outcome<()> {
+        let source_limit = self.source_limit();
+        let ms147 = self.ms147;
+        if ms147
+            && actual
+                .iter()
+                .filter(|row| matches!(row, Row::O(..)))
+                .count()
+                > super::MS147_MAX_ORDERS
+        {
+            return Err("MS-147 order capacity".into());
+        }
         let l = self.lifecycle.as_mut().ok_or("missing ms146 lifecycle")?;
         if let Some(b) = l.pending() {
-            let images: Vec<Row> = self.images.values().cloned().collect();
             if Some(actual.len()) != b.snapshot_count
                 || actual.windows(2).any(|w| w[0].key() >= w[1].key())
-                || !replay(
+                || !replay_with_limit(
                     &actual,
                     b.tail.iter().map(|d| d.changes.as_slice()),
-                    &images,
+                    self.images.values(),
+                    source_limit,
                 )
             {
                 return Err("wrong build snapshot coverage".into());
@@ -898,14 +921,16 @@ impl State {
     }
     pub(super) fn advance_view(&mut self, parent: SourceEnd) -> Outcome<()> {
         let next = self.boundary();
+        let source_limit = self.source_limit();
+        let keyed = self.ms146();
         let Some(l) = &mut self.lifecycle else {
             return Ok(());
         };
-        if self.images.len() > self.source_limit() || self.receipt.2.len() > ROWS {
+        if self.images.len() > source_limit || self.receipt.2.len() > ROWS {
             return Err("online source capacity".into());
         }
         l.begin(true)?;
-        if self.ms146() {
+        if keyed {
             l.coverage = None;
             l.coverage_count = Some(self.images.len());
         } else {
@@ -947,19 +972,35 @@ impl State {
 
     pub(super) fn restore_view(&mut self) -> Outcome<()> {
         self.validate_lifecycle(self.counts())?;
+        let source_limit = self.source_limit();
+        let ms147 = self.ms147;
         let Some(l) = &mut self.lifecycle else {
             return Ok(());
         };
         if let Some(active) = l.active() {
-            let mut view = if self.ms147 {
+            let mut view = if ms147 {
                 match l.query() {
-                    Some(query) => View::profile_application(active.plan, query, self.source_limit()),
-                    None => View::new_profile(active.plan, self.source_limit()),
+                    Some(query) => View::profile_application(active.plan, query, source_limit),
+                    None => View::new_profile(active.plan, source_limit),
                 }
             } else {
                 View::bound(active.plan, l.query())
             };
-            view.apply(&inserts(self.images.values().cloned()))?;
+            let mut chunk = Vec::with_capacity(MS147_TURN);
+            for row in self.images.values() {
+                chunk.push(Change {
+                    old: None,
+                    new: Some(row.clone()),
+                    note: None,
+                });
+                if chunk.len() == MS147_TURN {
+                    view.apply(&chunk)?;
+                    chunk.clear();
+                }
+            }
+            if !chunk.is_empty() {
+                view.apply(&chunk)?;
+            }
             l.live = Some(view);
         }
         self.check_live()
@@ -1031,9 +1072,14 @@ impl State {
     }
 
     pub(in crate::native) fn validate_lifecycle(&self, sizes: [usize; 3]) -> Outcome<()> {
-        self.validate_lifecycle_with_rows(sizes, self.source_limit())
+        self.validate_lifecycle_with_rows(sizes, self.source_limit(), self.ms147)
     }
-    fn validate_lifecycle_with_rows(&self, sizes: [usize; 3], row_limit: usize) -> Outcome<()> {
+    fn validate_lifecycle_with_rows(
+        &self,
+        sizes: [usize; 3],
+        row_limit: usize,
+        ms147: bool,
+    ) -> Outcome<()> {
         if self.ms146() && (!self.delivering() || self.application_query().is_none()) {
             return Err("ms146 requires delivery application profile".into());
         }
@@ -1093,7 +1139,7 @@ impl State {
                         .any(|n| n > ROWS)
             })
             || l.last.as_ref().is_some_and(|intent| {
-                if self.ms147 {
+                if ms147 {
                     intent.profile_plan != Some(Plan::Indexed)
                 } else {
                     intent.profile_plan.is_some()
@@ -1114,7 +1160,12 @@ impl State {
                     if !self.ms146() {
                         let snap = b.snapshot.as_deref().ok_or("missing build snapshot")?;
                         let cov = l.coverage.as_deref().ok_or("missing legacy coverage")?;
-                        if !replay(snap, b.tail.iter().map(|d| d.changes.as_slice()), cov) {
+                        if !replay_with_limit(
+                            snap,
+                            b.tail.iter().map(|d| d.changes.as_slice()),
+                            cov.iter(),
+                            row_limit,
+                        ) {
                             return Err("wrong build coverage".into());
                         }
                     }
@@ -1188,6 +1239,7 @@ impl State {
             && same_coverage
             && self.boundary() == prior.boundary()
             && self.receipt == prior.receipt
+            && self.seed == prior.seed
             && self.orders_cut == prior.orders_cut
             && self.failed == prior.failed
             && self.binding == prior.binding
@@ -1258,7 +1310,8 @@ impl State {
         if self.ms146() {
             matches!(
                 (a.coverage_count, b.coverage_count),
-                (Some(prev), Some(next)) if checked_apply_delta(prev, &self.receipt.2, next)
+                (Some(prev), Some(next))
+                    if checked_apply_delta(prev, &self.receipt.2, next, self.source_limit())
             )
         } else {
             matches!(
@@ -1342,7 +1395,8 @@ impl State {
         let coverage_step = if self.ms146() {
             matches!(
                 (a.coverage_count, b.coverage_count),
-                (Some(prev), Some(next)) if checked_apply_delta(prev, &self.receipt.2, next)
+                (Some(prev), Some(next))
+                    if checked_apply_delta(prev, &self.receipt.2, next, self.source_limit())
             )
         } else {
             matches!(
@@ -1593,7 +1647,11 @@ impl State {
         drain: bool,
         profile: Option<(usize, usize)>,
     ) -> Outcome<bool> {
-        self.validate_lifecycle_with_rows(self.counts(), profile.map_or(ROWS, |(rows, _)| rows))?;
+        self.validate_lifecycle_with_rows(
+            self.counts(),
+            profile.map_or(ROWS, |(rows, _)| rows),
+            profile.is_some() || self.ms147,
+        )?;
         self.check_live()?;
         if self.progress_with_profile(epoch, drain, profile).is_err() {
             self.abort_view(Reason::Evaluation)?;
@@ -1646,6 +1704,7 @@ impl State {
         let view_delivery = self.delivers_view();
         let creating = self.target_sealed() && matches!(cmd, Control::Activate(..));
         let at = self.boundary();
+        let keyed = self.ms146();
         let l = self.lifecycle.as_mut().ok_or("no lifecycle")?;
         l.begin(false)?;
         match cmd {
@@ -1659,7 +1718,7 @@ impl State {
                         app.clear();
                     }
                     Phase::Dropped
-                } else if self.ms146() {
+                } else if keyed {
                     l.snapshot = self.images.values().cloned().collect();
                     Phase::Pending(Build {
                         started_ms: clock().ok_or("clock unavailable")?,
@@ -1783,7 +1842,7 @@ impl State {
         state
             .check_live()
             .map_err(|e| format!("MS-147 active live: {e}"))?;
-        state.validate_lifecycle_with_rows(state.counts(), SOURCE_ROWS)?;
+        state.validate_lifecycle_with_rows(state.counts(), SOURCE_ROWS, true)?;
         let lifecycle = state.lifecycle.as_ref().ok_or("missing lifecycle")?;
         let live = lifecycle
             .live
@@ -1811,17 +1870,18 @@ impl State {
         &self,
         batch: &mut WriteBatch,
         batch_rows: &mut usize,
-    ) -> Outcome<()> {
+    ) -> Outcome<usize> {
         if !self.ms146() {
-            return Ok(());
+            return Ok(0);
         }
         let Some(l) = &self.lifecycle else {
-            return Ok(());
+            return Ok(0);
         };
         if !l.before.pending || l.pending().is_some() {
-            return Ok(());
+            return Ok(0);
         }
         let op_id = l.id().0;
+        let batch_limit = self.batch_row_limit();
         if op_id == 0
             || l.before.operation != l.id()
             || l.snapshot.len() > self.source_limit()
@@ -1830,16 +1890,17 @@ impl State {
             return Err("invalid snapshot tombstone handoff".into());
         }
         for row in &l.snapshot {
-            count_batch_row(batch_rows)?;
+            count_batch_row_with_limit(batch_rows, batch_limit)?;
             batch.delete(snapshot_key(op_id, row.key()));
         }
-        Ok(())
+        Ok(l.snapshot.len())
     }
 
     pub(in crate::native) fn control_batch_measured(
         &self,
     ) -> Outcome<(WriteBatch, usize, usize, usize)> {
         self.validate_lifecycle(self.counts())?;
+        let batch_limit = self.batch_row_limit();
         let mut batch = WriteBatch::new();
         let mut batch_rows = 0usize;
         let bytes = self.encode_head()?;
@@ -1848,7 +1909,7 @@ impl State {
             return Err("control head capacity".into());
         }
         let mut put_bytes = head_bytes;
-        count_batch_row(&mut batch_rows)?;
+        count_batch_row_with_limit(&mut batch_rows, batch_limit)?;
         batch.put(b"0head", bytes);
         if self.ms146()
             && let Some(l) = &self.lifecycle
@@ -1867,7 +1928,7 @@ impl State {
                 }
                 for row in &l.snapshot {
                     let encoded = to_vec(row)?;
-                    count_batch_row(&mut batch_rows)?;
+                    count_batch_row_with_limit(&mut batch_rows, batch_limit)?;
                     put_bytes = put_bytes
                         .checked_add(encoded.len())
                         .ok_or("counter overflow")?;

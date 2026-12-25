@@ -69,8 +69,12 @@ impl Binding {
         })
     }
 
-    pub(super) fn direct(source: &str, installation: &str, ms146: bool) -> Outcome<Self> {
-        if source != crate::native::direct::source_identity(installation, ms146)
+    pub(super) fn direct(
+        source: &str,
+        installation: &str,
+        format: crate::native::NativeFormat,
+    ) -> Outcome<Self> {
+        if source != crate::native::direct::source_identity(installation, format)
             || !(3..=56).contains(&installation.len())
             || installation.starts_with('-')
             || installation.ends_with('-')
@@ -95,9 +99,18 @@ impl Binding {
             .map_or(&self.source, |g| &g.request.parent)
     }
 
-    fn validate(&self, anchor: &str, installation: &str, owner: u64, ms146: bool) -> Outcome<()> {
-        if anchor.starts_with("direct-ms140:") || anchor.starts_with("direct-ms146:") {
-            let expected = crate::native::direct::source_identity(installation, ms146);
+    fn validate(
+        &self,
+        anchor: &str,
+        installation: &str,
+        owner: u64,
+        format: crate::native::NativeFormat,
+    ) -> Outcome<()> {
+        if anchor.starts_with("direct-ms140:")
+            || anchor.starts_with("direct-ms146:")
+            || anchor.starts_with("direct-ms147:")
+        {
+            let expected = crate::native::direct::source_identity(installation, format);
             if self.source != anchor
                 || anchor != expected
                 || self.mapping != 1
@@ -170,7 +183,9 @@ impl State {
     // Each map admits MAX_ROWS. Durable indexed writes additionally have
     // at most three maps of deletes and three maps of puts plus one head.
     pub(super) fn check_maps(&self) -> Outcome<()> {
-        if self.counts().into_iter().any(|n| n > MAX_ROWS)
+        let counts = self.counts();
+        if counts[0] > self.source_limit()
+            || counts[1..].iter().any(|&n| n > MAX_ROWS)
             || self.overlap.as_ref().is_some_and(|o| {
                 [o.r2.len(), o.r3.len(), o.r4.len(), o.r5.len()]
                     .into_iter()
@@ -290,9 +305,10 @@ impl State {
             && prefix == old.gaps
             && new.orders == inherited(old.orders, prior.failed.is_some(), self.failed.is_some())
             && new.r3 == inherited(old.r3, prior.r3_failed(), self.r3_failed())
-            && new
-                .validate(old.source_at(0), installation, owner, self.ms146)
-                .is_ok()
+            && self.format().is_ok_and(|format| {
+                new.validate(old.source_at(0), installation, owner, format)
+                    .is_ok()
+            })
     }
 
     pub(in crate::native) fn selected(&self, request: &Request) -> Outcome<bool> {
@@ -488,7 +504,7 @@ impl State {
             current.source_at(0),
             &next.gaps.last().ok_or("missing gap")?.request.installation,
             owner,
-            self.ms146,
+            self.format()?,
         )?;
 
         // The caller retires the parent's kernels before allocating this pair.
@@ -591,7 +607,9 @@ impl State {
         let (installation, writer, _, _) =
             super::super::recovery_tail::decode_owner(owner.ok_or("missing owner")?)?;
         let bucket = installation
-            .strip_prefix(if self.ms146 {
+            .strip_prefix(if self.ms147 {
+                "ms147-v1/"
+            } else if self.ms146 {
                 "ms146-v1/"
             } else if self.delivering() {
                 "ms140-v2/"
@@ -621,7 +639,7 @@ impl State {
             return Err("inconsistent binding".into());
         }
         self.check_maps()?;
-        b.validate(&self.source, bucket, writer, self.ms146)?;
+        b.validate(&self.source, bucket, writer, self.format()?)?;
         self.source.clone_from(&b.source);
         if direct {
             self.validate_direct(bucket)?;

@@ -1,13 +1,13 @@
 //! One SlateDB batch for a complete input cut and both group outcomes.
 //! Only the latest receipt and current indexed images survive.
 use super::{Change, Outcome, Row, SourceEnd, Tx};
+use ring::digest;
 use rock_core::{
     Value,
     decimal::{Decimal, DecimalType},
 };
 use rock_engine::JoinCountEngine;
 use rock_meta::RelationSchema;
-use ring::digest;
 use serde_json::{from_slice, json, to_vec};
 use slatedb::{Db, WriteBatch};
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,9 +32,11 @@ pub(super) struct Request {
 
 pub(super) const MAX_ROWS: usize = 256;
 pub(super) const MAX_TX_CHANGES: usize = 32;
-const MS147_SOURCE_ROWS: usize = 1_024;
+pub(super) const MS147_SOURCE_ROWS: usize = 1_024;
+pub(super) const MS147_MAX_ORDERS: usize = lifecycle::ROWS;
 // A valid transaction can add each changed key before removing its old rows.
-const MAX_TRANSIENT_ROWS: usize = MS147_SOURCE_ROWS + MAX_TX_CHANGES;
+const MAX_TRANSIENT_ROWS: usize = MAX_ROWS + MAX_TX_CHANGES;
+const MS147_TRANSIENT_ROWS: usize = MS147_SOURCE_ROWS + MAX_TX_CHANGES;
 const HYDRATION_BATCH: usize = 8;
 const CATALOG: &str = "ms105-1/w1g-1/sales-1/orders-1:amount,cast(amount as numeric(4,2))";
 const OVERLAP_CATALOG: &str =
@@ -49,13 +51,17 @@ const OVERLAP_SQL: &str = concat!(
 const MAX_HEAD: usize = 32 * 1024;
 pub(super) const MAX_OVERLAP_HEAD: usize = 512 * 1024;
 const MAX_RECORD: usize = 1024;
-const MAX_COMMIT_ROWS: usize = super::recovery_tail::MS147_MAX_BATCH_ROWS;
-const MS147_SOURCE_BYTES: usize = 64 << 10;
+const MAX_COMMIT_ROWS: usize = super::recovery_tail::MAX_BATCH_ROWS;
+pub(super) const MS147_SOURCE_BYTES: usize = 64 << 10;
 const MS147_SEED_DOMAIN: &[u8] = b"rockstream/ms147/seed/v1\0";
 
 pub(super) fn count_batch_row(rows: &mut usize) -> Outcome<()> {
+    count_batch_row_with_limit(rows, MAX_COMMIT_ROWS)
+}
+
+pub(super) fn count_batch_row_with_limit(rows: &mut usize, limit: usize) -> Outcome<()> {
     let next = rows.checked_add(1).ok_or("batch row count")?;
-    if next > MAX_COMMIT_ROWS {
+    if next > limit {
         return Err("batch row bound".into());
     }
     *rows = next;
@@ -64,6 +70,8 @@ pub(super) fn count_batch_row(rows: &mut usize) -> Outcome<()> {
 // 288 transient map entries admit at most 9 binary-tree levels with 11 keys per node.
 const MAX_BTREE_COMPARE_STEPS: usize =
     11 * (usize::BITS - MAX_TRANSIENT_ROWS.leading_zeros()) as usize;
+const MS147_BTREE_COMPARE_STEPS: usize =
+    11 * (usize::BITS - MS147_TRANSIENT_ROWS.leading_zeros()) as usize;
 // Four duplicate checks, four map inserts, and eight restore comparisons per row.
 const MAX_RESTORE_MAP_LOOKUPS_PER_ROW: usize = 16;
 const MAX_RESTORE_KEY_BYTES: usize = 32;
@@ -91,14 +99,36 @@ pub(super) fn head_restore_work(bytes: usize) -> Outcome<usize> {
         .ok_or_else(|| "head work overflow".into())
 }
 
+#[cfg(test)]
 pub(super) fn record_restore_work(key_bytes: usize, value_bytes: usize) -> Outcome<usize> {
+    record_restore_work_with_steps(key_bytes, value_bytes, MAX_BTREE_COMPARE_STEPS)
+}
+
+pub(super) fn record_restore_work_for_format(
+    key_bytes: usize,
+    value_bytes: usize,
+    format: super::NativeFormat,
+) -> Outcome<usize> {
+    let steps = if format == super::NativeFormat::Ms147 {
+        MS147_BTREE_COMPARE_STEPS
+    } else {
+        MAX_BTREE_COMPARE_STEPS
+    };
+    record_restore_work_with_steps(key_bytes, value_bytes, steps)
+}
+
+fn record_restore_work_with_steps(
+    key_bytes: usize,
+    value_bytes: usize,
+    steps: usize,
+) -> Outcome<usize> {
     key_bytes
         .checked_add(value_bytes)
         .and_then(|n| n.checked_mul(5))
         .and_then(|n| {
             key_bytes
                 .checked_add(32)
-                .and_then(|k| k.checked_mul(MAX_BTREE_COMPARE_STEPS))
+                .and_then(|k| k.checked_mul(steps))
                 .and_then(|m| n.checked_add(m))
         })
         .ok_or_else(|| "record work overflow".into())
@@ -167,11 +197,15 @@ fn restore_receipt_preimage(prior: &mut BTreeMap<[u8; 9], Row>, row: &Row) -> Ou
     }
 }
 
-fn insert_source_image(images: &mut BTreeMap<[u8; 9], Row>, row: Row) -> Outcome<()> {
+fn insert_source_image(
+    images: &mut BTreeMap<[u8; 9], Row>,
+    row: Row,
+    transient_limit: usize,
+) -> Outcome<()> {
     let len = images.len();
     match images.entry(row.key()) {
         std::collections::btree_map::Entry::Occupied(_) => Err("duplicate key".into()),
-        std::collections::btree_map::Entry::Vacant(_) if len >= MAX_TRANSIENT_ROWS => {
+        std::collections::btree_map::Entry::Vacant(_) if len >= transient_limit => {
             Err("source capacity".into())
         }
         std::collections::btree_map::Entry::Vacant(entry) => {
@@ -415,7 +449,11 @@ pub(super) struct State {
     #[serde(skip)]
     images: BTreeMap<[u8; 9], Row>,
     #[serde(skip)]
+    live_source_bytes: usize,
+    #[serde(skip)]
     batch_rows: usize,
+    #[serde(skip)]
+    wal_rows: usize,
     #[serde(skip)]
     sales: BTreeMap<String, (i64, String)>,
     #[serde(skip)]
@@ -425,9 +463,9 @@ pub(super) struct State {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SeedReceipt {
-    count: usize,
-    encoded_bytes: usize,
-    digest: [u8; 32],
+    pub(super) count: usize,
+    pub(super) encoded_bytes: usize,
+    pub(super) digest: [u8; 32],
 }
 
 #[derive(Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -472,7 +510,9 @@ impl Row {
     }
 }
 
-fn seed_receipt_from_rows<'a>(rows: impl IntoIterator<Item = &'a Row>) -> Outcome<SeedReceipt> {
+pub(super) fn seed_receipt_from_rows<'a>(
+    rows: impl IntoIterator<Item = &'a Row>,
+) -> Outcome<SeedReceipt> {
     let mut images: Vec<_> = rows.into_iter().collect();
     images.sort_unstable_by_key(|row| row.key());
     if images.len() > MS147_SOURCE_ROWS
@@ -481,6 +521,7 @@ fn seed_receipt_from_rows<'a>(rows: impl IntoIterator<Item = &'a Row>) -> Outcom
         return Err("MS-147 seed row capacity".into());
     }
     let count = images.len();
+    let mut orders = 0usize;
     let mut context = digest::Context::new(&digest::SHA256);
     context.update(MS147_SEED_DOMAIN);
     context.update(&(images.len() as u64).to_be_bytes());
@@ -488,6 +529,12 @@ fn seed_receipt_from_rows<'a>(rows: impl IntoIterator<Item = &'a Row>) -> Outcom
     let mut values = Vec::with_capacity(images.len());
     for image in images {
         image.validate()?;
+        if matches!(image, Row::O(..)) {
+            orders = orders.checked_add(1).ok_or("MS-147 order count overflow")?;
+            if orders > MS147_MAX_ORDERS {
+                return Err("MS-147 order capacity".into());
+            }
+        }
         let key = image.key();
         let value = to_vec(image)?;
         encoded_bytes = encoded_bytes
@@ -573,11 +620,50 @@ impl State {
     pub(super) fn source_limit(&self) -> usize {
         if self.ms147 {
             MS147_SOURCE_ROWS
-        } else if self.delivering() {
+        } else if self.online() || self.delivering() {
             lifecycle::ROWS
         } else {
             MAX_ROWS
         }
+    }
+
+    pub(super) fn transient_limit(&self) -> usize {
+        if self.ms147 {
+            MS147_TRANSIENT_ROWS
+        } else {
+            MAX_TRANSIENT_ROWS
+        }
+    }
+
+    pub(super) fn batch_row_limit(&self) -> usize {
+        if self.ms147 {
+            super::recovery_tail::MS147_MAX_BATCH_ROWS
+        } else {
+            MAX_COMMIT_ROWS
+        }
+    }
+
+    pub(in crate::native) fn source_rows(&self) -> usize {
+        self.images.len()
+    }
+
+    pub(super) fn seed_receipt(&self) -> Option<&SeedReceipt> {
+        self.seed.as_ref()
+    }
+
+    pub(super) fn order_images(&self) -> impl Iterator<Item = (i64, i64, i64)> + '_ {
+        let start = [b'O', 0, 0, 0, 0, 0, 0, 0, 0];
+        let end = [b'O', 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+        self.images
+            .range(start..=end)
+            .filter_map(|(_, row)| match row {
+                Row::O(id, customer, cents) => Some((*id, *customer, *cents)),
+                Row::C(..) => None,
+            })
+    }
+
+    pub(super) fn order_count(&self) -> usize {
+        self.order_images().count()
     }
 
     fn catalog_name(&self, name: &str) -> String {
@@ -629,6 +715,10 @@ impl State {
 
     pub(super) fn batch_rows(&self) -> usize {
         self.batch_rows
+    }
+
+    pub(super) fn wal_rows(&self) -> usize {
+        self.wal_rows
     }
 
     fn counts(&self) -> [usize; 3] {
@@ -697,7 +787,10 @@ impl State {
         }
         if self.ms147 && initial {
             let seed = self.seed.as_ref().ok_or("missing MS-147 seed receipt")?;
-            if seed.count > MS147_SOURCE_ROWS || seed.encoded_bytes > MS147_SOURCE_BYTES {
+            if seed.count > MS147_SOURCE_ROWS
+                || seed.encoded_bytes > MS147_SOURCE_BYTES
+                || (seed.count == 0) != (seed.encoded_bytes == 0)
+            {
                 return Err("MS-147 seed receipt capacity".into());
             }
         }
@@ -766,13 +859,21 @@ impl State {
         prior: Option<&Self>,
     ) -> Outcome<WriteBatch> {
         let mut batch = WriteBatch::new();
-        let mut batch_rows = 0;
+        let mut batch_rows = 0usize;
+        let mut wal_rows = 0usize;
         let mut put_bytes = 0usize;
+        let batch_limit = self.batch_row_limit();
+        let transient_limit = self.transient_limit();
         let add_put = |put_bytes: &mut usize, len: usize| -> Outcome<()> {
             *put_bytes = put_bytes.checked_add(len).ok_or("counter overflow")?;
             Ok(())
         };
+        let add_wal = |wal_rows: &mut usize, count: usize| -> Outcome<()> {
+            *wal_rows = wal_rows.checked_add(count).ok_or("batch row count")?;
+            Ok(())
+        };
         self.batch_rows = 0;
+        self.wal_rows = 0;
         if tx.lsn < self.cut {
             return Err("expired receipt".into());
         }
@@ -823,27 +924,53 @@ impl State {
             if catalog.len() > MAX_RECORD {
                 return Err("catalog capacity".into());
             }
-            count_batch_row(&mut batch_rows)?;
+            count_batch_row_with_limit(&mut batch_rows, batch_limit)?;
+            add_wal(&mut wal_rows, 1)?;
             add_put(&mut put_bytes, catalog.len())?;
             batch.put(b"catalog", catalog);
         }
         let mut touched = BTreeSet::new();
+        let mut touched_source = BTreeSet::new();
         for change in &tx.changes {
             if let Some(old) = &change.old {
                 engine.counters.source(1)?;
-                if self.images.remove(&old.key()).as_ref() != Some(old) {
+                let old_key = old.key();
+                if self.images.remove(&old_key).as_ref() != Some(old) {
                     return Err("wrong old image".into());
                 }
-                count_batch_row(&mut batch_rows)?;
-                batch.delete(old.key());
+                let old_bytes = old_key
+                    .len()
+                    .checked_add(to_vec(old)?.len())
+                    .ok_or("source byte overflow")?;
+                self.live_source_bytes = self
+                    .live_source_bytes
+                    .checked_sub(old_bytes)
+                    .ok_or("source byte underflow")?;
+                count_batch_row_with_limit(&mut batch_rows, batch_limit)?;
+                if touched_source.insert(old_key) {
+                    add_wal(&mut wal_rows, 1)?;
+                }
+                batch.delete(old_key);
             }
             if let Some(new) = &change.new {
                 engine.counters.source(1)?;
-                insert_source_image(&mut self.images, new.clone())?;
+                let new_key = new.key();
+                insert_source_image(&mut self.images, new.clone(), transient_limit)?;
                 let encoded = to_vec(new)?;
-                count_batch_row(&mut batch_rows)?;
+                let new_bytes = new_key
+                    .len()
+                    .checked_add(encoded.len())
+                    .ok_or("source byte overflow")?;
+                self.live_source_bytes = self
+                    .live_source_bytes
+                    .checked_add(new_bytes)
+                    .ok_or("source byte overflow")?;
+                count_batch_row_with_limit(&mut batch_rows, batch_limit)?;
+                if touched_source.insert(new_key) {
+                    add_wal(&mut wal_rows, 1)?;
+                }
                 add_put(&mut put_bytes, encoded.len())?;
-                batch.put(new.key(), encoded);
+                batch.put(new_key, encoded);
             }
             if let Some(Row::O(id, _, _)) = change.old.as_ref().or(change.new.as_ref()) {
                 touched.insert(*id);
@@ -852,10 +979,19 @@ impl State {
         if self.images.len() > self.source_limit() {
             return Err("source capacity".into());
         }
+        if self.ms147 {
+            if self.order_count() > MS147_MAX_ORDERS {
+                return Err("MS-147 order capacity".into());
+            }
+            if self.live_source_bytes > MS147_SOURCE_BYTES {
+                return Err("MS-147 source byte capacity".into());
+            }
+        }
         let delta = engine.advance(&tx.changes)?.to_vec();
         if delta.iter().any(|(_, w)| !matches!(*w, -1 | 1)) {
             return Err("invalid sales delta support".into());
         }
+        let mut touched_sales = BTreeSet::new();
         for sign in [-1, 1] {
             for (r, w) in &delta {
                 if *w != sign {
@@ -868,11 +1004,17 @@ impl State {
                     if self.sales.remove(&region) != Some((n, cents)) {
                         return Err("wrong previous result".into());
                     }
-                    count_batch_row(&mut batch_rows)?;
+                    count_batch_row_with_limit(&mut batch_rows, batch_limit)?;
+                    if touched_sales.insert(k.clone()) {
+                        add_wal(&mut wal_rows, 1)?;
+                    }
                     batch.delete(k);
                 } else {
                     let encoded = to_vec(&(n, &cents))?;
-                    count_batch_row(&mut batch_rows)?;
+                    count_batch_row_with_limit(&mut batch_rows, batch_limit)?;
+                    if touched_sales.insert(k.clone()) {
+                        add_wal(&mut wal_rows, 1)?;
+                    }
                     add_put(&mut put_bytes, encoded.len())?;
                     batch.put(k, encoded);
                     if self.sales.insert(region, (n, cents)).is_some() {
@@ -885,16 +1027,25 @@ impl State {
             self.update_overlap(engine, tx, &delta)?;
         }
         if self.failed.is_none() {
-            self.project(
+            let paired_written = self.project(
                 &mut batch,
                 &mut batch_rows,
+                batch_limit,
                 &mut put_bytes,
                 touched,
                 &mut engine.counters,
             )?;
+            add_wal(&mut wal_rows, paired_written)?;
         }
         if let Some(prior) = prior {
+            let before_rows = batch_rows;
             self.finish_replacement(prior, &mut batch, &mut engine.counters, &mut batch_rows)?;
+            add_wal(
+                &mut wal_rows,
+                batch_rows
+                    .checked_sub(before_rows)
+                    .ok_or("batch row count")?,
+            )?;
         }
         if let Some(o) = &self.overlap {
             let visited =
@@ -920,7 +1071,8 @@ impl State {
         }
         // Emit b'B' snapshot tombstones after any inline capacity cancellation
         // (advance_view !b.fits, plus defense-in-depth after cancel_in_source_batch).
-        self.emit_snapshot_tombstones(&mut batch, &mut batch_rows)?;
+        let tombstones = self.emit_snapshot_tombstones(&mut batch, &mut batch_rows)?;
+        add_wal(&mut wal_rows, tombstones)?;
         engine.counters.head_bytes(head.len())?;
         add_put(&mut put_bytes, head.len())?;
         engine.counters.data_commit(put_bytes)?;
@@ -928,9 +1080,11 @@ impl State {
         if head.len() > head_limit {
             return Err("head capacity".into());
         }
-        count_batch_row(&mut batch_rows)?;
+        count_batch_row_with_limit(&mut batch_rows, batch_limit)?;
+        add_wal(&mut wal_rows, 1)?;
         batch.put(b"0head", head);
         self.batch_rows = batch_rows;
+        self.wal_rows = wal_rows;
         Ok(batch)
     }
 
@@ -1023,10 +1177,11 @@ impl State {
         &mut self,
         batch: &mut WriteBatch,
         batch_rows: &mut usize,
+        batch_limit: usize,
         put_bytes: &mut usize,
         ids: BTreeSet<i64>,
         counters: &mut super::counters::Counters,
-    ) -> Outcome<()> {
+    ) -> Outcome<usize> {
         let ty = DecimalType::new(4, 2).map_err(|_| "projection type")?;
         let mut staged = vec![];
         for id in ids {
@@ -1037,7 +1192,7 @@ impl State {
                         return Err("invalid initial order projection".into());
                     }
                     self.failed = Some(self.cut);
-                    return Ok(());
+                    return Ok(0);
                 };
                 Some((*n, i64::try_from(v.coefficient())?))
             } else {
@@ -1045,25 +1200,26 @@ impl State {
             };
             staged.push((id, value));
         }
+        let written = staged.len();
         for (id, value) in staged {
             counters.result(5, 1)?;
             let k = key(b'P', id);
             if let Some(pair) = value {
                 self.paired.insert(id, pair);
                 let encoded = to_vec(&pair)?;
-                count_batch_row(batch_rows)?;
+                count_batch_row_with_limit(batch_rows, batch_limit)?;
                 *put_bytes = put_bytes
                     .checked_add(encoded.len())
                     .ok_or("counter overflow")?;
                 batch.put(k, encoded);
             } else {
                 self.paired.remove(&id);
-                count_batch_row(batch_rows)?;
+                count_batch_row_with_limit(batch_rows, batch_limit)?;
                 batch.delete(k);
             }
         }
         self.orders_cut = self.cut;
-        Ok(())
+        Ok(written)
     }
 
     fn result(&self, cmd: &str) -> serde_json::Value {
@@ -1165,15 +1321,7 @@ impl State {
         request: &Request,
         format: super::NativeFormat,
     ) -> Outcome<Self> {
-        Self::restore_mode_for_request_inner(
-            db,
-            engine,
-            mode,
-            Some(request),
-            true,
-            format,
-        )
-        .await
+        Self::restore_mode_for_request_inner(db, engine, mode, Some(request), true, format).await
     }
 
     async fn restore_mode_for_request_inner(
@@ -1225,7 +1373,8 @@ impl State {
             return Err("invalid head capacity".into());
         }
         if to_vec(&(&state, counts))?.as_slice() != head.value.as_ref()
-            || counts.iter().any(|&n| n > MAX_ROWS)
+            || counts[0] > state.source_limit()
+            || counts[1..].iter().any(|&n| n > MAX_ROWS)
         {
             return Err("invalid head encoding or counts".into());
         }
@@ -1257,7 +1406,7 @@ impl State {
             if request.is_some() || state.online() {
                 engine
                     .counters
-                    .charge_read_work(record_restore_work(k.len(), v.len())?)?;
+                    .charge_read_work(record_restore_work_for_format(k.len(), v.len(), format)?)?;
             }
             if k == b"owner" {
                 if state.binding.is_some() {
@@ -1312,8 +1461,17 @@ impl State {
                 [b'C' | b'O', ..] if state.images.len() < counts[0] => {
                     engine.counters.recovery(1, 0)?;
                     let row: Row = from_slice(v)?;
-                    if k != row.key() {
+                    row.validate()?;
+                    if k != row.key() || to_vec(&row)?.as_slice() != v {
                         return Err("image identity".into());
+                    }
+                    let row_bytes = k.len().checked_add(v.len()).ok_or("source byte overflow")?;
+                    state.live_source_bytes = state
+                        .live_source_bytes
+                        .checked_add(row_bytes)
+                        .ok_or("source byte overflow")?;
+                    if state.ms147 && state.live_source_bytes > MS147_SOURCE_BYTES {
+                        return Err("MS-147 source byte capacity".into());
                     }
                     state.images.insert(row.key(), row);
                 }
@@ -1380,15 +1538,55 @@ impl State {
         Self::restore_mode_for_request(db, engine, Some(mode), Some(request)).await
     }
 
-    // Reverse the complete receipt before applying the committed row limit.
-    fn verify_receipt(&self, mut prior: BTreeMap<[u8; 9], Row>) -> Outcome<()> {
+    // Reverse the complete receipt over touched keys without cloning self.images.
+    fn verify_receipt_overlay(&self) -> Outcome<()> {
         if self.ms147 && self.sequence.0 == 1 {
-            let actual = seed_receipt_from_rows(prior.values())?;
+            let actual = seed_receipt_from_rows(self.images.values())?;
             if self.seed.as_ref() != Some(&actual) || !self.receipt.2.is_empty() {
                 return Err("MS-147 seed receipt".into());
             }
             return Ok(());
         }
+        let transient_limit = self.transient_limit();
+        let mut overlay: BTreeMap<[u8; 9], Option<&Row>> = BTreeMap::new();
+        let mut prior_len = self.images.len();
+        for change in self.receipt.2.iter().rev() {
+            if let Some(row) = &change.new {
+                let k = row.key();
+                let current = match overlay.get(&k) {
+                    Some(slot) => *slot,
+                    None => self.images.get(&k),
+                };
+                if current != Some(row) {
+                    return Err("receipt postimage".into());
+                }
+                overlay.insert(k, None);
+                prior_len = prior_len.checked_sub(1).ok_or("receipt postimage")?;
+            }
+            if let Some(row) = &change.old {
+                let k = row.key();
+                let current = match overlay.get(&k) {
+                    Some(slot) => *slot,
+                    None => self.images.get(&k),
+                };
+                if current.is_some() {
+                    return Err("receipt preimage".into());
+                }
+                if prior_len >= transient_limit {
+                    return Err("receipt parent".into());
+                }
+                overlay.insert(k, Some(row));
+                prior_len = prior_len.checked_add(1).ok_or("receipt parent")?;
+            }
+        }
+        if prior_len > self.source_limit() || (self.sequence.0 == 1 && prior_len != 0) {
+            return Err("receipt parent".into());
+        }
+        Ok(())
+    }
+
+    // Legacy coverage-only check used by validate_recovered_head on non-keyed heads.
+    fn verify_receipt(&self, mut prior: BTreeMap<[u8; 9], Row>) -> Outcome<()> {
         for change in self.receipt.2.iter().rev() {
             if let Some(row) = &change.new
                 && prior.remove(&row.key()).as_ref() != Some(row)
@@ -1414,38 +1612,52 @@ impl State {
                 0,
             )?;
         }
-        self.verify_receipt(self.images.clone())?;
+        self.verify_receipt_overlay()?;
         // Rebuild in bounded chunks. Replaying one row at a time repeatedly
         // probes a growing arrangement, while one full batch has quadratic
         // cross-input work and can exceed the per-kernel reserve.
-        let changes: Vec<_> = self
-            .images
-            .values()
-            .map(|row| Change {
-                note: None,
-                old: None,
-                new: Some(row.clone()),
-            })
-            .collect();
-        engine.counters.recovery(changes.len(), 0)?;
-        // At 32 rows the two joins cost less with single inserts,
-        // including distinct maximally escaped regions.
-        for batch in changes.chunks(if self.online() { 1 } else { HYDRATION_BATCH }) {
-            engine.advance(batch)?;
-            if self.overlap.as_ref().is_some_and(|o| o.mode == 5) {
-                engine.advance_filtered(batch)?;
+        engine.counters.recovery(self.images.len(), 0)?;
+        if self.online() {
+            // Hydrate one row at a time without cloning all images into a Vec.
+            for row in self.images.values() {
+                let single = [Change {
+                    note: None,
+                    old: None,
+                    new: Some(row.clone()),
+                }];
+                engine.advance(&single)?;
+                if self.overlap.as_ref().is_some_and(|o| o.mode == 5) {
+                    engine.advance_filtered(&single)?;
+                }
+            }
+        } else {
+            let changes: Vec<_> = self
+                .images
+                .values()
+                .map(|row| Change {
+                    note: None,
+                    old: None,
+                    new: Some(row.clone()),
+                })
+                .collect();
+            for batch in changes.chunks(HYDRATION_BATCH) {
+                engine.advance(batch)?;
+                if self.overlap.as_ref().is_some_and(|o| o.mode == 5) {
+                    engine.advance_filtered(batch)?;
+                }
             }
         }
-        let mut orders = 0;
-        for row in self.images.values() {
-            if let Row::O(id, _, n) = row {
-                orders += 1;
-                if self.failed.is_none() {
-                    engine.counters.recovery(0, 1)?;
-                }
-                if self.failed.is_none() && self.paired.get(id) != Some(&(*n, *n)) {
-                    return Err("inconsistent order projection".into());
-                }
+        let mut orders = 0usize;
+        for (id, _, n) in self.order_images() {
+            orders = orders.checked_add(1).ok_or("order count overflow")?;
+            if self.ms147 && orders > MS147_MAX_ORDERS {
+                return Err("MS-147 order capacity".into());
+            }
+            if self.failed.is_none() {
+                engine.counters.recovery(0, 1)?;
+            }
+            if self.failed.is_none() && self.paired.get(&id) != Some(&(n, n)) {
+                return Err("inconsistent order projection".into());
             }
         }
         let valid = match self.failed {
@@ -1663,12 +1875,12 @@ mod tests {
         let mut images = BTreeMap::new();
         for id in 0..MAX_ROWS {
             let row = Row::C(id as i64, "North".into());
-            insert_source_image(&mut images, row)?;
+            insert_source_image(&mut images, row, MAX_TRANSIENT_ROWS)?;
         }
         let old = images.values().next().unwrap().clone();
         let new = Row::C(MAX_ROWS as i64, "South".into());
         let mut current = images.clone();
-        insert_source_image(&mut current, new.clone())?;
+        insert_source_image(&mut current, new.clone(), MAX_TRANSIENT_ROWS)?;
         assert_eq!(current.len(), MAX_ROWS + 1);
         current.remove(&old.key());
         assert_eq!(current.len(), MAX_ROWS);
@@ -1682,18 +1894,22 @@ mod tests {
         let existing = images.values().next().unwrap().clone();
         let mut transient = images;
         for id in MAX_ROWS..MAX_TRANSIENT_ROWS {
-            insert_source_image(&mut transient, Row::C(id as i64, "South".into()))?;
+            insert_source_image(
+                &mut transient,
+                Row::C(id as i64, "South".into()),
+                MAX_TRANSIENT_ROWS,
+            )?;
         }
         assert_eq!(transient.len(), MAX_TRANSIENT_ROWS);
         let extra = Row::C(MAX_TRANSIENT_ROWS as i64, "South".into());
         assert_eq!(
-            insert_source_image(&mut transient, extra.clone())
+            insert_source_image(&mut transient, extra.clone(), MAX_TRANSIENT_ROWS)
                 .unwrap_err()
                 .to_string(),
             "source capacity"
         );
         assert_eq!(
-            insert_source_image(&mut transient, existing.clone())
+            insert_source_image(&mut transient, existing.clone(), MAX_TRANSIENT_ROWS)
                 .unwrap_err()
                 .to_string(),
             "duplicate key"

@@ -1,6 +1,6 @@
 use super::*;
 use crate::native::{
-    DELIVERY_LIMITS, direct, recovery_tail,
+    DELIVERY_LIMITS, NativeFormat, direct, recovery_tail,
     state::lifecycle::{self, Control, Reason},
     subscription,
 };
@@ -150,7 +150,8 @@ async fn compaction_schedule_1_pending_build_then_data_flush_and_controls() -> O
 
     recovery_tail::verify(store.clone(), MS146_PATH, &db.manifest()).await?;
     let mut cold_engine = make_engine()?;
-    let mut resumed = State::restore_mode_ms146(&db, &mut cold_engine, Some(5), true).await?;
+    let mut resumed =
+        State::restore_mode_ms146(&db, &mut cold_engine, Some(5), NativeFormat::Ms146).await?;
     assert!(resumed.pending());
     assert!(resumed.run_step(1, true)?);
     resumed.select(Control::Activate(1, SourceEnd(2)), 1)?;
@@ -184,7 +185,7 @@ async fn compaction_schedule_1_pending_build_then_data_flush_and_controls() -> O
         append(&db, tamper).await?;
         let mut cold_engine = make_engine()?;
         assert!(
-            State::restore_mode_ms146(&db, &mut cold_engine, Some(5), true)
+            State::restore_mode_ms146(&db, &mut cold_engine, Some(5), NativeFormat::Ms146)
                 .await
                 .is_err()
         );
@@ -248,7 +249,8 @@ async fn compaction_schedule_2_cancel_then_delivery_flush_and_mixed_control_guar
     recovery_tail::verify(store.clone(), MS146_PATH, &db.manifest()).await?;
     assert_eq!(count_live_b_keys(&db).await?, 0);
     let mut cold_engine = make_engine()?;
-    let resumed = State::restore_mode_ms146(&db, &mut cold_engine, Some(5), true).await?;
+    let resumed =
+        State::restore_mode_ms146(&db, &mut cold_engine, Some(5), NativeFormat::Ms146).await?;
     assert!(!resumed.pending());
     db.close().await?;
 
@@ -306,7 +308,8 @@ async fn compaction_schedule_3_sequential_activates_flush_and_bad_pairing_contro
     recovery_tail::verify(store.clone(), MS146_PATH, &db.manifest()).await?;
     assert_eq!(count_live_b_keys(&db).await?, 0);
     let mut cold_engine = make_engine()?;
-    let resumed = State::restore_mode_ms146(&db, &mut cold_engine, Some(5), true).await?;
+    let resumed =
+        State::restore_mode_ms146(&db, &mut cold_engine, Some(5), NativeFormat::Ms146).await?;
     assert_eq!(resumed.read("view")["generation"], json!(2));
     db.close().await?;
 
@@ -419,7 +422,7 @@ async fn wal_and_drain_structural_guards_and_capture() -> Outcome<()> {
     append(&db, state.control_batch()?.0).await?;
     // Layer 1 (uncompacted WAL) + capture(db, true) + verify_drain with live b'B' keys.
     recovery_tail::verify(store.clone(), MS146_PATH, &db.manifest()).await?;
-    let mut captured = recovery_tail::capture(&db, true).await?;
+    let mut captured = recovery_tail::capture(&db, NativeFormat::Ms146).await?;
     assert!(captured.keys().any(|k| k.first() == Some(&b'B')));
     let mut owner_batch = WriteBatch::new();
     owner_batch.put(
@@ -569,7 +572,7 @@ async fn wal_and_drain_structural_guards_and_capture() -> Outcome<()> {
         append(&db, leak).await?;
         let mut cold_engine = make_engine()?;
         assert!(
-            State::restore_mode_ms146(&db, &mut cold_engine, Some(5), true)
+            State::restore_mode_ms146(&db, &mut cold_engine, Some(5), NativeFormat::Ms146)
                 .await
                 .is_err()
         );
@@ -644,7 +647,8 @@ async fn snapshot_retention_through_concurrent_mutations_and_cold_resume() -> Ou
     recovery_tail::verify(store.clone(), MS146_PATH, &db.manifest()).await?;
 
     let mut cold_engine = make_engine()?;
-    let mut resumed = State::restore_mode_ms146(&db, &mut cold_engine, Some(5), true).await?;
+    let mut resumed =
+        State::restore_mode_ms146(&db, &mut cold_engine, Some(5), NativeFormat::Ms146).await?;
     assert!(resumed.pending());
     assert!(resumed.run_step(1, true)?);
     resumed.select(Control::Activate(2, SourceEnd(4)), 1)?;
@@ -683,7 +687,7 @@ async fn snapshot_retention_through_concurrent_mutations_and_cold_resume() -> Ou
     append(&db, bad).await?;
     let mut cold_engine = make_engine()?;
     assert!(
-        State::restore_mode_ms146(&db, &mut cold_engine, Some(5), true)
+        State::restore_mode_ms146(&db, &mut cold_engine, Some(5), NativeFormat::Ms146)
             .await
             .is_err()
     );
@@ -770,7 +774,8 @@ async fn cancellation_tombstone_handoff_all_paths_sorted_run_gc_and_controls() -
     append(&db, state.control_batch()?.0).await?;
     assert_eq!(count_live_b_keys(&db).await?, 2);
     let mut cold_engine = make_engine()?;
-    let mut resumed = State::restore_mode_ms146(&db, &mut cold_engine, Some(5), true).await?;
+    let mut resumed =
+        State::restore_mode_ms146(&db, &mut cold_engine, Some(5), NativeFormat::Ms146).await?;
     resumed.abort_view(Reason::Timeout)?;
     let (b, r) = resumed.control_batch()?;
     assert_eq!(r, 3);
@@ -857,7 +862,8 @@ async fn cancellation_tombstone_handoff_all_paths_sorted_run_gc_and_controls() -
         .await?;
         recovery_tail::verify(store, MS146_PATH, &db.manifest()).await?;
         let mut cold_engine = make_engine()?;
-        let resumed = State::restore_mode_ms146(&db, &mut cold_engine, Some(5), true).await?;
+        let resumed =
+            State::restore_mode_ms146(&db, &mut cold_engine, Some(5), NativeFormat::Ms146).await?;
         assert_eq!(resumed.read("view")["generation"], json!(1));
         assert_eq!(
             resumed.lifecycle_transition_state().map(|s| (s.0, s.1)),
@@ -984,7 +990,7 @@ async fn cross_format_isolation_and_warm_locality_proof() -> Outcome<()> {
     let db140 = open_mem(MS140_PATH, store140.clone()).await?;
     let mut e = make_engine()?;
     assert!(
-        State::restore_mode_ms146(&db140, &mut e, Some(5), true)
+        State::restore_mode_ms146(&db140, &mut e, Some(5), NativeFormat::Ms146)
             .await
             .is_err()
     );
@@ -998,7 +1004,7 @@ async fn cross_format_isolation_and_warm_locality_proof() -> Outcome<()> {
     let db146 = open_mem(MS146_PATH, store146.clone()).await?;
     let mut e = make_engine()?;
     assert!(
-        State::restore_mode_ms146(&db146, &mut e, Some(5), false)
+        State::restore_mode_ms146(&db146, &mut e, Some(5), NativeFormat::Legacy)
             .await
             .is_err()
     );
@@ -1032,7 +1038,7 @@ async fn cross_format_isolation_and_warm_locality_proof() -> Outcome<()> {
         );
         let mut e = make_engine()?;
         assert!(
-            State::restore_mode_ms146(&db, &mut e, Some(5), false)
+            State::restore_mode_ms146(&db, &mut e, Some(5), NativeFormat::Legacy)
                 .await
                 .is_err()
         );
@@ -1045,7 +1051,7 @@ async fn cross_format_isolation_and_warm_locality_proof() -> Outcome<()> {
         let store = Arc::new(InMemory::new());
         let db = open_mem(MS146_DIRECT_PATH, store.clone()).await?;
         let mut engine = make_engine()?;
-        let id = direct::source_identity("test", true);
+        let id = direct::source_identity("test", NativeFormat::Ms146);
         assert_eq!(id, "direct-ms146:test:1");
         let mut state = State::new_overlap(id, 5);
         state.init_application(ApplicationQuery::Semi);
@@ -1065,15 +1071,18 @@ async fn cross_format_isolation_and_warm_locality_proof() -> Outcome<()> {
         append(&db, batch).await?;
         recovery_tail::verify(store.clone(), MS146_DIRECT_PATH, &db.manifest()).await?;
         let mut cold_engine = make_engine()?;
-        let resumed = State::restore_mode_ms146(&db, &mut cold_engine, Some(5), true).await?;
+        let resumed =
+            State::restore_mode_ms146(&db, &mut cold_engine, Some(5), NativeFormat::Ms146).await?;
         assert!(resumed.ms146() && resumed.direct_mode());
         // Cross-format direct identity rejection: direct-ms140 cannot init under ms146 and vice versa.
-        let mut bad_direct = State::new_overlap(direct::source_identity("test", false), 5);
+        let mut bad_direct =
+            State::new_overlap(direct::source_identity("test", NativeFormat::Legacy), 5);
         bad_direct.init_application(ApplicationQuery::Semi);
         bad_direct.init_delivery("test")?;
         bad_direct.init_ms146()?;
         assert!(bad_direct.init_direct("test").is_err());
-        let mut bad_legacy = State::new_overlap(direct::source_identity("test", true), 5);
+        let mut bad_legacy =
+            State::new_overlap(direct::source_identity("test", NativeFormat::Ms146), 5);
         bad_legacy.init_application(ApplicationQuery::Semi);
         bad_legacy.init_delivery("test")?;
         assert!(bad_legacy.init_direct("test").is_err());
@@ -1230,7 +1239,7 @@ async fn cross_format_isolation_and_warm_locality_proof() -> Outcome<()> {
         );
         let mut cold = make_engine()?;
         assert!(
-            State::restore_mode_ms146(&db, &mut cold, Some(5), true)
+            State::restore_mode_ms146(&db, &mut cold, Some(5), NativeFormat::Ms146)
                 .await
                 .is_err()
         );

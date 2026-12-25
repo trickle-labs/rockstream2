@@ -1,4 +1,4 @@
-use super::super::{Outcome, Row, State};
+use super::super::{Outcome, State};
 use crate::native::view::Application;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -72,7 +72,7 @@ where
 
 impl Output {
     pub(super) fn select(state: &State, target: Target) -> Outcome<Self> {
-        if state.images.len() > MAX_POSITION_ROWS {
+        if state.images.len() > state.source_limit() {
             return Err("delivery image capacity".into());
         }
         let rows = match target {
@@ -89,14 +89,7 @@ impl Output {
                 )
             }
             Target::Group => {
-                let mut orders: Vec<_> = state
-                    .images
-                    .values()
-                    .filter_map(|row| match row {
-                        Row::O(id, customer, cents) => Some((*id, *customer, *cents)),
-                        Row::C(..) => None,
-                    })
-                    .collect();
+                let mut orders: Vec<_> = state.order_images().collect();
                 if orders.len() > MAX_POSITION_ROWS {
                     return Err("orders group row capacity".into());
                 }
@@ -432,6 +425,7 @@ where
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::Row;
     use super::*;
     use serde_json::json;
 

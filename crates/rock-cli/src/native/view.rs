@@ -503,20 +503,23 @@ impl View {
         if images.len() > row_limit {
             return Err("view verification image limit".into());
         }
+        let mut customers: BTreeMap<i64, &str> = BTreeMap::new();
+        for row in images.clone() {
+            if let Row::C(id, region) = row
+                && customers.insert(*id, region.as_str()).is_some()
+            {
+                return Err("duplicate customer in verification".into());
+            }
+        }
         let mut expected = BTreeMap::new();
-        for order in images.clone() {
-            let Row::O(_, customer, _) = order else {
-                continue;
-            };
-            for row in images.clone() {
-                if let Row::C(id, region) = row
-                    && id == customer
-                {
-                    let count = expected.entry(region.clone()).or_insert(0i64);
-                    *count = count
-                        .checked_add(1)
-                        .ok_or("view verification count overflow")?;
-                }
+        for row in images {
+            if let Row::O(_, customer, _) = row
+                && let Some(&region) = customers.get(customer)
+            {
+                let count = expected.entry(region.to_owned()).or_insert(0i64);
+                *count = count
+                    .checked_add(1)
+                    .ok_or("view verification count overflow")?;
             }
         }
         if counts != &expected {
