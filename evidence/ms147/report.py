@@ -657,11 +657,11 @@ def _reduce_variations(rows):
     )
     ov = ev.get('output_variation') if type(ev.get('output_variation')) is dict else {}
     need(
-        ov.get('final_output_regions') == 31
+        ov.get('final_output_regions') == 16
         and isinstance(ov.get('orders_3_regions_2_head_bytes'), int)
-        and isinstance(ov.get('orders_32_regions_31_head_bytes'), int)
-        and ov['orders_32_regions_31_head_bytes'] > ov['orders_3_regions_2_head_bytes'],
-        'output variation did not verify 31-region output head growth',
+        and isinstance(ov.get('orders_32_regions_16_head_bytes'), int)
+        and ov['orders_32_regions_16_head_bytes'] > ov['orders_3_regions_2_head_bytes'],
+        'output variation did not verify 16-region/32-order output head growth',
     )
     return {
         'observed': not issues,
@@ -676,9 +676,45 @@ def _reduce_variations(rows):
     }
 
 
+def _reduce_boundary_17_sales_groups(rows):
+    issues = []
+
+    def need(cond, msg):
+        if not cond:
+            issues.append(msg)
+
+    provenance = _extract_provenance(rows, need)
+    _check_fixture_hygiene(rows, need, require_store_close=False)
+    evs = [r for r in rows if r['event'] == 'ms147_boundary_17_sales_groups']
+    need(len(evs) == 1, 'missing ms147_boundary_17_sales_groups event')
+    ev = evs[0] if evs else {}
+    need(ev.get('attempted_seed_rows') == 1_010 and ev.get('attempted_sales_groups') == 17, 'unexpected 17-sales-group boundary dimensions')
+    need(isinstance(ev.get('exit_code'), int) and ev['exit_code'] != 0, 'expected nonzero exit_code')
+    need(ev.get('nonempty_wal_objects_after_refusal') == 0, 'nonempty WAL written on 17-sales-group refusal')
+    need(ev.get('wal_bytes_after_refusal') == 0, 'nonzero WAL bytes written on 17-sales-group refusal')
+    need(ev.get('compacted_objects_after_refusal') == 0, 'compacted SST written on 17-sales-group refusal')
+    need(ev.get('refusal_guard') == 'sales output capacity', 'unexpected 17-sales-group refusal guard')
+    return {
+        'observed': not issues,
+        'issues': issues,
+        'provenance': provenance,
+        'attempted_seed_rows': ev.get('attempted_seed_rows'),
+        'attempted_seed_orders': ev.get('attempted_seed_orders'),
+        'attempted_sales_groups': ev.get('attempted_sales_groups'),
+        'exit_code': ev.get('exit_code'),
+        'refusal_guard': ev.get('refusal_guard'),
+        'elapsed_ms': round(ev['elapsed_ns'] / 1e6, 3) if isinstance(ev.get('elapsed_ns'), int) else None,
+        'bucket_objects_after_refusal': ev.get('bucket_objects_after_refusal'),
+        'wal_fence_objects_after_refusal': ev.get('wal_fence_objects_after_refusal'),
+        'nonempty_wal_objects_after_refusal': ev.get('nonempty_wal_objects_after_refusal'),
+        'wal_bytes_after_refusal': ev.get('wal_bytes_after_refusal'),
+        'compacted_objects_after_refusal': ev.get('compacted_objects_after_refusal'),
+    }
+
+
 def reduce_trace(path):
-    raw_bytes = Path(path).read_bytes()
     all_rows, trace_sha256 = ms145_report.load(Path(path))
+    raw_bytes = Path(path).read_bytes()
 
     segments = []
     current = None
@@ -700,6 +736,7 @@ def reduce_trace(path):
     case_order = []
     boundary_1025 = None
     boundary_33_orders = None
+    boundary_17_sales_groups = None
     lifecycle_variation = None
     variations = None
     issues = []
@@ -713,6 +750,8 @@ def reduce_trace(path):
             matched.append('boundary_1025')
         if 'ms147_boundary_33_orders' in ev_names:
             matched.append('boundary_33_orders')
+        if 'ms147_boundary_17_sales_groups' in ev_names:
+            matched.append('boundary_17_sales_groups')
         if 'ms147_lifecycle_variation' in ev_names:
             matched.append('lifecycle_variation')
         if 'ms147_variations' in ev_names:
@@ -739,6 +778,11 @@ def reduce_trace(path):
                 issues.append('duplicate boundary_33_orders segment')
                 continue
             boundary_33_orders = _reduce_boundary_33_orders(seg)
+        elif kind == 'boundary_17_sales_groups':
+            if boundary_17_sales_groups is not None:
+                issues.append('duplicate boundary_17_sales_groups segment')
+                continue
+            boundary_17_sales_groups = _reduce_boundary_17_sales_groups(seg)
         elif kind == 'lifecycle_variation':
             if lifecycle_variation is not None:
                 issues.append('duplicate lifecycle_variation segment')
@@ -756,6 +800,8 @@ def reduce_trace(path):
         issues.append(f'missing or failed boundary_1025 check: {boundary_1025["issues"] if boundary_1025 else "missing"}')
     if boundary_33_orders is None or not boundary_33_orders['observed']:
         issues.append(f'missing or failed boundary_33_orders check: {boundary_33_orders["issues"] if boundary_33_orders else "missing"}')
+    if boundary_17_sales_groups is None or not boundary_17_sales_groups['observed']:
+        issues.append(f'missing or failed boundary_17_sales_groups check: {boundary_17_sales_groups["issues"] if boundary_17_sales_groups else "missing"}')
     if lifecycle_variation is None or not lifecycle_variation['observed']:
         issues.append(f'missing or failed lifecycle_variation check: {lifecycle_variation["issues"] if lifecycle_variation else "missing"}')
     if variations is None or not variations['observed']:
@@ -764,7 +810,7 @@ def reduce_trace(path):
         issues.append('missing or invalid stage3_static_refusal')
 
     provs = [c['provenance'] for c in cases.values()]
-    for extra in (boundary_1025, boundary_33_orders, lifecycle_variation, variations):
+    for extra in (boundary_1025, boundary_33_orders, boundary_17_sales_groups, lifecycle_variation, variations):
         if extra:
             provs.append(extra['provenance'])
     if not provs or any(p != provs[0] for p in provs):
@@ -859,6 +905,7 @@ def reduce_trace(path):
         'intermediate_256_gate': cases.get('intermediate256-0'),
         'boundary_1025': boundary_1025,
         'boundary_33_orders': boundary_33_orders,
+        'boundary_17_sales_groups': boundary_17_sales_groups,
         'lifecycle_variation': lifecycle_variation,
         'affected_key_and_output_variations': variations,
         'stage3_static_refusal': stage3_events[0] if stage3_events else None,

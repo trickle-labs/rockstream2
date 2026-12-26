@@ -369,11 +369,11 @@ def _full_synthetic_trace(**kwargs):
                 },
                 'output_variation': {
                     'orders_3_regions_2_head_bytes': 1800,
-                    'orders_18_regions_17_head_bytes': 4200,
-                    'orders_18_regions_17_put_bytes': 5100,
-                    'orders_32_regions_31_head_bytes': 6500,
-                    'orders_32_regions_31_put_bytes': 7400,
-                    'final_output_regions': 31,
+                    'orders_17_regions_16_head_bytes': 4200,
+                    'orders_17_regions_16_put_bytes': 5100,
+                    'orders_32_regions_16_head_bytes': 6500,
+                    'orders_32_regions_16_put_bytes': 7400,
+                    'final_output_regions': 16,
                 },
                 'elapsed_ns': 2_500_000_000,
             },
@@ -385,6 +385,18 @@ def _full_synthetic_trace(**kwargs):
                 'event': 'ms147_boundary_33_orders', 'attempted_seed_rows': 1_023, 'attempted_seed_orders': 33,
                 'exit_code': 0 if bad_orders_boundary else 1, 'refusal_guard': 'snapshot order count',
                 'elapsed_ns': 110_000_000, 'bucket_objects_after_refusal': 3,
+                'wal_fence_objects_after_refusal': 1, 'nonempty_wal_objects_after_refusal': 0,
+                'wal_bytes_after_refusal': 0, 'compacted_objects_after_refusal': 0,
+            },
+            *_teardown_events(with_store_close=False),
+        ],
+        [
+            *_base_prov(),
+            {
+                'event': 'ms147_boundary_17_sales_groups', 'attempted_seed_rows': 1_010,
+                'attempted_seed_orders': 18, 'attempted_sales_groups': 17,
+                'exit_code': 1, 'refusal_guard': 'sales output capacity',
+                'elapsed_ns': 115_000_000, 'bucket_objects_after_refusal': 3,
                 'wal_fence_objects_after_refusal': 1, 'nonempty_wal_objects_after_refusal': 0,
                 'wal_bytes_after_refusal': 0, 'compacted_objects_after_refusal': 0,
             },
@@ -422,6 +434,7 @@ class Ms147ReportTests(unittest.TestCase):
         self.assertIn('compacted', c0['settled_by_class_w3'])
         self.assertTrue(out['boundary_1025']['observed'])
         self.assertTrue(out['boundary_33_orders']['observed'])
+        self.assertTrue(out['boundary_17_sales_groups']['observed'])
         self.assertTrue(out['lifecycle_variation']['observed'])
         self.assertTrue(out['affected_key_and_output_variations']['observed'])
 

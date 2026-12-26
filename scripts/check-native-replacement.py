@@ -364,6 +364,7 @@ class Run(base.Run):
                             "delivery clock uncertain", "publication coverage",
                             "activation deadline", "delivery image capacity",
                             "snapshot count", "snapshot order count",
+                            "sales output capacity",
                             "source capacity", "MS-147 seed row capacity",
                             "MS-147 order capacity",
                             "wrong store identity", "discontinuous selected head",
