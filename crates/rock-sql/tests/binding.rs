@@ -705,6 +705,35 @@ fn bigint_sum_binds_raw_grouped_and_empty_results() {
 }
 
 #[test]
+fn sum_and_avg_require_bigint_context_for_small_literals() {
+    for sql in [
+        "SELECT SUM(1) FROM orders",
+        "SELECT SUM((2147483647)) FROM orders",
+        "SELECT SUM(-2147483648) FROM orders",
+        "SELECT AVG(-(1)) FROM orders",
+    ] {
+        assert_eq!(
+            bind(sql, "orders", RelationId(7), schema()),
+            Err(BindError::Unsupported),
+            "{sql}"
+        );
+    }
+    for sql in [
+        "SELECT SUM(2147483648) FROM orders",
+        "SELECT SUM(-2147483649) FROM orders",
+        "SELECT SUM(amount + 1) FROM orders",
+        "SELECT AVG(1 + amount) FROM orders",
+    ] {
+        let plan = bind(sql, "orders", RelationId(7), schema()).unwrap();
+        assert_eq!(
+            plan.schema().fields()[0].data_type,
+            LogicalType::Numeric,
+            "{sql}"
+        );
+    }
+}
+
+#[test]
 fn sum_rejects_unsupported_forms_and_non_bigint() {
     for sql in [
         "SELECT SUM(*) FROM orders",

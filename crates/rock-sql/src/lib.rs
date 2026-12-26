@@ -1061,7 +1061,11 @@ fn aggregate_argument(
     match args.args.as_slice() {
         [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)] => Ok(None),
         [FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))] => {
-            let (expr, _) = resolve(expr, schema)?;
+            let (expr, ty) = resolve(expr, schema)?;
+            // COUNT only tests for NULL. SUM and AVG require a resolved input type.
+            if ty.is_none() && !is_count_name(function)? {
+                return Err(BindError::Unsupported);
+            }
             if allow_expression || matches!(expr, Expr::Column(_)) {
                 Ok(Some(expr))
             } else {
