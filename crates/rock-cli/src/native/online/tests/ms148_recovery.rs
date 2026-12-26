@@ -535,8 +535,8 @@ fn sales(s: &State, amount: i64) {
     assert_eq!(s.read("sales")["rows"], json!(rows));
 }
 
-// Only cold replay sees more than 32 customers before the NULL witness.
-pub(super) async fn prefix() -> Outcome<()> {
+// The old customer-first prefix can overflow before the NULL witness.
+pub(super) async fn prefix(subscriber: bool) -> Outcome<()> {
     // Same 65 images, query, turn size and cap. Only the private traversal changes.
     let mut view =
         View::profile_application(Plan::Indexed, ApplicationQuery::NotIn, MS147_SOURCE_ROWS);
@@ -548,20 +548,37 @@ pub(super) async fn prefix() -> Outcome<()> {
     }
     view.verify(&rows.into_iter().map(|row| (row.key(), row)).collect())?;
     assert!(view.app.as_ref().unwrap().is_empty());
+    let mut forward =
+        View::profile_application(Plan::Indexed, ApplicationQuery::NotIn, MS147_SOURCE_ROWS);
+    let customers: Vec<_> = (1..=64).map(|i| ins(Row::C(i, format!("r{i}")))).collect();
+    forward.apply(&customers[..32])?;
+    assert_eq!(
+        forward.apply(&customers[32..]).unwrap_err().to_string(),
+        "missing contribution or full result"
+    );
     for customers in [63, 64] {
         for drain in [false, true] {
             let store = Arc::new(InMemory::new());
             MEMORY
-                .scope(store.clone(), prefix_history(store, customers, drain))
+                .scope(
+                    store.clone(),
+                    prefix_history(store, customers, drain, subscriber),
+                )
                 .await?;
         }
     }
     Ok(())
 }
 
-async fn prefix_history(store: Arc<InMemory>, customers: i64, drain: bool) -> Outcome<()> {
+async fn prefix_history(
+    store: Arc<InMemory>,
+    customers: i64,
+    drain: bool,
+    subscriber: bool,
+) -> Outcome<()> {
     let query = ApplicationQuery::NotIn;
     let customer = |i| ins(Row::C(i, format!("r{i}")));
+    let mut cursor = None;
     {
         let rows = (1..=32)
             .map(customer)
@@ -592,6 +609,11 @@ async fn prefix_history(store: Arc<InMemory>, customers: i64, drain: bool) -> Ou
         a.commit_with_wal_rows(batch, BatchKind::Data, s.batch_rows(), s.wal_rows())
             .await?;
         checkpoint(&a.db).await?;
+        if subscriber {
+            subscription::request(&a, &mut s, "grant 0 1 1").await?;
+            let start = subscription::request(&a, &mut s, "sub 0 0 1 register").await?;
+            cursor = Some(deliver(&a, &mut s, start, true, &[]).await?);
+        }
         assert_eq!(s.source_rows(), customers as usize + 1);
         assert_eq!(s.read("view")["rows"], json!([]));
         a.close().await?;
@@ -604,8 +626,16 @@ async fn prefix_history(store: Arc<InMemory>, customers: i64, drain: bool) -> Ou
     let manifest = admin.read_manifest(None).await?.unwrap();
     let (v, left) =
         recovery_tail::verify_with_versions(store.clone(), MS147_PATH, &manifest, None).await?;
-    assert_eq!((v.seq, v.epoch, v.files), (4, 1, 0));
-    assert_eq!(left, 8120 - customers as usize);
+    assert_eq!(
+        (v.seq, v.epoch, v.files),
+        (if subscriber { 7 } else { 4 }, 1, 0)
+    );
+    if subscriber {
+        // Each new control replaces the head and can share its predecessor's L0.
+        assert!((8053..=8057).contains(&left));
+    } else {
+        assert_eq!(left, 8120 - customers as usize);
+    }
     assert_eq!(manifest.writer_epoch(), 1 + u64::from(drain));
     if drain {
         let mut engine = entry()?;
@@ -613,16 +643,6 @@ async fn prefix_history(store: Arc<InMemory>, customers: i64, drain: bool) -> Ou
         let work = engine.counters.work_spent();
         eprintln!("prefix customers={customers} drain left={left} spent={work}");
         assert!(work <= 1_576_650_163);
-        if customers == 64 {
-            return check_failure(
-                store,
-                &manifest,
-                left,
-                true,
-                result.unwrap_err().to_string(),
-            )
-            .await;
-        }
         result?;
     }
     // On the drain control this is an independently authorized third command.
@@ -632,22 +652,20 @@ async fn prefix_history(store: Arc<InMemory>, customers: i64, drain: bool) -> Ou
     let work = engine.counters.work_spent();
     eprintln!("prefix customers={customers} stock left={left} spent={work}");
     assert!(work <= 1_328_380_527);
-    if customers == 64 {
-        let err = restored.err().ok_or("unexpected prefix success")?;
-        a.db.close_with_options(slatedb::config::CloseOptions { flush_type: None })
-            .await?;
-        return check_failure(store, &manifest, left, false, err.to_string()).await;
-    }
     let mut s = restored?;
     assert_eq!(s.cut, SourceEnd(2));
     assert_eq!(s.read("view")["rows"], json!([]));
     activate(&a, &mut s, &mut engine, work).await?;
     assert!(a.admit_ms147_ordinary_data()?);
     subscription::barrier(&a).await?;
-    // Remove the NULL witness and 31 customers atomically. Exactly 32 remain.
+    // Remove the NULL witness. On the longer arm the same order now hides C64.
     let changes = (33..=63)
         .map(|i| del(Row::C(i, format!("r{i}"))))
-        .chain([del(Row::O(100, 0, 2))])
+        .chain([if customers == 63 {
+            del(Row::O(100, 0, 2))
+        } else {
+            upd(Row::O(100, 0, 2), Row::O(100, 64, 2))
+        }])
         .collect();
     let batch = s.apply_bound(&mut engine, &tx(3, changes), SOURCE, 1)?;
     a.commit_with_wal_rows(batch, BatchKind::Data, s.batch_rows(), s.wal_rows())
@@ -656,24 +674,36 @@ async fn prefix_history(store: Arc<InMemory>, customers: i64, drain: bool) -> Ou
     regions.sort();
     let expected: Vec<_> = regions.iter().map(|r| json!([[r], 1])).collect();
     assert_eq!(s.read("view")["rows"], json!(expected));
+    if let Some(cursor) = cursor {
+        let expected: Vec<_> = regions.iter().map(|r| json!([r, 1])).collect();
+        deliver(&a, &mut s, cursor, false, &expected).await?;
+    }
     finish(a, store).await
 }
 
-async fn check_failure(
-    store: Arc<InMemory>,
-    manifest: &VersionedManifest,
-    left: usize,
-    drain: bool,
-    err: String,
-) -> Outcome<()> {
-    assert_eq!(err, "missing contribution or full result");
-    let admin = Admin::builder(MS147_PATH.to_owned(), store.clone()).build();
-    let after = admin.read_manifest(None).await?.unwrap();
-    assert_eq!(after.writer_epoch(), manifest.writer_epoch() + 1);
-    assert_eq!(after.last_l0_seq(), manifest.last_l0_seq());
-    let (v, remaining) =
-        recovery_tail::verify_with_versions(store, MS147_PATH, &after, None).await?;
-    assert_eq!((v.seq, remaining), (4, left));
-    assert_eq!(v.ownerless_fences, u64::from(!drain));
-    Ok(())
+async fn deliver(
+    a: &Authority,
+    s: &mut State,
+    mut frame: Value,
+    snapshot: bool,
+    expected: &[Value],
+) -> Outcome<Value> {
+    let mut rows = Vec::new();
+    let pages = if snapshot { 1 } else { 4 };
+    for kind in std::iter::once("begin")
+        .chain(std::iter::repeat_n("rows", pages))
+        .chain(["end"])
+    {
+        let cursor = frame["token"].as_str().ok_or("missing view cursor")?;
+        frame = subscription::request(a, s, &format!("sub 0 1 0 pull {cursor}")).await?;
+        assert_eq!(frame["kind"], kind);
+        assert_eq!(frame["snapshot"], snapshot);
+        rows.extend_from_slice(frame["rows"].as_array().ok_or("missing view page")?);
+    }
+    assert_eq!(rows, expected);
+    let cursor = frame["token"].as_str().ok_or("missing end token")?;
+    let request = if snapshot { 2 } else { 3 };
+    let ack = subscription::request(a, s, &format!("sub 0 1 {request} ack {cursor}")).await?;
+    assert_eq!(ack["status"], "acked");
+    Ok(frame)
 }

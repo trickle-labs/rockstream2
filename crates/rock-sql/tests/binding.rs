@@ -1026,6 +1026,44 @@ fn union_all_and_derived_count_bind_with_positional_aliases() {
 }
 
 #[test]
+fn bare_postgres_context_expressions_cannot_capture_column_aliases() {
+    let input = schema();
+    let row = Row::new(&input, vec![Value::Text("A".into()), Value::Null]).unwrap();
+    let sources = BTreeMap::from([(RelationId(7), vec![(row, 1)])]);
+    for name in [
+        "current_role",
+        "current_schema",
+        "system_user",
+        "current_user",
+        "session_user",
+        "user",
+        "current_catalog",
+        "current_date",
+        "current_time",
+        "current_timestamp",
+        "localtime",
+        "localtimestamp",
+    ] {
+        let count = |arg: &str| {
+            let sql = format!(
+                "SELECT COUNT({arg}) FROM (SELECT amount AS \"{name}\" FROM orders UNION ALL SELECT amount FROM orders) d"
+            );
+            bind(&sql, "orders", RelationId(7), input.clone())
+        };
+        assert_eq!(count(name), Err(BindError::Unsupported), "{name}");
+        for column in [format!("\"{name}\""), format!("d.{name}")] {
+            let plan = count(&column).unwrap();
+            let zero = Row::new(plan.schema(), vec![Value::BigInt(0)]).unwrap();
+            assert_eq!(
+                evaluate(&plan, &sources),
+                Ok(BTreeMap::from([(zero, 1)])),
+                "{column}"
+            );
+        }
+    }
+}
+
+#[test]
 fn union_rejects_unsupported_sets_derived_forms_and_wrong_qualifiers() {
     for sql in [
         "SELECT region FROM orders UNION SELECT region FROM orders",

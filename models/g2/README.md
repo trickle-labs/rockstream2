@@ -270,7 +270,30 @@ conformance tests.
 
 ## MS-148 recovery admission proposal
 
-The `lowRecovery` module in [maintenance.qnt](maintenance.qnt) uses [measured Low/709 prices](../../evidence/ms148/supervision.md#model-correspondence). It models two prepaid dispatches, suspension, a separately authorized final attempt and refusal before fencing. The Rust one-short witness instead consumes the last fence. Run [check.sh](check.sh) for nine Low and cumulative controls, one separate [Q10 prefix and funding projection](../../evidence/ms148/prefix.md), 1,000 seed-557 Low samples and Apalache bounded safety through 14 steps. This diagnostic abstraction leaves the historical modules intact and provides no global work or progress guarantee.
+The `lowRecovery` module in [maintenance.qnt](maintenance.qnt) uses [measured Low/709 prices](../../evidence/ms148/supervision.md#model-correspondence). It models two prepaid dispatches, suspension, a separately authorized final attempt and refusal before fencing. The original Rust one-short witness in [the supervision investigation](../../evidence/ms148/supervision.md#discriminator) consumed the last fence. Run [check.sh](check.sh) for nine Low and cumulative controls, one separate [Q10 prefix and funding projection](../../evidence/ms148/prefix.md), 1,000 seed-557 Low samples and Apalache bounded safety through 14 steps. This diagnostic abstraction leaves the historical modules intact and provides no global work or progress guarantee.
+
+## MS-148 private reconstruction
+
+[check.sh](check.sh) also requires nine `privateBuild`
+schedules from [maintenance.qnt](maintenance.qnt), 1,000 TypeScript samples
+at seed 557 and Apalache safety checks through 16 steps.
+
+* `privateBuild.copy` visits intervals of the immutable C-then-O keyspace
+  from the end, at most 32 images per turn. This models active
+  `restore_view` and the initial snapshot in pending `progress_with_profile`
+  in [lifecycle.rs](../../crates/rock-cli/src/native/state/lifecycle.rs).
+  It tracks the distinct Q10 regions or one Anti region's multiplicity
+  demanded at each endpoint, including rejected turns. The old direction
+  fits 63 Q10 customers with one NULL order and fails at 64. For Anti,
+  matching customers 1–32 removes 16 contributions from each region.
+  Customer-first demands 48 at B before suppression. Order-first needs
+  32, or a genuine 33 for 65 customers, which must prevent installation.
+  Interrupted private work is discarded. Only pending copy applies the
+  chronological replacements 2→3→4 after the snapshot. Reversed and
+  incomplete tails violate the checked image even with equal output.
+  This abstracts selected images, independent verification and installation.
+  See the [Rust histories](../../crates/rock-cli/src/native/online/tests/ms148_recovery.rs)
+  for actual playback and distinguishing updates.
 
 ## MS-148 fixed-size lifetime
 

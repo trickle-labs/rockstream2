@@ -4,6 +4,8 @@
 
 **Recovery prerequisite blocked.** See the [committed NOT IN counterexample, correlated meter and containment](prefix.md). The earlier Phase A and reconciliation records below retain their original scope.
 
+**Maintenance after acceptance.** The [PI-01 incident and compatibility repair](prefix.md#compatibility-repair) concern private indexed Anti and NOT IN reconstruction. Historical MS-147 acceptance and measurements stand. Affected promotion, L3, L4, dependent L6 and Phase B remain on hold pending the complete funding and supervision proof.
+
 Base `f6b532ccea6ae7768b8f675a1b62537b4c234dfd`, verified against origin/main. No production changes. The post-MS-147 assessment (Rockstream-roadmap.md SHA-256 `74e5c2922cd04f140be60d46fff91ae838230b780f814af733ce40429fdb57c9`, §§3–5, independent Neon review and revisions) raised hypotheses. The assessment is a private maintainer decision packet, identified by digest. The maintainer declined the partner gate for lack of a partner. This baseline tests the highest ranked engineering fallback.
 
 ## Reproduction and scope
