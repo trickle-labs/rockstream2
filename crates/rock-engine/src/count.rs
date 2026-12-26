@@ -663,11 +663,14 @@ impl<'a> CountEngine<'a> {
             }
             observe!(probes, 1);
             let (count, value) = if let Some(wide) = self.wide_groups.get(key) {
-                let count = self.output_values(group.total, group.count, group.sum)?.0;
-                (
-                    count,
-                    wide_value(self.sum_scale, wide.support, wide.sum, budget)?,
-                )
+                // Only standalone joined SUM uses wide groups on this read path.
+                let sum = self.plan.schema().fields().last().expect("aggregate field");
+                let value = if sum.data_type == LogicalType::BigInt {
+                    narrow_wide_value(wide.support, wide.sum, budget)?
+                } else {
+                    wide_value(self.sum_scale, wide.support, wide.sum, budget)?
+                };
+                (None, value)
             } else {
                 self.output_values(group.total, group.count, group.sum)?
             };

@@ -145,6 +145,8 @@ fn cancellation_and_atomic_overflow_retry_preserve_wide_support() {
             clean.apply(Epoch(0), &lb, &rb).unwrap();
             let zero = BTreeMap::from([(result(&p, grouped, Some(0)), 1)]);
             assert_eq!(bag, zero);
+            let retained = [(result(&p, grouped, Some(0)), 1)];
+            assert_eq!(e.current_results().unwrap(), retained);
             assert_eq!(eval(&p, lb.clone(), rb.clone()), Ok(zero));
             let before = e.output().to_vec();
             assert_eq!(
@@ -153,11 +155,16 @@ fn cancellation_and_atomic_overflow_retry_preserve_wide_support() {
             );
             assert_eq!(e.epoch(), Epoch(1));
             assert_eq!(e.output(), before);
+            assert_eq!(e.current_results().unwrap(), retained);
             let remove = vec![(plus1, -m), (plus2, -m), (minus1, -m), (minus2, -m)];
             let d = e.apply(Epoch(1), &vec![], &remove).unwrap().to_vec();
             assert_eq!(d, clean.apply(Epoch(1), &vec![], &remove).unwrap());
             add(&mut bag, &d);
             assert_eq!(bag, BTreeMap::from([(result(&p, grouped, None), 1)]));
+            assert_eq!(
+                e.current_results().unwrap(),
+                [(result(&p, grouped, None), 1)]
+            );
             assert_eq!(eval(&p, lb, vec![(null.clone(), m)]), Ok(bag.clone()));
             let d = e
                 .apply(Epoch(2), &vec![(a, -m)], &vec![(null, -m)])
@@ -195,6 +202,10 @@ fn signed_minimum_finalization_and_failed_epoch_retry() {
             e.output()
                 .iter()
                 .any(|(r, w)| r == &result(&p, false, Some(i64::MIN)) && *w == 1)
+        );
+        assert_eq!(
+            e.current_results().unwrap(),
+            [(result(&p, false, Some(i64::MIN)), 1)]
         );
         assert_eq!(
             eval(&p, vec![(a, 1)], vec![(x, m), (y.clone(), 1)]),
@@ -271,6 +282,14 @@ fn sql_narrow_join_key_sum_has_bigint_result() {
             delta
                 .iter()
                 .any(|(r, w)| r.values() == [Value::BigInt(4)] && *w == 1)
+        );
+        let (rows, work) = e.current_results_bounded(usize::MAX);
+        assert_eq!(rows.unwrap(), [(result(&p, false, Some(4)), 1)]);
+        assert!(work > 0);
+        assert_eq!(e.current_results_bounded(work - 1).0, Err(Error::WorkLimit));
+        assert_eq!(
+            e.current_results_bounded(work).0.unwrap(),
+            [(result(&p, false, Some(4)), 1)]
         );
     }
 }

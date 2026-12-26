@@ -52,6 +52,9 @@ fn weighted_wide_replacement_null_and_atomic_retry() {
     assert_eq!(delta.len(), 1);
     assert_eq!(delta[0].1, 1);
     assert_eq!(value(&delta[0].0), positive);
+    let current = e.current_results().unwrap();
+    assert_eq!(current, e.output());
+    assert_eq!(value(&current[0].0), positive);
     let refbag = evaluate(
         &p,
         &Sources::from([(RelationId(1), ld.clone()), (RelationId(2), rd.clone())]),
