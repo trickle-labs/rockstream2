@@ -1366,13 +1366,40 @@ async fn durable_read_pins_release_and_are_fenced_on_owner_recovery() {
     assert_eq!(successor.read_pin_count(), 0);
 }
 
+fn scalar_count_plan(schemas: &[RelationSchema; 2]) -> Plan {
+    fixture_plan(
+        "SELECT COUNT(*) AS n FROM customers c JOIN orders o ON c.customer_id = o.customer_id",
+        schemas,
+    )
+}
+
+#[tokio::test]
+async fn rejects_missing_scalar_zero_in_legacy_snapshot() {
+    let (_, schemas) = plans();
+    let plan = scalar_count_plan(&schemas);
+    let store = Arc::new(InMemory::new());
+    let input = fixture(fence(1), &schemas).remove(0).input;
+    // The old snapshot has no rows, even though COUNT(*) must have one.
+    seed_descriptorless_root(store.clone(), &plan, input).await;
+    let (durable_limits, limits) = runtime_limits();
+    let result = DurableJoinCount::open(
+        store,
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(2),
+        durable_limits,
+        limits,
+        schemas,
+        &plan,
+    )
+    .await;
+    assert!(matches!(result, Err(RuntimeError::Corrupt)));
+}
+
 #[tokio::test]
 async fn scalar_count_current_and_pinned_cuts_survive_drain_and_reopen() {
     let (_, schemas) = plans();
-    let plan = fixture_plan(
-        "SELECT COUNT(*) AS n FROM customers c JOIN orders o ON c.customer_id = o.customer_id",
-        &schemas,
-    );
+    let plan = scalar_count_plan(&schemas);
     let store = Arc::new(InMemory::new());
     let mut runtime = open_runtime(store.clone(), 1, &plan, schemas.clone()).await;
     runtime
