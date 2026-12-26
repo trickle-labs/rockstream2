@@ -1546,6 +1546,35 @@ impl Authority {
     }
 }
 
+#[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+pub(super) async fn interrupt_ms148_open(engine: &mut super::Engine<'_>) -> Outcome<()> {
+    let init = engine.init_work()?;
+    precharge_initial_engine(&mut engine.counters, init, true)?;
+    let p = prepare(
+        0,
+        "test",
+        false,
+        true,
+        false,
+        Some(rock_sql::ApplicationQuery::Semi),
+        Some(&mut engine.counters),
+    )
+    .await?;
+    p.budget.as_ref().unwrap().reserve_builder()?;
+    assert!(
+        writer_builder(p.path, p.writer, p.budget.as_ref())?
+            .with_db_cache_disabled()
+            .with_expected_epoch(p.expected)
+            .with_wal_writer(Box::new(
+                super::recovery_drain::tests::InterruptedAfterManifest
+            ))
+            .build()
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 impl Authority {
     // Isolate command admission from HTTP dispatch and concurrent compaction.

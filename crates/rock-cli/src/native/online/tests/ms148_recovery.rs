@@ -1,0 +1,381 @@
+//! Carry the accounting across invocations. Only the object store supplies state.
+use super::*;
+use crate::native::{db, recovery_dispatch::MEMORY};
+use futures_util::TryStreamExt;
+use object_store::{ObjectStore, ObjectStoreExt};
+use slatedb::{VersionedManifest, admin::Admin};
+
+const FORMAT: NativeFormat = NativeFormat::Ms147;
+const QUERY: Option<ApplicationQuery> = Some(ApplicationQuery::Semi);
+const RETRY: usize = 210_773_846;
+
+fn cold(counters: Counters) -> Outcome<Engine<'static>> {
+    let mut engine = make_engine(FORMAT, MS147_RECOVERY_WORK)?;
+    engine.counters = counters;
+    engine.counters.begin_work();
+    engine
+        .counters
+        .charge_work(lifecycle::activation_work_for_format(false, FORMAT)?)?;
+    engine.counters.charge_work(subscription::TURN_WORK)?;
+    Ok(engine)
+}
+
+async fn open(engine: &mut Engine<'_>, fresh: bool) -> Outcome<Authority> {
+    Authority::open(
+        0,
+        "test",
+        fresh,
+        true,
+        QUERY,
+        Some(engine.init_work()?),
+        &mut engine.counters,
+    )
+    .await
+}
+
+pub(super) async fn reconcile() -> Outcome<()> {
+    for (pending, overlap) in [(false, false), (false, true), (true, false)] {
+        let store = Arc::new(InMemory::new());
+        MEMORY
+            .scope(store.clone(), history(store, pending, overlap))
+            .await?;
+    }
+    let store = Arc::new(InMemory::new());
+    MEMORY.scope(store.clone(), interrupted_twice(store)).await
+}
+
+async fn seed(pending: bool) -> Outcome<()> {
+    let mut engine = make_engine(FORMAT, MS147_AGGREGATE_LIMITS.work)?;
+    engine.counters.begin_work();
+    engine
+        .counters
+        .charge_work(lifecycle::activation_work_for_format(true, FORMAT)?)?;
+    engine.counters.charge_work(subscription::TURN_WORK)?;
+    let a = open(&mut engine, true).await?;
+    let mut s = State::new_overlap(SOURCE.into(), 5);
+    s.init_application(ApplicationQuery::Semi);
+    s.init_delivery("test")?;
+    s.init_ms147()?;
+    let seed = tx(1, fixture_1024(992, 32).into_iter().map(ins).collect());
+    let batch = s.apply(&mut engine, &seed)?;
+    s.record_activation_work(engine.counters.work_spent())?;
+    engine.counters.finish_activation();
+    a.commit_with_wal_rows(batch, BatchKind::Owner, s.batch_rows(), s.wal_rows())
+        .await?;
+    a.activate().await?;
+    s.set_owner_sequence(a.db.snapshot()?.seq());
+    a.startup_collect().await?;
+    if pending {
+        assert_eq!(
+            command(&a, &mut s, Control::Build(1, 0, SourceEnd(1))).await?["status"],
+            "pending"
+        );
+        assert!(a.admit_pending().await? && a.admit_ms147_pending_extension(0, 1024)?);
+        change(&a, &mut s, &mut engine, 2, 9).await?;
+    }
+    a.db.close_with_options(slatedb::config::CloseOptions {
+        flush_type: Some(FlushType::Wal),
+    })
+    .await?;
+    Ok(())
+}
+
+// Two crashes after replay and reconstruction, before the owner commit.
+async fn interrupted_twice(store: Arc<InMemory>) -> Outcome<()> {
+    seed(false).await?;
+    let mut shared = Counters::with_work_budget(MS147_RECOVERY_WORK);
+    for epoch in 2..=3 {
+        let mut engine = cold(shared)?;
+        let a = open(&mut engine, false).await?;
+        let s = State::restore_overlap_ms146(&a.db, &mut engine, 5, FORMAT).await?;
+        sales(&s, 2);
+        assert_eq!(s.cut, SourceEnd(1));
+        assert_eq!(a.epoch, epoch);
+        eprintln!(
+            "before owner epoch={epoch} spent={}",
+            engine.counters.work_spent()
+        );
+        a.db.close_with_options(slatedb::config::CloseOptions { flush_type: None })
+            .await?;
+        shared = engine.counters;
+    }
+    let prior = Admin::builder(MS147_PATH.to_owned(), store.clone())
+        .build()
+        .read_manifest(None)
+        .await?
+        .unwrap();
+    let v = recovery_tail::verify(store.clone(), MS147_PATH, &prior).await?;
+    assert_eq!((v.ownerless_fences, v.seq, v.epoch), (2, 1, 3));
+    let spent = shared.work_spent();
+    let mut engine = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+    let a = open(&mut engine, false).await?;
+    let owner = a.db.get(b"owner").await?;
+    // Replay the third verification debit on the cumulative ledger, then test
+    // the actual restore against that balance on the identical read snapshot.
+    shared.charge_work(engine.counters.work_spent())?;
+    let mut short = make_engine(FORMAT, MS147_RECOVERY_WORK)?;
+    short.counters = shared;
+    let err = State::restore_overlap_ms146(&a.db, &mut short, 5, FORMAT)
+        .await
+        .err()
+        .ok_or("unexpected shared funding")?;
+    eprintln!(
+        "joint refusal={err} remaining={}",
+        short.counters.work_limit()
+    );
+    assert_eq!(err.to_string(), "W1-G admission: WorkLimit");
+    assert_eq!(a.db.snapshot()?.seq(), 1);
+    assert_eq!(a.db.get(b"owner").await?, owner);
+    let mut s = State::restore_overlap_ms146(&a.db, &mut engine, 5, FORMAT).await?;
+    let work = engine.counters.work_spent();
+    eprintln!("separate third={work} aggregate={}", spent + work);
+    assert_eq!(spent, 2 * work);
+    assert!(spent + RETRY <= MS147_RECOVERY_WORK);
+    assert!(spent + work > MS147_RECOVERY_WORK);
+    sales(&s, 2);
+    activate(&a, &mut s, &mut engine, work).await?;
+    assert!(a.admit_ms147_ordinary_data()?);
+    subscription::barrier(&a).await?;
+    change(&a, &mut s, &mut engine, 2, 3).await?;
+    finish(a, store).await
+}
+
+async fn seed_overlap(
+    store: Arc<InMemory>,
+    before: &VersionedManifest,
+    left: usize,
+) -> Outcome<()> {
+    // Synthetic paired control, like only_an_exact_first_overlap_is_covered.
+    let mut base = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+    let (_, remaining) = recovery_tail::verify_with_versions(
+        store.clone(),
+        MS147_PATH,
+        before,
+        Some(&mut base.counters),
+    )
+    .await?;
+    assert_eq!(remaining, left);
+    let id = before.replay_after_wal_id();
+    let wal = |i: u64| object_store::path::Path::from(format!("{MS147_PATH}/wal/{i:020}.sst"));
+    let bytes = store.get(&wal(id)).await?.bytes().await?;
+    let size = bytes.len();
+    store.put(&wal(id + 1), bytes.into()).await?;
+    let mut copy = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+    let (_, remaining) = recovery_tail::verify_with_versions(
+        store.clone(),
+        MS147_PATH,
+        before,
+        Some(&mut copy.counters),
+    )
+    .await?;
+    let delta = copy.counters.work_spent() - base.counters.work_spent();
+    eprintln!("overlap WAL={size} extra={delta}");
+    assert_eq!(remaining, left);
+    // Independent WAL pricing. n=0, 64 result entries, no parent comparison.
+    let mut expected = size;
+    let mut rows = slatedb::WalReader::new(MS147_PATH, store.clone())
+        .get(id + 1)
+        .iterator()
+        .await?;
+    while let Some(row) = rows.next().await? {
+        let k = row.key.len();
+        let b = row.value.len();
+        let index = (k + 8) * 11 + k * 121 + 578;
+        expected += index
+            + if row.key == b"0head"[..] {
+                assert_eq!(row.seq, 1);
+                let entry = 33 * 32 + 36 * 48 + 24 * 8 + 22 * 16 + 3;
+                let misc = 1185 * 44 * 9 + 64 * 44 * 25 + 32 * 512 + 10000;
+                25 * b + 15 * 8192 + 16384 + (160 + 64) * entry + 32768 + misc + 1_454_080
+            } else {
+                5 * (k + b) + 3 * k
+            };
+    }
+    assert_eq!(delta, expected);
+    Ok(())
+}
+
+async fn history(store: Arc<InMemory>, pending: bool, overlap: bool) -> Outcome<()> {
+    seed(pending).await?;
+    let admin = Admin::builder(MS147_PATH.to_owned(), store.clone()).build();
+    let before = admin.read_manifest(None).await?.unwrap();
+    let left = if pending { 6_089 } else { 7_118 };
+    if overlap {
+        seed_overlap(store.clone(), &before, left).await?;
+    }
+    let mut failed = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+    db::interrupt_ms148_open(&mut failed).await?;
+    let first = failed.counters.work_spent();
+    let fixed = lifecycle::activation_work_for_format(false, FORMAT)?
+        + subscription::TURN_WORK
+        + failed.init_work()?;
+    assert_eq!(fixed, 339_269_010);
+    let prior = admin.read_manifest(None).await?.unwrap();
+    let (v, versions) =
+        recovery_tail::verify_with_versions(store.clone(), MS147_PATH, &prior, None).await?;
+    eprintln!(
+        "prior {pending} {overlap} {first} {versions} {} {} {}",
+        v.files, v.seq, v.epoch
+    );
+    assert_eq!(
+        (v.files, v.seq, versions),
+        (
+            usize::from(pending || overlap),
+            if pending { 3 } else { 1 },
+            left
+        )
+    );
+    assert_eq!((prior.writer_epoch(), v.epoch), (2, 1));
+
+    let mut drain = cold(failed.counters)?;
+    db::drain(0, "test", &mut drain, Some(5), QUERY).await?;
+    let second = drain.counters.work_spent();
+    let post = admin.read_manifest(None).await?.unwrap();
+    let mut check = Counters::with_work_budget(MS147_RECOVERY_WORK);
+    check.begin_work();
+    let (v, after) =
+        recovery_tail::verify_with_versions(store.clone(), MS147_PATH, &post, Some(&mut check))
+            .await?;
+    assert_eq!(after, left);
+    let selected = check.work_spent();
+    for short in [true, false] {
+        let mut probe = Counters::with_work_budget(selected - usize::from(short));
+        probe.begin_work();
+        let result =
+            recovery_tail::verify_with_versions(store.clone(), MS147_PATH, &post, Some(&mut probe))
+                .await;
+        if short {
+            assert_eq!(result.unwrap_err().to_string(), "replacement work limit");
+        } else {
+            assert_eq!(result?.1, left);
+            assert_eq!(probe.work_limit(), 0);
+        }
+    }
+    assert_eq!(admin.read_manifest(None).await?.unwrap().id(), post.id());
+    assert_eq!(
+        (v.epoch, v.files, v.continuation),
+        (3, 0, recovery_tail::Continuation::Low)
+    );
+
+    let mut engine = cold(drain.counters)?;
+    let a = open(&mut engine, false).await?;
+    let verified = engine.counters.work_spent();
+    assert_eq!(a.ms148_ledger().remaining(), left);
+    let mut s = State::restore_overlap_ms146(&a.db, &mut engine, 5, FORMAT).await?;
+    let total = engine.counters.work_spent();
+    eprintln!(
+        "pending={pending} overlap={overlap} first={first} drain={second} verified={verified} total={total}"
+    );
+    assert_eq!(verified - second, fixed + selected);
+    eprintln!(
+        "selected={} drained_restore={} writable_restore={}",
+        selected,
+        second - 2 * first - selected,
+        total - verified
+    );
+    // The two live images differ only by the one-byte-shorter Low owner (five work units).
+    assert_eq!(second - 2 * first - selected, total - verified + 5);
+    for work in [first, second - first, total - second] {
+        assert!(work > RETRY && work + RETRY <= MS147_RECOVERY_WORK);
+    }
+    let remaining = engine.counters.work_limit();
+    assert_eq!(remaining, MS147_RECOVERY_WORK - total);
+    assert!(remaining < RETRY);
+    sales(&s, if pending { 9 } else { 2 });
+    activate(&a, &mut s, &mut engine, total - second).await?;
+    assert_eq!(s.pending(), pending);
+    assert_eq!(s.cut, SourceEnd(if pending { 2 } else { 1 }));
+    assert_eq!(
+        count_live_b_keys(&a.db).await?,
+        if pending { 1024 } else { 0 }
+    );
+    let objects = store
+        .list(None)
+        .try_fold(0usize, |n, _| async move { Ok(n + 1) })
+        .await?;
+    if pending {
+        assert_eq!(s.pending_tail_len(), Some(1));
+        assert!(!s.expired());
+    }
+    recover(&a, &mut s).await?;
+    eprintln!("objects={objects} recovered={}", s.status());
+    if s.pending() {
+        assert!(pending && objects <= 26);
+        assert!(a.admit_pending().await? && a.admit_ms147_pending_extension(1, 1024)?);
+    } else {
+        if pending {
+            assert_eq!(s.status()["reason"], "capacity");
+            assert_eq!(a.ms148_ledger().remaining(), left - 1025);
+            assert_eq!(count_live_b_keys(&a.db).await?, 0);
+        }
+        assert!(a.admit_ms147_ordinary_data()?);
+        subscription::barrier(&a).await?;
+    }
+    change(&a, &mut s, &mut engine, if pending { 9 } else { 2 }, 3).await?;
+    finish(a, store).await
+}
+
+async fn finish(a: Authority, store: Arc<InMemory>) -> Outcome<()> {
+    let last = a.db.snapshot()?.seq();
+    bounded("close", a.close()).await?;
+    let manifest = Admin::builder(MS147_PATH.to_owned(), store.clone())
+        .build()
+        .read_manifest(None)
+        .await?
+        .unwrap();
+    let final_cut = recovery_tail::verify(store, MS147_PATH, &manifest).await?;
+    assert_eq!(final_cut.seq, last);
+    Ok(())
+}
+
+async fn activate(
+    a: &Authority,
+    s: &mut State,
+    engine: &mut Engine<'_>,
+    work: usize,
+) -> Outcome<()> {
+    s.check_delivery_time()?;
+    // Store only the last command's work, as a real new process would.
+    s.record_activation_work(work)?;
+    engine.counters.finish_activation();
+    engine.counters.set_work_budget(MS147_AGGREGATE_LIMITS.work);
+    a.commit(WriteBatch::new(), BatchKind::Owner, 0).await?;
+    a.activate().await?;
+    s.set_owner_sequence(a.db.snapshot()?.seq());
+    a.startup_collect().await?;
+    Ok(())
+}
+
+async fn change(
+    a: &Authority,
+    s: &mut State,
+    engine: &mut Engine<'_>,
+    old: i64,
+    new: i64,
+) -> Outcome<()> {
+    let left = a.ms148_ledger().remaining();
+    let order = |amount| Row::O(10_000, 0, amount);
+    let end = if old == 9 { 3 } else { 2 };
+    let batch = s.apply_bound(
+        engine,
+        &tx(end, vec![upd(order(old), order(new))]),
+        SOURCE,
+        1,
+    )?;
+    a.commit_with_wal_rows(batch, BatchKind::Data, s.batch_rows(), s.wal_rows())
+        .await?;
+    assert_eq!(s.cut, SourceEnd(end));
+    assert_eq!(a.ms148_ledger().remaining(), left - 4);
+    sales(s, new);
+    Ok(())
+}
+
+fn sales(s: &State, amount: i64) {
+    let rows: Vec<_> = (0..16)
+        .map(|id| {
+            let sum = if id == 0 { amount + 2 } else { 4 };
+            json!([format!("R{id:031}"), 2, sum.to_string()])
+        })
+        .collect();
+    assert_eq!(s.read("sales")["rows"], json!(rows));
+}

@@ -1562,8 +1562,9 @@ async fn ms147_cold_drain_with_real_env_selector_and_2b_recovery_budget() -> Out
 }
 
 #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
-#[test]
-fn ms147_native_format_env_selector_exercises_real_subscription_configuration() -> Outcome<()> {
+#[tokio::test]
+async fn ms147_native_format_env_selector_exercises_real_subscription_configuration() -> Outcome<()>
+{
     const CHILD: &str = "ROCKSTREAM_MS147_ENV_CHILD";
     if std::env::var_os(CHILD).is_none() {
         use std::os::unix::fs::PermissionsExt;
@@ -1606,6 +1607,8 @@ fn ms147_native_format_env_selector_exercises_real_subscription_configuration() 
             ])
             .env_clear()
             .env(CHILD, mode)
+            .env("ROCKSTREAM_NATIVE_RESULTS", "5")
+            .env("ROCKSTREAM_NATIVE_SQL", ApplicationQuery::Semi.sql())
             .env("ROCKSTREAM_NATIVE_MS120", "1")
             .env("ROCKSTREAM_NATIVE_MS140", &key_path)
             .env("ROCKSTREAM_NATIVE_TARGET", "sales")
@@ -1629,6 +1632,7 @@ fn ms147_native_format_env_selector_exercises_real_subscription_configuration() 
             Ok(cmd.output()?)
         };
         let ok = run_case("ok", None)?;
+        eprint!("{}", String::from_utf8_lossy(&ok.stderr));
         let conflict = run_case("conflict", Some("1"))?;
         let _ = std::fs::remove_file(&key_path);
         for p in &cred_paths {
@@ -1657,8 +1661,13 @@ fn ms147_native_format_env_selector_exercises_real_subscription_configuration() 
             crate::native::native_format(Some(ApplicationQuery::Semi))?,
             NativeFormat::Ms147
         );
+        recovery::reconcile().await?;
     } else {
         assert!(crate::native::native_format(Some(ApplicationQuery::Semi)).is_err());
     }
     Ok(())
 }
+
+#[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+#[path = "ms148_recovery.rs"]
+mod recovery;
