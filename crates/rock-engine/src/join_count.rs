@@ -300,9 +300,20 @@ impl<'a> JoinCountEngine<'a> {
     /// Excludes plan descriptors and allocator/container overhead.
     pub fn accounted_state(&self) -> Option<(usize, usize)> {
         let (count_rows, count_bytes) = self.count.accounted_state();
+        let (child_rows, child_bytes) = self
+            .join
+            .upstream
+            .as_ref()
+            .map_or((0, 0), |(child, _)| child.accounted_state());
         Some((
-            self.join.state_rows.checked_add(count_rows)?,
-            self.join.state_bytes.checked_add(count_bytes)?,
+            self.join
+                .state_rows
+                .checked_add(count_rows)?
+                .checked_add(child_rows)?,
+            self.join
+                .state_bytes
+                .checked_add(count_bytes)?
+                .checked_add(child_bytes)?,
         ))
     }
     pub fn epoch(&self) -> Epoch {
@@ -312,14 +323,24 @@ impl<'a> JoinCountEngine<'a> {
         self.count.output()
     }
     pub fn current_results(&self) -> Result<Vec<(Row, i64)>, Error> {
-        self.count.current_results()
+        self.current_results_bounded(usize::MAX).0
     }
     /// Read current results while reporting work charged even on failure.
     pub fn current_results_bounded(
         &self,
         remaining_work: usize,
     ) -> (Result<Vec<(Row, i64)>, Error>, usize) {
-        self.count.current_results_bounded(remaining_work)
+        let mut budget = self.count.read_budget(remaining_work);
+        let work_limit = budget.remaining_work;
+        let result = (|| {
+            // The reducer limit already excludes both plans. The private join has no output delta.
+            budget.bytes(self.join.state_bytes)?;
+            if let Some((child, _)) = &self.join.upstream {
+                budget.bytes(child.retained_state_and_output_bytes()?)?;
+            }
+            self.count.current_results_with_budget(&mut budget)
+        })();
+        (result, work_limit - budget.remaining_work)
     }
     pub fn sources(&self) -> (RelationId, RelationId) {
         self.join.sources()
@@ -353,6 +374,7 @@ impl<'a> JoinCountEngine<'a> {
             remaining_bytes: self.limits.bytes,
             remaining_work: self.limits.work,
         };
+        budget.bytes(self.count.retained_bytes()?)?;
         let joined = if self.join.has_upstream() {
             let source = self.join.sources().0;
             self.join
@@ -399,6 +421,7 @@ impl<'a> JoinCountEngine<'a> {
                 .ok_or(Error::WorkLimit)?,
         };
         let result = (|| {
+            budget.bytes(self.count.retained_bytes()?)?;
             let joined = self
                 .join
                 .prepare_for_reducer(epoch, left, right, &mut budget)?;
@@ -419,6 +442,7 @@ impl<'a> JoinCountEngine<'a> {
             remaining_bytes: self.limits.bytes,
             remaining_work: self.limits.work,
         };
+        budget.bytes(self.count.retained_bytes()?)?;
         if self.join.has_upstream() {
             let joined = self
                 .join
@@ -480,6 +504,85 @@ impl<'a> JoinCountEngine<'a> {
 mod tests {
     use super::*;
     use rock_core::{Field, FieldId, LogicalType, Schema, Value};
+
+    #[test]
+    fn read_accounts_for_the_join_and_grouped_child() {
+        let source = |id| {
+            Plan::source(
+                RelationId(id),
+                Schema::new(vec![Field {
+                    id: FieldId(id),
+                    name: "k".into(),
+                    data_type: LogicalType::BigInt,
+                    nullable: false,
+                }])
+                .unwrap(),
+            )
+        };
+        let child = Plan::count(source(1), vec![FieldId(1)], None, FieldId(3), "a".into()).unwrap();
+        let plan = Plan::count(
+            Plan::inner_join(child, source(2), vec![(FieldId(1), FieldId(2))]).unwrap(),
+            vec![FieldId(1)],
+            None,
+            FieldId(4),
+            "n".into(),
+        )
+        .unwrap();
+        let populate = |bytes| {
+            let mut e = JoinCountEngine::new(
+                &plan,
+                Limits {
+                    input_rows: 2,
+                    state_rows: 1024,
+                    output_rows: 128,
+                    bytes,
+                    work: 100_000_000,
+                },
+            )
+            .unwrap();
+            for i in 0..128 {
+                let rows = vec![(
+                    Row::new(source(1).schema(), vec![Value::BigInt(i)]).unwrap(),
+                    1,
+                )];
+                e.apply_sources(e.epoch(), &[(RelationId(1), &rows), (RelationId(2), &rows)])
+                    .unwrap();
+            }
+            e
+        };
+        let probe = populate(8_000_000);
+        let child = &probe.join.upstream.as_ref().unwrap().0;
+        // Child inputs and groups, both join inputs and final groups.
+        let state = Some((
+            5 * 128,
+            child.accounted_state().1 + probe.join.state_bytes + probe.count.accounted_state().1,
+        ));
+        assert_eq!(probe.accounted_state(), state);
+        let exact = probe.join.plan_bytes
+            + probe.join.state_bytes
+            + child.retained_bytes().unwrap()
+            + probe.count.retained_bytes().unwrap()
+            + 128 * (size_of::<(Row, i64)>() + 2 * size_of::<Value>());
+        let mut short = populate(exact - 1);
+        let before = short.output().to_vec();
+        assert!(matches!(short.current_results(), Err(Error::ByteLimit)));
+        assert!(matches!(
+            short.current_results_bounded(usize::MAX).0,
+            Err(Error::ByteLimit)
+        ));
+        assert_eq!(short.epoch(), Epoch(128));
+        assert_eq!(short.output(), before);
+        let rows = populate(exact).current_results().unwrap();
+        assert_eq!(rows.len(), 128);
+        short
+            .apply_sources(
+                Epoch(128),
+                &[(RelationId(1), &vec![]), (RelationId(2), &vec![])],
+            )
+            .unwrap();
+        assert_eq!(short.current_results(), Ok(rows));
+        assert_eq!(short.accounted_state(), state);
+    }
 
     #[test]
     fn ms147_gate1_seed_work_probe() {
@@ -801,6 +904,7 @@ mod tests {
             remaining_bytes: high.bytes,
             remaining_work: high.work,
         };
+        budget.bytes(probe.count.retained_bytes().unwrap()).unwrap();
         let joined = probe
             .join
             .prepare_for_reducer(Epoch(0), &small_left, &small_right, &mut budget)

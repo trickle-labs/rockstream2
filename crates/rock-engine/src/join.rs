@@ -694,16 +694,7 @@ impl<'a> JoinEngine<'a> {
         if batch.len() > self.limits.input_rows {
             return Err(Error::InputLimit);
         }
-        budget.bytes(
-            batch
-                .capacity()
-                .checked_mul(size_of::<(Row, i64)>())
-                .ok_or(Error::ByteLimit)?,
-        )?;
-        for (row, _) in batch {
-            budget.work(row.values().len().checked_add(1).ok_or(Error::WorkLimit)?)?;
-            budget.bytes(row.allocated_bytes().ok_or(Error::ByteLimit)?)?;
-        }
+        budget.input_batch(batch)?;
         let _ = prepare_impl(
             batch,
             schema,
@@ -880,10 +871,12 @@ impl<'a> JoinEngine<'a> {
         } else {
             (right_id, right_batch, left_batch)
         };
+        self.charge_retained(budget)?;
+        let next = upstream.admit_epoch(epoch, upstream_source, upstream_batch, budget)?;
         if !same_source {
             self.validate_source_batch(epoch, !*is_left, peer_batch, budget)?;
         }
-        let prepared = upstream.prepare_epoch(epoch, upstream_source, upstream_batch, budget)?;
+        let prepared = upstream.prepare_admitted_epoch(next, upstream_batch, budget)?;
         let (left_delta, right_delta) = if *is_left {
             (&prepared.output, peer_batch)
         } else {
@@ -906,6 +899,24 @@ impl<'a> JoinEngine<'a> {
         }
         joined.upstream = Some(prepared);
         Ok(joined)
+    }
+
+    pub(super) fn charge_retained(&self, budget: &mut Budget) -> Result<(), Error> {
+        budget.bytes(self.plan_bytes)?;
+        budget.bytes(self.state_bytes)?;
+        budget.bytes(self.output_bytes)?;
+        let output_capacity = self
+            .output
+            .capacity()
+            .checked_mul(size_of::<(Row, i64)>())
+            .ok_or(Error::ByteLimit)?;
+        budget.bytes(output_capacity)?;
+        budget.work(
+            output_capacity
+                .checked_add(self.output_bytes)
+                .ok_or(Error::WorkLimit)?,
+        )?;
+        Ok(())
     }
 
     fn prepare_epoch_inner(
@@ -931,34 +942,14 @@ impl<'a> JoinEngine<'a> {
             return Err(Error::InputLimit);
         }
         let self_join = mode == InputMode::SelfJoin;
-        budget.bytes(self.plan_bytes)?;
-        budget.bytes(self.state_bytes)?;
-        budget.bytes(self.output_bytes)?;
-        let output_capacity = self
-            .output
-            .capacity()
-            .checked_mul(size_of::<(Row, i64)>())
-            .ok_or(Error::ByteLimit)?;
-        budget.bytes(output_capacity)?;
-        budget.work(
-            output_capacity
-                .checked_add(self.output_bytes)
-                .ok_or(Error::WorkLimit)?,
-        )?;
+        if mode != InputMode::Derived {
+            self.charge_retained(budget)?;
+        }
         for batch in [left, right]
             .into_iter()
             .take(if same_source { 1 } else { 2 })
         {
-            budget.bytes(
-                batch
-                    .capacity()
-                    .checked_mul(size_of::<(Row, i64)>())
-                    .ok_or(Error::ByteLimit)?,
-            )?;
-            for (row, _) in batch {
-                budget.work(row.values().len().checked_add(1).ok_or(Error::WorkLimit)?)?;
-                budget.bytes(row.allocated_bytes().ok_or(Error::ByteLimit)?)?;
-            }
+            budget.input_batch(batch)?;
         }
         let Node::InnerJoin {
             left: left_plan,
