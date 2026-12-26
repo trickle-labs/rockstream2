@@ -10,9 +10,22 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub(in crate::native) const ROWS: usize = 32;
 const MS147_SOURCE_ROWS: usize = 1_024;
 const MS147_TURN: usize = 32;
+const _: () = assert!(MS147_TURN >= super::MS147_MAX_ORDERS);
+
 const TAIL: usize = 4;
 const TURN: usize = 4;
 const WINDOW_MS: u64 = 20_000;
+
+// Only private initial construction may traverse canonical C,O images backwards.
+// All suppressing orders then fit in turn one, so each prefix is a subbag of the result.
+fn orders_first(ms147: bool, plan: Plan, query: Option<ApplicationQuery>) -> bool {
+    ms147
+        && plan == Plan::Indexed
+        && matches!(
+            query,
+            Some(ApplicationQuery::Anti | ApplicationQuery::NotIn)
+        )
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Operation(u64);
@@ -987,7 +1000,13 @@ impl State {
                 View::bound(active.plan, l.query())
             };
             let mut chunk = Vec::with_capacity(MS147_TURN);
-            for row in self.images.values() {
+            let reverse = orders_first(ms147, active.plan, l.query());
+            let mut rows = self.images.values();
+            while let Some(row) = if reverse {
+                rows.next_back()
+            } else {
+                rows.next()
+            } {
                 chunk.push(Change {
                     old: None,
                     new: Some(row.clone()),
@@ -1604,8 +1623,20 @@ impl State {
                     .checked_add(turn)
                     .ok_or("snapshot offset")?
                     .min(snapshot.len());
-                s.view
-                    .apply(&inserts(snapshot[s.copied..to].iter().cloned()))?;
+                let changes = if orders_first(self.ms147, target.plan, query) {
+                    if turn < super::MS147_MAX_ORDERS {
+                        return Err("short order turn".into());
+                    }
+                    let start = snapshot.len().checked_sub(to).ok_or("snapshot offset")?;
+                    let end = snapshot
+                        .len()
+                        .checked_sub(s.copied)
+                        .ok_or("snapshot offset")?;
+                    inserts(snapshot[start..end].iter().rev().cloned())
+                } else {
+                    inserts(snapshot[s.copied..to].iter().cloned())
+                };
+                s.view.apply(&changes)?;
                 s.copied = to;
                 #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
                 crate::native::hit("backfill")?;

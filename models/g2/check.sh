@@ -75,6 +75,15 @@ trap 'rm -rf "$work"' EXIT
         --max-samples 1000 --max-steps 14 --seed 557 --verbosity 1
     "$quint" verify "$models/maintenance.qnt" --main lowRecovery --invariant safe --max-steps 14 \
         --apalache-version 0.63.0
+    "$quint" test "$models/maintenance.qnt" --main privateBuild --backend typescript --seed 557 \
+        --out-itf "privateBuild-{test}.json"
+    "$quint" run "$models/maintenance.qnt" --main privateBuild --backend typescript --invariant safe \
+        --max-samples 1000 --max-steps 16 --seed 557 --verbosity 1
+    "$quint" verify "$models/maintenance.qnt" --main privateBuild --invariant safe --max-steps 16 \
+        --apalache-version 0.63.0
+    for case in active anti pending adjacent oldOrder oldAnti genuineOverflow missingTail reversedTail; do
+        test -s "privateBuild-${case}Test.json" || { echo "missing private copy case: $case" >&2; exit 1; }
+    done
     "$quint" test "$models/maintenance.qnt" --main lifetime --backend typescript --seed 557 \
         --out-itf 'lifetime-{test}.json'
     for case in returns lowL0 prematureCredit droppedProtection lostCleanup stalledJob; do

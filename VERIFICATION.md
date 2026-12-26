@@ -129,6 +129,14 @@ within the documented 1,024-row developer-profile bounds; production qualificati
 qualification, unsupported workload sizes, and successor milestones remain excluded, and existing
 `v11` and `ms105-v1/`–`ms146-v1/` profiles remain unchanged.
 
+**Subsequent PI-01 maintenance.** [#773](https://github.com/trickle-labs/rockstream2/issues/773)
+identified a [committed prefix counterexample](evidence/ms148/prefix.md) after acceptance.
+The [repair](evidence/ms148/prefix.md#compatibility-repair) covers both private constructors.
+Run the gated selector for drain, writable recovery and subscriber continuation and the
+`ms147_` tests for pending, multiplicity and real overflow. The G2 `privateBuild`
+model checks order and interruption. Affected promotion remains on hold pending
+the separate resource and supervision proof.
+
 ## 3. Production architecture for deterministic verification
 
 - Keep semantic kernels and metadata transition functions pure where practical. Separate state transition decisions from side effects; keep one implementation of production semantics and one independently implemented oracle.

@@ -1599,7 +1599,7 @@ async fn ms147_native_format_env_selector_exercises_real_subscription_configurat
             .to_string();
         let exe = std::env::current_exe()?;
         let run_case = |mode: &str, ms146: Option<&str>| -> Outcome<std::process::Output> {
-            let query = if mode == "prefix" {
+            let query = if matches!(mode, "prefix" | "subscriber") {
                 ApplicationQuery::NotIn
             } else {
                 ApplicationQuery::Semi
@@ -1616,7 +1616,7 @@ async fn ms147_native_format_env_selector_exercises_real_subscription_configurat
             .env("ROCKSTREAM_NATIVE_SQL", query.sql())
             .env("ROCKSTREAM_NATIVE_MS120", "1")
             .env("ROCKSTREAM_NATIVE_MS140", &key_path)
-            .env("ROCKSTREAM_NATIVE_TARGET", "sales")
+            .env("ROCKSTREAM_NATIVE_TARGET", if mode == "subscriber" { "view" } else { "sales" })
             .env("ROCKSTREAM_NATIVE_CLOCK_ORIGIN_MS", &now_ms)
             .env(
                 "ROCKSTREAM_NATIVE_PRINCIPAL_0",
@@ -1640,11 +1640,19 @@ async fn ms147_native_format_env_selector_exercises_real_subscription_configurat
         eprint!("{}", String::from_utf8_lossy(&ok.stderr));
         let prefix = run_case("prefix", None)?;
         eprint!("{}", String::from_utf8_lossy(&prefix.stderr));
+        let subscriber = run_case("subscriber", None)?;
+        eprint!("{}", String::from_utf8_lossy(&subscriber.stderr));
         let conflict = run_case("conflict", Some("1"))?;
         let _ = std::fs::remove_file(&key_path);
         for p in &cred_paths {
             let _ = std::fs::remove_file(p);
         }
+        assert!(
+            subscriber.status.success()
+                && String::from_utf8_lossy(&subscriber.stdout).contains("1 passed"),
+            "{}",
+            String::from_utf8_lossy(&subscriber.stdout)
+        );
         assert!(
             prefix.status.success() && String::from_utf8_lossy(&prefix.stdout).contains("1 passed"),
             "prefix child: {}",
@@ -1667,9 +1675,9 @@ async fn ms147_native_format_env_selector_exercises_real_subscription_configurat
     }
 
     let mode = std::env::var(CHILD)?;
-    if mode == "prefix" {
+    if matches!(mode.as_str(), "prefix" | "subscriber") {
         subscription::configure(Some(ApplicationQuery::NotIn))?;
-        return recovery::prefix().await;
+        return recovery::prefix(mode == "subscriber").await;
     }
     subscription::configure(Some(ApplicationQuery::Semi))?;
     if mode == "ok" {
@@ -1687,3 +1695,133 @@ async fn ms147_native_format_env_selector_exercises_real_subscription_configurat
 #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
 #[path = "ms148_recovery.rs"]
 mod recovery;
+
+#[tokio::test]
+async fn ms147_private_copy_restarts_before_chronological_tail() -> Outcome<()> {
+    for query in [ApplicationQuery::Anti, ApplicationQuery::NotIn] {
+        let mut rows: Vec<_> = (1..=64)
+            .map(|i| Row::C(i, if i == 32 { "B" } else { "A" }.into()))
+            .collect();
+        let target = if query == ApplicationQuery::Anti {
+            32
+        } else {
+            0
+        };
+        rows.extend((1..32).map(|i| Row::O(i, i, 2)));
+        rows.push(Row::O(32, target, 2));
+        // Preserve the old prefix as a negative control for bag multiplicity.
+        let mut old = View::profile_application(Plan::Indexed, query, MS147_SOURCE_ROWS);
+        old.apply(&rows[..32].iter().cloned().map(ins).collect::<Vec<_>>())?;
+        assert_eq!(
+            old.apply(&rows[32..64].iter().cloned().map(ins).collect::<Vec<_>>())
+                .unwrap_err()
+                .to_string(),
+            "invalid bag support"
+        );
+        let (db, store, mut s, mut engine) =
+            seed_store(MS147_PATH, NativeFormat::Ms147, query, rows).await?;
+        s.select(Control::Build(1, 0, SourceEnd(1)), 1)?;
+        append(&db, s.control_batch()?.0).await?;
+        profile_build_checkpoint(&db).await?;
+        assert!(s.run_step(1, false)?);
+        assert_eq!(s.status()["copied"], 32);
+        for n in [2, 3] {
+            let order = |v| Row::O(32, target, v);
+            let batch = s.apply_bound(
+                &mut engine,
+                &tx(n, vec![upd(order(n as i64), order(n as i64 + 1))]),
+                SOURCE,
+                1,
+            )?;
+            append(&db, batch).await?;
+        }
+        db.close().await?;
+        let db = open_mem(MS147_PATH, store.clone()).await?;
+        let restore = || make_engine(NativeFormat::Ms147, MS147_RECOVERY_WORK);
+        let mut resumed =
+            State::restore_overlap_ms146(&db, &mut restore()?, 5, NativeFormat::Ms147).await?;
+        assert_eq!(resumed.status()["copied"], 0);
+        assert_eq!(resumed.pending_tail_len(), Some(2));
+        assert!(resumed.run_step(2, true)?);
+        assert_eq!(resumed.status()["applied"], 2);
+        resumed.select(Control::Activate(1, SourceEnd(3)), 2)?;
+        append(&db, resumed.control_batch()?.0).await?;
+        assert_eq!(count_live_b_keys(&db).await?, 0);
+        let expected = if target == 0 {
+            json!([])
+        } else {
+            json!([[["A"], 32]])
+        };
+        assert_eq!(resumed.read("view")["rows"], expected);
+        let active =
+            State::restore_overlap_ms146(&db, &mut restore()?, 5, NativeFormat::Ms147).await?;
+        assert_eq!(active.read("view")["rows"], expected);
+        db.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn ms147_full_order_turn_suppresses_all_customers() -> Outcome<()> {
+    for (id, amount) in [(0, 2), (i64::MIN, 2), (100, -2)] {
+        let mut rows = fixture_1024(992, 31);
+        rows.push(Row::O(id, 0, amount));
+        // The fixture's original order 10000 must not supply a second NULL.
+        rows[992] = Row::O(10000, 32, 2);
+        let (db, _, mut s, _) = seed_store(
+            MS147_PATH,
+            NativeFormat::Ms147,
+            ApplicationQuery::NotIn,
+            rows,
+        )
+        .await?;
+        s.select(Control::Build(1, 0, SourceEnd(1)), 1)?;
+        append(&db, s.control_batch()?.0).await?;
+        for copied in (32..=1024).step_by(32) {
+            assert!(s.run_step(1, false)?);
+            assert_eq!(s.status()["copied"], copied);
+        }
+        assert!(s.run_step(1, false)?);
+        s.select(Control::Activate(1, SourceEnd(1)), 1)?;
+        append(&db, s.control_batch()?.0).await?;
+        let mut cold = make_engine(NativeFormat::Ms147, MS147_RECOVERY_WORK)?;
+        let restored = State::restore_overlap_ms146(&db, &mut cold, 5, NativeFormat::Ms147).await?;
+        assert_eq!(restored.read("view")["rows"], json!([]));
+        db.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn ms147_oversized_build_cut_cannot_be_repaired_by_a_later_tail() -> Outcome<()> {
+    for duplicate in [false, true] {
+        let rows = (1..=33)
+            .map(|i| {
+                Row::C(
+                    i,
+                    if duplicate {
+                        "A".into()
+                    } else {
+                        format!("R{i}")
+                    },
+                )
+            })
+            .collect();
+        let (db, _, mut s, mut engine) = seed_store(
+            MS147_PATH,
+            NativeFormat::Ms147,
+            ApplicationQuery::NotIn,
+            rows,
+        )
+        .await?;
+        s.select(Control::Build(1, 0, SourceEnd(1)), 1)?;
+        append(&db, s.control_batch()?.0).await?;
+        let batch = s.apply_bound(&mut engine, &tx(2, vec![ins(Row::O(1, 0, 2))]), SOURCE, 1)?;
+        append(&db, batch).await?;
+        assert!(!s.run_step(1, true)?);
+        assert_eq!(s.status()["reason"], "evaluation");
+        assert_eq!(s.read("view")["error"], "absent");
+        db.close().await?;
+    }
+    Ok(())
+}
