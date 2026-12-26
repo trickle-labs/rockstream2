@@ -1547,6 +1547,51 @@ impl Authority {
 }
 
 #[cfg(test)]
+impl Authority {
+    // Isolate command admission from HTTP dispatch and concurrent compaction.
+    pub(super) async fn ms148_fixture(path: &str, store: Arc<dyn ObjectStore>) -> Outcome<Self> {
+        let format = super::NativeFormat::Ms147;
+        let budget = Budget::new(path);
+        budget.attach_ids(
+            IdHighwater::new(0, 0, 0, 0, 0, 0, 0),
+            IdDemand::fresh(format.max_batch_rows())?,
+        )?;
+        let budget = budget.activate_fresh(Cost::default(), 0, u64::MAX, 0)?;
+        budget.reserve_builder()?;
+        let mut settings = writer_settings(true, path);
+        settings.compactor_options = None;
+        let db = Db::builder(path, store.clone())
+            .with_settings(settings)
+            .with_db_cache_disabled()
+            .with_expected_epoch(0)
+            .build()
+            .await?;
+        let versions =
+            recovery_tail::ProfileVersionLedger::from_verified(recovery_tail::ONLINE_VERSIONS)?;
+        Ok(Self {
+            db,
+            epoch: 1,
+            store,
+            path: path.into(),
+            format,
+            budget: Some(budget),
+            version_ledger: Some(std::sync::Mutex::new(versions)),
+            through: 0,
+            continuation: recovery_tail::Continuation::Normal,
+            control_serialized_bytes: Default::default(),
+            control_put_bytes: Default::default(),
+            control_commits: Default::default(),
+        })
+    }
+
+    pub(super) fn ms148_ledger(
+        &self,
+    ) -> std::sync::MutexGuard<'_, recovery_tail::ProfileVersionLedger> {
+        self.version_ledger.as_ref().unwrap().lock().unwrap()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::super::recovery_budget::LOW_DRAIN_TAIL;
 

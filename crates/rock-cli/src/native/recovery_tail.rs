@@ -1958,6 +1958,37 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn ms148_recovery_distinguishes_gate_two_estimate_from_implemented_charges() -> Outcome<()> {
+        // #769 measured the format-specific construction. Gate 2 predates those charges.
+        let mut exact = Counters::default();
+        exact.begin_profile_work(1_897_335_548);
+        assert_eq!(
+            charge_ms147_recovery(&mut exact)?,
+            (337_649_920, 286_531_584, 22_610_918)
+        );
+        assert_eq!(exact.work_limit(), 0);
+
+        for budget in [1_789_226_154, 1_897_335_547] {
+            let mut short = Counters::default();
+            short.begin_profile_work(budget);
+            assert_eq!(
+                charge_ms147_recovery(&mut short).unwrap_err().to_string(),
+                "replacement work limit"
+            );
+        }
+        let mut shared = Counters::default();
+        shared.begin_profile_work(super::super::MS147_RECOVERY_WORK);
+        charge_ms147_recovery(&mut shared)?;
+        assert_eq!(shared.work_limit(), 102_664_452);
+        assert_eq!(
+            shared.charge_work(210_773_846),
+            Err("replacement work limit")
+        );
+        assert_eq!(shared.work_limit(), 102_664_452);
+        Ok(())
+    }
+
+    #[test]
     fn ms147_gate2_worst_recovery_work_probe() -> Outcome<()> {
         let mut counters = Counters::default();
         counters.begin_profile_work(2_000_000_000);

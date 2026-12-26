@@ -862,3 +862,10 @@ fn ms147_delivery_targets_1024_rows_and_three_way_hmac_domain_isolation() -> Out
     assert_ne!(cursors[1], cursors[2]);
     Ok(())
 }
+
+impl State {
+    // Avoid changing the process-wide delivery selector in parallel tests.
+    pub(in crate::native) fn test_view_target(&mut self) {
+        self.delivery.as_mut().unwrap().target = Target::View;
+    }
+}

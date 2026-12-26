@@ -268,6 +268,53 @@ runs 1,000 TypeScript-backend invariant samples of up to 20 steps on
 passing checks do not replace real PostgreSQL/Silo execution or Rust
 conformance tests.
 
+## MS-148 fixed-size lifetime
+
+The `lifetime` module in [maintenance.qnt](maintenance.qnt) checks the
+[Phase A](../../docs/planning/ms148.md#measurement-and-proof) projection
+separately from the existing drain model. One hot key starts with one
+protected version. Two serialized foreground writes use the entire reduced
+allowance. Each episode has one cleanup unit and at most one merge job.
+No pending lifecycle intent enters this schedule.
+
+| Transition | Correspondence and limit |
+| --- | --- |
+| `debit`, `start` | [Authority](../../crates/rock-cli/src/native/db.rs) charges the writer before each write. Here both writes succeed. A shared flush can coalesce the intermediate version. The charge remains even when fewer records survive. |
+| `interrupt`, `reconcile` | One interrupted output leaves I/O outstanding. Assume exclusion and eventual resolution before continuing the job. Compare `staleCreateTest` above and [reconstruction](reconstruction.qnt) `lostTest` for uncertain writes. |
+| `expire`, `selectMerge`, `collect` | Keep the predecessor until release, select the latest version, then spend cleanup on obsolete objects. Compare [delivery](delivery.qnt) `pinCollectionTest` and [lifecycle](lifecycle.qnt) `dropProtectionTest`. A logical pin here represents a retention obligation. Physical key identity, copied readers and expiry clocks are abstracted. |
+| `verifiedOpen`, `noService` | A fresh [verified ledger](../../crates/rock-cli/src/native/recovery_tail.rs) counts surviving versions above the baseline. Compare `forcedCompactionContinuationTest` in lifecycle. `lowL0Test` keeps all three versions when no merge is available and reports the limit. |
+
+With one outstanding offer, fair enabled service, eligible release, successful
+bounded I/O and no owner conflict, omit idle time. The checked rank decreases
+on each scheduled step until verified reopen. A successful episode takes seven
+steps, or nine with interruption and reconciliation. Only reopen resets rank
+and consumes one of three modeled episodes. The only self-loops are the
+reported limit with debt and the end of the horizon. `returnsTest` witnesses
+two funded returns and a fifth write. Four mutations respectively refund at
+flush, discard a protected row, lose cleanup funding and spend a service turn
+without advancing the job. Each must violate `safe`.
+
+Run `models/g2/check.sh --proofs-only` with the pinned tools above. It requires
+all six witnesses, samples 1,000 traces with seed 557 and checks safety with
+Apalache through 27 steps. To retain the traces, run
+
+```sh
+traces=$(mktemp -d)
+quint test models/g2/maintenance.qnt --main lifetime --backend typescript \
+    --seed 557 --out-itf "$traces/lifetime-{test}.json"
+```
+
+For manual Rust correspondence, the [command test](../../crates/rock-cli/src/native/online/tests/ms148.rs)
+`command_charges_actual_build_and_retirement_until_fourth_refusal` checks
+actual debits, disappearance of B keys and the fourth refusal. The
+[component probe](../../evidence/ms148/probe.rs) `ms148_lifetime_component_probe`
+compares shared and separate flushes and one compaction with fresh verification
+per build fixture. Its ordinary updates exercise admission only.
+The [MS-147 tests](../../crates/rock-cli/src/native/online/tests/ms147.rs)
+cover the original head and recovery limits. Repeated funded returns in Rust,
+physical settlement, grant and identifier exhaustion and general liveness
+remain outside this bounded check.
+
 ## M2 publication
 
 [ADR 0004](../../docs/adr/0004-arrangement-storage.md) selects a durable

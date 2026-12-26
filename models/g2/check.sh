@@ -66,6 +66,15 @@ trap 'rm -rf "$work"' EXIT
         versionsOverflow recoveryWorkOverflow; do
         test -s "maintenance-${case}Test.json" || { echo "missing maintenance case: $case" >&2; exit 1; }
     done
+    "$quint" test "$models/maintenance.qnt" --main lifetime --backend typescript --seed 557 \
+        --out-itf 'lifetime-{test}.json'
+    for case in returns lowL0 prematureCredit droppedProtection lostCleanup stalledJob; do
+        test -s "lifetime-${case}Test.json" || { echo "missing lifetime case: $case" >&2; exit 1; }
+    done
+    "$quint" run "$models/maintenance.qnt" --main lifetime --backend typescript --invariant safe \
+        --max-samples 1000 --max-steps 27 --seed 557 --verbosity 1
+    "$quint" verify "$models/maintenance.qnt" --main lifetime --invariant safe --max-steps 27 \
+        --apalache-version 0.63.0
     "$quint" test "$models/lifecycle.qnt" --backend typescript --seed 557 --out-itf 'lifecycle-{test}.json'
     for case in buildPin retention equalRowsStale restartOwner cancel lostReply \
         dropProtection recreate versionDebtRefusal forcedCompactionContinuation \

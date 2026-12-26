@@ -104,3 +104,76 @@ module maintenance {
   run recoveryWorkOverflowTest = second.then(owner)
     .then(s' = { ...s, workUsed: maxRecoveryWork + 1 }).expect(not(safe))
 }
+
+// MS-148. Project one fixed-size hot key, including its pinned predecessor.
+// Keep the older drain schedules independent of this reduced state space.
+module lifetime {
+  var m: {phase: str, writes: int, opens: int, debt: int, survivors: int,
+    pinned: bool, cleanup: int, interrupted: bool, previous: int}
+
+  action init = m' = {phase: "writer", writes: 0, opens: 0, debt: 0, survivors: 1,
+    pinned: true, cleanup: 1, interrupted: false, previous: 10}
+
+  // Fair service projection omits idle time. Only a verified return can restart
+  // the countdown. One interruption leaves output I/O to reconcile.
+  val rank =
+    if (m.phase == "writer") 9 - m.debt
+    else if (m.phase == "merging") (if (m.interrupted) 4 else 6)
+    else if (m.phase == "uncertain") 5
+    else if (m.phase == "expired") 3
+    else if (m.phase == "selected") 2
+    else 1
+  action debit = all { m.phase == "writer", m.opens < 3, m.debt < 2, m.cleanup == 1,
+    m' = { ...m, writes: m.writes + 1, debt: m.debt + 1, survivors: m.survivors + 1,
+      previous: rank } }
+  // A legal reopen with too few L0s for a merge can leave no usable credit.
+  action noService = all { m.phase == "writer", m.debt == 2,
+    m' = { ...m, phase: "limit", previous: rank } }
+  // A shared flush can coalesce the intermediate write, never the pinned row.
+  action start(shared, refund, omitCleanup) = all { m.phase == "writer", m.debt == 2,
+    m' = { ...m, phase: "merging", survivors: if (shared) 2 else m.survivors,
+      debt: if (refund) 1 else m.debt, cleanup: if (omitCleanup) 0 else m.cleanup,
+      previous: rank } }
+  action interrupt = all { m.phase == "merging", not(m.interrupted),
+    m' = { ...m, phase: "uncertain", interrupted: true, previous: rank } }
+  action reconcile = all { m.phase == "uncertain",
+    m' = { ...m, phase: "merging", previous: rank } }
+  action expire = all { m.phase == "merging",
+    m' = { ...m, phase: "expired", pinned: false, previous: rank } }
+  action selectMerge(dropPin, stall) = all { m.phase == "expired" or (dropPin and m.phase == "merging"),
+    if (stall) m' = { ...m, previous: rank }
+    else m' = { ...m, phase: "selected", survivors: 1, previous: rank } }
+  action collect = all { m.phase == "selected", not(m.pinned), m.cleanup == 1,
+    m' = { ...m, phase: "settled", cleanup: 0, previous: rank } }
+  action verifiedOpen = all { m.phase == "settled",
+    m' = { ...m, phase: "writer", opens: m.opens + 1, debt: m.survivors - 1,
+      pinned: true, cleanup: 1, interrupted: false, previous: 10 } }
+
+  action step = any { debit, noService, start(false, false, false), start(true, false, false),
+    interrupt, reconcile, selectMerge(false, false), expire, collect, verifiedOpen,
+    all { m.opens == 3 or m.phase == "limit", m' = m } }
+  val safe = and {
+    m.debt == m.writes - 2 * m.opens, m.debt >= 0, m.debt <= 2,
+    m.survivors >= 1, m.survivors <= m.debt + 1,
+    not(m.pinned) or m.debt == 0 or m.survivors >= 2,
+    m.cleanup == (if (m.phase == "settled") 0 else 1),
+    rank < m.previous
+  }
+
+  val funded = safe and m.phase == "writer" and m.debt == 0 and m.opens < 3
+  run full = debit.then(debit)
+  run finish = expire.then(selectMerge(false, false)).expect(safe and m.debt == 2 and m.survivors == 1)
+    .then(collect).expect(safe and m.debt == 2).then(verifiedOpen)
+  run returnsTest = init.then(full).then(start(false, false, false)).then(interrupt)
+    .expect(safe and m.phase == "uncertain").then(reconcile).then(finish).expect(funded)
+    .then(full).then(start(true, false, false)).expect(safe and m.survivors == 2 and m.debt == 2)
+    .then(finish).expect(funded and m.opens == 2).then(debit).expect(safe and m.writes == 5)
+  run lowL0Test = init.then(full).then(noService)
+    .expect(safe and not(funded) and m.debt == 2 and m.survivors == 3)
+  run prematureCreditTest = init.then(full).then(start(true, true, false)).expect(not(safe))
+  run droppedProtectionTest = init.then(full).then(start(false, false, false))
+    .then(selectMerge(true, false)).expect(not(safe))
+  run lostCleanupTest = init.then(full).then(start(false, false, true)).expect(not(safe))
+  run stalledJobTest = init.then(full).then(start(false, false, false))
+    .then(expire).then(selectMerge(false, true)).expect(not(safe))
+}
