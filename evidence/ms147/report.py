@@ -531,7 +531,7 @@ def _reduce_boundary_1025(rows):
             issues.append(msg)
 
     provenance = _extract_provenance(rows, need)
-    _check_fixture_hygiene(rows, need, require_store_close=False)
+    _check_fixture_hygiene(rows, need, require_store_close=True)
     evs = [r for r in rows if r['event'] == 'ms147_boundary_1025']
     need(len(evs) == 1, 'missing ms147_boundary_1025 event')
     ev = evs[0] if evs else {}
@@ -565,7 +565,7 @@ def _reduce_boundary_33_orders(rows):
             issues.append(msg)
 
     provenance = _extract_provenance(rows, need)
-    _check_fixture_hygiene(rows, need, require_store_close=False)
+    _check_fixture_hygiene(rows, need, require_store_close=True)
     evs = [r for r in rows if r['event'] == 'ms147_boundary_33_orders']
     need(len(evs) == 1, 'missing ms147_boundary_33_orders event')
     ev = evs[0] if evs else {}
@@ -684,7 +684,7 @@ def _reduce_boundary_17_sales_groups(rows):
             issues.append(msg)
 
     provenance = _extract_provenance(rows, need)
-    _check_fixture_hygiene(rows, need, require_store_close=False)
+    _check_fixture_hygiene(rows, need, require_store_close=True)
     evs = [r for r in rows if r['event'] == 'ms147_boundary_17_sales_groups']
     need(len(evs) == 1, 'missing ms147_boundary_17_sales_groups event')
     ev = evs[0] if evs else {}

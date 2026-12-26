@@ -347,7 +347,7 @@ def _full_synthetic_trace(**kwargs):
                 'nonempty_wal_objects_after_refusal': 0, 'wal_bytes_after_refusal': 0,
                 'compacted_objects_after_refusal': 0,
             },
-            *_teardown_events(with_store_close=False),
+            *_teardown_events(with_store_close=True),
         ],
         [
             *_base_prov(),
@@ -388,7 +388,7 @@ def _full_synthetic_trace(**kwargs):
                 'wal_fence_objects_after_refusal': 1, 'nonempty_wal_objects_after_refusal': 0,
                 'wal_bytes_after_refusal': 0, 'compacted_objects_after_refusal': 0,
             },
-            *_teardown_events(with_store_close=False),
+            *_teardown_events(with_store_close=True),
         ],
         [
             *_base_prov(),
@@ -400,7 +400,7 @@ def _full_synthetic_trace(**kwargs):
                 'wal_fence_objects_after_refusal': 1, 'nonempty_wal_objects_after_refusal': 0,
                 'wal_bytes_after_refusal': 0, 'compacted_objects_after_refusal': 0,
             },
-            *_teardown_events(with_store_close=False),
+            *_teardown_events(with_store_close=True),
         ],
     ]
     if extra_unclassified:

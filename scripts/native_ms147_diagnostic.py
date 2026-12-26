@@ -16,7 +16,7 @@ Preregistered progression:
     orders from 3 -> 17 (16 sales groups, exact Target::Sales cap) -> 32 orders (exact 1,024 rows / 32 orders)
   Stage 2f (exact 33-order refusal): 990 customers + 33 orders = 1,023 rows (<= 1,024) -> isolates independent
     32-order cap fail-closed refusal before nonempty durable objects
-  Stage 2g (exact 17-sales-group refusal): 992 customers + 17 orders in 17 regions = 1,009 rows (<= 1,024,
+  Stage 2g (exact 17-sales-group refusal): 992 customers + 18 orders in 17 regions = 1,010 rows (<= 1,024,
     <= 32 orders) -> isolates independent Target::Sales 16-group output cap refusal ("sales output capacity")
   Stage 3 (10,000-row static screen & refusal): static preflight refusal without live launch.
 """
