@@ -161,6 +161,68 @@ fn snapshot_ack_requires_end_and_resolves_lost_reply() -> Outcome<()> {
 }
 
 #[test]
+fn expired_status_resolves_lost_renewal_after_recovery() -> Outcome<()> {
+    let mut s = seed()?;
+    let ms = subscription::now()?;
+    let mut frame = command(&mut s, "sub 0 0 1 register", ms, true)?;
+    for kind in ["begin", "rows", "end"] {
+        let pull = format!("sub 0 1 0 pull {}", frame["token"].as_str().unwrap());
+        frame = command(&mut s, &pull, ms, false)?;
+        assert_eq!(frame["kind"], kind);
+    }
+    let cursor = frame["token"].as_str().unwrap();
+    command(&mut s, &format!("sub 0 1 2 ack {cursor}"), ms, true)?;
+    command(&mut s, "sub 0 1 3 renew", ms + 55_000, true)?;
+    let parent = recover(&s)?;
+    let renew = "sub 0 1 4 renew";
+    command(&mut s, renew, ms + 110_000, true)?;
+    let child = recover(&s)?;
+    child.check_selected_parent(&parent, "test", 1)?;
+
+    // At hard expiry the last reply has been missing for just ten seconds.
+    let at = ms + 120_000;
+    let expired = json!({"error":"RS_CURSOR_EXPIRED","sqlstate":"55000","last":1,
+                         "earliest":1,"resnapshot":true});
+    let pull = format!("sub 0 1 0 pull {cursor}");
+    let observe = |mut cold: State, register: &str| -> Outcome<Value> {
+        cold.images = s.images.clone();
+        cold.sales = s.sales.clone();
+        cold.paired = s.paired.clone();
+        let before = cold.encode_head()?;
+        let status = command(&mut cold, "sub 0 1 0 status", at, false)?;
+        assert_eq!(command(&mut cold, renew, at, false)?, expired);
+        assert_eq!(command(&mut cold, &pull, at, false)?, expired);
+        assert_eq!(cold.encode_head()?, before);
+        assert_eq!(command(&mut cold, register, at, true)?["generation"], 2);
+        for stale in [pull.as_str(), "sub 0 1 0 status"] {
+            assert_eq!(
+                command(&mut cold, stale, at, false)?,
+                json!({"error":"invalid identity"})
+            );
+        }
+        command(&mut cold, "grant 0 2 0", at, true)?;
+        assert_eq!(
+            command(&mut cold, "sub 0 2 0 status", at, false)?,
+            json!({"error":"denied"})
+        );
+        Ok(status)
+    };
+    assert_eq!(
+        [
+            observe(parent, "sub 0 1 4 register")?,
+            observe(child, "sub 0 1 5 register")?,
+        ],
+        [3, 4].map(|request| {
+            let mut status = expired.clone();
+            status["generation"] = json!(1);
+            status["request"] = json!(request);
+            status
+        })
+    );
+    Ok(())
+}
+
+#[test]
 fn capacity_cancel_then_ack_keeps_the_responsive_slot_at_lag_three() -> Outcome<()> {
     use crate::native::state::lifecycle::{Control, Reason};
 
