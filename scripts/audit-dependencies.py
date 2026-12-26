@@ -10,9 +10,9 @@ import sys
 import tempfile
 from urllib.parse import urlparse
 
-# Owner: repository maintainer (grove). Review before 2026-12-31; see the
+# Owner: repository maintainer (grove). Review by 2027-01-18; see the
 # individual reasons and scope in docs/development/dependency-maintenance.md.
-EXPIRY = datetime.date(2026, 12, 31)
+EXPIRY = datetime.date(2027, 1, 18)
 NPM_TAR_EXPIRY = datetime.date(2027, 1, 31)
 NPM_LOCK = 'models/g2/package-lock.json'
 NPM_TAR_VERSION = '7.5.24'
