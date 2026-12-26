@@ -1397,6 +1397,97 @@ async fn rejects_missing_scalar_zero_in_legacy_snapshot() {
 }
 
 #[tokio::test]
+async fn backfill_still_checks_scalar_genesis() {
+    let (_, schemas) = plans();
+    let plan = scalar_count_plan(&schemas);
+    let store = Arc::new(InMemory::new());
+    let input = fixture(fence(1), &schemas).remove(0).input;
+    seed_descriptorless_root(store.clone(), &plan, input).await;
+
+    let (mut durable, limits) = runtime_limits();
+    durable.max_quarantine_retained_segments = 1;
+    let root = object_store::path::Path::from("metadata/root");
+    let mut admission =
+        DurableAdmission::open(store.clone(), root.clone(), scope(), fence(2), durable)
+            .await
+            .unwrap();
+    let group = PublicationGroupId(scope().stream);
+    let parent = admission.publications()[0].id;
+    admission
+        .quarantine_group(
+            group,
+            2,
+            Some(parent),
+            1,
+            Epoch(0),
+            QuarantineCode::ResourceLimit,
+            quarantine_digest(&EngineError::StateLimit),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(admission.group_status(group), Some(GroupStatus::Quarantined(q))
+        if q.replay_state == rock_meta::ReplayState::BackfillRequired)
+    );
+    drop(admission);
+
+    let result = DurableJoinCount::open(
+        store,
+        root,
+        scope(),
+        fence(3),
+        durable,
+        limits,
+        schemas,
+        &plan,
+    )
+    .await;
+    assert!(matches!(result, Err(RuntimeError::Corrupt)));
+}
+
+#[tokio::test]
+async fn backfill_preserves_valid_scalar_zero_after_quarantine() {
+    let (_, schemas) = plans();
+    let plan = scalar_count_plan(&schemas);
+    let store = Arc::new(InMemory::new());
+    let (mut durable, mut limits) = runtime_limits();
+    durable.max_quarantine_retained_segments = 1;
+    limits.engine.state_rows = 1;
+    let open = |generation| {
+        DurableJoinCount::open(
+            store.clone(),
+            object_store::path::Path::from("metadata/root"),
+            scope(),
+            fence(generation),
+            durable,
+            limits,
+            schemas.clone(),
+            &plan,
+        )
+    };
+    let mut runtime = open(1).await.unwrap();
+    runtime
+        .register_generation(CLIENT, GENERATION)
+        .await
+        .unwrap();
+    let input = fixture(fence(1), &schemas).remove(0).input;
+    assert!(matches!(
+        runtime.accept(input).await.unwrap(),
+        AcceptResult::Accepted(_)
+    ));
+    drop(runtime);
+
+    let recovered = open(2).await.unwrap();
+    assert_eq!(
+        recovered.status().quarantine.unwrap().replay_state,
+        rock_meta::ReplayState::BackfillRequired
+    );
+    let zero = Row::new(plan.schema(), vec![Value::BigInt(0)]).unwrap();
+    let snapshot = recovered.pin_cut(Epoch(0)).unwrap().read().await.unwrap();
+    assert_eq!(snapshot.rows, [(zero, 1)]);
+}
+
+#[tokio::test]
 async fn scalar_count_current_and_pinned_cuts_survive_drain_and_reopen() {
     let (_, schemas) = plans();
     let plan = scalar_count_plan(&schemas);
