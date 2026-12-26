@@ -1218,6 +1218,11 @@ fn two_relation_catalog_prechecks_schema_backing_before_cloning() {
         },
     ];
     // Admission checks the complete supplied catalog, even an unused schema.
+    let self_join = "SELECT COUNT(*) FROM l x JOIN l y ON x.a = y.a";
+    assert_eq!(
+        rock_sql::bind_join(self_join, &catalog),
+        Err(BindError::ResourceLimit)
+    );
     assert_eq!(
         bind_relations("SELECT a FROM l", &catalog),
         Err(BindError::ResourceLimit)
@@ -1253,6 +1258,7 @@ fn two_relation_catalog_prechecks_schema_backing_before_cloning() {
             schema: &bounded,
         },
     ];
+    assert!(rock_sql::bind_join(self_join, &bounded_catalog).is_ok());
     assert!(
         bind_relations(
             "SELECT a FROM l UNION ALL SELECT b FROM r",
