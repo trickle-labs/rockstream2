@@ -279,3 +279,70 @@ module lowRecovery {
       canRestore(64, true, drain, cap)
     }))
 }
+
+// MS-148. Canonical C then O. Q10 has a single NULL order. Anti matches
+// customers 1..32, regions A for 1..16 and B for all other customers.
+module privateBuild {
+  var b: {customers: int, anti: bool, pending: bool, copied: int, orders: int,
+          amount: int, applied: int, support: int, selected: bool}
+  action start(n, anti, pending) = b' = {customers: n, anti: anti, pending: pending,
+    copied: 0, orders: 0, amount: 0, applied: 0, support: 0, selected: false}
+  action init = any { start(63, false, false), start(64, false, false),
+    start(64, false, true), start(64, true, false), start(64, true, true) }
+  val right = if (b.anti) 32 else 1
+  val total = b.customers + right
+  val tailLength = if (b.pending) 2 else 0
+  pure def least(x, y) = if (x < y) x else y
+  pure def greatest(x, y) = if (x > y) x else y
+  // Count the O positions in the next interval of the immutable keyspace.
+  // Monitor Q10 distinct rows or Anti weight at B (A has at most 16).
+  action copy(reverse) = all {
+    b.copied < total,
+    val endPos = least(total, b.copied + 32)
+    val lo = if (reverse) total - endPos else b.copied
+    val hi = if (reverse) total - b.copied else endPos
+    val orders = b.orders + greatest(0, hi - b.customers) - greatest(0, lo - b.customers)
+    val customers = endPos - orders
+    val cEnd = if (reverse) b.customers else customers
+    val oEnd = if (reverse) right else orders
+    val firstB = greatest(16, cEnd - customers)
+    val overlap = least(cEnd, oEnd) - greatest(firstB, oEnd - orders)
+    val support = if (not(b.anti)) (if (orders == 0) customers else 0)
+      else cEnd - firstB - greatest(0, overlap)
+    b' = { ...b, copied: endPos, orders: orders, support: support,
+      amount: if (orders == 0) 0 else 2 }
+  }
+  // Only the private initial copy can change direction. Two committed
+  // replacements of one order have different old images and equal outputs.
+  action replay(old) = all { b.copied == total, b.applied < tailLength, b.amount == old,
+    b' = { ...b, amount: old + 1, applied: b.applied + 1 } }
+  val complete = b.copied == total and b.orders == right and b.applied == tailLength
+    and b.amount == 2 + tailLength
+  action verifyAndInstall = all { complete, b.support <= 32, b' = { ...b, selected: true } }
+  action lose = all { not(b.selected), start(b.customers, b.anti, b.pending) }
+  action step = any { copy(true), replay(2), replay(3), verifyAndInstall, lose }
+  val safe = and {
+    b.copied <= total, b.orders <= right, b.support >= 0, b.support <= 32,
+    b.copied < total or b.support == (if (b.anti) b.customers - 32 else 0),
+    b.applied == 0 or b.copied == total,
+    b.amount == (if (b.orders == 0) 0 else 2 + b.applied),
+    not(b.selected) or complete
+  }
+  run initial = copy(true).then(copy(true)).expect(safe).then(copy(true))
+  run activeTest = start(64, false, false).then(initial).then(verifyAndInstall).expect(safe and b.support == 0)
+  run antiTest = start(64, true, false).then(initial).then(verifyAndInstall).expect(safe and b.support == 32)
+  run pendingTest = start(64, false, true).then(copy(true)).then(lose).then(initial)
+    .expect(safe and b.amount == 2).then(replay(2)).then(replay(3)).then(verifyAndInstall).expect(safe)
+  run adjacentTest = start(63, false, false).then(copy(false)).expect(b.support == 32)
+    .then(copy(false)).then(verifyAndInstall).expect(safe and b.support == 0)
+  run oldOrderTest = start(64, false, false).then(copy(false)).then(copy(false))
+    .expect(not(safe) and b.support == 64 and b.orders == 0)
+  run oldAntiTest = start(64, true, true).then(copy(false)).then(copy(false))
+    .expect(not(safe) and b.support == 48)
+  run genuineOverflowTest = start(65, true, true).then(initial).then(copy(true))
+    .expect(not(safe) and b.support == 33 and not(b.selected))
+  run missingTailTest = start(64, false, true).then(initial)
+    .then(b' = { ...b, selected: true }).expect(not(safe))
+  run reversedTailTest = start(64, false, true).then(initial)
+    .then(b' = { ...b, amount: 4, applied: 1 }).expect(not(safe))
+}

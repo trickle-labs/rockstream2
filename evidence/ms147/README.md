@@ -4,6 +4,8 @@
 
 **Status:** **Formally accepted** at `main` `c59315d88013715007ce61a5d5ec4d1b44cd10d5` for the opt-in `ms147-v1/` 1,024-row developer profile ([maintainer acceptance](https://github.com/trickle-labs/rockstream2/issues/765#issuecomment-8091371197)), covering Gate 2 ([PR #768](https://github.com/trickle-labs/rockstream2/pull/768), `0e226d53`), Phase B ([PR #769](https://github.com/trickle-labs/rockstream2/pull/769), `7c0ef5b2`), and Phase C ([PR #770](https://github.com/trickle-labs/rockstream2/pull/770), `c59315d8`). **This acceptance does not extend to production qualification, cloud-provider qualification, unsupported workload sizes, or a successor milestone.** This evidence validates the opt-in `ms147-v1/` developer profile up to its `1,024`-row (`<= 32` orders, `<= 64 KiB` canonical source bytes) envelope under unchanged physical ceilings (`768` objects, `48 MiB`, `384 MiB` RSS, `512 KiB` WAL reserve, `8,192` online versions, `96 KiB` `0head`, `256 KiB` `DRAIN_WORK`, `768 KiB` `OPEN_WORK`), preserving SlateDB `0.18.1`, [ADR 0024](../../docs/adr/0024-object-native-commit.md), [PI-01](../../docs/planning/requirements.md#binding-product-invariants-p0), `v11`, `ms105-v1/` through `ms146-v1/`, default-off MS-110 source replacement, and paused MS-200 unchanged.
 
+**Maintenance after acceptance.** The [PI-01 incident and compatibility repair](../ms148/prefix.md#compatibility-repair) concern private indexed Anti and NOT IN reconstruction. Historical MS-147 acceptance and measurements stand. Affected promotion, L3, L4, dependent L6 and Phase B remain on hold pending the complete funding and supervision proof.
+
 ---
 
 ## 1. Provenance & Pinned Identities

@@ -60,3 +60,47 @@ Commission a focused compatibility repair and proof **before** production superv
 Before irreversible admission prove the entire successor path under confirmed exclusion, timely storage, clocks, scheduling and source continuity, eligible collection and finite external service. Preserve grant and attempt history even when the next slot is explicit. A valid bound must include all mandatory work and protected reserves before builder mutation and imply continuation after interruptions cease. Require exact and one-short refusal controls before any fence, stale-owner and real failure checks and independent review. Keep L3, L4 and dependent L6 open.
 
 Run [reconciliation replay](recovery.md#replay), Python unittest discovery under evidence/ms148 and [G2 checks](../../models/g2/check.sh). The feature selector also checks the first update after two late interruptions on a separate Semi store, registration, two Sales snapshot pages, end and durable acknowledgement through the command path. This exercises a new subscriber after recovery, without a network client or pre-existing lease. [Quint](../../models/g2/maintenance.qnt) adds a directed projection of the two Q10 prefix lengths and exact/one-short subtotal arithmetic for both routes. Its existing Low schedules model finite authorization separately. Neither bounded checking nor this arithmetic establishes production admission or liveness.
+
+## Compatibility repair
+
+The preceding investigation records the failure before repair. On the unchanged
+`d4e07cfa` writer the selector again found sequence 4 and 8,056 remaining versions
+at 64. Both failures advanced the epoch. The new pending regression also failed
+at resumed backfill of Anti. These are post-acceptance findings on MS-147.
+Preserve the [original acceptance](../ms147/README.md) and hold promotion
+pending the remaining [recovery gate](../../docs/planning/ms148.md).
+
+[Private construction](../../crates/rock-cli/src/native/state/lifecycle.rs) consumes
+the existing C-then-O order from the end only for MS-147 indexed Anti and NOT IN.
+For a snapshot of length N, copying positions a through b exclusive uses the
+reversed interval [N−b,N−a). These disjoint intervals exhaust the snapshot.
+All orders (at most 32) are in the first turn. A turn evaluates the new endpoint
+after staging all images. Hence every copied customer encounters its final
+matches and the final empty/NULL status. Each prefix contributes a subset of the
+final bag, including each multiplicity. The canonical verification scan, live
+kernel hydration, persistent keys, encoding and seals are unchanged. There is no
+extra pass, whole-image copy, larger turn, new index or output exemption.
+
+Left and NullableLeft retain at least one distinct row per customer key.
+Replacing a placeholder removes it first. Semi only adds memberships under
+insertion. Distinct, Grouped and both regional results have at most one group
+per contributing order and Scalar has one pair. Those eight definitions and
+earlier profiles keep their traversal. Chronological transactions and pending
+tails still apply whole, in commit order. An oversized initial cut still cancels
+even if a later transaction would suppress all of it. Scratch loss restarts
+from zero under the original expiry. Verification precedes installation.
+
+Run `cargo test --locked --offline -p rock-cli --bin rockstream --features test-publication-gate ms147_`
+and [G2 checks](../../models/g2/check.sh). The [pending cases](../../crates/rock-cli/src/native/online/tests/ms147.rs)
+exercise two successive changes of the same order, lost scratch, Anti support 32,
+negative IDs and amounts, the last possible NULL witness of a full first turn at
+1,024 images and genuine distinct or duplicate overflow at 33. The [selector](../../crates/rock-cli/src/native/online/tests/ms148_recovery.rs)
+retains the old forward-order failure and now requires both sizes to recover by
+both routes. At 64 the distinguishing transaction removes customers 33–63
+and retargets the NULL order to 64. At 63 it deletes the order. Both expose
+exactly r1–r32. A separate View subscriber acknowledges the empty snapshot
+before shutdown and the four delta pages' end after recovery. The Sales arm
+keeps the original sequence and version assertions. See [#773](https://github.com/trickle-labs/rockstream2/issues/773)
+for replay of the pre-change objects and revision evidence. These task-local
+SlateDB tests exclude HTTP, CDC and live qualification. The [privateBuild
+model](../../models/g2/maintenance.qnt) abstracts verification and storage.
