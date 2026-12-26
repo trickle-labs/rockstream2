@@ -1599,6 +1599,11 @@ async fn ms147_native_format_env_selector_exercises_real_subscription_configurat
             .to_string();
         let exe = std::env::current_exe()?;
         let run_case = |mode: &str, ms146: Option<&str>| -> Outcome<std::process::Output> {
+            let query = if mode == "prefix" {
+                ApplicationQuery::NotIn
+            } else {
+                ApplicationQuery::Semi
+            };
             let mut cmd = std::process::Command::new(&exe);
             cmd.args([
                 "--exact",
@@ -1608,7 +1613,7 @@ async fn ms147_native_format_env_selector_exercises_real_subscription_configurat
             .env_clear()
             .env(CHILD, mode)
             .env("ROCKSTREAM_NATIVE_RESULTS", "5")
-            .env("ROCKSTREAM_NATIVE_SQL", ApplicationQuery::Semi.sql())
+            .env("ROCKSTREAM_NATIVE_SQL", query.sql())
             .env("ROCKSTREAM_NATIVE_MS120", "1")
             .env("ROCKSTREAM_NATIVE_MS140", &key_path)
             .env("ROCKSTREAM_NATIVE_TARGET", "sales")
@@ -1633,11 +1638,18 @@ async fn ms147_native_format_env_selector_exercises_real_subscription_configurat
         };
         let ok = run_case("ok", None)?;
         eprint!("{}", String::from_utf8_lossy(&ok.stderr));
+        let prefix = run_case("prefix", None)?;
+        eprint!("{}", String::from_utf8_lossy(&prefix.stderr));
         let conflict = run_case("conflict", Some("1"))?;
         let _ = std::fs::remove_file(&key_path);
         for p in &cred_paths {
             let _ = std::fs::remove_file(p);
         }
+        assert!(
+            prefix.status.success() && String::from_utf8_lossy(&prefix.stdout).contains("1 passed"),
+            "prefix child: {}",
+            String::from_utf8_lossy(&prefix.stdout)
+        );
         assert!(
             ok.status.success() && String::from_utf8_lossy(&ok.stdout).contains("1 passed"),
             "ok child: {} {}",
@@ -1655,6 +1667,10 @@ async fn ms147_native_format_env_selector_exercises_real_subscription_configurat
     }
 
     let mode = std::env::var(CHILD)?;
+    if mode == "prefix" {
+        subscription::configure(Some(ApplicationQuery::NotIn))?;
+        return recovery::prefix().await;
+    }
     subscription::configure(Some(ApplicationQuery::Semi))?;
     if mode == "ok" {
         assert_eq!(

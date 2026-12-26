@@ -2,6 +2,8 @@
 
 [Approved charter](../../docs/planning/ms148.md) · [MS-147 reference](../ms147/README.md) · [Resource derivation](../../docs/planning/ms147.md)
 
+**Recovery prerequisite blocked.** See the [committed NOT IN counterexample, correlated meter and containment](prefix.md). The earlier Phase A and reconciliation records below retain their original scope.
+
 Base `f6b532ccea6ae7768b8f675a1b62537b4c234dfd`, verified against origin/main. No production changes. The post-MS-147 assessment (Rockstream-roadmap.md SHA-256 `74e5c2922cd04f140be60d46fff91ae838230b780f814af733ce40429fdb57c9`, §§3–5, independent Neon review and revisions) raised hypotheses. The assessment is a private maintainer decision packet, identified by digest. The maintainer declined the partner gate for lack of a partner. This baseline tests the highest ranked engineering fallback.
 
 ## Reproduction and scope

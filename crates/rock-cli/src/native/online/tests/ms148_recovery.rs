@@ -26,7 +26,7 @@ async fn open(engine: &mut Engine<'_>, fresh: bool) -> Outcome<Authority> {
         "test",
         fresh,
         true,
-        QUERY,
+        crate::native::application_query(&engine.schemas)?,
         Some(engine.init_work()?),
         &mut engine.counters,
     )
@@ -156,19 +156,26 @@ async fn low_retry(store: Arc<InMemory>, end: LowEnd) -> Outcome<()> {
     unreachable!()
 }
 
-async fn seed(pending: bool) -> Outcome<()> {
+async fn fresh(
+    query: ApplicationQuery,
+    rows: Vec<Change>,
+) -> Outcome<(Authority, State, Engine<'static>)> {
     let mut engine = make_engine(FORMAT, MS147_AGGREGATE_LIMITS.work)?;
     engine.counters.begin_work();
     engine
         .counters
         .charge_work(lifecycle::activation_work_for_format(true, FORMAT)?)?;
     engine.counters.charge_work(subscription::TURN_WORK)?;
+    assert_eq!(
+        crate::native::application_query(&engine.schemas)?,
+        Some(query)
+    );
     let a = open(&mut engine, true).await?;
     let mut s = State::new_overlap(SOURCE.into(), 5);
-    s.init_application(ApplicationQuery::Semi);
+    s.init_application(query);
     s.init_delivery("test")?;
     s.init_ms147()?;
-    let seed = tx(1, fixture_1024(992, 32).into_iter().map(ins).collect());
+    let seed = tx(1, rows);
     let batch = s.apply(&mut engine, &seed)?;
     s.record_activation_work(engine.counters.work_spent())?;
     engine.counters.finish_activation();
@@ -177,6 +184,12 @@ async fn seed(pending: bool) -> Outcome<()> {
     a.activate().await?;
     s.set_owner_sequence(a.db.snapshot()?.seq());
     a.startup_collect().await?;
+    Ok((a, s, engine))
+}
+
+async fn seed(pending: bool) -> Outcome<()> {
+    let rows = fixture_1024(992, 32).into_iter().map(ins).collect();
+    let (a, mut s, mut engine) = fresh(ApplicationQuery::Semi, rows).await?;
     if pending {
         assert_eq!(
             command(&a, &mut s, Control::Build(1, 0, SourceEnd(1))).await?["status"],
@@ -224,7 +237,8 @@ async fn interrupted_twice(store: Arc<InMemory>) -> Outcome<()> {
     let owner = a.db.get(b"owner").await?;
     // Replay the third verification debit on the cumulative ledger, then test
     // the actual restore against that balance on the identical read snapshot.
-    shared.charge_work(engine.counters.work_spent())?;
+    let before_restore = engine.counters.work_spent();
+    shared.charge_work(before_restore)?;
     let mut short = make_engine(FORMAT, MS147_RECOVERY_WORK)?;
     short.counters = shared;
     let err = State::restore_overlap_ms146(&a.db, &mut short, 5, FORMAT)
@@ -240,6 +254,16 @@ async fn interrupted_twice(store: Arc<InMemory>) -> Outcome<()> {
     assert_eq!(a.db.get(b"owner").await?, owner);
     let mut s = State::restore_overlap_ms146(&a.db, &mut engine, 5, FORMAT).await?;
     let work = engine.counters.work_spent();
+    // Subtract the row debits to isolate both kernel streams and bounded reads.
+    let mut scan = a.db.scan(..).await?;
+    assert_eq!(scan.next().await?.unwrap().key, b"0head"[..]);
+    let mut records = 0;
+    while let Some(row) = scan.next().await? {
+        let k = row.key.len();
+        records += 5 * (k + row.value.len()) + (k + 32) * 121;
+    }
+    drop(scan);
+    assert_eq!(work - before_restore - records, 2 * (197_767_694 + 393_568));
     eprintln!("separate third={work} aggregate={}", spent + work);
     assert_eq!(spent, 2 * work);
     assert!(spent + RETRY <= MS147_RECOVERY_WORK);
@@ -249,6 +273,25 @@ async fn interrupted_twice(store: Arc<InMemory>) -> Outcome<()> {
     assert!(a.admit_ms147_ordinary_data()?);
     subscription::barrier(&a).await?;
     change(&a, &mut s, &mut engine, 2, 3).await?;
+    subscription::request(&a, &mut s, "grant 0 1 1").await?;
+    let mut reply = subscription::request(&a, &mut s, "sub 0 0 1 register").await?;
+    let mut rows = Vec::new();
+    for kind in ["begin", "rows", "rows", "end"] {
+        let token = reply["token"].as_str().ok_or("missing cursor")?;
+        reply = subscription::request(&a, &mut s, &format!("sub 0 1 0 pull {token}")).await?;
+        assert_eq!(reply["kind"], kind);
+        assert_eq!(reply["snapshot"], true);
+        rows.extend_from_slice(reply["rows"].as_array().unwrap());
+    }
+    let expected: Vec<_> = (0..16)
+        .map(|id| json!([format!("R{id:031}"), 2, if id == 0 { "5" } else { "4" }, 1]))
+        .collect();
+    assert_eq!(rows, expected);
+    let token = reply["token"].as_str().ok_or("missing end cursor")?;
+    assert_eq!(
+        subscription::request(&a, &mut s, &format!("sub 0 1 2 ack {token}")).await?["status"],
+        "acked"
+    );
     finish(a, store).await
 }
 
@@ -490,4 +533,147 @@ fn sales(s: &State, amount: i64) {
         })
         .collect();
     assert_eq!(s.read("sales")["rows"], json!(rows));
+}
+
+// Only cold replay sees more than 32 customers before the NULL witness.
+pub(super) async fn prefix() -> Outcome<()> {
+    // Same 65 images, query, turn size and cap. Only the private traversal changes.
+    let mut view =
+        View::profile_application(Plan::Indexed, ApplicationQuery::NotIn, MS147_SOURCE_ROWS);
+    let rows: Vec<_> = std::iter::once(Row::O(100, 0, 2))
+        .chain((1..=64).map(|i| Row::C(i, format!("r{i}"))))
+        .collect();
+    for chunk in rows.chunks(32) {
+        view.apply(&chunk.iter().cloned().map(ins).collect::<Vec<_>>())?;
+    }
+    view.verify(&rows.into_iter().map(|row| (row.key(), row)).collect())?;
+    assert!(view.app.as_ref().unwrap().is_empty());
+    for customers in [63, 64] {
+        for drain in [false, true] {
+            let store = Arc::new(InMemory::new());
+            MEMORY
+                .scope(store.clone(), prefix_history(store, customers, drain))
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn prefix_history(store: Arc<InMemory>, customers: i64, drain: bool) -> Outcome<()> {
+    let query = ApplicationQuery::NotIn;
+    let customer = |i| ins(Row::C(i, format!("r{i}")));
+    {
+        let rows = (1..=32)
+            .map(customer)
+            .chain([ins(Row::O(100, 0, 2))])
+            .collect();
+        let (a, mut s, mut engine) = fresh(query, rows).await?;
+        assert_eq!(
+            command(&a, &mut s, Control::Build(1, 0, SourceEnd(1))).await?["status"],
+            "pending"
+        );
+        assert_eq!(
+            command(&a, &mut s, Control::Verify(1)).await?["status"],
+            "verified"
+        );
+        assert_eq!(
+            command(&a, &mut s, Control::Activate(1, SourceEnd(1))).await?["status"],
+            "active"
+        );
+        assert_eq!(s.read("view")["rows"], json!([]));
+        assert!(a.admit_ms147_ordinary_data()?);
+        subscription::barrier(&a).await?;
+        let batch = s.apply_bound(
+            &mut engine,
+            &tx(2, (33..=customers).map(customer).collect()),
+            SOURCE,
+            1,
+        )?;
+        a.commit_with_wal_rows(batch, BatchKind::Data, s.batch_rows(), s.wal_rows())
+            .await?;
+        checkpoint(&a.db).await?;
+        assert_eq!(s.source_rows(), customers as usize + 1);
+        assert_eq!(s.read("view")["rows"], json!([]));
+        a.close().await?;
+    }
+    let entry = || cold(Counters::with_work_budget(MS147_RECOVERY_WORK));
+    let admin = Admin::builder(MS147_PATH.to_owned(), store.clone()).build();
+    if drain {
+        db::interrupt_ms148_open(&mut entry()?).await?;
+    }
+    let manifest = admin.read_manifest(None).await?.unwrap();
+    let (v, left) =
+        recovery_tail::verify_with_versions(store.clone(), MS147_PATH, &manifest, None).await?;
+    assert_eq!((v.seq, v.epoch, v.files), (4, 1, 0));
+    assert_eq!(left, 8120 - customers as usize);
+    assert_eq!(manifest.writer_epoch(), 1 + u64::from(drain));
+    if drain {
+        let mut engine = entry()?;
+        let result = db::drain(0, "test", &mut engine, Some(5), Some(query)).await;
+        let work = engine.counters.work_spent();
+        eprintln!("prefix customers={customers} drain left={left} spent={work}");
+        assert!(work <= 1_576_650_163);
+        if customers == 64 {
+            return check_failure(
+                store,
+                &manifest,
+                left,
+                true,
+                result.unwrap_err().to_string(),
+            )
+            .await;
+        }
+        result?;
+    }
+    // On the drain control this is an independently authorized third command.
+    let mut engine = entry()?;
+    let a = open(&mut engine, false).await?;
+    let restored = State::restore_overlap_ms146(&a.db, &mut engine, 5, FORMAT).await;
+    let work = engine.counters.work_spent();
+    eprintln!("prefix customers={customers} stock left={left} spent={work}");
+    assert!(work <= 1_328_380_527);
+    if customers == 64 {
+        let err = restored.err().ok_or("unexpected prefix success")?;
+        a.db.close_with_options(slatedb::config::CloseOptions { flush_type: None })
+            .await?;
+        return check_failure(store, &manifest, left, false, err.to_string()).await;
+    }
+    let mut s = restored?;
+    assert_eq!(s.cut, SourceEnd(2));
+    assert_eq!(s.read("view")["rows"], json!([]));
+    activate(&a, &mut s, &mut engine, work).await?;
+    assert!(a.admit_ms147_ordinary_data()?);
+    subscription::barrier(&a).await?;
+    // Remove the NULL witness and 31 customers atomically. Exactly 32 remain.
+    let changes = (33..=63)
+        .map(|i| del(Row::C(i, format!("r{i}"))))
+        .chain([del(Row::O(100, 0, 2))])
+        .collect();
+    let batch = s.apply_bound(&mut engine, &tx(3, changes), SOURCE, 1)?;
+    a.commit_with_wal_rows(batch, BatchKind::Data, s.batch_rows(), s.wal_rows())
+        .await?;
+    let mut regions: Vec<_> = (1..=32).map(|i| format!("r{i}")).collect();
+    regions.sort();
+    let expected: Vec<_> = regions.iter().map(|r| json!([[r], 1])).collect();
+    assert_eq!(s.read("view")["rows"], json!(expected));
+    finish(a, store).await
+}
+
+async fn check_failure(
+    store: Arc<InMemory>,
+    manifest: &VersionedManifest,
+    left: usize,
+    drain: bool,
+    err: String,
+) -> Outcome<()> {
+    assert_eq!(err, "missing contribution or full result");
+    let admin = Admin::builder(MS147_PATH.to_owned(), store.clone()).build();
+    let after = admin.read_manifest(None).await?.unwrap();
+    assert_eq!(after.writer_epoch(), manifest.writer_epoch() + 1);
+    assert_eq!(after.last_l0_seq(), manifest.last_l0_seq());
+    let (v, remaining) =
+        recovery_tail::verify_with_versions(store, MS147_PATH, &after, None).await?;
+    assert_eq!((v.seq, remaining), (4, left));
+    assert_eq!(v.ownerless_fences, u64::from(!drain));
+    Ok(())
 }
