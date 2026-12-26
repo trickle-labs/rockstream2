@@ -191,6 +191,7 @@ const _: () = {
     use super::{DELIVERY_LIMITS, LIMITS, state::lifecycle::ONLINE_HEAD};
     assert!(
         20 * ONLINE_HEAD
+            + ONLINE_HEAD + ONLINE_HEAD / 2 // failed unsigned head and delivery record
             + 64 * (33 * 32 + 3 * 12 * 64 + 512)
             + (512 << 10)
             + super::state::direct::RECEIPT_WORK
