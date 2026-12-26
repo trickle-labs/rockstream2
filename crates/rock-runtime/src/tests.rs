@@ -169,8 +169,12 @@ fn p25_wide_input_plans() -> (rock_algebra::Plan, [RelationSchema; 2]) {
 }
 
 fn count_plan(schemas: &[RelationSchema; 2]) -> rock_algebra::Plan {
+    fixture_plan(COUNT_SQL, schemas)
+}
+
+fn fixture_plan(sql: &str, schemas: &[RelationSchema; 2]) -> rock_algebra::Plan {
     bind_join(
-        COUNT_SQL,
+        sql,
         &[
             Relation {
                 id: CUSTOMERS,
@@ -1360,6 +1364,57 @@ async fn durable_read_pins_release_and_are_fenced_on_owner_recovery() {
 
     let successor = open_runtime(store, 2, &plan, schemas).await;
     assert_eq!(successor.read_pin_count(), 0);
+}
+
+#[tokio::test]
+async fn scalar_count_current_and_pinned_cuts_survive_drain_and_reopen() {
+    let (_, schemas) = plans();
+    let plan = fixture_plan(
+        "SELECT COUNT(*) AS n FROM customers c JOIN orders o ON c.customer_id = o.customer_id",
+        &schemas,
+    );
+    let store = Arc::new(InMemory::new());
+    let mut runtime = open_runtime(store.clone(), 1, &plan, schemas.clone()).await;
+    runtime
+        .register_generation(CLIENT, GENERATION)
+        .await
+        .unwrap();
+    let check = |rows: &[(Row, i64)], n| {
+        assert_eq!(rows.len(), 1, "expected scalar {n}");
+        assert_eq!(rows[0].1, 1);
+        assert_eq!(rows[0].0.values(), &[Value::BigInt(n)]);
+    };
+    let initial = runtime.pin_cut(Epoch(0)).unwrap();
+    check(&initial.read().await.unwrap().rows, 0);
+    check(&runtime.current_results().unwrap(), 0);
+    let mut cuts = fixture(fence(1), &schemas);
+    // Drain at cut three to leave the fourth segment for continuation.
+    cuts[2].input.changes = pk_changes(ORDERS, &schemas[1].key, &cuts[1].orders, &BTreeMap::new());
+    for (cut, count) in cuts.into_iter().zip([3, 3, 0]) {
+        let AcceptResult::Accepted(token) = runtime.accept(cut.input).await.unwrap() else {
+            panic!("rejected fixture")
+        };
+        let pinned = runtime.wait_for_publication(token).await.unwrap();
+        check(&pinned.read().await.unwrap().rows, count);
+        check(&runtime.current_results().unwrap(), count);
+    }
+    check(&initial.read().await.unwrap().rows, 0);
+    drop(initial);
+    drop(runtime);
+    let mut next = open_runtime(store, 2, &plan, schemas.clone()).await;
+    let drained = next.pin_cut(Epoch(3)).unwrap();
+    check(&drained.read().await.unwrap().rows, 0);
+    check(&next.current_results().unwrap(), 0);
+    let mut input = fixture(fence(2), &schemas).remove(0).input;
+    input.identity.sequence = Sequence(3);
+    input.changes.retain(|change| change.key.relation == ORDERS);
+    let AcceptResult::Accepted(token) = next.accept(input).await.unwrap() else {
+        panic!("rejected continuation")
+    };
+    let pinned = next.wait_for_publication(token).await.unwrap();
+    check(&pinned.read().await.unwrap().rows, 3);
+    check(&next.current_results().unwrap(), 3);
+    check(&drained.read().await.unwrap().rows, 0);
 }
 
 #[tokio::test]
