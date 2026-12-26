@@ -491,3 +491,131 @@ fn sales(s: &State, amount: i64) {
         .collect();
     assert_eq!(s.read("sales")["rows"], json!(rows));
 }
+
+// Both committed endpoints have empty NOT IN output. Only replay creates a
+// prefix without the order whose NULLIF(customer_id, 0) suppresses every row.
+pub(super) async fn prefix() -> Outcome<()> {
+    for customers in [63, 64] {
+        for drain in [false, true] {
+            let store = Arc::new(InMemory::new());
+            MEMORY
+                .scope(store.clone(), prefix_history(store, customers, drain))
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn prefix_history(store: Arc<InMemory>, customers: i64, drain: bool) -> Outcome<()> {
+    let query = Some(ApplicationQuery::NotIn);
+    let customer = |i| ins(Row::C(i, format!("r{i}")));
+    {
+        let mut engine = make_engine(FORMAT, MS147_AGGREGATE_LIMITS.work)?;
+        engine.counters.begin_work();
+        engine
+            .counters
+            .charge_work(lifecycle::activation_work_for_format(true, FORMAT)?)?;
+        engine.counters.charge_work(subscription::TURN_WORK)?;
+        assert_eq!(crate::native::application_query(&engine.schemas)?, query);
+        let a = Authority::open(
+            0,
+            "test",
+            true,
+            true,
+            query,
+            Some(engine.init_work()?),
+            &mut engine.counters,
+        )
+        .await?;
+        let mut s = State::new_overlap(SOURCE.into(), 5);
+        s.init_application(ApplicationQuery::NotIn);
+        s.init_delivery("test")?;
+        s.init_ms147()?;
+        let seed = tx(
+            1,
+            (1..=32)
+                .map(customer)
+                .chain([ins(Row::O(100, 0, 2))])
+                .collect(),
+        );
+        let batch = s.apply(&mut engine, &seed)?;
+        s.record_activation_work(engine.counters.work_spent())?;
+        engine.counters.finish_activation();
+        a.commit_with_wal_rows(batch, BatchKind::Owner, s.batch_rows(), s.wal_rows())
+            .await?;
+        a.activate().await?;
+        s.set_owner_sequence(a.db.snapshot()?.seq());
+        a.startup_collect().await?;
+        assert_eq!(
+            command(&a, &mut s, Control::Build(1, 0, SourceEnd(1))).await?["status"],
+            "pending"
+        );
+        assert_eq!(
+            command(&a, &mut s, Control::Verify(1)).await?["status"],
+            "verified"
+        );
+        assert_eq!(
+            command(&a, &mut s, Control::Activate(1, SourceEnd(1))).await?["status"],
+            "active"
+        );
+        assert_eq!(s.read("view")["rows"], json!([]));
+        assert!(a.admit_ms147_ordinary_data()?);
+        subscription::barrier(&a).await?;
+        let batch = s.apply_bound(
+            &mut engine,
+            &tx(2, (33..=customers).map(customer).collect()),
+            SOURCE,
+            1,
+        )?;
+        a.commit_with_wal_rows(batch, BatchKind::Data, s.batch_rows(), s.wal_rows())
+            .await?;
+        checkpoint(&a.db).await?;
+        assert_eq!(s.source_rows(), customers as usize + 1);
+        assert_eq!(s.read("view")["rows"], json!([]));
+        a.close().await?;
+    }
+    let entry = || cold(Counters::with_work_budget(MS147_RECOVERY_WORK));
+    let admin = Admin::builder(MS147_PATH.to_owned(), store.clone()).build();
+    if drain {
+        db::interrupt_ms148_open(&mut entry()?).await?;
+    }
+    let manifest = admin.read_manifest(None).await?.unwrap();
+    let (v, left) =
+        recovery_tail::verify_with_versions(store.clone(), MS147_PATH, &manifest, None).await?;
+    assert_eq!((v.seq, v.epoch), (4, 1));
+    let mut engine = entry()?;
+    let result = if drain {
+        db::drain(0, "test", &mut engine, Some(5), query).await
+    } else {
+        let a = Authority::open(
+            0,
+            "test",
+            false,
+            true,
+            query,
+            Some(engine.init_work()?),
+            &mut engine.counters,
+        )
+        .await?;
+        let result = State::restore_overlap_ms146(&a.db, &mut engine, 5, FORMAT).await;
+        a.db.close_with_options(slatedb::config::CloseOptions { flush_type: None })
+            .await?;
+        result.map(|s| assert_eq!(s.read("view")["rows"], json!([])))
+    };
+    eprintln!(
+        "prefix customers={customers} drain={drain} left={left} spent={} result={result:?}",
+        engine.counters.work_spent()
+    );
+    if customers == 63 {
+        result?;
+    } else {
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "missing contribution or full result"
+        );
+        let after = admin.read_manifest(None).await?.unwrap();
+        let v = recovery_tail::verify(store, MS147_PATH, &after).await?;
+        assert_eq!(v.seq, 4);
+    }
+    Ok(())
+}

@@ -1556,7 +1556,7 @@ pub(super) async fn interrupt_ms148_open(engine: &mut super::Engine<'_>) -> Outc
         false,
         true,
         false,
-        Some(rock_sql::ApplicationQuery::Semi),
+        super::application_query(&engine.schemas)?,
         Some(&mut engine.counters),
     )
     .await?;
