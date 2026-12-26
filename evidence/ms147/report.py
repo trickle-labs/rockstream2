@@ -1,7 +1,6 @@
 """Deterministic sanitized evidence reducer for MS-147 Stage 1/2/3 live campaign."""
 import argparse
 from collections import Counter
-import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -43,6 +42,76 @@ ZERO_COUNTERS = {
         for op in ms145_report.PROXY_OPS
     }
 }
+
+
+def _classify_inventory(inv):
+    """Break down a settled object inventory into WAL, compacted SST, manifest, compactions, and other."""
+    classes = {
+        k: {'objects': 0, 'bytes': 0}
+        for k in ('wal', 'compacted', 'manifest', 'compactions', 'other')
+    }
+    for key, size in inv.items():
+        if '/wal/' in key:
+            cls = 'wal'
+        elif '/compacted/' in key:
+            cls = 'compacted'
+        elif '/manifest/' in key:
+            cls = 'manifest'
+        elif '/compactions/' in key:
+            cls = 'compactions'
+        else:
+            cls = 'other'
+        classes[cls]['objects'] += 1
+        classes[cls]['bytes'] += size
+    return classes
+
+
+def _check_fixture_hygiene(rows, need, *, require_store_close=True):
+    """Verify zero failures/reconciliations, complete Silo teardown, and proxy/physical bounds."""
+    events = Counter(r['event'] for r in rows)
+    need(events['failure'] == 0 and events['reconciliation_required'] == 0, 'failure or reconciliation recorded')
+    teardowns = [r for r in rows if r['event'] == 'silo_teardown']
+    net_teardowns = [r for r in rows if r['event'] == 'silo_network_teardown']
+    stops = [r for r in rows if r['event'] == 'silo_stop']
+    cleans = [r for r in rows if r['event'] == 'cleanup_verified']
+    need(
+        len(teardowns) == 1 and teardowns[0].get('removed') is True
+        and len(net_teardowns) == 1 and net_teardowns[0].get('removed') is True
+        and len(stops) == 1 and stops[0].get('returncode') == 0
+        and len(cleans) == 1,
+        'teardown or cleanup_verified incomplete',
+    )
+    closes = [r for r in rows if r['event'] == 'ms140_store_close']
+    if require_store_close:
+        need(bool(closes) and all(r.get('truncated') is False for r in closes), 'object mutation trace missing or truncated')
+        for close in closes:
+            stats = close.get('stats')
+            need(type(stats) is dict, 'missing close proxy stats')
+            if type(stats) is dict:
+                _check_proxy_stats_row(stats, need)
+    return closes
+
+
+def _check_proxy_stats_row(stats, need):
+    budget = stats.get('request_budget')
+    valid_budget = type(budget) is dict and all(
+        ms145_report.nonnegative_int(budget.get(k)) and budget[k] <= limit
+        for k, limit in (('total', 8192), ('product', 8072), ('control', 120), ('cleanup', 32), ('refused', 0))
+    )
+    need(
+        valid_budget
+        and budget['total'] == budget['product'] + budget['control']
+        and 0 <= budget['control'] - budget['cleanup'] <= 88,
+        'request budget exceeded or invalid',
+    )
+    need(
+        all(ms145_report.nonnegative_int(stats.get(k)) for k in ('live_count', 'live_bytes', 'peak_count', 'peak_bytes'))
+        and stats['live_count'] <= stats['peak_count'] < 768
+        and stats['live_bytes'] <= stats['peak_bytes'] < 48 << 20,
+        'physical object or byte ceiling exceeded',
+    )
+    need(stats.get('transport_failure_total', 0) == 0, 'transport failure recorded')
+    need(stats.get('proxy_error_total', 0) == 0, 'proxy error recorded')
 
 
 def _compute_phases(rows, need):
@@ -139,9 +208,8 @@ def _reduce_case(case_name, arm, pair, rows):
         if not cond:
             issues.append(msg)
 
-    events = Counter(r['event'] for r in rows)
     provenance = _extract_provenance(rows, need)
-    need(events['failure'] == 0 and events['reconciliation_required'] == 0, 'failure or reconciliation recorded')
+    closes = _check_fixture_hygiene(rows, need, require_store_close=True)
 
     order = [r['event'] for r in rows]
     required_once = (
@@ -173,18 +241,6 @@ def _reduce_case(case_name, arm, pair, rows):
         'fixture event ordering invalid',
     )
 
-    teardowns = [r for r in rows if r['event'] == 'silo_teardown']
-    net_teardowns = [r for r in rows if r['event'] == 'silo_network_teardown']
-    stops = [r for r in rows if r['event'] == 'silo_stop']
-    need(
-        len(teardowns) == 1 and teardowns[0].get('removed') is True
-        and len(net_teardowns) == 1 and net_teardowns[0].get('removed') is True
-        and len(stops) == 1 and stops[0].get('returncode') == 0,
-        'teardown incomplete',
-    )
-
-    closes = [r for r in rows if r['event'] == 'ms140_store_close']
-    need(bool(closes) and all(r.get('truncated') is False for r in closes), 'object mutation trace missing or truncated')
     mutations = []
     for close in closes:
         part = close.get('mutations')
@@ -198,27 +254,10 @@ def _reduce_case(case_name, arm, pair, rows):
     proxy_stats = [v for v in proxy_stats if type(v) is dict]
     need(bool(proxy_stats), 'proxy statistics missing')
     for stats in proxy_stats:
-        budget = stats.get('request_budget')
-        valid_budget = type(budget) is dict and all(
-            ms145_report.nonnegative_int(budget.get(k)) and budget[k] <= limit
-            for k, limit in (('total', 8192), ('product', 8072), ('control', 120), ('cleanup', 32), ('refused', 0))
-        )
-        need(
-            valid_budget
-            and budget['total'] == budget['product'] + budget['control']
-            and 0 <= budget['control'] - budget['cleanup'] <= 88,
-            'request budget exceeded or invalid',
-        )
-        need(
-            all(ms145_report.nonnegative_int(stats.get(k)) for k in ('live_count', 'live_bytes', 'peak_count', 'peak_bytes'))
-            and stats['live_count'] <= stats['peak_count'] < 768
-            and stats['live_bytes'] <= stats['peak_bytes'] < 48 << 20,
-            'physical object or byte ceiling exceeded',
-        )
-        need(stats.get('transport_failure_total', 0) == 0, 'transport failure recorded')
-        need(stats.get('proxy_error_total', 0) == 0, 'proxy error recorded')
+        _check_proxy_stats_row(stats, need)
     proxy_peak_objects = max((v['peak_count'] for v in proxy_stats if ms145_report.nonnegative_int(v.get('peak_count'))), default=0)
     proxy_peak_bytes = max((v['peak_bytes'] for v in proxy_stats if ms145_report.nonnegative_int(v.get('peak_bytes'))), default=0)
+    transport_retries = max((v.get('transport_failure_total', 0) for v in proxy_stats), default=0)
     need(0 < proxy_peak_objects < 768 and 0 < proxy_peak_bytes < (48 << 20), 'invalid proxy peak stats')
 
     reclaim_rows = [
@@ -233,6 +272,7 @@ def _reduce_case(case_name, arm, pair, rows):
     recs = [r for r in rows if r['event'] == 'ms147_recovery']
     warmups = [r for r in rows if r['event'] == 'ms147_warmup']
     telems = [r for r in rows if r['event'] == 'ms147_telemetry']
+    windows = [r for r in rows if r['event'] == 'ms147_window']
     first_colds = [r for r in rows if r['event'] == 'ms147_first_cold_update']
     pg_comps = [r for r in rows if r['event'] == 'ms147_postgres_comparator']
     refs = [r for r in rows if r['event'] == 'ms140_economics_references']
@@ -242,6 +282,7 @@ def _reduce_case(case_name, arm, pair, rows):
     need(len(deliveries) == 12, f'expected 12 deliveries, got {len(deliveries)}')
     need(len(recs) == 1, f'expected 1 recovery event, got {len(recs)}')
     need(len(warmups) == 1, f'expected 1 warmup event, got {len(warmups)}')
+    need(len(windows) == 3, f'expected 3 window events, got {len(windows)}')
     need(len(first_colds) == 1, f'expected 1 first_cold_update event, got {len(first_colds)}')
     need(len(pg_comps) == 1, f'expected 1 postgres comparator, got {len(pg_comps)}')
     need(len(refs) == 3, f'expected 3 settled references, got {len(refs)}')
@@ -289,7 +330,6 @@ def _reduce_case(case_name, arm, pair, rows):
             max_miss_ns = max(max_miss_ns, miss)
         expected_imgs = seed_rows + (1 if expected_label == 'D1' else 0)
         need(tx.get('images') == expected_imgs, f'unexpected image count {tx.get("images")!r} at {expected_label}')
-        # All 3 arms contain customer 9, so expected bags match MS-145/MS-146 'large' bags identically.
         exp_sales, exp_q4 = ms145_report.expected_bags_for_cut('large', expected_label)
         need(tx.get('sales_bag') == exp_sales, f'sales bag mismatch at {expected_label}')
         need(tx.get('q4_bag') == exp_q4, f'q4 bag mismatch at {expected_label}')
@@ -399,6 +439,7 @@ def _reduce_case(case_name, arm, pair, rows):
 
     settled_objects = [len(r['inventory']) for r in refs]
     settled_bytes = [sum(r['inventory'].values()) for r in refs]
+    settled_by_class = [_classify_inventory(r['inventory']) for r in refs]
     need(all(o < SETTLED_OBJECT_LIMIT for o in settled_objects), f'settled objects exceeded limit: {settled_objects}')
     need(all(b < SETTLED_BYTE_LIMIT for b in settled_bytes), f'settled bytes exceeded limit: {settled_bytes}')
 
@@ -409,6 +450,11 @@ def _reduce_case(case_name, arm, pair, rows):
     fc_ev = first_colds[0] if first_colds else {}
     pg_ev = pg_comps[0] if pg_comps else {}
     complete = next((r for r in rows if r['event'] == 'ms147_complete'), {})
+    offered_tx = sum(w.get('offered', 0) for w in windows)
+    published_tx = sum(w.get('published', 0) for w in windows)
+    need(offered_tx == 12 and published_tx == 12, f'expected 12/12 offered/published tx, got {offered_tx}/{published_tx}')
+    elapsed_s = round(complete['elapsed_ns'] / 1e9, 3) if isinstance(complete.get('elapsed_ns'), int) else None
+    achieved_tx_per_s = round(published_tx / elapsed_s, 4) if elapsed_s and elapsed_s > 0 else None
 
     return {
         'case': case_name,
@@ -418,6 +464,9 @@ def _reduce_case(case_name, arm, pair, rows):
         'issues': issues,
         'provenance': provenance,
         'seed_images': warmup.get('seed_images'),
+        'offered_transactions': offered_tx,
+        'published_transactions': published_tx,
+        'achieved_tx_per_s': achieved_tx_per_s,
         'max_schedule_miss_ms': round(max_miss_ns / 1e6, 3),
         'affected_keys_median': statistics.median(affected_vals) if affected_vals else None,
         'probes_median': statistics.median(probes_vals) if probes_vals else None,
@@ -437,10 +486,14 @@ def _reduce_case(case_name, arm, pair, rows):
         'control_put_bytes_total': control_put_total,
         'work_put_bytes': phases['work']['put_request_bytes'],
         'total_put_bytes': total_proxy['put_request_bytes'] if total_proxy else None,
+        'proxy_operations_work': phases['work']['operations'],
+        'proxy_operations_total': total_proxy['operations'] if total_proxy else None,
+        'transport_retries': transport_retries,
         'proxy_peak_objects': proxy_peak_objects,
         'proxy_peak_bytes': proxy_peak_bytes,
         'settled_objects_max': max(settled_objects) if settled_objects else None,
         'settled_bytes_max': max(settled_bytes) if settled_bytes else None,
+        'settled_by_class_w3': settled_by_class[-1] if settled_by_class else None,
         'total_proxy_requests': total_proxy['requests'] if total_proxy else None,
         'work_proxy_requests': phases['work']['requests'],
         'drain_proxy_requests': phases['drain']['requests'],
@@ -466,7 +519,7 @@ def _reduce_case(case_name, arm, pair, rows):
         'work_worker_cpu_s': round(work_worker_cpu, 3),
         'worker_exit_cpu_seconds': round(worker_exit_cpu, 3),
         'postgres_comparator_total_ms': round(pg_ev['total_elapsed_ns'] / 1e6, 3) if isinstance(pg_ev.get('total_elapsed_ns'), int) else None,
-        'elapsed_s': round(complete['elapsed_ns'] / 1e9, 3) if isinstance(complete.get('elapsed_ns'), int) else None,
+        'elapsed_s': elapsed_s,
     }
 
 
@@ -478,10 +531,9 @@ def _reduce_boundary_1025(rows):
             issues.append(msg)
 
     provenance = _extract_provenance(rows, need)
+    _check_fixture_hygiene(rows, need, require_store_close=False)
     evs = [r for r in rows if r['event'] == 'ms147_boundary_1025']
     need(len(evs) == 1, 'missing ms147_boundary_1025 event')
-    clean = [r for r in rows if r['event'] == 'cleanup_verified']
-    need(len(clean) == 1, 'boundary fixture missing cleanup_verified')
     ev = evs[0] if evs else {}
     need(ev.get('attempted_seed_rows') == 1_025, 'unexpected attempted_seed_rows')
     need(isinstance(ev.get('exit_code'), int) and ev['exit_code'] != 0, 'expected nonzero exit_code')
@@ -505,6 +557,42 @@ def _reduce_boundary_1025(rows):
     }
 
 
+def _reduce_boundary_33_orders(rows):
+    issues = []
+
+    def need(cond, msg):
+        if not cond:
+            issues.append(msg)
+
+    provenance = _extract_provenance(rows, need)
+    _check_fixture_hygiene(rows, need, require_store_close=False)
+    evs = [r for r in rows if r['event'] == 'ms147_boundary_33_orders']
+    need(len(evs) == 1, 'missing ms147_boundary_33_orders event')
+    ev = evs[0] if evs else {}
+    need(ev.get('attempted_seed_rows') == 1_023, 'unexpected attempted_seed_rows for 33-order boundary')
+    need(ev.get('attempted_seed_orders') == 33, 'unexpected attempted_seed_orders')
+    need(isinstance(ev.get('exit_code'), int) and ev['exit_code'] != 0, 'expected nonzero exit_code')
+    need(ev.get('nonempty_wal_objects_after_refusal') == 0, 'nonempty WAL written on 33-order refusal')
+    need(ev.get('wal_bytes_after_refusal') == 0, 'nonzero WAL bytes written on 33-order refusal')
+    need(ev.get('compacted_objects_after_refusal') == 0, 'compacted SST written on 33-order refusal')
+    need(ev.get('refusal_guard') in ('snapshot order count', 'MS-147 order capacity'), 'unexpected 33-order refusal guard')
+    return {
+        'observed': not issues,
+        'issues': issues,
+        'provenance': provenance,
+        'attempted_seed_rows': ev.get('attempted_seed_rows'),
+        'attempted_seed_orders': ev.get('attempted_seed_orders'),
+        'exit_code': ev.get('exit_code'),
+        'refusal_guard': ev.get('refusal_guard'),
+        'elapsed_ms': round(ev['elapsed_ns'] / 1e6, 3) if isinstance(ev.get('elapsed_ns'), int) else None,
+        'bucket_objects_after_refusal': ev.get('bucket_objects_after_refusal'),
+        'wal_fence_objects_after_refusal': ev.get('wal_fence_objects_after_refusal'),
+        'nonempty_wal_objects_after_refusal': ev.get('nonempty_wal_objects_after_refusal'),
+        'wal_bytes_after_refusal': ev.get('wal_bytes_after_refusal'),
+        'compacted_objects_after_refusal': ev.get('compacted_objects_after_refusal'),
+    }
+
+
 def _reduce_lifecycle_variation(rows):
     issues = []
 
@@ -513,16 +601,16 @@ def _reduce_lifecycle_variation(rows):
             issues.append(msg)
 
     provenance = _extract_provenance(rows, need)
+    _check_fixture_hygiene(rows, need, require_store_close=True)
     evs = [r for r in rows if r['event'] == 'ms147_lifecycle_variation']
     need(len(evs) == 1, 'missing ms147_lifecycle_variation event')
-    clean = [r for r in rows if r['event'] == 'cleanup_verified']
-    need(len(clean) == 1, 'lifecycle variation missing cleanup_verified')
     ev = evs[0] if evs else {}
     need(ev.get('seed_images') == 1_023, 'unexpected lifecycle variation seed_images')
     need(ev.get('inline_cancel_verified') is True, 'inline cancel not verified')
     need(ev.get('build4_refused_before_reopen') is True, '4th build refusal not verified')
     need(ev.get('rebuilt_after_cold_reopen') is True, 'post-reopen rebuild not verified')
     need(ev.get('rebuilt_plan') == 'indexed', 'post-reopen plan not indexed')
+    need(ev.get('post_rebuild_update_verified') is True, 'post-rebuild update not verified')
     need(
         isinstance(ev.get('activation_work'), int) and 0 < ev['activation_work'] < MS147_RECOVERY_WORK_LIMIT,
         'invalid lifecycle variation activation_work',
@@ -537,16 +625,60 @@ def _reduce_lifecycle_variation(rows):
         'rebuilt_after_cold_reopen': ev.get('rebuilt_after_cold_reopen'),
         'rebuilt_plan': ev.get('rebuilt_plan'),
         'rebuilt_generation': ev.get('rebuilt_generation'),
+        'post_rebuild_update_verified': ev.get('post_rebuild_update_verified'),
         'activation_work': ev.get('activation_work'),
+        'elapsed_ms': round(ev['elapsed_ns'] / 1e6, 3) if isinstance(ev.get('elapsed_ns'), int) else None,
+    }
+
+
+def _reduce_variations(rows):
+    issues = []
+
+    def need(cond, msg):
+        if not cond:
+            issues.append(msg)
+
+    provenance = _extract_provenance(rows, need)
+    _check_fixture_hygiene(rows, need, require_store_close=True)
+    evs = [r for r in rows if r['event'] == 'ms147_variations']
+    need(len(evs) == 1, 'missing ms147_variations event')
+    ev = evs[0] if evs else {}
+    need(ev.get('seed_images') == 995 and ev.get('peak_images') == 1_024 and ev.get('peak_orders') == 32, 'unexpected variation dimensions')
+    ak = ev.get('affected_key_variation') if type(ev.get('affected_key_variation')) is dict else {}
+    k1 = ak.get('one_key') if type(ak.get('one_key')) is dict else {}
+    k16 = ak.get('sixteen_keys') if type(ak.get('sixteen_keys')) is dict else {}
+    need(k1.get('copied_images') == 0 and k16.get('copied_images') == 0, 'nonzero copied_images in affected-key variation')
+    need(
+        all(
+            isinstance(k1.get(m), int) and isinstance(k16.get(m), int) and k16[m] > k1[m]
+            for m in ('affected_keys', 'probes', 'visits', 'staged_row_clones')
+        ),
+        'affected-key counters did not strictly increase from 1 key to 16 keys',
+    )
+    ov = ev.get('output_variation') if type(ev.get('output_variation')) is dict else {}
+    need(
+        ov.get('final_output_regions') == 31
+        and isinstance(ov.get('orders_3_regions_2_head_bytes'), int)
+        and isinstance(ov.get('orders_32_regions_31_head_bytes'), int)
+        and ov['orders_32_regions_31_head_bytes'] > ov['orders_3_regions_2_head_bytes'],
+        'output variation did not verify 31-region output head growth',
+    )
+    return {
+        'observed': not issues,
+        'issues': issues,
+        'provenance': provenance,
+        'seed_images': ev.get('seed_images'),
+        'peak_images': ev.get('peak_images'),
+        'peak_orders': ev.get('peak_orders'),
+        'affected_key_variation': ak,
+        'output_variation': ov,
         'elapsed_ms': round(ev['elapsed_ns'] / 1e6, 3) if isinstance(ev.get('elapsed_ns'), int) else None,
     }
 
 
 def reduce_trace(path):
     raw_bytes = Path(path).read_bytes()
-    trace_sha256 = hashlib.sha256(raw_bytes).hexdigest()
-    lines = [line for line in raw_bytes.decode('utf-8').splitlines() if line.strip()]
-    all_rows = [json.loads(line) for line in lines]
+    all_rows, trace_sha256 = ms145_report.load(Path(path))
 
     segments = []
     current = None
@@ -567,35 +699,74 @@ def reduce_trace(path):
     cases = {}
     case_order = []
     boundary_1025 = None
+    boundary_33_orders = None
     lifecycle_variation = None
+    variations = None
+    issues = []
 
     for seg in segments:
         ev_names = {r['event'] for r in seg}
+        matched = []
         if 'ms147_case' in ev_names:
+            matched.append('case')
+        if 'ms147_boundary_1025' in ev_names:
+            matched.append('boundary_1025')
+        if 'ms147_boundary_33_orders' in ev_names:
+            matched.append('boundary_33_orders')
+        if 'ms147_lifecycle_variation' in ev_names:
+            matched.append('lifecycle_variation')
+        if 'ms147_variations' in ev_names:
+            matched.append('variations')
+        if len(matched) != 1:
+            issues.append(f'unclassified or mixed fixture segment: {matched!r}')
+            continue
+        kind = matched[0]
+        if kind == 'case':
             meta = next(r for r in seg if r['event'] == 'ms147_case')
             cname = meta['case']
+            if cname in cases:
+                issues.append(f'duplicate case segment: {cname}')
+                continue
             case_order.append(cname)
             cases[cname] = _reduce_case(cname, meta['arm'], meta['pair'], seg)
-        elif 'ms147_boundary_1025' in ev_names:
+        elif kind == 'boundary_1025':
+            if boundary_1025 is not None:
+                issues.append('duplicate boundary_1025 segment')
+                continue
             boundary_1025 = _reduce_boundary_1025(seg)
-        elif 'ms147_lifecycle_variation' in ev_names:
+        elif kind == 'boundary_33_orders':
+            if boundary_33_orders is not None:
+                issues.append('duplicate boundary_33_orders segment')
+                continue
+            boundary_33_orders = _reduce_boundary_33_orders(seg)
+        elif kind == 'lifecycle_variation':
+            if lifecycle_variation is not None:
+                issues.append('duplicate lifecycle_variation segment')
+                continue
             lifecycle_variation = _reduce_lifecycle_variation(seg)
+        elif kind == 'variations':
+            if variations is not None:
+                issues.append('duplicate variations segment')
+                continue
+            variations = _reduce_variations(seg)
 
-    issues = []
     if case_order != EXPECTED_CASES:
         issues.append(f'unexpected schedule order: {case_order!r}')
     if boundary_1025 is None or not boundary_1025['observed']:
-        issues.append('missing or failed boundary_1025 check')
+        issues.append(f'missing or failed boundary_1025 check: {boundary_1025["issues"] if boundary_1025 else "missing"}')
+    if boundary_33_orders is None or not boundary_33_orders['observed']:
+        issues.append(f'missing or failed boundary_33_orders check: {boundary_33_orders["issues"] if boundary_33_orders else "missing"}')
     if lifecycle_variation is None or not lifecycle_variation['observed']:
-        issues.append('missing or failed lifecycle_variation check')
+        issues.append(f'missing or failed lifecycle_variation check: {lifecycle_variation["issues"] if lifecycle_variation else "missing"}')
+    if variations is None or not variations['observed']:
+        issues.append(f'missing or failed variations check: {variations["issues"] if variations else "missing"}')
     if len(stage3_events) != 1 or stage3_events[0].get('live_execution_attempted') is not False or stage3_events[0].get('admitted') is not False:
         issues.append('missing or invalid stage3_static_refusal')
 
     provs = [c['provenance'] for c in cases.values()]
-    if boundary_1025:
-        provs.append(boundary_1025['provenance'])
-    if lifecycle_variation:
-        provs.append(lifecycle_variation['provenance'])
+    for extra in (boundary_1025, boundary_33_orders, lifecycle_variation, variations):
+        if extra:
+            provs.append(extra['provenance'])
     if not provs or any(p != provs[0] for p in provs):
         issues.append('inconsistent fixture provenance across campaign')
     for cname, c in cases.items():
@@ -676,7 +847,7 @@ def reduce_trace(path):
         'observed': not issues,
         'issues': issues,
         'trace_provenance': {
-            'lines': len(lines),
+            'lines': len(raw_bytes.splitlines()),
             'bytes': len(raw_bytes),
             'sha256': trace_sha256,
         },
@@ -687,7 +858,9 @@ def reduce_trace(path):
         'paired_comparison_32_vs_1024': paired_comparison,
         'intermediate_256_gate': cases.get('intermediate256-0'),
         'boundary_1025': boundary_1025,
+        'boundary_33_orders': boundary_33_orders,
         'lifecycle_variation': lifecycle_variation,
+        'affected_key_and_output_variations': variations,
         'stage3_static_refusal': stage3_events[0] if stage3_events else None,
     }
 

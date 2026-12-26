@@ -95,6 +95,11 @@ class Ms147HarnessTests(unittest.TestCase):
             lf.replacement.reference_keys(run, refs),
             {'ms147-v1/direct-bucket/manifest/00000000000000000007.manifest'},
         )
+        run.ms146 = True
+        with self.assertRaises(AssertionError):
+            lf.replacement.reference_keys(run, refs)
+        with self.assertRaises(AssertionError):
+            costs._namespace(run)
 
     def test_distinguishing_cut_checks_exact_cardinality_and_bags(self):
         init_q4 = {('North',): 1, ('South',): 1}

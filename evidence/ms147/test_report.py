@@ -32,21 +32,22 @@ def _proxy_counters(put_bytes, reqs, live=10, peak=20):
     }
 
 
-def _fixture_events(arm, pair, *, bad_copied=False, bad_settled=False, bad_work=False, bad_reclaim=False):
+def _fixture_lines(arm, pair, *, bad_copied=False, bad_settled=False, bad_work=False, bad_reclaim=False):
+    """Emit realistic trace lines (JSON events plus raw plain-text `exit ...` lines)."""
     case = f'{arm}-{pair}'
     seed = report.ARM_SEED_ROWS[arm]
     prefix = 'ms147-v1/bucket'
-    rows = [
+    items = [
         {
             'event': 'fixture_start',
-            'revision': '7c0ef5b247ba4b794afc0305be6e2ec2e3dbcf6d',
+            'revision': '64c9845dd670b712d8933068fa9edb2239eee57f',
             'binary_sha256': 'b' * 64,
             'image': 'pgsty/silo@sha256:' + 'c' * 64,
             'daemon_id': 'test-daemon',
         },
         {
             'event': 'fixture_pin',
-            'source_revision': '7c0ef5b247ba4b794afc0305be6e2ec2e3dbcf6d',
+            'source_revision': '64c9845dd670b712d8933068fa9edb2239eee57f',
             'source_tree_sha256': 'a' * 64,
             'binary_sha256': 'b' * 64,
             'postgresql_version': '180007',
@@ -92,7 +93,7 @@ def _fixture_events(arm, pair, *, bad_copied=False, bad_settled=False, bad_work=
     cut = 1000
     wal_seq = 1
     for win in (1, 2, 3):
-        rows.append({
+        items.append({
             'event': 'ms147_measure', 'arm': arm, 'pair': pair, 'phase': 'work_start', 'window': win,
             **({'segment': 1} if win == 3 else {}),
             'object_counters': _proxy_counters(put_b, reqs), 'process_roles': {'worker': {'pid': 100, 'cpu_time': f'0:{cpu:05.2f}'}},
@@ -107,14 +108,14 @@ def _fixture_events(arm, pair, *, bad_copied=False, bad_settled=False, bad_work=
             ctrl_bytes += 1_500
             ctrl_put_bytes += 1_500
             ctrl_commits += 2
-            rows.append({
+            items.append({
                 'event': 'ms147_transaction', 'arm': arm, 'pair': pair, 'window': win, 'index': idx,
                 'label': label, 'cut': cut, 'schedule_miss_ns': 1_000_000,
                 'images': seed + (1 if label == 'D1' else 0),
                 'commit_to_read_ns': 50_000_000, 'sales_bag': exp_sales, 'q4_bag': exp_q4,
             })
             if win == 3 and idx == 1:
-                rows.append({
+                items.append({
                     'event': 'ms147_telemetry', 'arm': arm, 'pair': pair, 'phase': 'pre_kill',
                     'window': win, 'index': idx, 'activation_work': 36_000_000,
                     'head_serialized_bytes': head_bytes, 'data_put_bytes': data_put_bytes,
@@ -125,7 +126,7 @@ def _fixture_events(arm, pair, *, bad_copied=False, bad_settled=False, bad_work=
                         'staged_row_clones': 9, 'affected_keys': 2, 'probes': 14, 'visits': 6,
                     },
                 })
-                rows.extend([
+                items.extend([
                     {
                         'event': 'ms147_measure', 'arm': arm, 'pair': pair, 'phase': 'work_end', 'window': 3, 'segment': 1,
                         'object_counters': _proxy_counters(put_b, reqs), 'process_roles': {'worker': {'pid': 100, 'cpu_time': f'0:{cpu:05.2f}'}},
@@ -135,7 +136,7 @@ def _fixture_events(arm, pair, *, bad_copied=False, bad_settled=False, bad_work=
                         'object_counters': _proxy_counters(put_b, reqs), 'process_roles': {'worker': {'pid': 100, 'cpu_time': f'0:{cpu:05.2f}'}},
                     },
                     {'event': 'manual_stop'},
-                    {'event': 'worker_exit_sample', 'peak_rss_bytes': 40 << 20, 'cpu_seconds': 0.8},
+                    f'exit init manual peak_rss_bytes {40 << 20} cpu_s 0.80 elapsed_s 28.50',
                     {'event': 'drain_result'},
                     {
                         'event': 'ms147_telemetry', 'arm': arm, 'pair': pair, 'phase': 'resume', 'window': 3, 'index': 1,
@@ -177,7 +178,6 @@ def _fixture_events(arm, pair, *, bad_copied=False, bad_settled=False, bad_work=
                         'object_counters': _proxy_counters(put_b + 10_000, reqs + 5), 'process_roles': {'worker': {'pid': 100, 'cpu_time': f'0:{cpu:05.2f}'}},
                     },
                 ])
-                # Reset per-worker counters after cold restart.
                 data_commits = 0
                 head_bytes = 0
                 data_put_bytes = 0
@@ -188,7 +188,7 @@ def _fixture_events(arm, pair, *, bad_copied=False, bad_settled=False, bad_work=
                 reqs += 5
                 continue
 
-            rows.extend([
+            items.extend([
                 {'event': 'ms145_applied', 'client_bag_verified': True},
                 {'event': 'ms145_unit_bytes', 'bytes': 256},
                 {'event': 'ms145_signed_page', 'interrupted': False},
@@ -199,8 +199,8 @@ def _fixture_events(arm, pair, *, bad_copied=False, bad_settled=False, bad_work=
                 },
             ])
             if win == 3 and idx == 2:
-                rows.append({'event': 'ms147_first_cold_update', 'arm': arm, 'pair': pair, 'commit_to_read_ns': 55_000_000})
-            rows.append({
+                items.append({'event': 'ms147_first_cold_update', 'arm': arm, 'pair': pair, 'commit_to_read_ns': 55_000_000})
+            items.append({
                 'event': 'ms147_telemetry', 'arm': arm, 'pair': pair, 'phase': 'transaction',
                 'window': win, 'index': idx, 'activation_work': 36_000_000,
                 'head_serialized_bytes': head_bytes, 'data_put_bytes': data_put_bytes,
@@ -216,7 +216,7 @@ def _fixture_events(arm, pair, *, bad_copied=False, bad_settled=False, bad_work=
             cpu += 0.05
 
         if win == 2:
-            rows.append({'event': 'ms145_control', 'operation': 'renew', 'success': True})
+            items.append({'event': 'ms145_control', 'operation': 'renew', 'success': True})
 
         written_wals = [f'{prefix}/wal/{wal_seq + i:020d}.sst' for i in range(4)]
         wal_seq += 4
@@ -235,7 +235,7 @@ def _fixture_events(arm, pair, *, bad_copied=False, bad_settled=False, bad_work=
             for extra_i in range(18):
                 inv[f'{prefix}/compacted/extra{extra_i}.sst'] = 512
         protected = sorted(inv.keys())
-        rows.extend([
+        items.extend([
             {
                 'event': 'ms147_measure', 'arm': arm, 'pair': pair, 'phase': 'work_end', 'window': win,
                 **({'segment': 2} if win == 3 else {}),
@@ -262,12 +262,12 @@ def _fixture_events(arm, pair, *, bad_copied=False, bad_settled=False, bad_work=
                 'object_counters': _proxy_counters(put_b + 1_000, reqs + 2), 'process_roles': {'worker': {'pid': 100, 'cpu_time': f'0:{cpu:05.2f}'}},
             },
             {'event': 'ms140_economics_debt', 'window': win, 'objects': len(inv), 'bytes': sum(inv.values())},
-            {'event': 'ms147_window', 'arm': arm, 'pair': pair, 'window': win, 'inventory_after': inv},
+            {'event': 'ms147_window', 'arm': arm, 'pair': pair, 'window': win, 'offered': 4, 'published': 4, 'inventory_after': inv},
         ])
         put_b += 1_000
         reqs += 2
         if win < 3:
-            rows.extend([
+            items.extend([
                 {
                     'event': 'ms147_measure', 'arm': arm, 'pair': pair, 'phase': 'idle_start', 'window': win,
                     'object_counters': _proxy_counters(put_b, reqs), 'process_roles': {'worker': {'pid': 100, 'cpu_time': f'0:{cpu:05.2f}'}},
@@ -277,7 +277,7 @@ def _fixture_events(arm, pair, *, bad_copied=False, bad_settled=False, bad_work=
                     'object_counters': _proxy_counters(put_b, reqs), 'process_roles': {'worker': {'pid': 100, 'cpu_time': f'0:{cpu:05.2f}'}},
                 },
             ])
-    rows.extend([
+    items.extend([
         {'event': 'ms145_control', 'operation': 'cancel', 'success': True},
         {
             'event': 'ms147_telemetry', 'arm': arm, 'pair': pair, 'phase': 'post_cancel', 'window': 3,
@@ -285,7 +285,7 @@ def _fixture_events(arm, pair, *, bad_copied=False, bad_settled=False, bad_work=
             'data_commits': data_commits, 'control_serialized_bytes': ctrl_bytes + 1_000,
             'control_put_bytes': ctrl_put_bytes + 1_000, 'control_commits': ctrl_commits + 1,
         },
-        {'event': 'worker_exit_sample', 'peak_rss_bytes': 42 << 20, 'cpu_seconds': 0.9},
+        f'exit resume manual peak_rss_bytes {42 << 20} cpu_s 0.90 elapsed_s 16.50',
         {
             'event': 'ms147_measure', 'arm': arm, 'pair': pair, 'phase': 'close', 'window': 3,
             'object_counters': _proxy_counters(put_b, reqs), 'process_roles': {'worker': {'pid': 100, 'cpu_time': f'0:{cpu:05.2f}'}},
@@ -299,78 +299,142 @@ def _fixture_events(arm, pair, *, bad_copied=False, bad_settled=False, bad_work=
         {'event': 'cleanup_verified'},
         {'event': 'ms147_case_complete', 'case': case, 'arm': arm, 'pair': pair},
     ])
-    return rows
+    return [item if isinstance(item, str) else json.dumps(item) for item in items]
+
+
+def _base_prov():
+    return [
+        {
+            'event': 'fixture_start', 'revision': '64c9845dd670b712d8933068fa9edb2239eee57f',
+            'binary_sha256': 'b' * 64, 'image': 'pgsty/silo@sha256:' + 'c' * 64, 'daemon_id': 'test-daemon',
+        },
+        {
+            'event': 'fixture_pin', 'source_revision': '64c9845dd670b712d8933068fa9edb2239eee57f',
+            'source_tree_sha256': 'a' * 64, 'binary_sha256': 'b' * 64,
+            'postgresql_version': '180007', 'postgresql_settings_sha256': 'd' * 64, 'starting_inventory': {},
+        },
+    ]
+
+
+def _teardown_events(*, with_store_close=True):
+    evs = []
+    if with_store_close:
+        evs.append({'event': 'ms140_store_close', 'truncated': False, 'mutations': [], 'stats': _proxy_counters(10_000, 10)})
+    evs.extend([
+        {'event': 'silo_stop', 'returncode': 0},
+        {'event': 'silo_teardown', 'removed': True},
+        {'event': 'silo_network_teardown', 'removed': True},
+        {'event': 'cleanup_verified'},
+    ])
+    return evs
 
 
 def _full_synthetic_trace(**kwargs):
-    all_rows = []
+    extra_unclassified = kwargs.pop('unclassified_segment', False)
+    bad_variation = kwargs.pop('bad_variation', False)
+    bad_orders_boundary = kwargs.pop('bad_orders_boundary', False)
+    lines = []
     for arm, pair in report.EXPECTED_SCHEDULE:
         flags = kwargs if (arm == 'target1024' and pair == 0) else {}
-        all_rows.extend(_fixture_events(arm, pair, **flags))
-    all_rows.extend([
-        {
-            'event': 'fixture_start', 'revision': '7c0ef5b247ba4b794afc0305be6e2ec2e3dbcf6d',
-            'binary_sha256': 'b' * 64, 'image': 'pgsty/silo@sha256:' + 'c' * 64, 'daemon_id': 'test-daemon',
-        },
-        {
-            'event': 'fixture_pin', 'source_revision': '7c0ef5b247ba4b794afc0305be6e2ec2e3dbcf6d',
-            'source_tree_sha256': 'a' * 64, 'binary_sha256': 'b' * 64,
-            'postgresql_version': '180007', 'postgresql_settings_sha256': 'd' * 64, 'starting_inventory': {},
-        },
-        {
-            'event': 'ms147_boundary_1025', 'attempted_seed_rows': 1_025, 'exit_code': 1,
-            'refusal_guard': 'snapshot count', 'elapsed_ns': 120_000_000,
-            'bucket_objects_after_refusal': 3, 'wal_fence_objects_after_refusal': 1,
-            'nonempty_wal_objects_after_refusal': 0, 'wal_bytes_after_refusal': 0,
-            'compacted_objects_after_refusal': 0,
-        },
-        {'event': 'cleanup_verified'},
-    ])
-    all_rows.extend([
-        {
-            'event': 'fixture_start', 'revision': '7c0ef5b247ba4b794afc0305be6e2ec2e3dbcf6d',
-            'binary_sha256': 'b' * 64, 'image': 'pgsty/silo@sha256:' + 'c' * 64, 'daemon_id': 'test-daemon',
-        },
-        {
-            'event': 'fixture_pin', 'source_revision': '7c0ef5b247ba4b794afc0305be6e2ec2e3dbcf6d',
-            'source_tree_sha256': 'a' * 64, 'binary_sha256': 'b' * 64,
-            'postgresql_version': '180007', 'postgresql_settings_sha256': 'd' * 64, 'starting_inventory': {},
-        },
-        {
-            'event': 'ms147_lifecycle_variation', 'seed_images': 1_023,
-            'inline_cancel_verified': True, 'build4_refused_before_reopen': True,
-            'rebuilt_after_cold_reopen': True, 'rebuilt_plan': 'indexed', 'rebuilt_generation': 5,
-            'activation_work': 350_000_000, 'elapsed_ns': 4_000_000_000,
-        },
-        {'event': 'cleanup_verified'},
-    ])
-    all_rows.append({
+        lines.extend(_fixture_lines(arm, pair, **flags))
+    extra_fixtures = [
+        [
+            *_base_prov(),
+            {
+                'event': 'ms147_boundary_1025', 'attempted_seed_rows': 1_025, 'exit_code': 1,
+                'refusal_guard': 'snapshot count', 'elapsed_ns': 120_000_000,
+                'bucket_objects_after_refusal': 3, 'wal_fence_objects_after_refusal': 1,
+                'nonempty_wal_objects_after_refusal': 0, 'wal_bytes_after_refusal': 0,
+                'compacted_objects_after_refusal': 0,
+            },
+            *_teardown_events(with_store_close=False),
+        ],
+        [
+            *_base_prov(),
+            {
+                'event': 'ms147_lifecycle_variation', 'seed_images': 1_023,
+                'inline_cancel_verified': True, 'build4_refused_before_reopen': True,
+                'rebuilt_after_cold_reopen': True, 'rebuilt_plan': 'indexed', 'rebuilt_generation': 5,
+                'post_rebuild_update_verified': True, 'activation_work': 350_000_000, 'elapsed_ns': 4_000_000_000,
+            },
+            *_teardown_events(with_store_close=True),
+        ],
+        [
+            *_base_prov(),
+            {
+                'event': 'ms147_variations', 'seed_images': 995, 'peak_images': 1_024, 'peak_orders': 32,
+                'affected_key_variation': {
+                    'one_key': {'affected_keys': 1, 'probes': 4, 'visits': 2, 'copied_images': 0, 'staged_row_clones': 2, 'head_bytes_delta': 1800, 'data_put_bytes_delta': 1900},
+                    'sixteen_keys': {'affected_keys': 1 if bad_variation else 16, 'probes': 32, 'visits': 16, 'copied_images': 0, 'staged_row_clones': 18, 'head_bytes_delta': 2600, 'data_put_bytes_delta': 3500},
+                },
+                'output_variation': {
+                    'orders_3_regions_2_head_bytes': 1800,
+                    'orders_18_regions_17_head_bytes': 4200,
+                    'orders_18_regions_17_put_bytes': 5100,
+                    'orders_32_regions_31_head_bytes': 6500,
+                    'orders_32_regions_31_put_bytes': 7400,
+                    'final_output_regions': 31,
+                },
+                'elapsed_ns': 2_500_000_000,
+            },
+            *_teardown_events(with_store_close=True),
+        ],
+        [
+            *_base_prov(),
+            {
+                'event': 'ms147_boundary_33_orders', 'attempted_seed_rows': 1_023, 'attempted_seed_orders': 33,
+                'exit_code': 0 if bad_orders_boundary else 1, 'refusal_guard': 'snapshot order count',
+                'elapsed_ns': 110_000_000, 'bucket_objects_after_refusal': 3,
+                'wal_fence_objects_after_refusal': 1, 'nonempty_wal_objects_after_refusal': 0,
+                'wal_bytes_after_refusal': 0, 'compacted_objects_after_refusal': 0,
+            },
+            *_teardown_events(with_store_close=False),
+        ],
+    ]
+    if extra_unclassified:
+        extra_fixtures.append([*_base_prov(), *_teardown_events(with_store_close=False)])
+    for seg in extra_fixtures:
+        lines.extend(json.dumps(r) for r in seg)
+    lines.append(json.dumps({
         'event': 'ms147_stage3_static_refusal', 'attempted_rows': 10_000,
         'live_execution_attempted': False, 'admitted': False,
-    })
-    return all_rows
+    }))
+    return lines
 
 
 class Ms147ReportTests(unittest.TestCase):
-    def _write_and_reduce(self, rows):
+    def _write_and_reduce(self, lines):
         with tempfile.TemporaryDirectory() as tmp:
             trace = Path(tmp) / 'trace.jsonl'
-            trace.write_text('\n'.join(json.dumps(r) for r in rows) + '\n', encoding='utf-8')
+            trace.write_text('\n'.join(lines) + '\n', encoding='utf-8')
             return report.reduce_trace(trace)
 
-    def test_valid_campaign_reduces_cleanly(self):
+    def test_valid_campaign_with_plaintext_exit_lines_reduces_cleanly(self):
         out = self._write_and_reduce(_full_synthetic_trace())
         self.assertTrue(out['observed'], out['issues'])
         self.assertEqual(out['schedule'], report.EXPECTED_CASES)
         self.assertEqual(out['delta_unrelated_customers'], 992)
         self.assertEqual(out['paired_comparison_32_vs_1024']['copied_images_median']['target1024_median'], 0.0)
+        c0 = out['cases']['target1024-0']
+        self.assertEqual(c0['offered_transactions'], 12)
+        self.assertEqual(c0['published_transactions'], 12)
+        self.assertIn('PUT', c0['proxy_operations_total'])
+        self.assertIn('compacted', c0['settled_by_class_w3'])
         self.assertTrue(out['boundary_1025']['observed'])
+        self.assertTrue(out['boundary_33_orders']['observed'])
         self.assertTrue(out['lifecycle_variation']['observed'])
+        self.assertTrue(out['affected_key_and_output_variations']['observed'])
 
     def test_negative_controls_fail_reducer(self):
-        for flag in ('bad_copied', 'bad_settled', 'bad_work', 'bad_reclaim'):
+        for flag in ('bad_copied', 'bad_settled', 'bad_work', 'bad_reclaim', 'bad_variation', 'bad_orders_boundary', 'unclassified_segment'):
             out = self._write_and_reduce(_full_synthetic_trace(**{flag: True}))
             self.assertFalse(out['observed'], f'{flag} must fail observed check')
+
+    def test_malformed_exit_line_rejected(self):
+        lines = _full_synthetic_trace()
+        lines.append('exit bogus malformed line')
+        with self.assertRaises(ValueError):
+            self._write_and_reduce(lines)
 
 
 if __name__ == '__main__':

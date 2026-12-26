@@ -7,10 +7,15 @@ Preregistered progression:
     Counterbalanced 3-pair schedule vs Stage 1 control:
       control32-0 -> intermediate256-0 -> target1024-0 -> target1024-1
       -> control32-1 -> control32-2 -> target1024-2
-  Stage 2c (exact one-over refusal): 1,025 seed rows -> fail-closed before nonempty durable objects
+  Stage 2c (exact 1,025-row refusal): 1,025 seed rows -> fail-closed before nonempty durable objects
   Stage 2d (lifecycle variation on 1,023 rows): Plan::Indexed Build 1 -> Activate,
-    Build 2 -> 4 tails + 5th tail inline cancel (0 leaked b'B' keys),
-    Build 3 refused by conservative 2-cycle version ledger, Drop, cold inspect + resume
+    Build 2 -> 4 tails + 5th tail inline cancel (0 leaked b'B' keys), Build 3 -> Activate,
+    Build 4 refused by ProfileVersionLedger, Drop, cold inspect + drain + reopen + rebuild + post-rebuild update
+  Stage 2e (affected-key & output variation on ~1,000 rows): 1-key vs 16-key affected update at fixed
+    995 rows (copied_images == 0, monotonic affected-key/probe/visit/clone scaling) + growing active matched
+    orders from 3 -> 18 -> 32 orders (exact 1,024 rows / 32 orders / 31 regions, isolating O(|Output|) 0head)
+  Stage 2f (exact 33-order refusal): 990 customers + 33 orders = 1,023 rows (<= 1,024) -> isolates independent
+    32-order cap fail-closed refusal before nonempty durable objects
   Stage 3 (10,000-row static screen & refusal): static preflight refusal without live launch.
 """
 import argparse
@@ -1019,6 +1024,18 @@ def exercise_lifecycle_variation(run, base, proof):
             sequence=state['sequence'],
             bag=snapshot(run.sql, Q4_QUERY_INDEX),
         )
+        # Apply one post-rebuild CDC transaction to prove rebuilt Plan::Indexed advances incrementally.
+        state = run.change(state, ms145.TX_B, ms145.KEYS_AB)
+        run.observe(ask, state)
+        verify_view(
+            ask('view'),
+            query=Q4_QUERY_INDEX,
+            generation=5,
+            plan='indexed',
+            cut=state['cut'],
+            sequence=state['sequence'],
+            bag=snapshot(run.sql, Q4_QUERY_INDEX),
+        )
         post_resume_status = ask('status')
         record(
             'ms147_lifecycle_variation',
@@ -1028,9 +1045,205 @@ def exercise_lifecycle_variation(run, base, proof):
             rebuilt_after_cold_reopen=True,
             rebuilt_plan='indexed',
             rebuilt_generation=5,
+            post_rebuild_update_verified=True,
             activation_work=post_resume_status['activation_work'],
             elapsed_ns=time.monotonic_ns() - t0,
         )
+
+
+def exercise_affected_key_and_output_variation(run, base, proof):
+    """Exercise Stage 2e: separate affected-key (1 vs 16 keys) and output (3 -> 18 -> 32 orders) variations."""
+    equal, require, record = base.equal, proof.require, proof.record
+    run.ms140_sql = Q4_SQL
+    run.ms140_target = 'sales'
+    run.ms140_direct = False
+    run.ms146 = False
+    run.ms147 = True
+    # 5 active + 990 unmatched customers = 995 seed rows (992 customers + 3 orders),
+    # leaving exact headroom for +29 orders -> 1,024 total rows and 32 orders.
+    run.sql(seed_unmatched_customers_sql(990))
+    t0 = time.monotonic_ns()
+    with ExitStack() as stack:
+        ask, _ = stack.enter_context(run.process('init', fault='manual', kill=True))
+        ready = ask()
+        state = run.snapshot()
+        equal(ready, {'ready': state['cut']})
+        run.observe(ask, state)
+        require(len(state['lineage']['images']) == 995, 'expected 995 seed images')
+
+        equal(ask(f"build 1 0 {state['cut']}")['status'], 'pending')
+        equal(ask('verify 1')['status'], 'verified')
+        equal(ask(f"activate 1 {state['cut']}")['status'], 'active')
+        verify_view(
+            ask('view'),
+            query=Q4_QUERY_INDEX,
+            generation=1,
+            plan='indexed',
+            cut=state['cut'],
+            sequence=state['sequence'],
+            bag=snapshot(run.sql, Q4_QUERY_INDEX),
+        )
+
+        def snap_bytes():
+            st = ask('stats')['access']
+            return st['head_serialized_bytes'], st['data_put_bytes']
+
+        # Affected-key variation 1: single affected customer (cid=1).
+        h0, p0 = snap_bytes()
+        state = run.change(state, "UPDATE customers SET region='NorthEast' WHERE customer_id=1;", [('C', 1)])
+        run.observe(ask, state)
+        verify_view(
+            ask('view'), query=Q4_QUERY_INDEX, generation=1, plan='indexed',
+            cut=state['cut'], sequence=state['sequence'], bag=snapshot(run.sql, Q4_QUERY_INDEX),
+        )
+        sa1 = ask('status')['access']
+        h1, p1 = snap_bytes()
+        require(sa1['copied_images'] == 0, f'1-key variation copied_images={sa1["copied_images"]}')
+
+        # Affected-key variation 2: 16 affected customers (cid 1, 2, 9..22) in one atomic transaction.
+        affected_cids = [1, 2, *range(9, 23)]
+        dml_16 = '\n'.join(
+            f"UPDATE customers SET region='Updated-Region-Key-{cid:07d}' WHERE customer_id={cid};"
+            for cid in affected_cids
+        )
+        state = run.change(state, dml_16, [('C', cid) for cid in affected_cids])
+        run.observe(ask, state)
+        verify_view(
+            ask('view'), query=Q4_QUERY_INDEX, generation=1, plan='indexed',
+            cut=state['cut'], sequence=state['sequence'], bag=snapshot(run.sql, Q4_QUERY_INDEX),
+        )
+        sa16 = ask('status')['access']
+        h2, p2 = snap_bytes()
+        require(sa16['copied_images'] == 0, f'16-key variation copied_images={sa16["copied_images"]}')
+        require(
+            sa16['affected_keys'] > sa1['affected_keys']
+            and sa16['probes'] > sa1['probes']
+            and sa16['visits'] > sa1['visits']
+            and sa16['staged_row_clones'] > sa1['staged_row_clones'],
+            f'affected-key counters did not scale with affected keys: 1-key={sa1!r}, 16-key={sa16!r}',
+        )
+
+        # Output variation: grow active orders from 3 -> 18 (+15) -> 32 (+14, exact cap & 1,024 rows).
+        dml_out1 = '\n'.join(
+            f"INSERT INTO orders (order_id, customer_id, amount) VALUES ({201 + i}, {30 + i}, 1.00);"
+            for i in range(15)
+        )
+        state = run.change(state, dml_out1, [('O', 201 + i) for i in range(15)])
+        run.observe(ask, state)
+        q4_18 = snapshot(run.sql, Q4_QUERY_INDEX)
+        verify_view(
+            ask('view'), query=Q4_QUERY_INDEX, generation=1, plan='indexed',
+            cut=state['cut'], sequence=state['sequence'], bag=q4_18,
+        )
+        h3, p3 = snap_bytes()
+        require(len(q4_18) == 17 and len(state['lineage']['images']) == 1_010, 'unexpected 18-order state')
+
+        dml_out2 = '\n'.join(
+            f"INSERT INTO orders (order_id, customer_id, amount) VALUES ({216 + i}, {45 + i}, 1.00);"
+            for i in range(14)
+        )
+        state = run.change(state, dml_out2, [('O', 216 + i) for i in range(14)])
+        run.observe(ask, state)
+        q4_32 = snapshot(run.sql, Q4_QUERY_INDEX)
+        verify_view(
+            ask('view'), query=Q4_QUERY_INDEX, generation=1, plan='indexed',
+            cut=state['cut'], sequence=state['sequence'], bag=q4_32,
+        )
+        h4, p4 = snap_bytes()
+        require(len(q4_32) == 31 and len(state['lineage']['images']) == 1_024, 'unexpected 32-order/1024-row state')
+        require((h4 - h3) > (h1 - h0), f'expected 31-region head ({h4 - h3}) > 2-region head ({h1 - h0})')
+
+        record(
+            'ms147_variations',
+            seed_images=995,
+            peak_images=1_024,
+            peak_orders=32,
+            affected_key_variation={
+                'one_key': {
+                    'affected_keys': sa1['affected_keys'],
+                    'probes': sa1['probes'],
+                    'visits': sa1['visits'],
+                    'copied_images': sa1['copied_images'],
+                    'staged_row_clones': sa1['staged_row_clones'],
+                    'head_bytes_delta': h1 - h0,
+                    'data_put_bytes_delta': p1 - p0,
+                },
+                'sixteen_keys': {
+                    'affected_keys': sa16['affected_keys'],
+                    'probes': sa16['probes'],
+                    'visits': sa16['visits'],
+                    'copied_images': sa16['copied_images'],
+                    'staged_row_clones': sa16['staged_row_clones'],
+                    'head_bytes_delta': h2 - h1,
+                    'data_put_bytes_delta': p2 - p1,
+                },
+            },
+            output_variation={
+                'orders_3_regions_2_head_bytes': h1 - h0,
+                'orders_18_regions_17_head_bytes': h3 - h2,
+                'orders_18_regions_17_put_bytes': p3 - p2,
+                'orders_32_regions_31_head_bytes': h4 - h3,
+                'orders_32_regions_31_put_bytes': p4 - p3,
+                'final_output_regions': len(q4_32),
+            },
+            elapsed_ns=time.monotonic_ns() - t0,
+        )
+
+
+def exercise_boundary_33_orders(run, proof):
+    """Empirically verify exact 33rd-order refusal independently of the 1,024-row cap (990 C + 33 O = 1,023 rows)."""
+    run.ms140_sql = Q4_SQL
+    run.ms140_target = 'sales'
+    run.ms140_direct = False
+    run.ms146 = False
+    run.ms147 = True
+    # 2 + 988 = 990 customers; 3 + 30 = 33 orders; total = 1,023 rows <= 1,024!
+    run.sql(seed_unmatched_customers_sql(988))
+    order_vals = ',\n  '.join(f'({201 + i}, {9 + i}, 1.00)' for i in range(30))
+    run.sql(f'BEGIN;\nINSERT INTO orders (order_id, customer_id, amount) VALUES\n  {order_vals};\nCOMMIT;')
+    run.last_exit_guard = None
+    t0 = time.monotonic_ns()
+    with run.worker('init', fault='manual') as child:
+        stdout_text = child.stdout.read()
+        exit_code = child.wait(timeout=20)
+    elapsed_ns = time.monotonic_ns() - t0
+    inventory = run.bucket.inventory()
+    wal_objects = {k: sz for k, sz in inventory.items() if '/wal/' in k}
+    nonempty_wal_objects = {k: sz for k, sz in wal_objects.items() if sz > 0}
+    compacted_objects = {k: sz for k, sz in inventory.items() if '/compacted/' in k}
+    allowed_prefixes = (
+        f'ms147-v1/{run.bucket.name}/manifest/',
+        f'ms147-v1/{run.bucket.name}/compactions/',
+        f'ms147-v1/{run.bucket.name}/wal/',
+    )
+    guard = getattr(run, 'last_exit_guard', None)
+    proof.require(exit_code != 0, '33-order seed must fail closed under 32-order MS-147 cap')
+    proof.require(not stdout_text.strip(), 'failed 33-order init must not emit ready banner')
+    proof.require(
+        len(nonempty_wal_objects) == 0 and len(compacted_objects) == 0,
+        f'33-order refusal committed data objects: wal={nonempty_wal_objects!r}, compacted={compacted_objects!r}',
+    )
+    proof.require(
+        all(k.startswith(allowed_prefixes) for k in inventory),
+        f'33-order refusal wrote unexpected keys: {sorted(inventory)!r}',
+    )
+    proof.require(
+        guard in ('snapshot order count', 'MS-147 order capacity'),
+        f'33-order refusal triggered unexpected guard: {guard!r}',
+    )
+    proof.record(
+        'ms147_boundary_33_orders',
+        attempted_seed_rows=1_023,
+        attempted_seed_orders=33,
+        exit_code=exit_code,
+        refusal_guard=guard,
+        elapsed_ns=elapsed_ns,
+        bucket_objects_after_refusal=len(inventory),
+        wal_fence_objects_after_refusal=len(wal_objects),
+        nonempty_wal_objects_after_refusal=len(nonempty_wal_objects),
+        wal_bytes_after_refusal=sum(wal_objects.values()),
+        compacted_objects_after_refusal=len(compacted_objects),
+    )
 
 
 def main(argv=None):
@@ -1094,33 +1307,33 @@ def main(argv=None):
             proof.record('ms147_case_complete', case=case, arm=arm, pair=pair, campaign='ms147')
 
         if args.include_boundary_and_variations:
-            with fixture(
-                args.source_revision,
-                args.source_tree_sha256,
-                args.binary,
-                args.binary_sha256,
-                5,
-                'ms140',
-                expected_daemon=args.docker_daemon,
-            ) as resources:
-                run, base, proof = resources
-                signal.signal(signal.SIGALRM, base.timeout)
-                exercise_boundary_1025(run, proof)
-            ms145.check_exclusion(expected_daemon=args.docker_daemon)
+            def run_extra_fixture(fn):
+                if time.monotonic() + ADMISSION_MARGIN_S >= campaign_deadline:
+                    raise RuntimeError('campaign admission deadline')
+                with fixture(
+                    args.source_revision,
+                    args.source_tree_sha256,
+                    args.binary,
+                    args.binary_sha256,
+                    5,
+                    'ms140',
+                    expected_daemon=args.docker_daemon,
+                ) as resources:
+                    run, base, proof = resources
+                    signal.signal(signal.SIGALRM, base.timeout)
+                    fn(run, base, proof)
+                    if (proof.source_pin(proof.ROOT) != (args.source_revision, args.source_tree_sha256)
+                            or hashlib.sha256(args.binary.read_bytes()).hexdigest() != args.binary_sha256
+                            or run.bucket.mutation_truncated
+                            or time.monotonic() >= campaign_deadline):
+                        raise RuntimeError('campaign identity, trace coverage or deadline changed')
+                ms145.check_exclusion(expected_daemon=args.docker_daemon)
+                proof.require(time.monotonic() < campaign_deadline, 'cleanup exceeded deadline')
 
-            with fixture(
-                args.source_revision,
-                args.source_tree_sha256,
-                args.binary,
-                args.binary_sha256,
-                5,
-                'ms140',
-                expected_daemon=args.docker_daemon,
-            ) as resources:
-                run, base, proof = resources
-                signal.signal(signal.SIGALRM, base.timeout)
-                exercise_lifecycle_variation(run, base, proof)
-            ms145.check_exclusion(expected_daemon=args.docker_daemon)
+            run_extra_fixture(lambda r, _b, p: exercise_boundary_1025(r, p))
+            run_extra_fixture(exercise_lifecycle_variation)
+            run_extra_fixture(exercise_affected_key_and_output_variation)
+            run_extra_fixture(lambda r, _b, p: exercise_boundary_33_orders(r, p))
 
         # Stage 3: deterministic static preflight refusal (never launches live 10,000-row run).
         print(json.dumps({'event': 'ms147_stage3_static_refusal', **preflight['stage3_static_refusal']}))
