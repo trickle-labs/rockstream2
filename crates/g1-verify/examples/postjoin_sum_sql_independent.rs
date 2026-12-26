@@ -101,6 +101,13 @@ fn cuts() -> Vec<String> {
         right(3, Some(400), 1, 600),
         right(5, None, 0, 500),
     );
+    let edge = i64::MAX - 1;
+    let original = left(1, 10, Some(edge));
+    let moved = left(2, 20, Some(edge));
+    let credit = right(1, Some(100), edge, 0);
+    let debit = right(1, Some(-100), edge, 0);
+    let excluded = right(2, Some(200), i64::MAX, 300);
+    let included = right(2, Some(200), edge, 300);
     let epochs = [
         (
             vec![(a.clone(), 2), (b.clone(), 1), (c.clone(), 1)],
@@ -117,6 +124,23 @@ fn cuts() -> Vec<String> {
             vec![(a, -2), (b, -1), (c, -1), (z, -1)],
             vec![(n, -1), (t, -1), (u, -1), (zn, -1)],
         ),
+        // Moving one duplicate leaves the filtered zero unchanged. The next cut
+        // exposes both the surviving copy and the match at MAX > MAX - 1.
+        (
+            vec![(original.clone(), 2)],
+            vec![
+                (credit.clone(), 1),
+                (debit.clone(), 1),
+                (excluded.clone(), 1),
+            ],
+        ),
+        (vec![(original.clone(), -1), (moved.clone(), 1)], vec![]),
+        (
+            vec![],
+            vec![(debit, -1), (excluded, -1), (included.clone(), 1)],
+        ),
+        (vec![(moved, -1), (original.clone(), 1)], vec![]),
+        (vec![(original, -2)], vec![(credit, -1), (included, -1)]),
     ];
     let mut bags = vec![BTreeMap::<Row, i64>::new(); 4];
     fn add(b: &mut BTreeMap<Row, i64>, delta: &[(Row, i64)]) {
@@ -222,7 +246,12 @@ mod tests {
                 "1|10:5.00|5.00|10:34.00|10:5.00,20:3.00,30:4.00",
                 "2|10:5.00,50:NULL|5.00|10:34.00,50:5.00|10:5.00,20:3.00,30:4.00,50:NULL",
                 "3|10:NULL,50:NULL|NULL|10:16.00,50:5.00|10:NULL,20:3.00,30:4.00,50:NULL",
-                "4||NULL||"
+                "4||NULL||",
+                "5|10:0.00|0.00|10:0.00|10:0.00",
+                "6|10:0.00|0.00|10:0.00|10:0.00,20:2.00",
+                "7|10:1.00,20:2.00|3.00|10:0.00,20:3.00|10:1.00,20:2.00",
+                "8|10:2.00|2.00|10:0.00|10:2.00",
+                "9||NULL||",
             ]
         );
     }
