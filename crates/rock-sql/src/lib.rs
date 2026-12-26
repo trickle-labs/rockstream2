@@ -236,9 +236,9 @@ pub fn bind(
     )
 }
 
-/// Bind an admitted single-relation or two-branch UNION query against a bounded catalog.
-pub fn bind_relations(sql: &str, relations: &[Relation<'_>]) -> Result<Plan, BindError> {
-    let body = parse_query(sql)?;
+// At most two ordinary or three UNION-join source occurrences can each
+// clone a 65,536-byte schema, even when every occurrence uses the same table.
+fn check_catalog(relations: &[Relation<'_>]) -> Result<(), BindError> {
     if relations.is_empty() || relations.len() > 2 {
         return Err(BindError::Unsupported);
     }
@@ -247,23 +247,24 @@ pub fn bind_relations(sql: &str, relations: &[Relation<'_>]) -> Result<Plan, Bin
     {
         return Err(BindError::Unsupported);
     }
-    let mut schema_bytes = 0usize;
-    let mut largest_schema = 0usize;
     for relation in relations {
-        if relation.schema.fields().len() > 4096 {
+        if relation.schema.fields().len() > 4096
+            || relation
+                .schema
+                .allocated_bytes()
+                .is_none_or(|bytes| bytes > 65_536)
+        {
             return Err(BindError::ResourceLimit);
         }
-        let bytes = relation
-            .schema
-            .allocated_bytes()
-            .ok_or(BindError::ResourceLimit)?;
-        if bytes > 65_536 {
-            return Err(BindError::ResourceLimit);
-        }
-        schema_bytes = schema_bytes
-            .checked_add(bytes)
-            .ok_or(BindError::ResourceLimit)?;
-        largest_schema = largest_schema.max(bytes);
+    }
+    Ok(())
+}
+
+/// Bind an admitted single-relation or two-branch UNION query against a bounded catalog.
+pub fn bind_relations(sql: &str, relations: &[Relation<'_>]) -> Result<Plan, BindError> {
+    let body = parse_query(sql)?;
+    check_catalog(relations)?;
+    for relation in relations {
         if relation
             .schema
             .fields()
@@ -272,14 +273,6 @@ pub fn bind_relations(sql: &str, relations: &[Relation<'_>]) -> Result<Plan, Bin
         {
             return Err(BindError::Unsupported);
         }
-    }
-    // Two branches can clone either two different schemas or the same schema twice.
-    if schema_bytes > 131_072
-        || largest_schema
-            .checked_mul(2)
-            .is_none_or(|bytes| bytes > 131_072)
-    {
-        return Err(BindError::ResourceLimit);
     }
     match body {
         SetExpr::Select(select) => bind_select(select_parts(*select)?, relations, true),
@@ -1435,6 +1428,7 @@ fn join_keys(
 /// Bind exactly one inner equi-join, without claiming incremental execution.
 pub fn bind_join(sql: &str, relations: &[Relation<'_>]) -> Result<Plan, BindError> {
     let parts = parse_select(sql)?;
+    check_catalog(relations)?;
     if let TableFactor::Derived { subquery, .. } = &parts.0[0].relation
         && parts.0[0].joins.is_empty()
     {
@@ -1446,20 +1440,26 @@ pub fn bind_join(sql: &str, relations: &[Relation<'_>]) -> Result<Plan, BindErro
     bind_join_parts(parts, relations, false)
 }
 
+fn check_join_schema(schema: &Schema) -> Result<(), BindError> {
+    if schema.fields().len() > 128 {
+        return Err(BindError::ResourceLimit);
+    }
+    if schema
+        .fields()
+        .iter()
+        .any(|field| field.data_type == LogicalType::Numeric)
+    {
+        return Err(BindError::Unsupported);
+    }
+    Ok(())
+}
+
 fn bind_join_parts(
     parts: ParsedSelect,
     relations: &[Relation<'_>],
     derived_projection: bool,
 ) -> Result<Plan, BindError> {
     let (from, projection, selection, groups) = parts;
-    if relations.is_empty() || relations.len() > 2 {
-        return Err(BindError::Unsupported);
-    }
-    if relations.len() == 2
-        && (relations[0].name == relations[1].name || relations[0].id == relations[1].id)
-    {
-        return Err(BindError::Unsupported);
-    }
     if matches!(&from[0].relation, TableFactor::Derived { .. }) {
         return bind_union_join(
             from,
@@ -1497,22 +1497,7 @@ fn bind_join_parts(
             .iter()
             .find(|item| item.name == name)
             .ok_or(BindError::UnknownRelation)?;
-        if relation.schema.fields().len() > 128
-            || relation
-                .schema
-                .allocated_bytes()
-                .is_none_or(|bytes| bytes > 65_536)
-        {
-            return Err(BindError::ResourceLimit);
-        }
-        if relation
-            .schema
-            .fields()
-            .iter()
-            .any(|field| field.data_type == LogicalType::Numeric)
-        {
-            return Err(BindError::Unsupported);
-        }
+        check_join_schema(relation.schema)?;
         let projection = relation
             .schema
             .fields()
@@ -1616,31 +1601,8 @@ fn bind_union_join(
     relations: &[Relation<'_>],
     derived_projection: bool,
 ) -> Result<Plan, BindError> {
-    let mut largest = 0usize;
     for relation in relations {
-        if relation.schema.fields().len() > 128 {
-            return Err(BindError::ResourceLimit);
-        }
-        let bytes = relation
-            .schema
-            .allocated_bytes()
-            .ok_or(BindError::ResourceLimit)?;
-        if bytes > 65_536 {
-            return Err(BindError::ResourceLimit);
-        }
-        largest = largest.max(bytes);
-        if relation
-            .schema
-            .fields()
-            .iter()
-            .any(|f| f.data_type == LogicalType::Numeric)
-        {
-            return Err(BindError::Unsupported);
-        }
-    }
-    // Three source occurrences can each clone the largest catalog schema.
-    if largest.checked_mul(3).is_none_or(|bytes| bytes > 196_608) {
-        return Err(BindError::ResourceLimit);
+        check_join_schema(relation.schema)?;
     }
     let table = from.into_iter().next().expect("validated single FROM");
     let [join] = <[_; 1]>::try_from(table.joins).map_err(|_| BindError::Unsupported)?;
