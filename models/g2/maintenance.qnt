@@ -189,3 +189,76 @@ module lifetime {
   run stalledJobTest = init.then(full).then(start(false, false, false))
     .then(expire).then(selectMerge(false, true)).expect(not(safe))
 }
+
+// Diagnostic Low/709 slice. One post-drain episode, two automatic slots,
+// one external last chance. Inject the measured price, never extrapolate it.
+module lowRecovery {
+  val cap = 2000000000
+  val floorWork = 210773846
+  val cleanup = 22610918
+  val preFence = 348814260
+  val construction = 750796556
+  var r: {phase: str, slots: int, k: int, epoch: int, owner: int,
+          cut: int, spent: int, op: int, allowance: int, retired: int, external: bool}
+
+  action init = r' = {phase: "stopped", slots: 0, k: 0, epoch: 3, owner: 3,
+    cut: 1, spent: 0, op: 0, allowance: 0, retired: 0, external: false}
+  val stopped = r.phase == "stopped"
+  val permitted = stopped and r.k <= 2 and (r.slots < 2 or r.external)
+  action authorize = all { stopped, r.slots == 2, not(r.external), r.k == 2,
+    r' = { ...r, external: true } }
+  // Debit the slot under exclusion. Reject insufficiency before fencing.
+  // A paid slot is always cap. The inner construction allowance excludes
+  // the reserve and can be injected independently at its exact boundary.
+  action admit(available) = all { permitted, available + floorWork <= cap,
+    r' = { ...r, slots: r.slots + 1, retired: r.spent,
+      allowance: available, phase: if (available >= construction) "admitted" else "refused",
+      op: 0 } }
+  action fence = all { r.phase == "admitted",
+    r' = { ...r, phase: "opening", k: r.k + 1, epoch: r.epoch + 1,
+      op: preFence, spent: r.spent + preFence } }
+  action hydrate = all { r.phase == "opening",
+    r' = { ...r, phase: "restored", op: construction,
+      spent: r.spent + construction - preFence } }
+  // Interruption includes confirmation of exclusion and settled effects.
+  action interrupt = all { r.phase == "opening" or r.phase == "restored",
+    r' = { ...r, phase: if (r.k == 3) "exhausted" else "stopped" } }
+  action publish = all { r.phase == "restored",
+    r' = { ...r, phase: "ready", owner: r.epoch, k: 0 } }
+  action update = all { r.phase == "ready", r' = { ...r, phase: "continued", cut: 2 } }
+  val terminal = Set("continued","exhausted","refused").contains(r.phase)
+  action step = any { authorize, admit(cap - floorWork), admit(construction - 1),
+    fence, hydrate, interrupt, publish, update, all { terminal, r' = r } }
+  val safe = and {
+    r.slots <= (if (r.external) 3 else 2),
+    r.spent == r.retired + r.op, r.spent <= r.slots * cap,
+    r.op <= r.allowance, r.allowance + floorWork <= cap,
+    r.op == 0 or r.op >= cleanup,
+    r.epoch == r.owner + r.k, r.k <= 3,
+    r.cut == (if (r.phase == "continued") 2 else 1),
+    r.owner == 3 or (r.k == 0 and Set("ready","continued").contains(r.phase)),
+    not(Set("restored","ready","continued").contains(r.phase)) or r.op == construction,
+    not(r.phase == "opening") or r.op == preFence,
+    not(r.phase == "exhausted") or (r.k == 3 and not(permitted))
+  }
+  action late = admit(cap - floorWork).then(fence).then(hydrate)
+  action paused = init.then(late).then(interrupt).then(late).then(interrupt)
+  run continuationTest = paused.expect(safe and not(permitted) and r.k == 2)
+    .then(authorize).then(late).expect(safe and r.spent > cap and not(permitted))
+    .then(publish).then(update).expect(safe and r.cut == 2 and r.owner == 6)
+  run exhaustedTest = paused.then(authorize).then(late).then(interrupt)
+    .expect(safe and r.phase == "exhausted" and r.owner == 3)
+  run shortTest = paused.then(authorize).then(admit(construction - 1))
+    .expect(safe and r.phase == "refused" and r.epoch == 5 and r.k == 2)
+  run exactTest = init.then(admit(construction)).then(fence)
+    .then(hydrate).then(publish).expect(safe and r.owner == 4)
+  run resetTest = init.then(late).then(r' = { ...r, op: 0 }).expect(not(safe))
+  run lostCleanupTest = init.then(admit(cap - floorWork)).then(fence)
+    .then(r' = { ...r, op: preFence - cleanup, spent: preFence - cleanup }).expect(not(safe))
+  run extraSlotTest = paused.then(r' = { ...r, slots: 3 }).expect(not(safe))
+  run stealRetryTest = init.then(late)
+    .then(r' = { ...r, op: cap, spent: cap }).expect(not(safe))
+  // Reconciliation's separate Normal seed, cumulative vs independent debits.
+  run carriedTest = init.expect(2 * 750794690 <= cap and 3 * 750794690 == 2252384070
+    and 2252384070 > cap and 750794690 + floorWork <= cap)
+}

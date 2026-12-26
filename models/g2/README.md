@@ -268,6 +268,10 @@ runs 1,000 TypeScript-backend invariant samples of up to 20 steps on
 passing checks do not replace real PostgreSQL/Silo execution or Rust
 conformance tests.
 
+## MS-148 recovery admission proposal
+
+The `lowRecovery` module in [maintenance.qnt](maintenance.qnt) uses [measured Low/709 prices](../../evidence/ms148/supervision.md#model-correspondence). It models two prepaid dispatches, suspension, a separately authorized final attempt and refusal before fencing. The Rust one-short witness instead consumes the last fence. Run [check.sh](check.sh) for nine directed schedules, 1,000 seed-557 samples and Apalache bounded safety through 14 steps. This diagnostic abstraction leaves the historical modules intact and provides no global work or progress guarantee.
+
 ## MS-148 fixed-size lifetime
 
 The `lifetime` module in [maintenance.qnt](maintenance.qnt) checks the

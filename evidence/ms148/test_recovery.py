@@ -55,7 +55,49 @@ def ledger(current):
     )
 
 
+# Upper envelope of current debits on a successful MS-147 verification.
+# Reserve at most one extra physical WAL batch for exact overlap.
+def verification(heads, owners, wal_heads, files):
+    def index(k, n):
+        levels = 1 + sum(n + 1 >= threshold for threshold in (11,71,431,2591))
+        return ((k+8)*11*max(1,n.bit_length()) + k*121
+                + levels*577 + 1 + (levels-1)*288)
+
+    def row(k, v, n):
+        return 8*k + 5*v + index(k,n)
+
+    entry = 33*32 + 36*48 + 24*8 + 22*16 + 3
+    fixed = (15*8192 + 16384 + 65536 + 320*entry + 32**3
+             + 1185*44*9 + 64*44*25 + 32*512 + 10000)
+    selected = (29*min(1<<20, heads*98304)
+                + heads*(fixed + index(5,8191) + 32*(8192+owners)))
+    wal = wal_heads*(29*98304 + fixed + index(5,0))
+    # Give non-heads the deepest positions. The first WAL head may
+    # occupy the overlap allowance instead of a fresh version slot.
+    guaranteed = heads + max(0, wal_heads - 1)
+    other = sum(row(33, 1024, n) for n in range(guaranteed, 8192))
+    if files:
+        other += 1185 * row(33, 1024, 0)
+    owner = owners*row(5,116,8192) + files*row(5,116,0)
+    seeds = 1454080 * (2 if wal_heads else 1)
+    return selected + wal + other + owner + seeds + (48<<20)
+
+
 class Recovery(unittest.TestCase):
+    def test_contract_envelope(self):
+        stock = verification(128, 8192, 64, 66)
+        first = verification(128, 8192, 64, 68)
+        post = verification(128, 8192, 0, 0)
+        self.assertEqual((stock, first, post), (913864267, 913868159, 598726964))
+        fixed = 336268646 + 3000000 + 364
+        variable = 2000000000 - 210773846 - fixed
+        records = 2114 * (5 * (33 + 1024) + 65 * 121) + 65536
+        self.assertEqual(variable - stock - records, 508228241)
+        self.assertEqual(variable - first - post - records, -90502615)
+        # Sensitivity only. No reachability inference from a small sample.
+        reduced = verification(32, 32, 5, 68) + verification(32, 32, 0, 0)
+        self.assertEqual(variable - reduced - records, 780550040)
+
     def test_reconciliation(self):
         old, new = ledger(False), ledger(True)
         self.assertEqual(
