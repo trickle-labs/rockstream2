@@ -663,14 +663,7 @@ impl<'a> CountEngine<'a> {
             }
             observe!(probes, 1);
             let (count, value) = if let Some(wide) = self.wide_groups.get(key) {
-                // Only standalone joined SUM uses wide groups on this read path.
-                let sum = self.plan.schema().fields().last().expect("aggregate field");
-                let value = if sum.data_type == LogicalType::BigInt {
-                    narrow_wide_value(wide.support, wide.sum, budget)?
-                } else {
-                    wide_value(self.sum_scale, wide.support, wide.sum, budget)?
-                };
-                (None, value)
+                (None, self.wide_group_value(wide.support, wide.sum, budget)?)
             } else {
                 self.output_values(group.total, group.count, group.sum)?
             };
@@ -1598,6 +1591,43 @@ impl<'a> CountEngine<'a> {
             budget,
         )
     }
+    fn narrow_sum(&self) -> bool {
+        self.sum_mode
+            && !self.avg_mode
+            && self
+                .plan
+                .schema()
+                .fields()
+                .last()
+                .expect("aggregate field")
+                .data_type
+                == LogicalType::BigInt
+    }
+
+    fn wide_group_value(
+        &self,
+        support: i256,
+        sum: Wide,
+        budget: &mut Budget,
+    ) -> Result<Value, Error> {
+        if self.avg_mode {
+            if support == i256::ZERO {
+                return Ok(Value::Null);
+            }
+            crate::avg_decimal::joined_avg_finalizer::finalize_joined(
+                sum,
+                support,
+                self.sum_scale,
+                budget,
+            )
+            .map(Value::Numeric)
+        } else if self.narrow_sum() {
+            narrow_wide_value(support, sum, budget)
+        } else {
+            wide_value(self.sum_scale, support, sum, budget)
+        }
+    }
+
     fn output_values(
         &self,
         total: i256,
@@ -1614,17 +1644,7 @@ impl<'a> CountEngine<'a> {
         } else {
             None
         };
-        let value = if self.sum_mode
-            && !self.avg_mode
-            && self
-                .plan
-                .schema()
-                .fields()
-                .last()
-                .expect("aggregate field")
-                .data_type
-                == rock_core::LogicalType::BigInt
-        {
+        let value = if self.narrow_sum() {
             if count == 0 {
                 Value::Null
             } else {
@@ -1670,43 +1690,16 @@ impl<'a> CountEngine<'a> {
                 let w = &wide_groups[index];
                 charge_wide_group(budget, &w.key)?;
                 let old = self.wide_groups.get(&w.key);
-                let narrow = self
-                    .plan
-                    .schema()
-                    .fields()
-                    .last()
-                    .expect("aggregate field")
-                    .data_type
-                    == rock_core::LogicalType::BigInt;
-                let finalize = |support, sum, budget: &mut Budget| {
-                    if self.avg_mode {
-                        if support == i256::ZERO {
-                            Ok(Value::Null)
-                        } else {
-                            crate::avg_decimal::joined_avg_finalizer::finalize_joined(
-                                sum,
-                                support,
-                                self.sum_scale,
-                                budget,
-                            )
-                            .map(Value::Numeric)
-                        }
-                    } else if narrow {
-                        narrow_wide_value(support, sum, budget)
-                    } else {
-                        wide_value(self.sum_scale, support, sum, budget)
-                    }
-                };
                 (
                     (
                         None,
-                        finalize(
+                        self.wide_group_value(
                             old.map_or(i256::ZERO, |v| v.support),
                             old.map_or(Wide::ZERO, |v| v.sum),
                             budget,
                         )?,
                     ),
-                    (None, finalize(w.support, w.sum, budget)?),
+                    (None, self.wide_group_value(w.support, w.sum, budget)?),
                 )
             } else if decimal_mode {
                 (
