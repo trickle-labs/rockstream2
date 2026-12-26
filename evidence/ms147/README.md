@@ -13,6 +13,7 @@
 | Gate 1 design & probes | Integrated on `main` at `b19008843b1e3af98e2396086b6f203e8d54d462` |
 | Gate 2 resource contract (`PR #768`) | Integrated on `main` at `0e226d530448ed3d2d6e8bda16ec92b725032822` |
 | Phase B production implementation (`PR #769`) | Integrated on `main` at `7c0ef5b247ba4b794afc0305be6e2ec2e3dbcf6d` (candidate `05f414e4dc49a132ea8924363a1907cab5952077`, 5/5 hosted CI passed, fresh-context `Gemini Neon (High)` approved) |
+| Phase C formal models, Stage 1–3 evidence & docs (`PR #770`) | Integrated on `main` at `c59315d88013715007ce61a5d5ec4d1b44cd10d5` (candidate `f665d066eca6d80494890c5d6ed7c7fc9bf178af`, 5/5 PR CI + 3/3 post-merge `main` CI passed, fresh-context `Gemini Neon (High)` approved; formally accepted in [#765](https://github.com/trickle-labs/rockstream2/issues/765#issuecomment-8091371197)) |
 | Live campaign source revision | `55c3db366799245e93c70e4836fea6792c2d1a89` (branch `ms147/phasec-models-and-evidence`, zero Rust production changes beyond `7c0ef5b2`) |
 | Source tree pin SHA-256 | `f4191f25d790bdace2aab55c24cd354d4e215de14272d6761a0cdcddb794d172` |
 | Unmodified debug binary SHA-256 (`--features test-publication-gate`) | `0a9a60297713a7c2ceed0045a25f1c0fe06e9cdfe66e94465a54f208edf57edf` |

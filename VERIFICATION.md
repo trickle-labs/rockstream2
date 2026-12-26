@@ -110,8 +110,10 @@ long-run equilibrium and design-partner requirements open.
 
 **MS-147 larger-state opt-in profile (`ms147-v1/`).** [#765](https://github.com/trickle-labs/rockstream2/issues/765)
 owns the [specification](docs/planning/ms147.md) and [Stage 1–3 evidence](evidence/ms147/README.md).
-Phase B ([PR #769](https://github.com/trickle-labs/rockstream2/pull/769), merged at `7c0ef5b2`)
-and Phase C extend [`models/g2/reconstruction.qnt`](models/g2/reconstruction.qnt),
+Gate 2 ([PR #768](https://github.com/trickle-labs/rockstream2/pull/768), merged at `0e226d53`),
+Phase B ([PR #769](https://github.com/trickle-labs/rockstream2/pull/769), merged at `7c0ef5b2`),
+and Phase C ([PR #770](https://github.com/trickle-labs/rockstream2/pull/770), merged at `c59315d8`)
+extend [`models/g2/reconstruction.qnt`](models/g2/reconstruction.qnt),
 [`models/g2/lifecycle.qnt`](models/g2/lifecycle.qnt), and
 [`models/g2/maintenance.qnt`](models/g2/maintenance.qnt) (`models/g2/check.sh --proofs-only`)
 with compact sequence-1 `SeedReceipt` lifetime, `Plan::Indexed` locking, conservative
@@ -124,8 +126,8 @@ affected-key and output variations, fail-closed one-over refusals (`1,025` rows,
 `17` `Target::Sales` groups), and `10,000`-row static refusal. Formally accepted at `main`
 `c59315d88013715007ce61a5d5ec4d1b44cd10d5` ([#765 acceptance](https://github.com/trickle-labs/rockstream2/issues/765#issuecomment-8091371197))
 within the documented 1,024-row developer-profile bounds; production qualification, cloud-provider
-qualification, and unsupported workload sizes remain excluded, and existing `v11` and
-`ms105-v1/`–`ms146-v1/` profiles remain unchanged.
+qualification, unsupported workload sizes, and successor milestones remain excluded, and existing
+`v11` and `ms105-v1/`–`ms146-v1/` profiles remain unchanged.
 
 ## 3. Production architecture for deterministic verification
 
