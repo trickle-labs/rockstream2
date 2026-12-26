@@ -108,6 +108,22 @@ The [G2 chart smoke](evidence/ms140/chart/README.md) has a separate lifecycle
 scope. [Finite reclamation measurements](evidence/ms140/economics.md) leave
 long-run equilibrium and design-partner requirements open.
 
+**MS-147 larger-state opt-in profile (`ms147-v1/`).** [#765](https://github.com/trickle-labs/rockstream2/issues/765)
+owns the [specification](docs/planning/ms147.md) and [Stage 1–3 evidence](evidence/ms147/README.md).
+Phase B ([PR #769](https://github.com/trickle-labs/rockstream2/pull/769), merged at `7c0ef5b2`)
+and Phase C extend [`models/g2/reconstruction.qnt`](models/g2/reconstruction.qnt),
+[`models/g2/lifecycle.qnt`](models/g2/lifecycle.qnt), and
+[`models/g2/maintenance.qnt`](models/g2/maintenance.qnt) (`models/g2/check.sh --proofs-only`)
+with compact sequence-1 `SeedReceipt` lifetime, `Plan::Indexed` locking, conservative
+`ONLINE_VERSIONS = 8,192` version-debt admission, and `2B` recovery work / `128` surviving-head
+bounds, paired with deterministic Rust boundary/recovery suites
+([`crates/rock-cli/src/native/online/tests/ms147.rs`](crates/rock-cli/src/native/online/tests/ms147.rs))
+and the live PostgreSQL 18.7 / pinned Silo [campaign](scripts/native_ms147_diagnostic.py) and
+sanitized [reducer](evidence/ms147/report.py) covering `32` / `256` / `1,024` rows, lifecycle,
+affected-key and output variations, fail-closed one-over refusals (`1,025` rows, `33` orders,
+`17` `Target::Sales` groups), and `10,000`-row static refusal. Formal maintainer acceptance
+remains pending on #765; existing `v11` and `ms105-v1/`–`ms146-v1/` profiles remain unchanged.
+
 ## 3. Production architecture for deterministic verification
 
 - Keep semantic kernels and metadata transition functions pure where practical. Separate state transition decisions from side effects; keep one implementation of production semantics and one independently implemented oracle.
