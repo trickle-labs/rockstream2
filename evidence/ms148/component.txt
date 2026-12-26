@@ -1,0 +1,28 @@
+data n=32 start=8152 tx=2006 left=128
+data n=256 start=7928 tx=1950 left=128
+data n=1024 start=7160 tx=1758 left=128
+build drain=false start=7160 op=1 turns=33 left=5110
+build drain=false start=7160 op=2 turns=33 left=3060
+build drain=false start=7160 op=3 turns=33 left=1010
+refused op=4 left=1010
+sst [7180,[1,2,4,6,7],[0,1024,0,1024,0,1024,0],[0,0,1024,0,1024,0,1024]]
+after flush separate=false left=1010 verified=1012
+sst [1032,[7],[0,0,0,0,0,0,0],[0,0,0,0,0,0,0]]
+after compaction fresh=7160 verify_only=7511871
+build drain=true start=7160 op=1 turns=1 left=5110
+build drain=true start=7160 op=2 turns=1 left=3060
+build drain=true start=7160 op=3 turns=1 left=1010
+refused op=4 left=1010
+sst [7180,[1,2,4,6,7],[0,1024,0,1024,0,1024,0],[0,0,1024,0,1024,0,1024]]
+after flush separate=false left=1010 verified=1012
+sst [1032,[7],[0,0,0,0,0,0,0],[0,0,0,0,0,0,0]]
+after compaction fresh=7160 verify_only=7511585
+build drain=false start=7160 op=1 turns=33 left=5110
+build drain=false start=7160 op=2 turns=33 left=3060
+build drain=false start=7160 op=3 turns=33 left=1010
+refused op=4 left=1010
+sst [7182,[1,2,3,4,5,6,7],[0,1024,0,1024,0,1024,0],[0,0,1024,0,1024,0,1024]]
+after flush separate=true left=1010 verified=1010
+sst [1032,[7],[0,0,0,0,0,0,0],[0,0,0,0,0,0,0]]
+after compaction fresh=7160 verify_only=7512840
+component complete

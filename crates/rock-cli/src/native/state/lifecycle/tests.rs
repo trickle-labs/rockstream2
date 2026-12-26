@@ -935,3 +935,15 @@ fn response_window_blocks_even_noncanonical_catalog_commands() {
         assert!(!Control::parse(command).unwrap().needs_idle_delivery());
     }
 }
+
+#[test]
+fn ms148_build_expires_at_twenty_seconds_or_unknown_time() -> Outcome<()> {
+    let (plan, schemas) = w1g_profile()?;
+    let mut state = seed(&mut engine(&plan, &schemas))?;
+    build(&mut state, 3)?;
+    let b = state.lifecycle.as_ref().unwrap().pending().unwrap();
+    assert!(!b.expired(Some(b.started_ms + 19_999)));
+    assert!(b.expired(Some(b.started_ms + 20_000)));
+    assert!(b.expired(None));
+    Ok(())
+}
