@@ -161,6 +161,24 @@ class AdvisoryWorkflow(unittest.TestCase):
             audit.validate(expired, 'Cargo.lock', audit.EXPIRY + datetime.timedelta(days=1))
         audit.validate(report(), 'Cargo.lock', audit.EXPIRY + datetime.timedelta(days=1))
 
+    def test_storage_cache_dispositions_and_expiry(self):
+        storage = 'probes/g0-2/slate/Cargo.lock'
+        last_day = datetime.date(2026, 12, 31)
+        for item in (warning('RUSTSEC-2025-0141', 'bincode', '1.3.3'),
+                     warning('RUSTSEC-2024-0436', 'paste', '1.0.15')):
+            data = report()
+            data['warnings'] = {'unmaintained': [item]}
+            audit.validate(data, storage, last_day)
+            with self.assertRaisesRegex(ValueError, 'expired'):
+                audit.validate(data, storage, last_day + datetime.timedelta(days=1))
+            for lock in ('Cargo.lock', 'probes/p55a/datafusion/Cargo.lock'):
+                with self.assertRaisesRegex(ValueError, 'unreviewed'):
+                    audit.validate(data, lock, last_day)
+            item['kind'] = item['advisory']['informational'] = 'unsound'
+            data['warnings'] = {'unsound': [item]}
+            with self.assertRaisesRegex(ValueError, 'unreviewed'):
+                audit.validate(data, storage, last_day)
+
     def test_yanked_cargo_warning_fails_closed(self):
         data = report()
         data['warnings'] = {'yanked': []}
