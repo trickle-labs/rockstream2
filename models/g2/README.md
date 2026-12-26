@@ -248,6 +248,26 @@ local state, regardless of write savings. Measure warm write bytes and cold
 reconstruction work separately against the accepted baseline and resource
 limits. These implementation checks remain open until a candidate exists.
 
+## MS-147 larger-state extensions
+
+Per [docs/planning/ms147.md](../../docs/planning/ms147.md#81-formal-and-deterministic),
+MS-147 extends the three owning bounded models rather than introducing a
+duplicate specification:
+
+| Model | MS-147 state & safety extensions | Directed witnesses & negative controls |
+| --- | --- | --- |
+| [reconstruction.qnt](reconstruction.qnt) | Compact sequence-1 `SeedReceipt` (`seedPresent`, `seedCount`, `seedBytes`, `seedDigest`), sequence-1-only digest lifetime (`seedLifetime`), head compaction (`compacted`) with Layer-3 final-keyspace validation, and format isolation (`format == 147`). | Positive: `seedAndFirstUpdateTest`, `seedLostBeforeTest`, `seedLostAfterTest`, `compactedHeadTest`. Negative (`not(safe)`): `seedMissingKeyTest`, `seedExtraKeyTest`, `seedSwappedKeyTest`, `seedDigestMismatchTest`, `seedCountMismatchTest`, `seedBytesMismatchTest`, `seedRetainedSeq2Test`, `wrongFormatTest`. |
+| [lifecycle.qnt](lifecycle.qnt) | Keyed `b'B'` snapshot pairing (`bCount`, `bOp`, `bCorrupt`), `Plan::Indexed` lock (`indexedLocked`, `plan == 1`), conservative `ONLINE_VERSIONS = 8192` version-debt ledger (`seedVersions = 1090`, `fullCycleVersions = 2694`, `bControlVersions = 1025`, `ordinaryDataVersions = 129`, `inlineCancelVersions = 1153`), and verified compaction reopen (`compactReopen`). | Positive: `versionDebtRefusalTest` (two cycles `6478 <= 8192`, third `9172 > 8192` refused), `forcedCompactionContinuationTest`. Negative (`not(safe)`): `missingBKeyTest`, `extraBKeyTest`, `corruptBKeyTest`, `versionOverflowBypassTest`, `indexedPlanDowngradeTest`. |
+| [maintenance.qnt](maintenance.qnt) | Surviving online head bound (`heads <= 128`), online version ceiling (`versions <= 8192`), 2B recovery work budget (`workUsed <= 2000` in millions with `cleanupWork = 100` reserve), and forced compaction (`compact`). | Positive: `exactBoundaryDrainTest` (`heads == 128`, `versions == 8192`, `workUsed == 2000`), `cleanupReserveRefusalTest`. Negative (`not(safe)`): `survivingHeadsOverflowTest` (`129`), `versionsOverflowTest` (`8193`), `recoveryWorkOverflowTest` (`2001`). |
+
+`models/g2/check.sh` requires every new witness and negative control ITF,
+preserves `reconstruction.traces` projection compatibility, runs Apalache
+0.63.0 bounded verification on `reconstruction.qnt` (`--max-steps 12`), and
+runs 1,000 TypeScript-backend invariant samples of up to 20 steps on
+`lifecycle.qnt` and `maintenance.qnt`. As with all bounded Quint models,
+passing checks do not replace real PostgreSQL/Silo execution or Rust
+conformance tests.
+
 ## M2 publication
 
 [ADR 0004](../../docs/adr/0004-arrangement-storage.md) selects a durable

@@ -38,7 +38,10 @@ trap 'rm -rf "$work"' EXIT
         --apalache-version 0.63.0
     "$quint" test "$models/reconstruction.qnt" --backend typescript --seed 557 \
         --out-itf 'reconstruction-{test}.json'
-    for case in full lost absent omit delete overwrite early earlyConfirm double fence local; do
+    for case in full lost absent seedAndFirstUpdate seedLostBefore seedLostAfter compactedHead \
+        omit delete overwrite early earlyConfirm double fence local \
+        seedMissingKey seedExtraKey seedSwappedKey seedDigestMismatch \
+        seedCountMismatch seedBytesMismatch seedRetainedSeq2 wrongFormat; do
         test -s "reconstruction-${case}Test.json" || { echo "missing reconstruction case: $case" >&2; exit 1; }
     done
     python3 "$models/reconstruction.py" > reconstruction.traces
@@ -58,14 +61,18 @@ trap 'rm -rf "$work"' EXIT
         test -s "replacement-${case}Test.json" || { echo "missing replacement case: $case" >&2; exit 1; }
     done
     for case in drain67 drain68 interruptedDrain staleEpoch wrongReplay staleCreate \
-        ordinaryOverflow unconfirmed oldOwner newWal; do
+        ordinaryOverflow unconfirmed oldOwner newWal \
+        exactBoundaryDrain cleanupReserveRefusal survivingHeadsOverflow \
+        versionsOverflow recoveryWorkOverflow; do
         test -s "maintenance-${case}Test.json" || { echo "missing maintenance case: $case" >&2; exit 1; }
     done
     "$quint" test "$models/lifecycle.qnt" --backend typescript --seed 557 --out-itf 'lifecycle-{test}.json'
     for case in buildPin retention equalRowsStale restartOwner cancel lostReply \
-        dropProtection recreate staleEqualBypass staleOwnerBypass retentionGap \
+        dropProtection recreate versionDebtRefusal forcedCompactionContinuation \
+        staleEqualBypass staleOwnerBypass retentionGap \
         missingTerminalReserve duplicateTerminal lateCompletion dropPinned earlyActivation \
-        wrongParentBypass; do
+        wrongParentBypass missingBKey extraBKey corruptBKey \
+        versionOverflowBypass indexedPlanDowngrade; do
         test -s "lifecycle-${case}Test.json" || { echo "missing lifecycle case: $case" >&2; exit 1; }
     done
     "$quint" run "$models/lifecycle.qnt" --backend typescript --invariant safe \

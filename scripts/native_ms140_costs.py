@@ -67,6 +67,8 @@ def settle(run, ask, proof, window, baseline):
 
 
 def _namespace(run):
+    if getattr(run, 'ms147', False):
+        return 'ms147-v1'
     return 'ms146-v1' if getattr(run, 'ms146', False) else 'ms140-v2'
 
 
