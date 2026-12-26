@@ -60,7 +60,7 @@ trap 'rm -rf "$work"' EXIT
         earlyFeedback earlyRead duplicate omitted; do
         test -s "replacement-${case}Test.json" || { echo "missing replacement case: $case" >&2; exit 1; }
     done
-    for case in drain67 drain68 interruptedDrain staleEpoch wrongReplay staleCreate \
+    for case in drain67 drain68 interruptedDrain carriedRetry carriedRetryShort staleEpoch wrongReplay staleCreate \
         ordinaryOverflow unconfirmed oldOwner newWal \
         exactBoundaryDrain cleanupReserveRefusal survivingHeadsOverflow \
         versionsOverflow recoveryWorkOverflow; do

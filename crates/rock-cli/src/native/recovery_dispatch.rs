@@ -20,11 +20,23 @@ pub(super) trait Charge: Debug + Send + Sync {
     fn deny(&self);
 }
 
+#[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+tokio::task_local! {
+    // Exercise preparation and both writer paths without HTTP or a live bucket.
+    pub(super) static MEMORY: Arc<dyn ObjectStore>;
+}
+
 pub(super) fn store(
     port: u16,
     bucket: &str,
     charge: Arc<dyn Charge>,
 ) -> super::Outcome<Arc<dyn ObjectStore>> {
+    #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+    if port == 0
+        && let Ok(store) = MEMORY.try_with(Arc::clone)
+    {
+        return Ok(store);
+    }
     // A redirect or transport retry below the connector would bypass admission.
     let client = reqwest::Client::builder()
         .http1_only()

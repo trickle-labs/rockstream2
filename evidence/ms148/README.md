@@ -56,6 +56,8 @@ Reproduced the original probe at `ec4d9af5a3f92beb7835d2760b72f14eeacabc9f` and 
 
 ## Recovery work discrepancy · stop on the historical margin
 
+**[Reconciliation gate and proposed charter](recovery.md) · BLOCKED.** A second interruption distinguishes per-command from cumulative recovery funding. The following records the earlier Phase A finding.
+
 The recheck **failed** at 1,789,226,154. Keep that [Gate 2 result](../ms147/boundary-probes.md) scoped to [its original helper](https://github.com/trickle-labs/rockstream2/blob/0e226d530448ed3d2d6e8bda16ec92b725032822/crates/rock-cli/src/native/recovery_tail.rs#L1653-L1715). [Implementation #769](https://github.com/trickle-labs/rockstream2/pull/769) and [the MS-147 record](https://github.com/trickle-labs/rockstream2/issues/765#issuecomment-8079680085) already report the larger construction. No production code changed since acceptance.
 
 | One shared counter | Gate 2 | Implemented profile probe |

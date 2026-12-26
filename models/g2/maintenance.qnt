@@ -70,6 +70,18 @@ module maintenance {
     .then(finish).expect(safe and s.phase == "ready")
   run interruptedDrainTest = second.then(owner).then(startDrain).then(interrupt)
     .expect(safe and stopped and s.files == 68).then(startDrain).then(finish).expect(safe)
+  // Diagnostic only. Interrupted drains carry work, stock reopen resets it.
+  // This prices only the model's abstract cleanup, not Rust reconstruction.
+  run carriedRetryTest = second.then(owner)
+    .then(s' = { ...s, workUsed: maxRecoveryWork - 2 * cleanupWork })
+    .then(startDrain).then(interrupt).then(startDrain)
+    .expect(safe and draining and s.workUsed == maxRecoveryWork)
+    .then(finish).expect(safe and s.phase == "ready" and s.workUsed == 0)
+  run carriedRetryShortTest = second.then(owner)
+    .then(s' = { ...s, workUsed: maxRecoveryWork - 2 * cleanupWork + 1 })
+    .then(startDrain).then(interrupt).then(startDrain)
+    .expect(safe and s.phase == "blocked" and s.files == 68 and
+      s.workUsed == maxRecoveryWork - cleanupWork + 1)
   run staleEpochTest = second.then(absent).then(drain(2, s.cut, false))
     .expect(safe and s.phase == "blocked")
   run wrongReplayTest = second.then(owner).then(drain(s.epoch, 8, false))

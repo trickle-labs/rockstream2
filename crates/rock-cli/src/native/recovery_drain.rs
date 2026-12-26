@@ -296,7 +296,7 @@ async fn flush_owner(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::native::LIMITS;
     use futures_util::TryStreamExt;
@@ -373,7 +373,7 @@ mod tests {
         Ok(records)
     }
 
-    struct InterruptedAfterManifest;
+    pub(in crate::native) struct InterruptedAfterManifest;
 
     #[async_trait]
     impl WriterInit for InterruptedAfterManifest {
