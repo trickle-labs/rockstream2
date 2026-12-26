@@ -17,6 +17,11 @@ EXPECTED = [
     '2|10:5.00,50:NULL|5.00|10:34.00,50:5.00|10:5.00,20:3.00,30:4.00,50:NULL',
     '3|10:NULL,50:NULL|NULL|10:16.00,50:5.00|10:NULL,20:3.00,30:4.00,50:NULL',
     '4||NULL||',
+    '5|10:0.00|0.00|10:0.00|10:0.00',
+    '6|10:0.00|0.00|10:0.00|10:0.00,20:2.00',
+    '7|10:1.00,20:2.00|3.00|10:0.00,20:3.00|10:1.00,20:2.00',
+    '8|10:2.00|2.00|10:0.00|10:2.00',
+    '9||NULL||',
 ]
 def cut(i):
     grouped = lambda query: "COALESCE((SELECT string_agg(g::text || ':' || COALESCE(total::text,'NULL'), ',' ORDER BY g) FROM (" + query + ") q),'')"
@@ -30,6 +35,16 @@ commands = [
     'BEGIN;', 'INSERT INTO left_items VALUES (5,50,2);', 'INSERT INTO right_items VALUES (5,NULL,0,5.00);', 'COMMIT;', cut(2),
     'BEGIN;', 'DELETE FROM right_items WHERE k=1 AND amount=2.50;', 'COMMIT;', cut(3),
     'BEGIN;', 'DELETE FROM left_items; DELETE FROM right_items;', 'COMMIT;', cut(4),
+    'BEGIN;',
+    'INSERT INTO left_items VALUES (1,10,9223372036854775806),(1,10,9223372036854775806);',
+    'INSERT INTO right_items VALUES (1,1.00,9223372036854775806,0),(1,-1.00,9223372036854775806,0),(2,2.00,9223372036854775807,3);',
+    'COMMIT;', cut(5),
+    'BEGIN;', 'UPDATE left_items SET k=2,g=20 WHERE ctid=(SELECT ctid FROM left_items WHERE k=1 LIMIT 1);',
+    'COMMIT;', cut(6),
+    'BEGIN;', 'DELETE FROM right_items WHERE amount=-1.00;',
+    'UPDATE right_items SET threshold=9223372036854775806 WHERE k=2;', 'COMMIT;', cut(7),
+    'BEGIN;', 'UPDATE left_items SET k=1,g=10 WHERE k=2;', 'COMMIT;', cut(8),
+    'BEGIN;', 'DELETE FROM left_items; DELETE FROM right_items;', 'COMMIT;', cut(9),
     "SELECT pg_typeof((" + SQL[1] + "))::text;",
 ]
 cargo=['cargo','run','--quiet','--locked','--offline','-p','g1-verify','--example','postjoin_sum_sql_independent']
