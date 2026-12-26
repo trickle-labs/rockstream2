@@ -1278,6 +1278,32 @@ async fn cross_format_isolation_and_warm_locality_proof() -> Outcome<()> {
     Ok(())
 }
 
+async fn reopen_after_updates(
+    db: Db,
+    store: Arc<InMemory>,
+    format: NativeFormat,
+    query: ApplicationQuery,
+) -> Outcome<(Db, State, Engine<'static>)> {
+    let path = if format == NativeFormat::Ms146 {
+        MS146_PATH
+    } else {
+        MS140_PATH
+    };
+    let mut cold = make_engine()?;
+    cold.counters.begin_work();
+    cold.counters.charge_work(subscription::TURN_WORK)?;
+    cold.counters
+        .charge_work(lifecycle::activation_work_for_format(false, format)?)?;
+    cold.counters.charge_read_work(cold.init_work()?)?;
+    recovery_tail::verify_with_work(store.clone(), path, &db.manifest(), &mut cold.counters)
+        .await?
+        .check_definition(Some(query))?;
+    db.close().await?;
+    let db = open_mem(path, store).await?;
+    let resumed = State::restore_mode_ms146(&db, &mut cold, Some(5), format).await?;
+    Ok((db, resumed, cold))
+}
+
 fn repeated_order_updates(end: u64, text: &str) -> Tx {
     let order = |n| Row::O(i64::MIN, i64::MIN, n);
     tx(
@@ -1324,23 +1350,8 @@ async fn escaped_receipt_with_pending_replacement() -> Outcome<()> {
         let updates = repeated_order_updates(2, text);
         append(&db, s.apply_bound(&mut engine, &updates, SOURCE, 2)?).await?;
         drop((s, engine));
-        let mut cold = make_engine()?;
-        cold.counters.begin_work();
-        cold.counters.charge_work(subscription::TURN_WORK)?;
-        cold.counters
-            .charge_work(lifecycle::activation_work(false)?)?;
-        cold.counters.charge_read_work(cold.init_work()?)?;
-        recovery_tail::verify_with_work(
-            store.clone(),
-            MS140_PATH,
-            &db.manifest(),
-            &mut cold.counters,
-        )
-        .await?
-        .check_definition(Some(ApplicationQuery::Left))?;
-        db.close().await?;
-        let db = open_mem(MS140_PATH, store).await?;
-        let mut resumed = State::restore_mode(&db, &mut cold, Some(5)).await?;
+        let (db, mut resumed, mut cold) =
+            reopen_after_updates(db, store, NativeFormat::Legacy, ApplicationQuery::Left).await?;
         assert_eq!(resumed.sequence.0, 2);
         assert_eq!(resumed.read("view")["generation"], 1);
         assert_eq!(
@@ -1373,6 +1384,20 @@ async fn escaped_receipt_with_pending_replacement() -> Outcome<()> {
                 .apply_bound(&mut cold, &updates, SOURCE, 2)?
                 .is_empty()
         );
+        // A rejected attempt discards its private engine.
+        let mut rejected = make_engine()?;
+        let mut check = State::restore_mode(&db, &mut rejected, Some(5)).await?;
+        let mut conflict = updates.clone();
+        conflict.changes[0].note = Some((None, Some("changed".into())));
+        assert_eq!(
+            check
+                .apply_bound(&mut rejected, &conflict, SOURCE, 2)
+                .err()
+                .unwrap()
+                .to_string(),
+            "conflicting replay"
+        );
+        drop((check, rejected));
         let next = tx(
             3,
             vec![Change {
@@ -1385,16 +1410,6 @@ async fn escaped_receipt_with_pending_replacement() -> Outcome<()> {
         assert_eq!(
             resumed.read("sales")["rows"],
             serde_json::json!([[region, 1, "9999"]])
-        );
-        let mut conflict = next;
-        conflict.changes[0].note = Some((None, None));
-        assert_eq!(
-            resumed
-                .apply_bound(&mut cold, &conflict, SOURCE, 2)
-                .err()
-                .unwrap()
-                .to_string(),
-            "conflicting replay"
         );
         db.close().await?;
     }
@@ -1444,11 +1459,14 @@ async fn escaped_receipt_releases_keyed_snapshot_in_the_source_batch() -> Outcom
     append(&db, s.apply_bound(&mut engine, &updates, SOURCE, 2)?).await?;
     assert_eq!(s.status()["status"], "cancelled");
     assert_eq!(count_live_b_keys(&db).await?, 0);
-    recovery_tail::verify(store.clone(), MS146_PATH, &db.manifest()).await?;
-    db.close().await?;
-    let db = open_mem(MS146_PATH, store).await?;
-    let mut cold = make_engine()?;
-    let resumed = State::restore_mode_ms146(&db, &mut cold, Some(5), NativeFormat::Ms146).await?;
+    drop((s, engine));
+    let (db, resumed, _) = reopen_after_updates(
+        db,
+        store,
+        NativeFormat::Ms146,
+        ApplicationQuery::RegionalSales,
+    )
+    .await?;
     assert_eq!(resumed.status()["reason"], "capacity");
     assert_eq!(resumed.read("view")["generation"], 1);
     db.close().await?;
