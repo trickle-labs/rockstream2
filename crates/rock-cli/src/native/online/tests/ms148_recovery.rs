@@ -607,36 +607,73 @@ async fn prefix_history(store: Arc<InMemory>, customers: i64, drain: bool) -> Ou
     assert_eq!((v.seq, v.epoch, v.files), (4, 1, 0));
     assert_eq!(left, 8120 - customers as usize);
     assert_eq!(manifest.writer_epoch(), 1 + u64::from(drain));
+    if drain {
+        let mut engine = entry()?;
+        let result = db::drain(0, "test", &mut engine, Some(5), Some(query)).await;
+        let work = engine.counters.work_spent();
+        eprintln!("prefix customers={customers} drain left={left} spent={work}");
+        assert!(work <= 1_576_650_163);
+        if customers == 64 {
+            return check_failure(
+                store,
+                &manifest,
+                left,
+                true,
+                result.unwrap_err().to_string(),
+            )
+            .await;
+        }
+        result?;
+    }
+    // On the drain control this is an independently authorized third command.
     let mut engine = entry()?;
-    let result = if drain {
-        db::drain(0, "test", &mut engine, Some(5), Some(query)).await
-    } else {
-        let a = open(&mut engine, false).await?;
-        let result = State::restore_overlap_ms146(&a.db, &mut engine, 5, FORMAT).await;
+    let a = open(&mut engine, false).await?;
+    let restored = State::restore_overlap_ms146(&a.db, &mut engine, 5, FORMAT).await;
+    let work = engine.counters.work_spent();
+    eprintln!("prefix customers={customers} stock left={left} spent={work}");
+    assert!(work <= 1_328_380_527);
+    if customers == 64 {
+        let err = restored.err().ok_or("unexpected prefix success")?;
         a.db.close_with_options(slatedb::config::CloseOptions { flush_type: None })
             .await?;
-        result.map(|s| assert_eq!(s.read("view")["rows"], json!([])))
-    };
-    eprintln!(
-        "prefix customers={customers} drain={drain} left={left} spent={} result={result:?}",
-        engine.counters.work_spent()
-    );
-    let metered = if drain { 1_576_650_163 } else { 1_328_380_527 };
-    assert!(engine.counters.work_spent() <= metered && metered + RETRY < MS147_RECOVERY_WORK);
-    if customers == 63 {
-        result?;
-    } else {
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            "missing contribution or full result"
-        );
-        let after = admin.read_manifest(None).await?.unwrap();
-        assert_eq!(after.writer_epoch(), manifest.writer_epoch() + 1);
-        assert_eq!(after.last_l0_seq(), manifest.last_l0_seq());
-        let (v, remaining) =
-            recovery_tail::verify_with_versions(store, MS147_PATH, &after, None).await?;
-        assert_eq!((v.seq, remaining), (4, left));
-        assert_eq!(v.ownerless_fences, u64::from(!drain));
+        return check_failure(store, &manifest, left, false, err.to_string()).await;
     }
+    let mut s = restored?;
+    assert_eq!(s.cut, SourceEnd(2));
+    assert_eq!(s.read("view")["rows"], json!([]));
+    activate(&a, &mut s, &mut engine, work).await?;
+    assert!(a.admit_ms147_ordinary_data()?);
+    subscription::barrier(&a).await?;
+    // Remove the NULL witness and 31 customers atomically. Exactly 32 remain.
+    let changes = (33..=63)
+        .map(|i| del(Row::C(i, format!("r{i}"))))
+        .chain([del(Row::O(100, 0, 2))])
+        .collect();
+    let batch = s.apply_bound(&mut engine, &tx(3, changes), SOURCE, 1)?;
+    a.commit_with_wal_rows(batch, BatchKind::Data, s.batch_rows(), s.wal_rows())
+        .await?;
+    let mut regions: Vec<_> = (1..=32).map(|i| format!("r{i}")).collect();
+    regions.sort();
+    let expected: Vec<_> = regions.iter().map(|r| json!([[r], 1])).collect();
+    assert_eq!(s.read("view")["rows"], json!(expected));
+    finish(a, store).await
+}
+
+async fn check_failure(
+    store: Arc<InMemory>,
+    manifest: &VersionedManifest,
+    left: usize,
+    drain: bool,
+    err: String,
+) -> Outcome<()> {
+    assert_eq!(err, "missing contribution or full result");
+    let admin = Admin::builder(MS147_PATH.to_owned(), store.clone()).build();
+    let after = admin.read_manifest(None).await?.unwrap();
+    assert_eq!(after.writer_epoch(), manifest.writer_epoch() + 1);
+    assert_eq!(after.last_l0_seq(), manifest.last_l0_seq());
+    let (v, remaining) =
+        recovery_tail::verify_with_versions(store, MS147_PATH, &after, None).await?;
+    assert_eq!((v.seq, remaining), (4, left));
+    assert_eq!(v.ownerless_fences, u64::from(!drain));
     Ok(())
 }
