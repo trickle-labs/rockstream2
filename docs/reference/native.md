@@ -286,9 +286,9 @@ previous acknowledged end. A lost acknowledgement can be retried with the
 same request number and token. A pending acknowledgement makes no durable
 promise. Resolve it before consuming the next unit. On `RS_CURSOR_EXPIRED`
 (SQLSTATE `55000`) register a new snapshot. If a renewal reply was
-lost, ask for `status` on the same generation first. For an authorized slot,
-the expiry error on `status` includes `generation` and the last committed
-`request`. Register with that generation and the next request number.
+lost, ask for `status` on the same generation first. With uninterrupted
+authorization, the expiry error on `status` includes `generation` and the last
+committed `request`. Register with that generation and the next request number.
 Expired cursors cannot pull frames. At the upper, `current` means no successor
 yet and `end` means the stream has been sealed by drop.
 

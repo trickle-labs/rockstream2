@@ -342,12 +342,14 @@ def _cold_inspection(run, base, proof, state):
     return value
 
 
-def _expired(value, *, last):
-    if (type(value) is not dict
-            or set(value) != {'error', 'sqlstate', 'last', 'earliest', 'resnapshot'}
-            or value['error'] != 'RS_CURSOR_EXPIRED' or value['sqlstate'] != '55000'
-            or value['last'] != last or value['resnapshot'] is not True
-            or (value['earliest'] is not None and type(value['earliest']) is not int)):
+def _expired(value, *, last, status=False):
+    # The sole subscriber acknowledged through the head, trimming all older positions.
+    expected = {'error': 'RS_CURSOR_EXPIRED', 'sqlstate': '55000', 'last': last,
+                'earliest': last, 'resnapshot': True}
+    if status:
+        expected.update(generation=1, request=5)
+    if (type(value) is not dict or value != expected
+            or any(type(value[k]) is not type(v) for k, v in expected.items())):
         raise AssertionError('expiry response differs from the protocol contract')
 
 
@@ -540,13 +542,7 @@ def exercise(run, base, proof, case):
                     _wait_until_ms(run, expiry_wait_ms)
                     if _supervised_ms(run) < expiry_wait_ms:
                         raise AssertionError('expiry wait ended early')
-                    status = sub.status(ask)
-                    if (type(status) is not dict or type(status.get('generation')) is not int
-                            or type(status.get('request')) is not int
-                            or status['generation'] != 1 or status['request'] != 5):
-                        raise AssertionError('expired status lost the last committed request')
-                    _expired({k: v for k, v in status.items() if k not in ('generation', 'request')},
-                             last=boundary(follow)[0])
+                    _expired(sub.status(ask), last=boundary(follow)[0], status=True)
                     _expired(sub.mutate(ask, 'renew'), last=boundary(follow)[0])
                     _expired(sub.pull(ask, sub.ack_token), last=boundary(follow)[0])
                     old_token = sub.ack_token

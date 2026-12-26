@@ -181,10 +181,9 @@ class FakeRun(SourceRun):
         return value
 
     def expired_result(self, slot):
-        now = self.clock.now_ms
         last = slot['cursor'] if slot['acknowledged'] else None
         return {'error': 'RS_CURSOR_EXPIRED', 'sqlstate': '55000', 'last': last,
-                'earliest': self.history[0]['sequence'], 'resnapshot': True}
+                'earliest': self.sequence, 'resnapshot': True}
 
     def is_expired(self, slot):
         if slot['status'] == 'Expired':
@@ -505,7 +504,7 @@ class FaultScheduleTests(unittest.TestCase):
                 result.pop('request')
             return result
         with patch.object(FakeRun, 'app', lose_request):
-            with self.assertRaisesRegex(AssertionError, 'last committed request'):
+            with self.assertRaisesRegex(AssertionError, 'expiry response'):
                 self.run_case('expiry-renew-replay')
 
     def test_renewal_replay_expiry_and_resnapshot(self):

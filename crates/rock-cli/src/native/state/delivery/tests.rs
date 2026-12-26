@@ -341,8 +341,9 @@ fn capacity_cancel_then_ack_keeps_the_responsive_slot_at_lag_three() -> Outcome<
         "the acknowledged consumer retains its next pull"
     );
     assert_eq!(
-        command(&mut s, "sub 1 1 0 status", subscription::now()?, false,)?["error"],
-        "RS_CURSOR_EXPIRED",
+        command(&mut s, "sub 1 1 0 status", subscription::now()?, false)?,
+        json!({"error":"RS_CURSOR_EXPIRED","sqlstate":"55000","last":null,
+               "earliest":2,"resnapshot":true,"generation":1,"request":1}),
         "the disconnected consumer alone exceeds lag three"
     );
     Ok(())
