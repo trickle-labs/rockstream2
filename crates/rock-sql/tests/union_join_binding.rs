@@ -128,6 +128,15 @@ fn aliases_ambiguity_and_unsupported_shapes_are_checked() {
     );
     let quoted = "SELECT COUNT(\"U\".v) FROM (SELECT k, v FROM r UNION ALL SELECT k, v FROM s) AS \"U\" JOIN r AS t ON \"U\".k = t.k";
     assert!(bind_join(quoted, &rel).is_ok());
+    let join = |key: &str| {
+        let sql = format!(
+            "SELECT COUNT(u.current_schema) FROM (SELECT k AS current_schema FROM r UNION ALL SELECT k FROM s) u JOIN r t ON ({key}) = t.k"
+        );
+        bind_join(&sql, &rel)
+    };
+    assert_eq!(join("Current_Schema"), Err(BindError::Unsupported));
+    assert!(join("\"current_schema\"").is_ok());
+    assert!(join("u.current_schema").is_ok());
 }
 
 #[test]

@@ -1080,18 +1080,32 @@ fn ident(name: &Ident) -> Result<String, BindError> {
     })
 }
 
+fn unqualified_column_name(name: &Ident) -> Result<String, BindError> {
+    let folded = ident(name)?;
+    // sqlparser 0.64 leaves these PostgreSQL session expressions as identifiers.
+    if name.quote_style.is_none()
+        && matches!(
+            folded.as_str(),
+            "current_role" | "current_schema" | "system_user"
+        )
+    {
+        return Err(BindError::Unsupported);
+    }
+    Ok(folded)
+}
+
 fn expression(
     expr: &SqlExpr,
     schema: &Schema,
     qualifier: &str,
 ) -> Result<(Expr, Option<LogicalType>), BindError> {
     match expr {
-        SqlExpr::Identifier(name) => column(name, schema),
+        SqlExpr::Identifier(name) => column(unqualified_column_name(name)?, schema),
         SqlExpr::CompoundIdentifier(names) if names.len() == 2 => {
             if ident(&names[0])? != qualifier {
                 return Err(BindError::UnknownRelation);
             }
-            column(&names[1], schema)
+            column(ident(&names[1])?, schema)
         }
         SqlExpr::Value(value) => match &value.value {
             SqlValue::Number(number, false) => {
@@ -1196,8 +1210,7 @@ fn expression(
     }
 }
 
-fn column(name: &Ident, schema: &Schema) -> Result<(Expr, Option<LogicalType>), BindError> {
-    let name = ident(name)?;
+fn column(name: String, schema: &Schema) -> Result<(Expr, Option<LogicalType>), BindError> {
     let mut fields = schema.fields().iter().filter(|field| field.name == name);
     let field = fields
         .next()
@@ -1270,7 +1283,7 @@ fn table_reference(factor: &TableFactor) -> Result<(String, String), BindError> 
 
 fn join_column<'a>(expr: &SqlExpr, columns: &'a [JoinColumn]) -> Result<&'a JoinColumn, BindError> {
     let (qualifier, name) = match expr {
-        SqlExpr::Identifier(name) => (None, ident(name)?),
+        SqlExpr::Identifier(name) => (None, unqualified_column_name(name)?),
         SqlExpr::CompoundIdentifier(parts) if parts.len() == 2 => {
             (Some(ident(&parts[0])?), ident(&parts[1])?)
         }
