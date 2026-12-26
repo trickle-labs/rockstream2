@@ -700,3 +700,165 @@ fn lifecycle_turns_retire_expired_copies_without_a_source_write() -> Outcome<()>
     }
     Ok(())
 }
+
+#[test]
+fn ms147_delivery_targets_1024_rows_and_three_way_hmac_domain_isolation() -> Outcome<()> {
+    subscription::test_key();
+    let (plan, schemas) = crate::w1g_profile()?;
+    let make_ms147_engine = || Engine {
+        sales: JoinCountEngine::new(&plan, crate::native::MS147_LIMITS).unwrap(),
+        filtered: Some(JoinCountEngine::new(&plan, crate::native::MS147_LIMITS).unwrap()),
+        schemas: schemas.clone(),
+        counters: crate::native::counters::Counters::with_work_budget(
+            crate::native::MS147_AGGREGATE_LIMITS.work,
+        ),
+    };
+    let rows_1024: Vec<Change> = (0..1_008)
+        .map(|id| Change {
+            old: None,
+            new: Some(Row::C(id, format!("R{:031}", id % 16))),
+            note: None,
+        })
+        .chain((0..16).map(|id| Change {
+            old: None,
+            new: Some(Row::O(10_000 + id, id, 2)),
+            note: None,
+        }))
+        .collect();
+
+    // 1. Target::Sales, Target::Group (using b'O' order_images range scan), and Target::View
+    // all admit 1,024 source rows on MS-147 while preserving bounded position/page output.
+    for target in [Target::Sales, Target::Group, Target::View] {
+        let mut engine = make_ms147_engine();
+        let mut state = State::new_overlap(SOURCE.into(), 5);
+        state.init_application(rock_sql::ApplicationQuery::Semi);
+        state.delivery = Some(Delivery {
+            installation: "test".into(),
+            revision: 0,
+            ms: 0,
+            target,
+            query: rock_sql::ApplicationQuery::Semi.id(),
+            grants: Default::default(),
+            slots: Default::default(),
+            pin: Default::default(),
+            history: Vec::with_capacity(4),
+        });
+        state.init_ms147()?;
+        state.apply(
+            &mut engine,
+            &Tx {
+                xid: 0,
+                lsn: SourceEnd(1),
+                bytes: 0,
+                changes: rows_1024.clone(),
+            },
+        )?;
+        assert_eq!(state.source_rows(), 1_024);
+        if target == Target::View {
+            use crate::native::state::lifecycle::Control;
+            state.select(Control::Build(1, 0, SourceEnd(1)), 1)?;
+            assert!(state.run_step(1, true)?);
+            state.select(Control::Activate(1, SourceEnd(1)), 1)?;
+        }
+        let selected = Output::select(&state, target)?;
+        selected.validate(target)?;
+        assert!(selected.page(None, 1)?.is_some());
+    }
+
+    // Target::Group still enforces its 32-position cap (17 orders + 17 balances = 34 > 32)
+    // even though MS-147 allows up to 32 orders at the source layer.
+    {
+        let mut engine = make_ms147_engine();
+        let mut state = State::new_overlap(SOURCE.into(), 5);
+        state.init_application(rock_sql::ApplicationQuery::Semi);
+        state.delivery = Some(Delivery {
+            installation: "test".into(),
+            revision: 0,
+            ms: 0,
+            target: Target::Sales,
+            query: rock_sql::ApplicationQuery::Semi.id(),
+            grants: Default::default(),
+            slots: Default::default(),
+            pin: Default::default(),
+            history: Vec::with_capacity(4),
+        });
+        state.init_ms147()?;
+        let over_group: Vec<Change> = (0..1_007)
+            .map(|id| Change {
+                old: None,
+                new: Some(Row::C(id, format!("R{:031}", id % 16))),
+                note: None,
+            })
+            .chain((0..17).map(|id| Change {
+                old: None,
+                new: Some(Row::O(10_000 + id, id, 2)),
+                note: None,
+            }))
+            .collect();
+        state.apply(
+            &mut engine,
+            &Tx {
+                xid: 0,
+                lsn: SourceEnd(1),
+                bytes: 0,
+                changes: over_group,
+            },
+        )?;
+        assert!(Output::select(&state, Target::Group).is_err());
+    }
+
+    // 2. Delivery Session binding and cursor tokens are 3-way isolated across Legacy / Ms146 / Ms147.
+    let mut bindings = Vec::new();
+    let mut cursors = Vec::new();
+    for format in [
+        crate::native::NativeFormat::Legacy,
+        crate::native::NativeFormat::Ms146,
+        crate::native::NativeFormat::Ms147,
+    ] {
+        let mut engine = make_ms147_engine();
+        let mut state = State::new_overlap(SOURCE.into(), 5);
+        state.init_application(rock_sql::ApplicationQuery::Semi);
+        state.init_delivery("test")?;
+        match format {
+            crate::native::NativeFormat::Legacy => {}
+            crate::native::NativeFormat::Ms146 => state.init_ms146()?,
+            crate::native::NativeFormat::Ms147 => state.init_ms147()?,
+        }
+        state.apply(
+            &mut engine,
+            &Tx {
+                xid: 0,
+                lsn: SourceEnd(1),
+                bytes: 0,
+                changes: vec![
+                    Change {
+                        old: None,
+                        new: Some(Row::C(1, "North".into())),
+                        note: None,
+                    },
+                    Change {
+                        old: None,
+                        new: Some(Row::O(1, 1, 50)),
+                        note: None,
+                    },
+                ],
+            },
+        )?;
+        let now = subscription::now()?;
+        command(&mut state, "grant 0 1 1", now, true)?;
+        let reg = command(&mut state, "sub 0 0 1 register", now, true)?;
+        let binding = reg["binding"].as_str().ok_or("missing binding")?.to_owned();
+        let token = reg["token"].as_str().ok_or("missing token")?.to_owned();
+        let pull = command(&mut state, &format!("sub 0 1 0 pull {token}"), now, false)?;
+        assert_eq!(pull["binding"], json!(binding));
+        bindings.push(binding);
+        cursors.push(token);
+    }
+    assert_ne!(bindings[0], bindings[1]);
+    assert_ne!(bindings[0], bindings[2]);
+    assert_ne!(bindings[1], bindings[2]);
+    assert_ne!(cursors[0], cursors[1]);
+    assert_ne!(cursors[0], cursors[2]);
+    assert_ne!(cursors[1], cursors[2]);
+    Ok(())
+}

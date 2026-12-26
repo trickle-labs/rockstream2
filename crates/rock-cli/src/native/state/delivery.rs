@@ -254,7 +254,7 @@ impl State {
 
     pub(in crate::native) fn advance_delivery(&mut self, ms: u64) -> Outcome<()> {
         let d = self.delivery.as_ref().ok_or("missing delivery state")?;
-        if self.images.len() > 32 {
+        if self.images.len() > self.source_limit() {
             return Err("delivery image capacity".into());
         }
         if self.target_sealed() {
@@ -299,7 +299,7 @@ impl State {
 
     pub(in crate::native) fn verify_delivery_output(&self) -> Outcome<()> {
         let d = self.delivery.as_ref().ok_or("missing delivery")?;
-        if self.images.len() > 32
+        if self.images.len() > self.source_limit()
             || !self.target_sealed() && d.head()?.rows != Output::select(self, d.target)?
         {
             return Err("delivery result mismatch".into());

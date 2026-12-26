@@ -21,6 +21,18 @@ const MAX_BYTES: u64 = 48 << 20;
 const MAX_WAL_BYTES: u64 = 1 << 20;
 // Three external indexed maps, the head, catalog and owner.
 pub(super) const MAX_BATCH_ROWS: usize = 3 * MAX_ROWS + 3;
+pub(super) const MS147_MAX_BATCH_ROWS: usize = 1_185;
+pub(super) const MS147_MAX_CAPTURE_ROWS: usize = 2_114;
+pub(super) const MS147_MAX_SURVIVING_HEADS: usize = 128;
+pub(super) const MS147_MAX_ORDINARY_DATA_VERSIONS: usize = 129;
+
+pub(super) fn prefix_max_batch_rows(prefix: &str) -> usize {
+    if prefix.starts_with("ms147-v1/") {
+        MS147_MAX_BATCH_ROWS
+    } else {
+        MAX_BATCH_ROWS
+    }
+}
 // Rust 1.100.1 B-trees have at most three levels and eleven comparisons per level here.
 const MAX_HEAD_COMPARE_STEPS: usize = 33;
 const MAX_LEGACY_HEAD_MAP_ITEMS: usize = 4 * MAX_ROWS;
@@ -35,8 +47,18 @@ const MAX_HEAD_MISC_WORK: usize = MAX_BATCH_ROWS * MAX_HEAD_COMPARE_STEPS * 9
     + 2 * MAX_TX_CHANGES * MAX_HEAD_COMPARE_STEPS * (9 + 16)
     + MAX_TX_CHANGES * 512
     + 10_000;
+const MS147_HEAD_COMPARE_STEPS: usize = 44;
+const MS147_HEAD_MISC_WORK: usize = MS147_MAX_BATCH_ROWS * MS147_HEAD_COMPARE_STEPS * 9
+    + 2 * MAX_TX_CHANGES * MS147_HEAD_COMPARE_STEPS * (9 + 16)
+    + MAX_TX_CHANGES * 512
+    + 10_000;
+// Sequence-1 SeedReceipt verification sorts, canonical-encodes and SHA-256 hashes up to 1,024 rows / 64 KiB.
+const MS147_SEED_CHECK_WORK: usize = super::state::MS147_SOURCE_ROWS * MS147_HEAD_COMPARE_STEPS * 9
+    + 16 * super::state::MS147_SOURCE_BYTES;
 const MAX_BATCH_COMPARE_STEPS: usize =
     11 * (usize::BITS - (MAX_BATCH_ROWS - 1).leading_zeros()) as usize;
+const MS147_MAX_BATCH_COMPARE_STEPS: usize =
+    11 * (usize::BITS - (MS147_MAX_BATCH_ROWS - 1).leading_zeros()) as usize;
 const MAX_BINDING_COMPARE_STEPS: usize = 11 * (usize::BITS - 256usize.leading_zeros()) as usize;
 const MAX_BINDING_VALIDATE_WORK: usize = 256 * MAX_BINDING_COMPARE_STEPS * 48 + 20_000;
 // Rust 1.100.1 B=6 nodes split at most once per level; 48 bytes bounds one
@@ -47,7 +69,7 @@ const MAX_BINDING_VALIDATE_WORK: usize = 256 * MAX_BINDING_COMPARE_STEPS * 48 + 
 const MAX_VERSIONS: usize = MAX_BATCH_ROWS * MAX_OBJECTS;
 // A (key, sequence, flag) entry including its key and B-tree slack
 // fits 256 bytes. Reserve 2 MiB inside online recovery workspace.
-const ONLINE_VERSIONS: usize = 8192;
+pub(super) const ONLINE_VERSIONS: usize = 8192;
 pub(super) type Images = BTreeMap<Vec<u8>, Vec<u8>>;
 
 struct HeadMapItems(usize);
@@ -224,10 +246,24 @@ fn count_head_maps(bytes: &[u8]) -> Outcome<usize> {
     Ok(count)
 }
 
+#[cfg(test)]
 fn head_recovery_work(bytes: usize, entries: usize) -> Outcome<usize> {
+    head_recovery_work_for_format(bytes, entries, super::NativeFormat::Legacy)
+}
+
+fn head_recovery_work_for_format(
+    bytes: usize,
+    entries: usize,
+    format: super::NativeFormat,
+) -> Outcome<usize> {
     if bytes > MAX_OVERLAP_HEAD || entries > MAX_HEAD_MAP_ITEMS {
         return Err("oversized WAL head".into());
     }
+    let misc = if format == super::NativeFormat::Ms147 {
+        MS147_HEAD_MISC_WORK
+    } else {
+        MAX_HEAD_MISC_WORK
+    };
     // At most 12 byte units cover the post-count phases: parse plus UTF-8 and
     // escaped scratch, owned string copies, canonical output and its growth,
     // output comparison, and source/boundary validation or error positioning.
@@ -240,7 +276,7 @@ fn head_recovery_work(bytes: usize, entries: usize) -> Outcome<usize> {
                 .checked_mul(MAX_HEAD_ENTRY_WORK)
                 .and_then(|m| n.checked_add(m))
         })
-        .and_then(|n| n.checked_add(MAX_HEAD_MISC_WORK))
+        .and_then(|n| n.checked_add(misc))
         .ok_or_else(|| "head work overflow".into())
 }
 
@@ -250,12 +286,18 @@ fn head_recovery_work(bytes: usize, entries: usize) -> Outcome<usize> {
 const GROUP_WORK: usize = 3 * 5 * 8192;
 
 fn delivery_recovery_work(path: &str, bytes: usize) -> Outcome<usize> {
-    let work = if path.starts_with("ms140-v2/direct-") || path.starts_with("ms146-v1/direct-") {
+    let work = if path.starts_with("ms140-v2/direct-")
+        || path.starts_with("ms146-v1/direct-")
+        || path.starts_with("ms147-v1/direct-")
+    {
         GROUP_WORK + super::state::direct::RECEIPT_WORK
     } else {
         GROUP_WORK
     };
-    if installation_suffix(path, "ms140-v2/") || installation_suffix(path, "ms146-v1/") {
+    if installation_suffix(path, "ms140-v2/")
+        || installation_suffix(path, "ms146-v1/")
+        || installation_suffix(path, "ms147-v1/")
+    {
         work.checked_add(
             bytes
                 .checked_mul(5)
@@ -276,12 +318,27 @@ fn head_match_work(previous: usize, current: usize, seed: bool) -> Outcome<usize
         .ok_or_else(|| "head comparison work overflow".into())
 }
 
+#[cfg(test)]
 fn record_recovery_work(
     key_bytes: usize,
     value_bytes: usize,
     versions_seen: usize,
 ) -> Outcome<usize> {
-    let tree_work = version_entry_work(key_bytes, versions_seen)?;
+    record_recovery_work_for_format(
+        key_bytes,
+        value_bytes,
+        versions_seen,
+        super::NativeFormat::Legacy,
+    )
+}
+
+fn record_recovery_work_for_format(
+    key_bytes: usize,
+    value_bytes: usize,
+    versions_seen: usize,
+    format: super::NativeFormat,
+) -> Outcome<usize> {
+    let tree_work = version_entry_work_for_format(key_bytes, versions_seen, format)?;
     key_bytes
         .checked_add(value_bytes)
         .and_then(|n| n.checked_mul(5))
@@ -290,7 +347,16 @@ fn record_recovery_work(
         .ok_or_else(|| "record work overflow".into())
 }
 
+#[cfg(test)]
 fn version_entry_work(key_bytes: usize, versions_seen: usize) -> Outcome<usize> {
+    version_entry_work_for_format(key_bytes, versions_seen, super::NativeFormat::Legacy)
+}
+
+fn version_entry_work_for_format(
+    key_bytes: usize,
+    versions_seen: usize,
+    format: super::NativeFormat,
+) -> Outcome<usize> {
     let tree_work = version_tree_work(versions_seen)?;
     let compare_steps = u32::BITS
         .checked_sub(u32::try_from(versions_seen)?.leading_zeros())
@@ -299,12 +365,17 @@ fn version_entry_work(key_bytes: usize, versions_seen: usize) -> Outcome<usize> 
         .max(1)
         .checked_mul(11)
         .ok_or("record work overflow")?;
+    let batch_steps = if format == super::NativeFormat::Ms147 {
+        MS147_MAX_BATCH_COMPARE_STEPS
+    } else {
+        MAX_BATCH_COMPARE_STEPS
+    };
     key_bytes
         .checked_add(8)
         .and_then(|k| k.checked_mul(compare_steps))
         .and_then(|n| {
             key_bytes
-                .checked_mul(MAX_BATCH_COMPARE_STEPS)
+                .checked_mul(batch_steps)
                 .and_then(|m| n.checked_add(m))
         })
         .and_then(|n| n.checked_add(tree_work))
@@ -356,15 +427,17 @@ fn check_record(key: &[u8], bytes: usize, ms146: bool) -> Outcome<()> {
 }
 
 // After State::restore_mode and before advancing the owner, under exclusion.
-pub(super) async fn capture(db: &slatedb::Db, ms146: bool) -> Outcome<Images> {
+pub(super) async fn capture(db: &slatedb::Db, format: super::NativeFormat) -> Outcome<Images> {
     let mut scan = db.scan(..).await?;
     let mut expected = Images::new();
+    let max_rows = format.max_capture_rows();
+    let keyed = format.keyed();
     while let Some(row) = scan.next().await? {
         if row.key == b"owner"[..] {
             continue;
         }
-        check_record(&row.key, row.value.len(), ms146)?;
-        if expected.len() >= MAX_BATCH_ROWS - 1
+        check_record(&row.key, row.value.len(), keyed)?;
+        if expected.len() >= max_rows
             || row.expire_ts.is_some()
             || expected
                 .insert(row.key.to_vec(), row.value.to_vec())
@@ -535,6 +608,7 @@ fn charge_record(
     row: &RowEntry,
     versions_seen: usize,
 ) -> Outcome<()> {
+    let format = path_format(path)?;
     if row.key == b"0head"[..] {
         match &row.value {
             ValueDeletable::Value(value) => {
@@ -545,12 +619,12 @@ fn charge_record(
                     counters.charge_read_work(head_preflight_work(value.len())?)?;
                 }
                 if online_path(path)? {
-                    let ms146 = ms146_path(path)?;
+                    let ms146 = format.keyed();
                     if let Some(counters) = work.as_deref_mut() {
                         counters.charge_read_work(head_preflight_work(value.len())?)?;
                         counters.charge_read_work(delivery_recovery_work(path, value.len())?)?;
                     }
-                    super::state::lifecycle::preflight::preflight(value, ms146)?;
+                    super::state::lifecycle::preflight::preflight(value, format)?;
                     if let Some(counters) = work.as_deref_mut() {
                         // Reverse up to 32 changes on 32 images and reconstruct up to 32 counts.
                         counters.charge_read_work(128 * MAX_HEAD_ENTRY_WORK + 32 * 32 * 32)?;
@@ -558,30 +632,43 @@ fn charge_record(
                             // Verification also deduplicates up to 32 projected keys.
                             counters.charge_read_work(32 * MAX_HEAD_ENTRY_WORK)?;
                         }
+                        if format == super::NativeFormat::Ms147 && row.seq == 1 {
+                            counters.charge_read_work(MS147_SEED_CHECK_WORK)?;
+                        }
                     }
                 }
                 let entries = count_head_maps(value)?;
                 check_head_map_count(path, entries)?;
                 if let Some(counters) = work.as_deref_mut() {
-                    counters.charge_read_work(head_recovery_work(value.len(), entries)?)?;
-                    counters.charge_read_work(version_entry_work(row.key.len(), versions_seen)?)?;
+                    counters.charge_read_work(head_recovery_work_for_format(
+                        value.len(),
+                        entries,
+                        format,
+                    )?)?;
+                    counters.charge_read_work(version_entry_work_for_format(
+                        row.key.len(),
+                        versions_seen,
+                        format,
+                    )?)?;
                 }
             }
             _ => {
                 if let Some(counters) = work.as_deref_mut() {
-                    counters.charge_read_work(record_recovery_work(
+                    counters.charge_read_work(record_recovery_work_for_format(
                         row.key.len(),
                         row.value.len(),
                         versions_seen,
+                        format,
                     )?)?;
                 }
             }
         }
     } else if let Some(counters) = work.as_deref_mut() {
-        counters.charge_read_work(record_recovery_work(
+        counters.charge_read_work(record_recovery_work_for_format(
             row.key.len(),
             row.value.len(),
             versions_seen,
+            format,
         )?)?;
     }
     Ok(())
@@ -600,7 +687,10 @@ async fn selected(
 ) -> Outcome<Selected> {
     let mut versions = Versions::default();
     let online = online_path(path)?;
-    let ms146 = ms146_path(path)?;
+    let format = path_format(path)?;
+    let ms146 = format.keyed();
+    let max_batch_rows = format.max_batch_rows();
+    let max_snapshot_rows = format.online_source_rows();
     let limit = if online {
         ONLINE_VERSIONS
     } else {
@@ -665,6 +755,12 @@ async fn selected(
                         // SST. A later compatible head cannot mask a mixed
                         // MS-110/MS-120 store history.
                         if online_path(path)? {
+                            if format == super::NativeFormat::Ms147
+                                && !heads.contains_key(&row.seq)
+                                && heads.len() >= MS147_MAX_SURVIVING_HEADS
+                            {
+                                return Err("selected head capacity".into());
+                            }
                             head_space = head_space
                                 .checked_sub(row.value.len())
                                 .ok_or("selected head space")?;
@@ -696,7 +792,7 @@ async fn selected(
                             return Err("selected snapshot history capacity".into());
                         }
                         let mut slot = snapshot_meta.get(&row.seq).copied();
-                        record_snapshot_op(&mut slot, &row)?;
+                        record_snapshot_op(&mut slot, &row, max_snapshot_rows)?;
                         if let Some(op) = slot {
                             snapshot_meta.insert(row.seq, op);
                         }
@@ -705,7 +801,7 @@ async fn selected(
                     }
                 }
                 if row.seq == manifest.last_l0_seq() {
-                    if batch.len() == MAX_BATCH_ROWS {
+                    if batch.len() == max_batch_rows {
                         return Err("selected batch capacity".into());
                     }
                     batch.push(row);
@@ -738,7 +834,13 @@ async fn selected(
             return Err("mixed selected control".into());
         }
         if ms146 {
-            check_surviving_head_snapshot(&head, row.seq, source, snapshot_meta.get(&row.seq))?;
+            check_surviving_head_snapshot(
+                &head,
+                row.seq,
+                source,
+                snapshot_meta.get(&row.seq),
+                max_snapshot_rows,
+            )?;
         }
         if let Some(prior) = previous.as_ref() {
             if let Some(counters) = work.as_deref_mut() {
@@ -798,7 +900,11 @@ struct SnapshotOp {
     tombstones: usize,
 }
 
-fn record_snapshot_op(slot: &mut Option<SnapshotOp>, row: &RowEntry) -> Outcome<()> {
+fn record_snapshot_op(
+    slot: &mut Option<SnapshotOp>,
+    row: &RowEntry,
+    max_rows: usize,
+) -> Outcome<()> {
     let (op_id, _) = super::state::lifecycle::decode_snapshot_key(row.key.as_ref())
         .ok_or("invalid WAL snapshot key")?;
     if op_id == 0 {
@@ -821,7 +927,7 @@ fn record_snapshot_op(slot: &mut Option<SnapshotOp>, row: &RowEntry) -> Outcome<
             .tombstones
             .checked_add(1)
             .ok_or("snapshot tombstone overflow")?;
-        if entry.tombstones > super::state::lifecycle::ROWS {
+        if entry.tombstones > max_rows {
             return Err("snapshot tombstone capacity".into());
         }
     } else {
@@ -829,7 +935,7 @@ fn record_snapshot_op(slot: &mut Option<SnapshotOp>, row: &RowEntry) -> Outcome<
             return Err("mixed snapshot puts and tombstones".into());
         }
         entry.puts = entry.puts.checked_add(1).ok_or("snapshot put overflow")?;
-        if entry.puts > super::state::lifecycle::ROWS {
+        if entry.puts > max_rows {
             return Err("snapshot put capacity".into());
         }
     }
@@ -837,12 +943,13 @@ fn record_snapshot_op(slot: &mut Option<SnapshotOp>, row: &RowEntry) -> Outcome<
 }
 
 // Exhaustive 4-way check over (before_pending, now_pending) for a surviving
-// ms146-v1/ 0head@seq inside selected().
+// keyed 0head@seq inside selected().
 fn check_surviving_head_snapshot(
     head: &State,
     seq: u64,
     source: u64,
     meta: Option<&SnapshotOp>,
+    max_rows: usize,
 ) -> Outcome<()> {
     let Some((before_pending, now_pending, op_id, snapshot_count, tail_empty, inline_cancel)) =
         head.lifecycle_transition_state()
@@ -879,7 +986,7 @@ fn check_surviving_head_snapshot(
                 && (op.op_id != op_id
                     || op.puts != 0
                     || op.tombstones == 0
-                    || op.tombstones > super::state::lifecycle::ROWS)
+                    || op.tombstones > max_rows)
             {
                 return Err("mismatched selected snapshot tombstones".into());
             }
@@ -921,9 +1028,13 @@ fn installation(path: &str) -> Outcome<&str> {
         .or_else(|| path.strip_prefix("ms130-v1/"))
         .or_else(|| path.strip_prefix("ms140-v2/"))
         .or_else(|| path.strip_prefix("ms146-v1/"))
+        .or_else(|| path.strip_prefix("ms147-v1/"))
         .filter(|installation| !installation.is_empty() && !installation.contains('/'))
         .ok_or("wrong store identity")?;
-    if path.starts_with("ms140-v2/direct-") || path.starts_with("ms146-v1/direct-") {
+    if path.starts_with("ms140-v2/direct-")
+        || path.starts_with("ms146-v1/direct-")
+        || path.starts_with("ms147-v1/direct-")
+    {
         return value
             .strip_prefix("direct-")
             .filter(|installation| !installation.is_empty())
@@ -932,12 +1043,14 @@ fn installation(path: &str) -> Outcome<&str> {
     Ok(value)
 }
 
-pub(super) fn ms146_path(path: &str) -> Outcome<bool> {
-    if installation_suffix(path, "ms146-v1/") {
-        Ok(true)
+pub(super) fn path_format(path: &str) -> Outcome<super::NativeFormat> {
+    if installation_suffix(path, "ms147-v1/") {
+        Ok(super::NativeFormat::Ms147)
+    } else if installation_suffix(path, "ms146-v1/") {
+        Ok(super::NativeFormat::Ms146)
     } else {
         let _ = online_path(path)?;
-        Ok(false)
+        Ok(super::NativeFormat::Legacy)
     }
 }
 
@@ -948,6 +1061,7 @@ fn online_path(path: &str) -> Outcome<bool> {
         || installation_suffix(path, "ms130-v1/")
         || installation_suffix(path, "ms140-v2/")
         || installation_suffix(path, "ms146-v1/")
+        || installation_suffix(path, "ms147-v1/")
     {
         Ok(true)
     } else {
@@ -980,12 +1094,15 @@ fn decode_head(path: &str, row: &RowEntry) -> Outcome<([usize; 3], Box<State>)> 
     let (mut state, sizes): (State, [usize; 3]) = canonical(value)?;
     state.verify_seal(sizes)?;
     let online_path = online_path(path)?;
-    let ms146 = ms146_path(path)?;
+    let format = path_format(path)?;
+    let ms146 = format.keyed();
     let application_path = path.starts_with("ms130-v1/") || path.starts_with("ms140-v2/") || ms146;
     let delivering_path = path.starts_with("ms140-v2/") || ms146;
-    let direct_path = path.starts_with("ms140-v2/direct-") || path.starts_with("ms146-v1/direct-");
+    let direct_path = path.starts_with("ms140-v2/direct-")
+        || path.starts_with("ms146-v1/direct-")
+        || path.starts_with("ms147-v1/direct-");
     if state.online() != online_path
-        || state.ms146() != ms146
+        || state.format()? != format
         || state.application_query().is_some() != application_path
         || state.delivering() != delivering_path
         || path.starts_with("ms130-v1/")
@@ -1012,12 +1129,23 @@ fn decode_head(path: &str, row: &RowEntry) -> Outcome<([usize; 3], Box<State>)> 
     if state.delivering() {
         state.validate_delivery(installation(path)?, super::subscription::target())?;
     }
-    if state.sequence.0 == 1 && state.receipt_changes().len() != sizes[0] {
-        return Err("WAL snapshot count".into());
+    if state.sequence.0 == 1 {
+        let expected_count = if format == super::NativeFormat::Ms147 {
+            state
+                .seed_receipt()
+                .ok_or("missing MS-147 seed receipt")?
+                .count
+        } else {
+            state.receipt_changes().len()
+        };
+        if expected_count != sizes[0] {
+            return Err("WAL snapshot count".into());
+        }
     }
     if !(version..=2).contains(&state.mapping_version())
         || (state.sequence.0 == 1 && state.mapping_version() != version)
-        || sizes.iter().any(|&n| n > MAX_ROWS)
+        || sizes[0] > format.max_state_rows(online_path)
+        || sizes[1..].iter().any(|&n| n > MAX_ROWS)
         || state.sequence.0 > row.seq
         || (state.sequence.0 == 1)
             != (row.seq == 1
@@ -1103,6 +1231,27 @@ fn data_column(row: &RowEntry, ms146: bool) -> Outcome<usize> {
 // Reconstruct the final operation for each touched source key. A replacement
 // also deletes obsolete keys that have no image in the new snapshot.
 fn check_receipt_images(head: &State, rows: &[RowEntry]) -> Outcome<()> {
+    if head.ms147() && head.sequence.0 == 1 {
+        let mut images = Vec::new();
+        for row in rows {
+            if !matches!(row.key.first(), Some(b'C' | b'O')) {
+                continue;
+            }
+            let Some(bytes) = row.value.as_bytes() else {
+                return Err("WAL receipt images".into());
+            };
+            let image: Row = canonical(&bytes)?;
+            if row.key.as_ref() != image.key() {
+                return Err("WAL receipt images".into());
+            }
+            images.push(image);
+        }
+        let actual = super::state::seed_receipt_from_rows(&images)?;
+        if head.seed_receipt() != Some(&actual) || !head.receipt_changes().is_empty() {
+            return Err("WAL receipt images".into());
+        }
+        return Ok(());
+    }
     let mut expected = BTreeMap::new();
     for change in head.receipt_changes() {
         let image = change
@@ -1140,7 +1289,9 @@ fn check_receipt_images(head: &State, rows: &[RowEntry]) -> Outcome<()> {
 // single canonical head record. State::restore owns data semantics.
 fn classify(path: &str, rows: &[RowEntry]) -> Outcome<Body> {
     let is_online = online_path(path)?;
-    let ms146 = ms146_path(path)?;
+    let format = path_format(path)?;
+    let ms146 = format.keyed();
+    let max_snapshot_rows = format.online_source_rows();
     let Some(first) = rows.first() else {
         return Ok(Body::Fence);
     };
@@ -1178,7 +1329,7 @@ fn classify(path: &str, rows: &[RowEntry]) -> Outcome<Body> {
             _ => {
                 let col = data_column(row, ms146)?;
                 if col == 3 {
-                    record_snapshot_op(&mut snap_op, row)?;
+                    record_snapshot_op(&mut snap_op, row, max_snapshot_rows)?;
                 }
                 counts[col] += 1;
             }
@@ -1217,7 +1368,13 @@ fn classify(path: &str, rows: &[RowEntry]) -> Outcome<Body> {
         (None, Some((_, head))) if online_control => {
             if ms146 {
                 let source = head.source_revision().ok_or("missing online revision")?;
-                check_surviving_head_snapshot(&head, first.seq, source, snap_op.as_ref())?;
+                check_surviving_head_snapshot(
+                    &head,
+                    first.seq,
+                    source,
+                    snap_op.as_ref(),
+                    max_snapshot_rows,
+                )?;
             }
             Ok(Body::Control(head, head_bytes, snap_op))
         }
@@ -1236,7 +1393,13 @@ fn classify(path: &str, rows: &[RowEntry]) -> Outcome<Body> {
                     return Err("snapshot puts forbidden in data batch".into());
                 }
                 let source = head.source_revision().ok_or("missing online revision")?;
-                check_surviving_head_snapshot(&head, first.seq, source, snap_op.as_ref())?;
+                check_surviving_head_snapshot(
+                    &head,
+                    first.seq,
+                    source,
+                    snap_op.as_ref(),
+                    max_snapshot_rows,
+                )?;
             }
             Ok(Body::Data(head, head_bytes, snap_op))
         }
@@ -1333,12 +1496,10 @@ impl Verified {
     }
 }
 
-#[cfg(test)]
 pub(in crate::native) struct ProfileVersionLedger {
     remaining: usize,
 }
 
-#[cfg(test)]
 impl ProfileVersionLedger {
     pub(in crate::native) fn from_verified(remaining: usize) -> Outcome<Self> {
         if remaining > ONLINE_VERSIONS {
@@ -1347,6 +1508,7 @@ impl ProfileVersionLedger {
         Ok(Self { remaining })
     }
 
+    #[cfg(test)]
     pub(in crate::native) fn remaining(&self) -> usize {
         self.remaining
     }
@@ -1358,8 +1520,61 @@ impl ProfileVersionLedger {
             .ok_or("MS-147 recovery version reserve")?;
         Ok(())
     }
+
+    pub(in crate::native) fn build_cycle_versions(source_rows: usize) -> Outcome<usize> {
+        let b_puts = source_rows
+            .checked_add(1)
+            .ok_or("MS-147 build version overflow")?;
+        let tails = 4usize
+            .checked_mul(MS147_MAX_ORDINARY_DATA_VERSIONS)
+            .ok_or("MS-147 build version overflow")?;
+        let inline_cancel = source_rows
+            .checked_add(MS147_MAX_ORDINARY_DATA_VERSIONS)
+            .ok_or("MS-147 build version overflow")?;
+        b_puts
+            .checked_add(tails)
+            .and_then(|n| n.checked_add(inline_cancel))
+            .ok_or_else(|| "MS-147 build version overflow".into())
+    }
+
+    pub(in crate::native) fn pending_extension_versions(
+        tail_len: usize,
+        snapshot_rows: usize,
+    ) -> Outcome<usize> {
+        let remaining_tails = 4usize.saturating_sub(tail_len);
+        let tail_versions = remaining_tails
+            .checked_mul(MS147_MAX_ORDINARY_DATA_VERSIONS)
+            .ok_or("MS-147 pending version overflow")?;
+        let inline_cancel = snapshot_rows
+            .checked_add(MS147_MAX_ORDINARY_DATA_VERSIONS)
+            .ok_or("MS-147 pending version overflow")?;
+        tail_versions
+            .checked_add(inline_cancel)
+            .ok_or_else(|| "MS-147 pending version overflow".into())
+    }
+
+    pub(in crate::native) fn admits_build(&self, source_rows: usize) -> Outcome<bool> {
+        Ok(self.remaining >= Self::build_cycle_versions(source_rows)?)
+    }
+
+    pub(in crate::native) fn admits_pending_extension(
+        &self,
+        tail_len: usize,
+        snapshot_rows: usize,
+    ) -> Outcome<bool> {
+        Ok(self.remaining >= Self::pending_extension_versions(tail_len, snapshot_rows)?)
+    }
+
+    pub(in crate::native) fn admits_ordinary_data(&self) -> bool {
+        self.remaining >= MS147_MAX_ORDINARY_DATA_VERSIONS
+    }
+
+    pub(in crate::native) fn admits_control(&self) -> bool {
+        self.remaining >= 1
+    }
 }
 
+#[cfg(any(test, all(debug_assertions, feature = "test-publication-gate")))]
 pub(super) async fn verify(
     store: Arc<dyn ObjectStore>,
     path: &str,
@@ -1370,6 +1585,7 @@ pub(super) async fn verify(
         .map(|(verified, _)| verified)
 }
 
+#[cfg(test)]
 pub(super) async fn verify_with_work(
     store: Arc<dyn ObjectStore>,
     path: &str,
@@ -1379,6 +1595,15 @@ pub(super) async fn verify_with_work(
     verify_inner(store, path, manifest, Some(work))
         .await
         .map(|(verified, _)| verified)
+}
+
+pub(super) async fn verify_with_versions(
+    store: Arc<dyn ObjectStore>,
+    path: &str,
+    manifest: &VersionedManifest,
+    work: Option<&mut Counters>,
+) -> Outcome<(Verified, usize)> {
+    verify_inner(store, path, manifest, work).await
 }
 
 #[cfg(test)]
@@ -1463,13 +1688,15 @@ async fn verify_inner(
     let mut fence = false;
     let mut recovering = false;
     let mut ownerless_fences = 0u64;
+    let format = path_format(path)?;
+    let max_batch_rows = format.max_batch_rows();
     for (index, &(id, size)) in files.iter().enumerate() {
         let key = prefix.clone().join(format!("{id:020}.sst"));
         let buffer = fetch(store.as_ref(), &key, Some(size), &mut remaining, &mut work).await?;
         let mut iter = WalReader::new(path, buffer).get(id).iterator().await?;
         let mut rows = Vec::new();
         while let Some(row) = iter.next().await? {
-            if rows.len() == MAX_BATCH_ROWS {
+            if rows.len() == max_batch_rows {
                 return Err("WAL batch capacity".into());
             }
             charge_record(path, &mut work, &row, 0)?;
@@ -1651,8 +1878,14 @@ pub(super) mod tests {
     const PATH: &str = "ms110-v3/test";
 
     fn charge_ms147_selected_pass(counters: &mut Counters) -> Outcome<usize> {
+        let format = super::super::NativeFormat::Ms147;
         for versions_seen in 1..=ONLINE_VERSIONS {
-            counters.charge_read_work(record_recovery_work(18, 1_024, versions_seen)?)?;
+            counters.charge_read_work(record_recovery_work_for_format(
+                18,
+                1_024,
+                versions_seen,
+                format,
+            )?)?;
         }
         let mut worst_head_pass = 0usize;
         for (bytes, count) in [
@@ -1664,11 +1897,19 @@ pub(super) mod tests {
         ] {
             let per_head = head_preflight_work(bytes)?
                 .checked_mul(2)
-                .and_then(|n| n.checked_add(delivery_recovery_work("ms140-v2/test", bytes).ok()?))
+                .and_then(|n| {
+                    n.checked_add(delivery_recovery_work("ms147-v1/direct-test", bytes).ok()?)
+                })
                 .and_then(|n| n.checked_add(128 * MAX_HEAD_ENTRY_WORK + 32 * 32 * 32))
                 .and_then(|n| n.checked_add(32 * MAX_HEAD_ENTRY_WORK))
-                .and_then(|n| n.checked_add(head_recovery_work(bytes, 160).ok()?))
-                .and_then(|n| n.checked_add(version_entry_work(5, ONLINE_VERSIONS - 1).ok()?))
+                .and_then(|n| {
+                    n.checked_add(head_recovery_work_for_format(bytes, 160, format).ok()?)
+                })
+                .and_then(|n| {
+                    n.checked_add(
+                        version_entry_work_for_format(5, ONLINE_VERSIONS - 1, format).ok()?,
+                    )
+                })
                 .and_then(|n| n.checked_add((ONLINE_VERSIONS * 2).checked_mul(32)?))
                 .and_then(|n| n.checked_add(head_match_work(bytes, bytes, false).ok()?))
                 .ok_or("head recovery work overflow")?;
@@ -1680,36 +1921,39 @@ pub(super) mod tests {
         }
         counters.charge_read_work(worst_head_pass)?;
         for versions_seen in 1..=ONLINE_VERSIONS {
-            counters.charge_read_work(record_recovery_work(5, 80, versions_seen)?)?;
+            counters.charge_read_work(record_recovery_work_for_format(
+                5,
+                80,
+                versions_seen,
+                format,
+            )?)?;
         }
         counters.charge_read_work(48 << 20)?;
         Ok(worst_head_pass)
     }
 
     fn charge_ms147_recovery(counters: &mut Counters) -> Outcome<(usize, usize, usize)> {
+        let format = super::super::NativeFormat::Ms147;
         let first = charge_ms147_selected_pass(counters)?;
         let second = charge_ms147_selected_pass(counters)?;
         assert_eq!(first, second);
+        counters.charge_read_work(MS147_SEED_CHECK_WORK)?;
         counters.charge_read_work(2 * 197_751_198)?;
         let restore_records = 2_115usize
-            .checked_mul(super::super::state::record_restore_work(18, 1_024)?)
+            .checked_mul(super::super::state::record_restore_work_for_format(
+                18, 1_024, format,
+            )?)
             .ok_or("restore record work overflow")?;
         counters.charge_read_work(super::super::state::head_restore_work(96 << 10)?)?;
         counters.charge_read_work(restore_records)?;
         let lifecycle = super::super::state::lifecycle::ms147_progress_work(1_024, 4_000_000_000)?;
-        counters.charge_work(lifecycle)?;
-        counters.charge_work(super::super::state::lifecycle::activation_work(false)?)?;
+        let cleanup = super::super::state::lifecycle::ms147_cleanup_work()?;
+        // Production MS-147 activation_work_for_format(false, Ms147) funds lifecycle
+        // progress, 1,056-row depth-44 map work, 7 * ONLINE_HEAD, and 1,024-tombstone cleanup.
+        counters.charge_work(super::super::state::lifecycle::activation_work_for_format(
+            false, format,
+        )?)?;
         counters.charge_work(super::super::subscription::TURN_WORK)?;
-        let cleanup = 1_024usize
-            .checked_mul(super::super::state::record_restore_work(18, 0)?)
-            .and_then(|work| {
-                work.checked_add(super::super::state::head_restore_work(96 << 10).ok()?)
-            })
-            .and_then(|work| {
-                work.checked_add(super::super::state::record_restore_work(5, 80).ok()?)
-            })
-            .ok_or("MS-147 cleanup work overflow")?;
-        counters.charge_work(cleanup)?;
         Ok((first, lifecycle, cleanup))
     }
 
@@ -2767,7 +3011,7 @@ pub(super) mod tests {
         .await?;
         let manifest = db.manifest();
         assert_eq!(manifest.replay_after_wal_id(), 4);
-        let expected = capture(&db, false).await?;
+        let expected = capture(&db, crate::native::NativeFormat::Legacy).await?;
         assert!(
             verify_drain(
                 store.as_ref(),

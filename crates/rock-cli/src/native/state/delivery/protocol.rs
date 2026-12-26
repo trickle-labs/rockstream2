@@ -10,7 +10,7 @@ struct Session<'a> {
     index: usize,
     slot: Slot,
     sealed: bool,
-    ms146: bool,
+    format: crate::native::NativeFormat,
 }
 
 fn error(message: &str) -> Value {
@@ -20,10 +20,10 @@ fn error(message: &str) -> Value {
 impl Session<'_> {
     fn binding(&self) -> Outcome<String> {
         let d = self.delivery;
-        let domain = if self.ms146 {
-            "ms146-v1/application/v1"
-        } else {
-            "ms140-v2/application/v1"
+        let domain = match self.format {
+            crate::native::NativeFormat::Legacy => "ms140-v2/application/v1",
+            crate::native::NativeFormat::Ms146 => "ms146-v1/application/v1",
+            crate::native::NativeFormat::Ms147 => "ms147-v1/application/v1",
         };
         let bytes = to_vec(&(
             domain,
@@ -50,10 +50,10 @@ impl Session<'_> {
         Ok(binding)
     }
     fn message(&self, v: &Version, stage: u8) -> Outcome<Vec<u8>> {
-        let domain = if self.ms146 {
-            "ms146-v1/cursor/v1"
-        } else {
-            "ms140-v2/cursor/v1"
+        let domain = match self.format {
+            crate::native::NativeFormat::Legacy => "ms140-v2/cursor/v1",
+            crate::native::NativeFormat::Ms146 => "ms146-v1/cursor/v1",
+            crate::native::NativeFormat::Ms147 => "ms147-v1/cursor/v1",
         };
         Ok(to_vec(&(
             domain,
@@ -253,7 +253,7 @@ impl State {
             index,
             slot: old,
             sealed: self.target_sealed(),
-            ms146: self.ms146(),
+            format: self.format()?,
         };
         if action == Action::None {
             if !old.live() {

@@ -16,6 +16,10 @@ use std::{
 };
 
 const ROWS: usize = 32;
+const MS147_ROWS: usize = 1_024;
+const MS147_ORDER_ROWS: usize = 32;
+const MS147_CANONICAL_BYTES: usize = 64 << 10;
+const MS147_WIRE_BYTES: usize = MS147_CANONICAL_BYTES + 1024;
 const PENDING: usize = 2;
 const BYTES: usize = 16 * 1024;
 const LIMIT: Duration = Duration::from_secs(2);
@@ -196,12 +200,22 @@ impl Connection {
         self.send(Some(b'Q'), format!("{sql}\0").as_bytes())
     }
     fn query(&mut self, sql: &str) -> Result<Vec<Vec<String>>> {
+        self.query_bounded(sql, ROWS, BYTES, 64)
+    }
+
+    fn query_bounded(
+        &mut self,
+        sql: &str,
+        max_rows: usize,
+        max_bytes: usize,
+        max_frames: usize,
+    ) -> Result<Vec<Vec<String>>> {
         self.command(sql)?;
         let mut rows = Vec::new();
         let mut completed = false;
-        let mut remaining = BYTES;
+        let mut remaining = max_bytes;
         let deadline = Instant::now() + LIMIT;
-        for _ in 0..64 {
+        for _ in 0..max_frames {
             let (tag, mut buf) = self
                 .frame(Some(deadline))?
                 .ok_or("postgres query timeout")?;
@@ -211,7 +225,7 @@ impl Connection {
                         .checked_sub(buf.len())
                         .ok_or("postgres result byte limit")?;
                     let n = count(&mut buf)?;
-                    require(rows.len() < ROWS && n <= 8, "postgres row count")?;
+                    require(rows.len() < max_rows && n <= 8, "postgres row count")?;
                     let mut row = Vec::with_capacity(n);
                     for _ in 0..n {
                         let len = usize::try_from(word(&mut buf)?).map_err(msg)?;
@@ -815,17 +829,51 @@ impl Decoder {
     }
 }
 
+#[cfg(test)]
 fn append_snapshot(tx: &mut Tx, i: usize, rows: Vec<Vec<String>>) -> Result<()> {
+    append_snapshot_for_format(tx, i, rows, super::NativeFormat::Legacy)
+}
+
+fn append_snapshot_for_format(
+    tx: &mut Tx,
+    i: usize,
+    rows: Vec<Vec<String>>,
+    format: super::NativeFormat,
+) -> Result<()> {
+    let ms147 = format == super::NativeFormat::Ms147;
+    let max_rows = if ms147 { MS147_ROWS } else { ROWS };
+    let max_bytes = if ms147 { MS147_CANONICAL_BYTES } else { BYTES };
+    let mut orders = if ms147 && i == 1 {
+        tx.changes
+            .iter()
+            .filter(|c| matches!(c.new, Some(Row::O(..))))
+            .count()
+    } else {
+        0
+    };
     for fields in rows {
-        require(tx.changes.len() < ROWS, "snapshot count")?;
-        // Query parser caps each of the eight fields at 128 bytes.
-        let size = fields.iter().map(|s| s.len() + 5).sum::<usize>() + 8;
+        require(tx.changes.len() < max_rows, "snapshot count")?;
+        if ms147 && i == 1 {
+            require(orders < MS147_ORDER_ROWS, "snapshot order count")?;
+            orders += 1;
+        }
+        let image = row(i, &fields.iter().map(String::as_str).collect::<Vec<_>>())?;
+        let size = if ms147 {
+            let encoded = serde_json::to_vec(&image).map_err(msg)?;
+            image
+                .key()
+                .len()
+                .checked_add(encoded.len())
+                .ok_or("snapshot bytes")?
+        } else {
+            // Query parser caps each of the eight fields at 128 bytes.
+            fields.iter().map(|s| s.len() + 5).sum::<usize>() + 8
+        };
         tx.bytes = tx
             .bytes
             .checked_add(size)
-            .filter(|&n| n <= BYTES)
+            .filter(|&n| n <= max_bytes)
             .ok_or("snapshot bytes")?;
-        let image = row(i, &fields.iter().map(String::as_str).collect::<Vec<_>>())?;
         tx.changes.push(Change {
             note: None,
             old: None,
@@ -852,19 +900,21 @@ impl Source {
     }
 
     pub(super) fn bootstrap(pause: impl FnOnce() -> Result<()>) -> Result<(Source, Tx, String)> {
-        Self::snapshot(false, "wfslot", None, pause)
+        Self::snapshot(false, "wfslot", None, super::NativeFormat::Legacy, pause)
     }
 
-    pub(super) fn bootstrap_native(
+    pub(super) fn bootstrap_native_for_format(
+        format: super::NativeFormat,
         pause: impl FnOnce() -> Result<()>,
     ) -> Result<(Source, Tx, String)> {
-        Self::snapshot(true, "wfslot", None, pause)
+        Self::snapshot(true, "wfslot", None, format, pause)
     }
 
     fn snapshot(
         native: bool,
         slot_name: &str,
         prior: Option<&str>,
+        format: super::NativeFormat,
         pause: impl FnOnce() -> Result<()>,
     ) -> Result<(Source, Tx, String)> {
         let mut setup = Startup::connect(slot_name, native)?;
@@ -910,25 +960,38 @@ impl Source {
         setup
             .sql
             .query(&format!("SET TRANSACTION SNAPSHOT '{snapshot}'"))?;
+        let ms147 = format == super::NativeFormat::Ms147;
         let mut tx = Tx {
             xid: 0,
             lsn: SourceEnd(base),
             bytes: 0,
-            changes: Vec::with_capacity(ROWS),
+            changes: Vec::with_capacity(if ms147 { MS147_ROWS } else { ROWS }),
         };
         // Read one too many so a full source cannot silently become a prefix.
-        let limit = ROWS + 1;
-        let customers = setup.sql.query(&format!(
+        let customer_limit = (if ms147 { MS147_ROWS } else { ROWS }) + 1;
+        let order_limit = (if ms147 { MS147_ORDER_ROWS } else { ROWS }) + 1;
+        let customers_sql = format!(
             "SELECT customer_id, CASE WHEN octet_length(region)<=32 THEN region END
-             FROM public.customers ORDER BY customer_id LIMIT {limit}"
-        ))?;
-        append_snapshot(&mut tx, 0, customers)?;
+             FROM public.customers ORDER BY customer_id LIMIT {customer_limit}"
+        );
+        let customers = if ms147 {
+            setup.sql.query_bounded(
+                &customers_sql,
+                MS147_ROWS,
+                MS147_WIRE_BYTES,
+                MS147_ROWS + 32,
+            )?
+        } else {
+            setup.sql.query(&customers_sql)?
+        };
+        append_snapshot_for_format(&mut tx, 0, customers, format)?;
         pause()?;
-        let orders = setup.sql.query(&format!(
+        let orders_sql = format!(
             "SELECT order_id, customer_id, amount::text
-             FROM public.orders ORDER BY order_id LIMIT {limit}"
-        ))?;
-        append_snapshot(&mut tx, 1, orders)?;
+             FROM public.orders ORDER BY order_id LIMIT {order_limit}"
+        );
+        let orders = setup.sql.query(&orders_sql)?;
+        append_snapshot_for_format(&mut tx, 1, orders, format)?;
         setup.sql.query("COMMIT")?;
         let src = setup.stream(id.clone(), base, base, version)?;
         Ok((src, tx, id))
@@ -941,7 +1004,13 @@ impl Source {
         slot_name: &str,
         pause: impl FnOnce() -> Result<()>,
     ) -> Result<(Source, Tx, String)> {
-        Self::snapshot(true, slot_name, Some(prior), pause)
+        Self::snapshot(
+            true,
+            slot_name,
+            Some(prior),
+            super::NativeFormat::Legacy,
+            pause,
+        )
     }
 
     pub(super) fn loss(
@@ -1539,5 +1608,150 @@ mod tests {
         assert!(source.ack(SourceEnd(12), None).is_err());
         peer.write_all(b"d\x7f\xff\xff\xff").unwrap();
         assert_eq!(source.next(0), Err("postgres frame length".into()));
+    }
+
+    fn write_pg_frame(stream: &mut UnixStream, tag: u8, body: &[u8]) {
+        let len = u32::try_from(body.len() + 4).unwrap();
+        stream.write_all(&[tag]).unwrap();
+        stream.write_all(&len.to_be_bytes()).unwrap();
+        stream.write_all(body).unwrap();
+    }
+
+    fn write_data_row(stream: &mut UnixStream, fields: &[&str]) {
+        let mut body = Vec::new();
+        body.extend_from_slice(&(u16::try_from(fields.len()).unwrap()).to_be_bytes());
+        for field in fields {
+            body.extend_from_slice(&(i32::try_from(field.len()).unwrap()).to_be_bytes());
+            body.extend_from_slice(field.as_bytes());
+        }
+        write_pg_frame(stream, b'D', &body);
+    }
+
+    #[test]
+    fn ms147_cdc_snapshot_bounds_and_legacy_query_isolation() {
+        // 1. append_snapshot_for_format(Ms147) admits exact 1,024 rows (992 C + 32 O)
+        // and refuses 1,025th row, 33rd order, and 65,537th canonical byte.
+        let mut tx = Tx {
+            xid: 0,
+            lsn: SourceEnd(10),
+            bytes: 0,
+            changes: vec![],
+        };
+        let customers: Vec<Vec<String>> = (0..992)
+            .map(|id| vec![id.to_string(), format!("R{id:031}")])
+            .collect();
+        let orders: Vec<Vec<String>> = (0..32)
+            .map(|id| vec![(10_000 + id).to_string(), id.to_string(), "2.00".into()])
+            .collect();
+        append_snapshot_for_format(&mut tx, 0, customers, crate::native::NativeFormat::Ms147)
+            .unwrap();
+        append_snapshot_for_format(&mut tx, 1, orders, crate::native::NativeFormat::Ms147).unwrap();
+        assert_eq!(tx.changes.len(), 1_024);
+        assert!(tx.bytes <= MS147_CANONICAL_BYTES);
+
+        // 1,025th row refused.
+        assert_eq!(
+            append_snapshot_for_format(
+                &mut tx,
+                0,
+                vec![vec!["9999".into(), "North".into()]],
+                crate::native::NativeFormat::Ms147,
+            ),
+            Err("snapshot count".into())
+        );
+
+        // 33rd order refused even when total rows < 1,024.
+        let mut order_tx = Tx {
+            xid: 0,
+            lsn: SourceEnd(10),
+            bytes: 0,
+            changes: vec![],
+        };
+        let too_many_orders: Vec<Vec<String>> = (0..33)
+            .map(|id| vec![(20_000 + id).to_string(), "0".into(), "1.00".into()])
+            .collect();
+        assert_eq!(
+            append_snapshot_for_format(
+                &mut order_tx,
+                1,
+                too_many_orders,
+                crate::native::NativeFormat::Ms147,
+            ),
+            Err("snapshot order count".into())
+        );
+
+        // Canonical 65,536-byte exact vs 65,537-byte refused.
+        let escaped_region = "\u{1}".repeat(32);
+        let mut byte_tx = Tx {
+            xid: 0,
+            lsn: SourceEnd(10),
+            bytes: 0,
+            changes: vec![],
+        };
+        let heavy_customers: Vec<Vec<String>> = (0..992)
+            .map(|id| vec![id.to_string(), escaped_region.clone()])
+            .collect();
+        assert_eq!(
+            append_snapshot_for_format(
+                &mut byte_tx,
+                0,
+                heavy_customers,
+                crate::native::NativeFormat::Ms147,
+            ),
+            Err("snapshot bytes".into())
+        );
+
+        // 2. Wire-level query_bounded admits 992 customers on MS-147 snapshot bounds
+        // while ordinary non-snapshot Connection::query() still rejects 33 rows.
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let mut req = [0u8; 64];
+            let _ = server.read(&mut req).unwrap();
+            for id in 0..992 {
+                let id_s = id.to_string();
+                let region = format!("R{:031}", id % 16);
+                write_data_row(&mut server, &[&id_s, &region]);
+            }
+            write_pg_frame(&mut server, b'C', b"SELECT 992\0");
+            write_pg_frame(&mut server, b'Z', b"I");
+            let _ = done_rx.recv();
+        });
+        let mut conn = Connection {
+            socket: client,
+            pid: 1,
+            buf: [0; BYTES + 30],
+            used: 0,
+        };
+        let rows = conn
+            .query_bounded("SELECT 1", MS147_ROWS, MS147_WIRE_BYTES, MS147_ROWS + 32)
+            .unwrap();
+        let _ = done_tx.send(());
+        handle.join().unwrap();
+        assert_eq!(rows.len(), 992);
+
+        // Non-snapshot Connection::query() rejects 33 rows (preserves legacy 32-row guard).
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let mut req = [0u8; 64];
+            let _ = server.read(&mut req).unwrap();
+            for id in 0..33 {
+                let id_s = id.to_string();
+                write_data_row(&mut server, &[&id_s, "N"]);
+            }
+            write_pg_frame(&mut server, b'C', b"SELECT 33\0");
+            write_pg_frame(&mut server, b'Z', b"I");
+            let _ = done_rx.recv();
+        });
+        let mut conn = Connection {
+            socket: client,
+            pid: 1,
+            buf: [0; BYTES + 30],
+            used: 0,
+        };
+        assert_eq!(conn.query("SELECT 1"), Err("postgres row count".into()));
+        let _ = done_tx.send(());
+        let _ = handle.join();
     }
 }

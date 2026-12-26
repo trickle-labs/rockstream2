@@ -265,11 +265,15 @@ pub(super) struct Maintenance {
     revision: u64,
 }
 
-fn bounded_commit_rows(batch_rows: usize, activation: bool) -> Outcome<usize> {
+fn bounded_commit_rows(
+    batch_rows: usize,
+    activation: bool,
+    format: super::NativeFormat,
+) -> Outcome<usize> {
     let rows = batch_rows
         .checked_add(usize::from(activation))
         .ok_or("batch row bound")?;
-    if rows > recovery_tail::MAX_BATCH_ROWS {
+    if rows > format.max_batch_rows() {
         return Err("batch row bound".into());
     }
     Ok(rows)
@@ -292,7 +296,9 @@ pub(super) struct Authority {
     pub(super) epoch: u64,
     store: Arc<dyn ObjectStore>,
     path: String,
+    format: super::NativeFormat,
     budget: Option<Budget>,
+    version_ledger: Option<std::sync::Mutex<recovery_tail::ProfileVersionLedger>>,
     through: u64,
     continuation: recovery_tail::Continuation,
     control_serialized_bytes: std::sync::atomic::AtomicUsize,
@@ -302,9 +308,11 @@ pub(super) struct Authority {
 
 struct Prepared {
     path: String,
+    format: super::NativeFormat,
     store: Arc<dyn ObjectStore>,
     writer: Arc<dyn ObjectStore>,
     budget: Option<Budget>,
+    versions_left: Option<usize>,
     expected: u64,
     through: u64,
     continuation: recovery_tail::Continuation,
@@ -321,23 +329,27 @@ async fn prepare(
     evaluation: Option<&mut super::counters::Counters>,
 ) -> Outcome<Prepared> {
     let online = super::online_profile()?;
-    let ms146 = super::ms146_profile(query)?;
-    let version = if ms146 {
-        "ms146-v1"
-    } else if super::subscription::enabled() {
-        "ms140-v2"
-    } else if online {
-        if query.is_some() {
-            "ms130-v1"
-        } else {
-            "ms120-v1"
-        }
-    } else {
-        match std::env::var("ROCKSTREAM_NATIVE_MS110") {
-            Ok(value) if value == "1" => "ms110-v3",
-            Err(std::env::VarError::NotPresent) if overlap => "ms106-v1",
-            Err(std::env::VarError::NotPresent) => "ms105-v1",
-            _ => return Err("invalid native format".into()),
+    let format = super::native_format(query)?;
+    let version = match format {
+        super::NativeFormat::Ms147 => "ms147-v1",
+        super::NativeFormat::Ms146 => "ms146-v1",
+        super::NativeFormat::Legacy => {
+            if super::subscription::enabled() {
+                "ms140-v2"
+            } else if online {
+                if query.is_some() {
+                    "ms130-v1"
+                } else {
+                    "ms120-v1"
+                }
+            } else {
+                match std::env::var("ROCKSTREAM_NATIVE_MS110") {
+                    Ok(value) if value == "1" => "ms110-v3",
+                    Err(std::env::VarError::NotPresent) if overlap => "ms106-v1",
+                    Err(std::env::VarError::NotPresent) => "ms105-v1",
+                    _ => return Err("invalid native format".into()),
+                }
+            }
         }
     };
     if drain && !online && version != "ms110-v3" {
@@ -347,7 +359,7 @@ async fn prepare(
     let name = super::direct::store_prefix(
         bucket,
         super::direct::enabled(),
-        super::subscription::enabled() || ms146,
+        super::subscription::enabled() || format.keyed(),
     )?;
     let path = format!("{version}/{name}");
     let budget = (online || version == "ms110-v3").then(|| Budget::new(&path));
@@ -374,6 +386,8 @@ async fn prepare(
     let mut ownerless_fences = 0;
     let mut low_manifest_retry = false;
     let mut checkpoint_prune_id_needed = false;
+    let mut versions_left =
+        (format == super::NativeFormat::Ms147).then_some(recovery_tail::ONLINE_VERSIONS);
     let remaining = u64::MAX;
     let mut id_highwater = IdHighwater::new(0, 0, 0, 0, 0, 0, 0);
     let expected = if fresh {
@@ -410,13 +424,14 @@ async fn prepare(
                     return Err("invalid online compaction".into());
                 }
             }
-            let verified = if let Some(work) = evaluation {
-                recovery_tail::verify_with_work(store.clone(), &path, &manifest, work).await?
-            } else {
-                recovery_tail::verify(store.clone(), &path, &manifest).await?
-            };
+            let (verified, verified_versions_left) =
+                recovery_tail::verify_with_versions(store.clone(), &path, &manifest, evaluation)
+                    .await?;
             // A valid but different SQL definition must not spend a writer fence.
             verified.check_definition(query)?;
+            if format == super::NativeFormat::Ms147 {
+                versions_left = Some(verified_versions_left);
+            }
             files = verified.files;
             continuation = verified.continuation;
             let normalized_tail =
@@ -545,36 +560,37 @@ async fn prepare(
             fresh,
             drain,
         )?;
+        let max_batch_rows = format.max_batch_rows();
         let demand = if terminal {
             IdDemand::terminal_drain().with_cleanup_manifest(checkpoint_prune_id_needed)?
         } else if low_manifest_retry {
             IdDemand::low_for_tail_after_failures_and_cleanup(
-                recovery_tail::MAX_BATCH_ROWS,
+                max_batch_rows,
                 id_stage_tail,
                 ownerless_fences,
                 epoch_gap,
                 checkpoint_prune_id_needed,
             )?
         } else if fresh {
-            IdDemand::fresh(recovery_tail::MAX_BATCH_ROWS)?
+            IdDemand::fresh(max_batch_rows)?
         } else if continuation == recovery_tail::Continuation::High
             || activation_continuation == recovery_tail::Continuation::High
         {
             let high_tail = high_recovery_tail(continuation, files, prior_tail);
-            IdDemand::high(recovery_tail::MAX_BATCH_ROWS, high_tail, drain_failures)?
+            IdDemand::high(max_batch_rows, high_tail, drain_failures)?
                 .with_cleanup_manifest(checkpoint_prune_id_needed)?
         } else if drain {
             let attempts = IdDemand::low_drain_attempts(id_stage_tail, required, drain_failures)?;
             if continuation == recovery_tail::Continuation::Normal {
                 IdDemand::normal_drain_with_cleanup(
-                    recovery_tail::MAX_BATCH_ROWS,
+                    max_batch_rows,
                     id_stage_tail,
                     attempts,
                     checkpoint_prune_id_needed,
                 )?
             } else {
                 IdDemand::low_for_tail_with_drains_and_cleanup(
-                    recovery_tail::MAX_BATCH_ROWS,
+                    max_batch_rows,
                     id_stage_tail,
                     attempts,
                     checkpoint_prune_id_needed,
@@ -582,14 +598,14 @@ async fn prepare(
             }
         } else if continuation == recovery_tail::Continuation::Normal {
             IdDemand::normal_for_tail_with_cleanup(
-                recovery_tail::MAX_BATCH_ROWS,
+                max_batch_rows,
                 id_stage_tail,
                 files,
                 checkpoint_prune_id_needed,
             )?
         } else {
             IdDemand::low_for_tail_with_cleanup(
-                recovery_tail::MAX_BATCH_ROWS,
+                max_batch_rows,
                 id_stage_tail,
                 checkpoint_prune_id_needed,
             )?
@@ -713,9 +729,11 @@ async fn prepare(
     };
     Ok(Prepared {
         path,
+        format,
         store,
         writer,
         budget,
+        versions_left,
         expected,
         through: last_wal,
         continuation,
@@ -988,14 +1006,20 @@ impl Authority {
         let evaluation = init_work.map(|_| counters);
         let Prepared {
             path,
+            format,
             store,
             writer,
             budget,
+            versions_left,
             expected,
             through,
             continuation,
             ..
         } = prepare(port, bucket, fresh, overlap, false, query, evaluation).await?;
+        let version_ledger = versions_left
+            .map(recovery_tail::ProfileVersionLedger::from_verified)
+            .transpose()?
+            .map(std::sync::Mutex::new);
         let epoch = expected.checked_add(1).ok_or("writer epoch exhausted")?;
         if let Some(budget) = &budget {
             budget.reserve_builder()?;
@@ -1010,7 +1034,9 @@ impl Authority {
             epoch,
             store,
             path,
+            format,
             budget,
+            version_ledger,
             through,
             continuation,
             control_serialized_bytes: std::sync::atomic::AtomicUsize::new(0),
@@ -1105,15 +1131,73 @@ impl Authority {
         )
     }
 
+    pub(super) fn admit_ms147_build(&self, source_rows: usize) -> Outcome<bool> {
+        let Some(ledger) = &self.version_ledger else {
+            return Ok(true);
+        };
+        ledger
+            .lock()
+            .map_err(|_| "version ledger")?
+            .admits_build(source_rows)
+    }
+
+    pub(super) fn admit_ms147_pending_extension(
+        &self,
+        tail_len: usize,
+        snapshot_rows: usize,
+    ) -> Outcome<bool> {
+        let Some(ledger) = &self.version_ledger else {
+            return Ok(true);
+        };
+        ledger
+            .lock()
+            .map_err(|_| "version ledger")?
+            .admits_pending_extension(tail_len, snapshot_rows)
+    }
+
+    pub(super) fn admit_ms147_ordinary_data(&self) -> Outcome<bool> {
+        let Some(ledger) = &self.version_ledger else {
+            return Ok(true);
+        };
+        Ok(ledger
+            .lock()
+            .map_err(|_| "version ledger")?
+            .admits_ordinary_data())
+    }
+
+    pub(super) fn admit_ms147_control(&self) -> Outcome<bool> {
+        let Some(ledger) = &self.version_ledger else {
+            return Ok(true);
+        };
+        Ok(ledger
+            .lock()
+            .map_err(|_| "version ledger")?
+            .admits_control())
+    }
+
     pub async fn commit(
+        &self,
+        batch: WriteBatch,
+        kind: BatchKind,
+        batch_rows: usize,
+    ) -> Outcome<()> {
+        self.commit_with_wal_rows(batch, kind, batch_rows, batch_rows)
+            .await
+    }
+
+    pub async fn commit_with_wal_rows(
         &self,
         mut batch: WriteBatch,
         kind: BatchKind,
         batch_rows: usize,
+        wal_rows: usize,
     ) -> Outcome<()> {
         let activation = matches!(kind, BatchKind::Owner);
         self.check()?;
-        let commit_rows = bounded_commit_rows(batch_rows, activation)?;
+        let commit_rows = bounded_commit_rows(batch_rows, activation, self.format)?;
+        if wal_rows > batch_rows {
+            return Err("invalid WAL version count".into());
+        }
         if activation {
             batch.put(b"owner", self.owner_value()?);
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
@@ -1124,6 +1208,14 @@ impl Authority {
             super::hit("owner-before-write")?;
         }
         if !batch.is_empty() {
+            if let Some(ledger) = &self.version_ledger
+                && wal_rows > 0
+            {
+                ledger
+                    .lock()
+                    .map_err(|_| "version ledger")?
+                    .reserve(wal_rows)?;
+            }
             if let Some(budget) = &self.budget {
                 budget.reserve_sequence_rows(commit_rows)?;
             }
@@ -1485,17 +1577,48 @@ mod tests {
 
     #[test]
     fn authority_commit_counts_its_owner_row_inside_the_recovery_cap() {
+        use super::super::NativeFormat::{Legacy, Ms146, Ms147};
+        for format in [Legacy, Ms146] {
+            assert_eq!(
+                super::bounded_commit_rows(super::recovery_tail::MAX_BATCH_ROWS - 1, true, format)
+                    .unwrap(),
+                super::recovery_tail::MAX_BATCH_ROWS
+            );
+            assert_eq!(
+                super::bounded_commit_rows(super::recovery_tail::MAX_BATCH_ROWS, false, format)
+                    .unwrap(),
+                super::recovery_tail::MAX_BATCH_ROWS
+            );
+            assert!(
+                super::bounded_commit_rows(super::recovery_tail::MAX_BATCH_ROWS, true, format)
+                    .is_err()
+            );
+            assert!(
+                super::bounded_commit_rows(super::recovery_tail::MAX_BATCH_ROWS + 1, false, format)
+                    .is_err()
+            );
+        }
         assert_eq!(
-            super::bounded_commit_rows(super::recovery_tail::MAX_BATCH_ROWS - 1, true).unwrap(),
-            super::recovery_tail::MAX_BATCH_ROWS
+            super::bounded_commit_rows(super::recovery_tail::MS147_MAX_BATCH_ROWS - 1, true, Ms147)
+                .unwrap(),
+            super::recovery_tail::MS147_MAX_BATCH_ROWS
         );
         assert_eq!(
-            super::bounded_commit_rows(super::recovery_tail::MAX_BATCH_ROWS, false).unwrap(),
-            super::recovery_tail::MAX_BATCH_ROWS
+            super::bounded_commit_rows(super::recovery_tail::MS147_MAX_BATCH_ROWS, false, Ms147)
+                .unwrap(),
+            super::recovery_tail::MS147_MAX_BATCH_ROWS
         );
-        assert!(super::bounded_commit_rows(super::recovery_tail::MAX_BATCH_ROWS, true).is_err());
         assert!(
-            super::bounded_commit_rows(super::recovery_tail::MAX_BATCH_ROWS + 1, false).is_err()
+            super::bounded_commit_rows(super::recovery_tail::MS147_MAX_BATCH_ROWS, true, Ms147)
+                .is_err()
+        );
+        assert!(
+            super::bounded_commit_rows(
+                super::recovery_tail::MS147_MAX_BATCH_ROWS + 1,
+                false,
+                Ms147
+            )
+            .is_err()
         );
     }
 

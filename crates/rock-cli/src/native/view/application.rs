@@ -412,27 +412,40 @@ impl Application {
         let row_limit_with_sentinel = row_limit
             .checked_add(1)
             .ok_or("application verification row limit")?;
-        if matches!(self.query, RegionalSales | RegionalAvg) {
-            let rows = rows.take(row_limit_with_sentinel).collect::<Vec<_>>();
-            if rows.len() > row_limit {
-                return Err("application verification row limit".into());
+        let rows = rows.take(row_limit_with_sentinel).collect::<Vec<_>>();
+        if rows.len() > row_limit {
+            return Err("application verification row limit".into());
+        }
+        let mut customers: BTreeMap<i64, &str> = BTreeMap::new();
+        let mut orders_by_customer: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+        for row in &rows {
+            match row {
+                Row::C(id, region) => {
+                    if customers.insert(*id, region.as_str()).is_some() {
+                        return Err("duplicate customer in verification".into());
+                    }
+                }
+                Row::O(_, customer, amount) => {
+                    orders_by_customer
+                        .entry(*customer)
+                        .or_default()
+                        .push(*amount);
+                }
             }
-            for row in &rows {
-                let Row::C(customer, region) = row else {
+        }
+        if matches!(self.query, RegionalSales | RegionalAvg) {
+            for (&order_customer, amounts) in &orders_by_customer {
+                let Some(&region) = customers.get(&order_customer) else {
                     continue;
                 };
-                for order in &rows {
-                    if let Row::O(_, order_customer, amount) = order
-                        && customer == order_customer
-                    {
-                        let (sum, count) = expected.totals.entry(region.clone()).or_default();
-                        *sum = sum
-                            .checked_add(i128::from(*amount))
-                            .ok_or("application verification sum overflow")?;
-                        *count = count
-                            .checked_add(1)
-                            .ok_or("application verification count overflow")?;
-                    }
+                for &amount in amounts {
+                    let (sum, count) = expected.totals.entry(region.to_owned()).or_default();
+                    *sum = sum
+                        .checked_add(i128::from(amount))
+                        .ok_or("application verification sum overflow")?;
+                    *count = count
+                        .checked_add(1)
+                        .ok_or("application verification count overflow")?;
                 }
             }
             for (region, (sum, count)) in &expected.totals {
@@ -444,46 +457,39 @@ impl Application {
                 .rows
                 .sort_by(|(left, _), (right, _)| left.cmp(right));
         } else if self.query == NotIn {
-            let rows = rows.take(row_limit_with_sentinel).collect::<Vec<_>>();
-            if rows.len() > row_limit {
-                return Err("application verification row limit".into());
-            }
-            let right = rows
-                .iter()
-                .filter_map(|row| match row {
-                    Row::O(_, customer, _) => Some(nullable_key(*customer)),
-                    Row::C(..) => None,
-                })
-                .collect::<BTreeSet<_>>();
-            let right_empty = right.is_empty();
-            let has_null = right.contains(&None);
-            for row in &rows {
-                if let Row::C(customer, region) = row {
-                    let left = nullable_key(*customer);
-                    if right_empty || (left.is_some() && !has_null && !right.contains(&left)) {
-                        expected.emit(Output::Region(region.clone()), 1)?;
-                    }
+            let right_empty = orders_by_customer.is_empty();
+            let has_null = orders_by_customer.contains_key(&0);
+            for (&customer, &region) in &customers {
+                if right_empty
+                    || (customer != 0 && !has_null && !orders_by_customer.contains_key(&customer))
+                {
+                    expected.emit(Output::Region(region.to_owned()), 1)?;
                 }
+            }
+        } else if self.query == Scalar {
+            expected.contribute(
+                0,
+                None,
+                orders_by_customer
+                    .values()
+                    .flat_map(|amounts| amounts.iter().copied()),
+                1,
+            )?;
+        } else if matches!(self.query, Left | NullableLeft | Semi | Anti) {
+            for (&id, &region) in &customers {
+                let amounts = if self.matches(id) {
+                    orders_by_customer
+                        .get(&id)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[])
+                } else {
+                    &[]
+                };
+                expected.contribute(id, Some(region), amounts.iter().copied(), 1)?;
             }
         } else {
-            let mut seen = BTreeSet::new();
-            if self.query == Scalar {
-                expected.contribute(0, None, rows.filter_map(order_amount), 1)?;
-            } else {
-                for row in rows.clone() {
-                    let (key, region) = match (row, self.query) {
-                        (Row::C(id, r), Left | NullableLeft | Semi | Anti) => {
-                            (*id, Some(r.as_str()))
-                        }
-                        (Row::O(_, id, _), Distinct | Grouped) if seen.insert(*id) => (*id, None),
-                        _ => continue,
-                    };
-                    let amounts = rows.clone().filter_map(|row| match row {
-                        Row::O(_, id, a) if *id == key && self.matches(key) => Some(*a),
-                        _ => None,
-                    });
-                    expected.contribute(key, region, amounts, 1)?;
-                }
+            for (&id, amounts) in &orders_by_customer {
+                expected.contribute(id, None, amounts.iter().copied(), 1)?;
             }
         }
         if *self != expected {
@@ -584,10 +590,6 @@ fn join_i128(low: i64, high: i64) -> i128 {
     bytes[..8].copy_from_slice(&low.to_le_bytes());
     bytes[8..].copy_from_slice(&high.to_le_bytes());
     i128::from_le_bytes(bytes)
-}
-
-fn nullable_key(id: i64) -> Option<i64> {
-    (id != 0).then_some(id)
 }
 
 // Match PostgreSQL's NUMERIC AVG finalization for NUMERIC(18,2) cents.
@@ -715,7 +717,6 @@ impl View {
         }
     }
 
-    #[cfg(test)]
     pub(in crate::native) fn profile_application(
         plan: Plan,
         query: ApplicationQuery,

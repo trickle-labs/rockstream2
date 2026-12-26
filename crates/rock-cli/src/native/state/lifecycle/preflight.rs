@@ -1,5 +1,5 @@
 //! Bounded structural pass before decoding an online WAL head into State.
-use super::{ONLINE_HEAD, Outcome, ROWS, TAIL, bounded_sequence};
+use super::{ONLINE_HEAD, Outcome, Plan, ROWS, TAIL, bounded_sequence};
 use serde::Deserialize;
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 use std::fmt;
@@ -38,12 +38,20 @@ fn bounded_opt_seq<'de, D: serde::Deserializer<'de>>(
 }
 
 #[derive(Deserialize)]
-struct Head(StateHead, IgnoredAny);
+struct Head(StateHead, [usize; 3]);
 
 #[derive(Deserialize)]
 struct StateHead {
     #[serde(default)]
     ms146: Option<bool>,
+    #[serde(default)]
+    ms147: Option<bool>,
+    #[serde(default)]
+    sequence: Option<u64>,
+    #[serde(default)]
+    receipt: Option<ReceiptHead>,
+    #[serde(default)]
+    seed: Option<SeedReceipt>,
     #[serde(default)]
     overlap: Option<Overlap>,
     #[serde(default)]
@@ -52,6 +60,21 @@ struct StateHead {
     lifecycle: Option<Lifecycle>,
     #[serde(default)]
     delivery: Option<super::super::delivery::Delivery>,
+}
+
+#[derive(Deserialize)]
+struct ReceiptHead(
+    IgnoredAny,
+    IgnoredAny,
+    #[serde(deserialize_with = "bounded_sequence::<_, IgnoredAny, ROWS>")] Vec<IgnoredAny>,
+);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SeedReceipt {
+    count: usize,
+    encoded_bytes: usize,
+    digest: [u8; 32],
 }
 
 const MAX_DELIVERY_BYTES: usize = super::super::seal::DELIVERY;
@@ -91,6 +114,8 @@ struct Lifecycle {
 #[derive(Deserialize)]
 struct Intent {
     phase: Phase,
+    #[serde(default)]
+    profile_plan: Option<Plan>,
 }
 
 #[derive(Deserialize)]
@@ -118,19 +143,47 @@ struct Delta {
     changes: Vec<IgnoredAny>,
 }
 
-pub(in crate::native) fn preflight(bytes: &[u8], ms146: bool) -> Outcome<()> {
+pub(in crate::native) fn preflight(
+    bytes: &[u8],
+    format: crate::native::NativeFormat,
+) -> Outcome<()> {
     if bytes.len() > ONLINE_HEAD {
         return Err("oversized online head".into());
     }
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-    let Head(state, _) = Head::deserialize(&mut deserializer)?;
+    let Head(state, counts) = Head::deserialize(&mut deserializer)?;
     deserializer.end()?;
-    if ms146 {
-        if state.ms146 != Some(true) {
+    let source_rows = format.online_source_rows();
+    if counts[0] > source_rows || counts[1..].iter().any(|&n| n > ROWS) {
+        return Err("WAL head state capacity".into());
+    }
+    if format == crate::native::NativeFormat::Ms147 {
+        if state.ms147 != Some(true) || state.ms146.is_some() {
+            return Err("ms147 format mismatch".into());
+        }
+        let seq = state.sequence.ok_or("missing ms147 sequence")?;
+        let receipt = state.receipt.as_ref().ok_or("missing ms147 receipt")?;
+        if seq == 0 || (seq == 1) != state.seed.is_some() {
+            return Err("invalid ms147 seed presence".into());
+        }
+        if seq == 1 && !receipt.2.is_empty() {
+            return Err("unexpected ms147 seed receipt changes".into());
+        }
+        if let Some(s) = state.seed.as_ref()
+            && (s.count > source_rows
+                || s.count != counts[0]
+                || s.encoded_bytes > super::super::MS147_SOURCE_BYTES
+                || (s.count == 0) != (s.encoded_bytes == 0)
+                || s.digest == [0; 32])
+        {
+            return Err("invalid ms147 seed receipt".into());
+        }
+    } else if format == crate::native::NativeFormat::Ms146 {
+        if state.ms146 != Some(true) || state.ms147.is_some() || state.seed.is_some() {
             return Err("ms146 format mismatch".into());
         }
-    } else if state.ms146.is_some() {
-        return Err("unexpected ms146 flag".into());
+    } else if state.ms146.is_some() || state.ms147.is_some() || state.seed.is_some() {
+        return Err("unexpected keyed state format".into());
     }
     let Some(lifecycle) = state.lifecycle else {
         return Err("head has no online lifecycle".into());
@@ -141,10 +194,13 @@ pub(in crate::native) fn preflight(bytes: &[u8], ms146: bool) -> Outcome<()> {
     {
         return Err("online binding gaps".into());
     }
-    if ms146 {
-        if lifecycle.coverage.is_some() || lifecycle.coverage_count.is_none_or(|count| count > ROWS)
+    if format.keyed() {
+        if lifecycle.coverage.is_some()
+            || lifecycle
+                .coverage_count
+                .is_none_or(|count| count > source_rows)
         {
-            return Err("invalid ms146 coverage".into());
+            return Err("invalid keyed coverage".into());
         }
     } else if lifecycle.coverage_count.is_some()
         || lifecycle.coverage.as_ref().is_some_and(|c| c.len() > ROWS)
@@ -160,12 +216,21 @@ pub(in crate::native) fn preflight(bytes: &[u8], ms146: bool) -> Outcome<()> {
     {
         return Err("delivery record capacity".into());
     }
+    let has_intent = lifecycle.last.is_some();
+    let profile_plan = lifecycle
+        .last
+        .as_ref()
+        .and_then(|intent| intent.profile_plan);
     if let Some(Intent {
         phase: Phase::Pending(build),
+        ..
     }) = lifecycle.last
     {
-        let valid_snapshot = if ms146 {
-            build.snapshot.is_none() && build.snapshot_count.is_some_and(|count| count <= ROWS)
+        let valid_snapshot = if format.keyed() {
+            build.snapshot.is_none()
+                && build
+                    .snapshot_count
+                    .is_some_and(|count| count <= source_rows)
         } else {
             build.snapshot_count.is_none()
                 && build.snapshot.as_ref().is_some_and(|s| s.len() <= ROWS)
@@ -179,6 +244,16 @@ pub(in crate::native) fn preflight(bytes: &[u8], ms146: bool) -> Outcome<()> {
         {
             return Err("online build capacity".into());
         }
+    }
+    if lifecycle.coverage.is_some() && profile_plan.is_some() {
+        return Err("invalid legacy lifecycle profile plan".into());
+    }
+    if has_intent && format == crate::native::NativeFormat::Ms147 {
+        if profile_plan != Some(Plan::Indexed) {
+            return Err("ms147 lifecycle plan".into());
+        }
+    } else if profile_plan.is_some() {
+        return Err("unexpected lifecycle profile plan".into());
     }
     Ok(())
 }
@@ -202,7 +277,11 @@ mod tests {
             let mut head = base();
             head[0]["lifecycle"]["app"] = json!({"query":1, "rows":vec![0; size]});
             assert_eq!(
-                preflight(&serde_json::to_vec(&head).unwrap(), false).is_ok(),
+                preflight(
+                    &serde_json::to_vec(&head).unwrap(),
+                    crate::native::NativeFormat::Legacy
+                )
+                .is_ok(),
                 size == 32
             );
         }
@@ -224,11 +303,27 @@ mod tests {
     }
 
     fn accepted(head: &Value) -> bool {
-        preflight(&serde_json::to_vec(head).unwrap(), false).is_ok()
+        preflight(
+            &serde_json::to_vec(head).unwrap(),
+            crate::native::NativeFormat::Legacy,
+        )
+        .is_ok()
     }
 
     fn accepted_ms146(head: &Value) -> bool {
-        preflight(&serde_json::to_vec(head).unwrap(), true).is_ok()
+        preflight(
+            &serde_json::to_vec(head).unwrap(),
+            crate::native::NativeFormat::Ms146,
+        )
+        .is_ok()
+    }
+
+    fn accepted_ms147(head: &Value) -> bool {
+        preflight(
+            &serde_json::to_vec(head).unwrap(),
+            crate::native::NativeFormat::Ms147,
+        )
+        .is_ok()
     }
 
     #[test]
@@ -272,6 +367,116 @@ mod tests {
         assert!(!accepted(&mixed_legacy));
     }
 
+    #[test]
+    fn ms147_preflight_enforces_seed_bounds_indexed_plan_and_cross_isolation() {
+        let mut seed_head = json!([{
+            "ms147": true,
+            "sequence": 1,
+            "receipt": [1, 0, []],
+            "seed": {"count": 1024, "encoded_bytes": 65536, "digest": vec![1u8; 32]},
+            "overlap": {"r2": {}, "r3": {}, "r4": {}, "r5": {}},
+            "binding": {"gaps": []},
+            "lifecycle": {"rows": {}, "coverage_count": 1024, "last": {
+                "profile_plan": "indexed",
+                "phase": {"pending": {"snapshot_count": 1024, "tail": []}}
+            }}
+        }, [1024, 32, 32]]);
+        assert!(accepted_ms147(&seed_head));
+        assert!(!accepted_ms146(&seed_head));
+        assert!(!accepted(&seed_head));
+
+        // 1,025 source rows fails closed.
+        seed_head[1][0] = json!(1025);
+        assert!(!accepted_ms147(&seed_head));
+        seed_head[1][0] = json!(1024);
+
+        // 33 result rows fails closed even in ms147.
+        seed_head[1][1] = json!(33);
+        assert!(!accepted_ms147(&seed_head));
+        seed_head[1][1] = json!(32);
+        seed_head[1][2] = json!(33);
+        assert!(!accepted_ms147(&seed_head));
+        seed_head[1][2] = json!(32);
+
+        // Seed count mismatch, byte overflow, zero digest, or inline receipt.2 at seq=1 fail closed.
+        seed_head[0]["seed"]["count"] = json!(1023);
+        assert!(!accepted_ms147(&seed_head));
+        seed_head[0]["seed"]["count"] = json!(1024);
+        seed_head[0]["seed"]["encoded_bytes"] = json!(65537);
+        assert!(!accepted_ms147(&seed_head));
+        seed_head[0]["seed"]["encoded_bytes"] = json!(65536);
+        seed_head[0]["seed"]["digest"] = json!(vec![0u8; 32]);
+        assert!(!accepted_ms147(&seed_head));
+        seed_head[0]["seed"]["digest"] = json!(vec![1u8; 32]);
+        seed_head[0]["receipt"] = json!([1, 0, [{}]]);
+        assert!(!accepted_ms147(&seed_head));
+        seed_head[0]["receipt"] = json!([1, 0, []]);
+
+        // Missing profile_plan or Scan plan on ms147 intent fails closed.
+        seed_head[0]["lifecycle"]["last"]["profile_plan"] = json!("scan");
+        assert!(!accepted_ms147(&seed_head));
+        seed_head[0]["lifecycle"]["last"]
+            .as_object_mut()
+            .unwrap()
+            .remove("profile_plan");
+        assert!(!accepted_ms147(&seed_head));
+        seed_head[0]["lifecycle"]["last"]["profile_plan"] = json!("indexed");
+
+        // Sequence > 1 requires seed == None; sequence == 1 requires seed == Some.
+        seed_head[0]["sequence"] = json!(2);
+        assert!(!accepted_ms147(&seed_head));
+        seed_head[0].as_object_mut().unwrap().remove("seed");
+        assert!(accepted_ms147(&seed_head));
+        seed_head[0]["sequence"] = json!(1);
+        assert!(!accepted_ms147(&seed_head));
+
+        // Empty seed (count=0, encoded_bytes=0) succeeds; count=0 with nonzero bytes fails.
+        let mut empty_seed = json!([{
+            "ms147": true,
+            "sequence": 1,
+            "receipt": [1, 0, []],
+            "seed": {"count": 0, "encoded_bytes": 0, "digest": vec![2u8; 32]},
+            "overlap": {"r2": {}, "r3": {}, "r4": {}, "r5": {}},
+            "binding": {"gaps": []},
+            "lifecycle": {"rows": {}, "coverage_count": 0, "last": null}
+        }, [0, 0, 0]]);
+        assert!(accepted_ms147(&empty_seed));
+        empty_seed[0]["seed"]["encoded_bytes"] = json!(1);
+        assert!(!accepted_ms147(&empty_seed));
+
+        // Missing sequence or missing receipt is rejected in preflight on ms147.
+        let missing_seq = json!([{
+            "ms147": true,
+            "receipt": [1, 0, []],
+            "seed": {"count": 0, "encoded_bytes": 0, "digest": vec![2u8; 32]},
+            "overlap": {"r2": {}, "r3": {}, "r4": {}, "r5": {}},
+            "binding": {"gaps": []},
+            "lifecycle": {"rows": {}, "coverage_count": 0, "last": null}
+        }, [0, 0, 0]]);
+        assert!(!accepted_ms147(&missing_seq));
+        let missing_receipt = json!([{
+            "ms147": true,
+            "sequence": 1,
+            "seed": {"count": 0, "encoded_bytes": 0, "digest": vec![2u8; 32]},
+            "overlap": {"r2": {}, "r3": {}, "r4": {}, "r5": {}},
+            "binding": {"gaps": []},
+            "lifecycle": {"rows": {}, "coverage_count": 0, "last": null}
+        }, [0, 0, 0]]);
+        assert!(!accepted_ms147(&missing_receipt));
+
+        // Legacy and ms146 reject ms147 flags and seed field.
+        let mut ms146 = json!([{
+            "ms146": true,
+            "overlap": {"r2": {}, "r3": {}, "r4": {}, "r5": {}},
+            "binding": {"gaps": []},
+            "lifecycle": {"rows": {}, "coverage_count": 32, "last": null}
+        }, [32, 0, 0]]);
+        assert!(accepted_ms146(&ms146));
+        assert!(!accepted_ms147(&ms146));
+        ms146[0]["seed"] = json!({"count": 32, "encoded_bytes": 100, "digest": vec![1u8; 32]});
+        assert!(!accepted_ms146(&ms146));
+    }
+
     fn delivery_with_view(rows: usize, totals: usize) -> Value {
         let mut state = super::super::State::new("source".into());
         state.init_application(rock_sql::ApplicationQuery::RegionalSales);
@@ -311,7 +516,11 @@ mod tests {
     fn cold_preflight_rejects_totals_in_each_view_delivery_position() {
         let mut head = base();
         head[0]["delivery"] = delivery_with_view(32, 0);
-        preflight(&serde_json::to_vec(&head).unwrap(), false).unwrap();
+        preflight(
+            &serde_json::to_vec(&head).unwrap(),
+            crate::native::NativeFormat::Legacy,
+        )
+        .unwrap();
         head[0]["delivery"] = delivery_with_view(32, 32);
         assert!(!accepted(&head));
     }

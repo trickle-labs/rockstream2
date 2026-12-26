@@ -90,7 +90,6 @@ pub(super) struct View {
     counts: BTreeMap<String, i64>,
     pub(super) app: Option<Application>,
     pub(super) access: Access,
-    #[cfg(test)]
     profile_rows: usize,
 }
 
@@ -119,7 +118,7 @@ impl View {
         Self::new_with_rows(plan, MAX_CURRENT_ROWS)
     }
 
-    fn new_with_rows(plan: Plan, _rows: usize) -> Self {
+    fn new_with_rows(plan: Plan, rows: usize) -> Self {
         Self {
             plan,
             images: BTreeMap::new(),
@@ -127,21 +126,16 @@ impl View {
             counts: BTreeMap::new(),
             app: None,
             access: Access::default(),
-            #[cfg(test)]
-            profile_rows: _rows,
+            profile_rows: rows,
         }
     }
 
-    #[cfg(test)]
     pub(super) fn new_profile(plan: Plan, rows: usize) -> Self {
         Self::new_with_rows(plan, rows)
     }
 
     fn current_rows(&self) -> usize {
-        #[cfg(test)]
-        return self.profile_rows;
-        #[cfg(not(test))]
-        return MAX_CURRENT_ROWS;
+        self.profile_rows
     }
 
     /// Apply one ordered source transaction atomically to this private view.
@@ -509,20 +503,23 @@ impl View {
         if images.len() > row_limit {
             return Err("view verification image limit".into());
         }
+        let mut customers: BTreeMap<i64, &str> = BTreeMap::new();
+        for row in images.clone() {
+            if let Row::C(id, region) = row
+                && customers.insert(*id, region.as_str()).is_some()
+            {
+                return Err("duplicate customer in verification".into());
+            }
+        }
         let mut expected = BTreeMap::new();
-        for order in images.clone() {
-            let Row::O(_, customer, _) = order else {
-                continue;
-            };
-            for row in images.clone() {
-                if let Row::C(id, region) = row
-                    && id == customer
-                {
-                    let count = expected.entry(region.clone()).or_insert(0i64);
-                    *count = count
-                        .checked_add(1)
-                        .ok_or("view verification count overflow")?;
-                }
+        for row in images {
+            if let Row::O(_, customer, _) = row
+                && let Some(&region) = customers.get(customer)
+            {
+                let count = expected.entry(region.to_owned()).or_insert(0i64);
+                *count = count
+                    .checked_add(1)
+                    .ok_or("view verification count overflow")?;
             }
         }
         if counts != &expected {

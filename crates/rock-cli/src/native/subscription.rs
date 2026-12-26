@@ -149,6 +149,9 @@ pub(super) async fn barrier(a: &Authority) -> Outcome<()> {
 pub(super) async fn request(a: &Authority, s: &mut State, cmd: &str) -> Outcome<Value> {
     let (result, changed) = s.delivery_request(cmd, now()?)?;
     if changed {
+        if !a.admit_ms147_control()? {
+            return Err("MS-147 recovery version reserve".into());
+        }
         bounded("delivery admission", barrier(a)).await?;
         s.begin_delivery()?;
         let (batch, rows, head_bytes, put_bytes) = s.control_batch_measured()?;
