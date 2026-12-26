@@ -620,7 +620,7 @@ impl<'a> CountEngine<'a> {
             return Err(Error::UnsupportedPlan);
         }
         budget.bytes(self.retained_bytes()?)?;
-        if !self.results.is_empty() || self.groups.is_empty() {
+        if self.collapsing {
             if self.results.len() > self.limits.output_rows {
                 return Err(Error::OutputLimit);
             }
@@ -634,12 +634,26 @@ impl<'a> CountEngine<'a> {
             return Ok(rows);
         }
 
-        if self.groups.len() > self.limits.output_rows {
+        // INV-01: an empty scalar aggregate has one visible row but no retained group.
+        let empty_scalar = self.indices.is_empty() && self.groups.is_empty();
+        let row_count = if empty_scalar { 1 } else { self.groups.len() };
+        if row_count > self.limits.output_rows {
             return Err(Error::OutputLimit);
         }
         let mut rows = Vec::new();
-        budget.reserve(&mut rows, self.groups.len())?;
+        budget.reserve(&mut rows, row_count)?;
         let mut bytes = 0usize;
+        if empty_scalar {
+            push_output(
+                self.plan.schema(),
+                &Key::new(),
+                self.output_values(i256::ZERO, 0, i256::ZERO)?,
+                1,
+                &mut rows,
+                &mut bytes,
+                budget,
+            )?;
+        }
         for (key, group) in &self.groups {
             observe!(visits, 1);
             // Current results walk retained groups directly; only map probes need charging.

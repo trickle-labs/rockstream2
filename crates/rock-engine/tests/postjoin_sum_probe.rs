@@ -132,6 +132,9 @@ fn wide_pair_false_or_null_is_masked_and_true_is_summed() {
         )
         .unwrap();
         let mut e = JoinCountEngine::new(&p, lim()).unwrap();
+        let null = Row::new(p.schema(), vec![Value::Null]).unwrap();
+        assert_eq!(e.output(), &[(null.clone(), 1)]);
+        assert_eq!(e.current_results().unwrap(), [(null.clone(), 1)]);
         let render = |delta: &[(Row, i64)]| -> std::collections::BTreeMap<String, i64> {
             let bag: std::collections::BTreeMap<_, _> = delta
                 .iter()
@@ -165,6 +168,13 @@ fn wide_pair_false_or_null_is_masked_and_true_is_summed() {
         } else {
             assert!(delta.is_empty());
         }
+        assert_eq!(
+            render(&e.current_results().unwrap()),
+            std::collections::BTreeMap::from([(
+                if pass == Some(true) { exact } else { "NULL" }.into(),
+                1
+            )])
+        );
         let delta = e
             .apply(Epoch(1), &vec![(a, -i64::MAX)], &vec![(b, -i64::MAX)])
             .unwrap();
@@ -176,6 +186,7 @@ fn wide_pair_false_or_null_is_masked_and_true_is_summed() {
         } else {
             assert!(delta.is_empty());
         }
+        assert_eq!(e.current_results().unwrap(), [(null, 1)]);
     }
 }
 
