@@ -41,7 +41,119 @@ pub(super) async fn reconcile() -> Outcome<()> {
             .await?;
     }
     let store = Arc::new(InMemory::new());
-    MEMORY.scope(store.clone(), interrupted_twice(store)).await
+    MEMORY
+        .scope(store.clone(), interrupted_twice(store))
+        .await?;
+    for end in [LowEnd::Complete, LowEnd::Interrupted, LowEnd::Short] {
+        let store = Arc::new(InMemory::new());
+        MEMORY.scope(store.clone(), low_retry(store, end)).await?;
+    }
+    Ok(())
+}
+
+enum LowEnd {
+    Complete,
+    Interrupted,
+    Short,
+}
+
+// Reach Low through the actual interrupted Normal open and exclusive drain.
+async fn low_retry(store: Arc<InMemory>, end: LowEnd) -> Outcome<()> {
+    let entry = || cold(Counters::with_work_budget(MS147_RECOVERY_WORK));
+    seed(false).await?;
+    db::interrupt_ms148_open(&mut entry()?).await?;
+    db::drain(0, "test", &mut entry()?, Some(5), QUERY).await?;
+    let admin = Admin::builder(MS147_PATH.to_owned(), store.clone()).build();
+    let mut exact = 0;
+    for k in 0..=3 {
+        let manifest = admin.read_manifest(None).await?.unwrap();
+        let v = recovery_tail::verify(store.clone(), MS147_PATH, &manifest).await?;
+        assert_eq!(
+            (v.continuation, v.ready_tail),
+            (recovery_tail::Continuation::Low, 709)
+        );
+        assert_eq!(
+            (v.seq, v.ownerless_fences, v.epoch, manifest.writer_epoch()),
+            (2, k, 3 + k, 3 + k)
+        );
+        if k == 3 {
+            for drain in [false, true] {
+                let mut attempt = entry()?;
+                let error = if drain {
+                    db::drain(0, "test", &mut attempt, Some(5), QUERY)
+                        .await
+                        .unwrap_err()
+                } else {
+                    open(&mut attempt, false)
+                        .await
+                        .err()
+                        .ok_or("unexpected Low admission")?
+                };
+                eprintln!(
+                    "Low k={k} drain={drain} error={error} work={}",
+                    attempt.counters.work_spent()
+                );
+                assert_eq!(error.to_string(), "Low retry exhausted");
+                assert_eq!(
+                    admin.read_manifest(None).await?.unwrap().id(),
+                    manifest.id()
+                );
+                let after = recovery_tail::verify(store.clone(), MS147_PATH, &manifest).await?;
+                assert_eq!(
+                    (after.seq, after.ownerless_fences, after.epoch),
+                    (2, k, 3 + k)
+                );
+            }
+            return Ok(());
+        }
+        // Additional empty fences change neither the selected tables nor the
+        // fetched bytes. Inject only the last construction allowance.
+        let short = k == 2 && matches!(end, LowEnd::Short);
+        let mut engine = if short {
+            cold(Counters::with_work_budget(exact - 1))?
+        } else {
+            entry()?
+        };
+        let a = open(&mut engine, false).await?;
+        assert_eq!(a.epoch, 4 + k);
+        let before_restore = engine.counters.work_spent();
+        let restored = State::restore_overlap_ms146(&a.db, &mut engine, 5, FORMAT).await;
+        if short {
+            let err = restored.err().ok_or("unexpected short restore")?;
+            assert_eq!(err.to_string(), "restoring filtered");
+            eprintln!("Low short limit={} error={err}", exact - 1);
+            let mut replay = cold(Counters::with_work_budget(exact))?;
+            replay
+                .counters
+                .charge_work(before_restore - replay.counters.work_spent())?;
+            let s = State::restore_overlap_ms146(&a.db, &mut replay, 5, FORMAT).await?;
+            sales(&s, 2);
+            assert_eq!(replay.counters.work_limit(), 0);
+            a.db.close_with_options(slatedb::config::CloseOptions { flush_type: None })
+                .await?;
+            continue;
+        }
+        let mut s = restored?;
+        sales(&s, 2);
+        assert_eq!(s.cut, SourceEnd(1));
+        let work = engine.counters.work_spent();
+        assert!(work + RETRY <= MS147_RECOVERY_WORK);
+        eprintln!("Low k={k} through restore={work}");
+        if k == 0 {
+            exact = work;
+        }
+        assert_eq!(work, exact);
+        if k == 2 && matches!(end, LowEnd::Complete) {
+            activate(&a, &mut s, &mut engine, work).await?;
+            assert!(a.admit_ms147_ordinary_data()?);
+            subscription::barrier(&a).await?;
+            change(&a, &mut s, &mut engine, 2, 3).await?;
+            return finish(a, store).await;
+        }
+        a.db.close_with_options(slatedb::config::CloseOptions { flush_type: None })
+            .await?;
+    }
+    unreachable!()
 }
 
 async fn seed(pending: bool) -> Outcome<()> {
