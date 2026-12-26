@@ -1,0 +1,1841 @@
+{
+  "affected_key_and_output_variations": {
+    "affected_key_variation": {
+      "one_key": {
+        "affected_keys": 1,
+        "copied_images": 0,
+        "data_put_bytes_delta": 1954,
+        "head_bytes_delta": 1923,
+        "probes": 8,
+        "staged_row_clones": 3,
+        "visits": 4
+      },
+      "sixteen_keys": {
+        "affected_keys": 16,
+        "copied_images": 0,
+        "data_put_bytes_delta": 4283,
+        "head_bytes_delta": 3643,
+        "probes": 70,
+        "staged_row_clones": 48,
+        "visits": 6
+      }
+    },
+    "elapsed_ms": 2072.749,
+    "issues": [],
+    "observed": true,
+    "output_variation": {
+      "final_output_regions": 16,
+      "orders_17_regions_16_head_bytes": 6145,
+      "orders_17_regions_16_put_bytes": 6649,
+      "orders_32_regions_16_head_bytes": 6184,
+      "orders_32_regions_16_put_bytes": 6724,
+      "orders_3_regions_2_head_bytes": 1923
+    },
+    "peak_images": 1024,
+    "peak_orders": 32,
+    "provenance": {
+      "binary_sha256": "0a9a60297713a7c2ceed0045a25f1c0fe06e9cdfe66e94465a54f208edf57edf",
+      "docker_daemon_id": "5cfbcc23-d323-498f-a0bd-d841b48ff27a",
+      "postgresql_settings_sha256": "5c07ee5cf774cbd4a27ee152c00d361ae10d163b9804ddbdc5671640b7178086",
+      "postgresql_version": "180007",
+      "silo_image": "pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329",
+      "source_revision": "55c3db366799245e93c70e4836fea6792c2d1a89",
+      "source_tree_sha256": "f4191f25d790bdace2aab55c24cd354d4e215de14272d6761a0cdcddb794d172"
+    },
+    "seed_images": 995
+  },
+  "boundary_1025": {
+    "attempted_seed_rows": 1025,
+    "bucket_objects_after_refusal": 7,
+    "compacted_objects_after_refusal": 0,
+    "elapsed_ms": 94.606,
+    "exit_code": 1,
+    "issues": [],
+    "nonempty_wal_objects_after_refusal": 0,
+    "observed": true,
+    "provenance": {
+      "binary_sha256": "0a9a60297713a7c2ceed0045a25f1c0fe06e9cdfe66e94465a54f208edf57edf",
+      "docker_daemon_id": "5cfbcc23-d323-498f-a0bd-d841b48ff27a",
+      "postgresql_settings_sha256": "5c07ee5cf774cbd4a27ee152c00d361ae10d163b9804ddbdc5671640b7178086",
+      "postgresql_version": "180007",
+      "silo_image": "pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329",
+      "source_revision": "55c3db366799245e93c70e4836fea6792c2d1a89",
+      "source_tree_sha256": "f4191f25d790bdace2aab55c24cd354d4e215de14272d6761a0cdcddb794d172"
+    },
+    "refusal_guard": "snapshot count",
+    "wal_bytes_after_refusal": 0,
+    "wal_fence_objects_after_refusal": 1
+  },
+  "boundary_17_sales_groups": {
+    "attempted_sales_groups": 17,
+    "attempted_seed_orders": 18,
+    "attempted_seed_rows": 1010,
+    "bucket_objects_after_refusal": 7,
+    "compacted_objects_after_refusal": 0,
+    "elapsed_ms": 527.765,
+    "exit_code": 1,
+    "issues": [],
+    "nonempty_wal_objects_after_refusal": 0,
+    "observed": true,
+    "provenance": {
+      "binary_sha256": "0a9a60297713a7c2ceed0045a25f1c0fe06e9cdfe66e94465a54f208edf57edf",
+      "docker_daemon_id": "5cfbcc23-d323-498f-a0bd-d841b48ff27a",
+      "postgresql_settings_sha256": "5c07ee5cf774cbd4a27ee152c00d361ae10d163b9804ddbdc5671640b7178086",
+      "postgresql_version": "180007",
+      "silo_image": "pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329",
+      "source_revision": "55c3db366799245e93c70e4836fea6792c2d1a89",
+      "source_tree_sha256": "f4191f25d790bdace2aab55c24cd354d4e215de14272d6761a0cdcddb794d172"
+    },
+    "refusal_guard": "sales output capacity",
+    "wal_bytes_after_refusal": 0,
+    "wal_fence_objects_after_refusal": 1
+  },
+  "boundary_33_orders": {
+    "attempted_seed_orders": 33,
+    "attempted_seed_rows": 1023,
+    "bucket_objects_after_refusal": 7,
+    "compacted_objects_after_refusal": 0,
+    "elapsed_ms": 106.209,
+    "exit_code": 1,
+    "issues": [],
+    "nonempty_wal_objects_after_refusal": 0,
+    "observed": true,
+    "provenance": {
+      "binary_sha256": "0a9a60297713a7c2ceed0045a25f1c0fe06e9cdfe66e94465a54f208edf57edf",
+      "docker_daemon_id": "5cfbcc23-d323-498f-a0bd-d841b48ff27a",
+      "postgresql_settings_sha256": "5c07ee5cf774cbd4a27ee152c00d361ae10d163b9804ddbdc5671640b7178086",
+      "postgresql_version": "180007",
+      "silo_image": "pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329",
+      "source_revision": "55c3db366799245e93c70e4836fea6792c2d1a89",
+      "source_tree_sha256": "f4191f25d790bdace2aab55c24cd354d4e215de14272d6761a0cdcddb794d172"
+    },
+    "refusal_guard": "postgres row count",
+    "wal_bytes_after_refusal": 0,
+    "wal_fence_objects_after_refusal": 1
+  },
+  "cases": {
+    "control32-0": {
+      "achieved_tx_per_s": 0.2904,
+      "activation_work": 354534168,
+      "affected_keys_median": 2.0,
+      "age_wait_ms": 1210.035,
+      "arm": "control32",
+      "case": "control32-0",
+      "commit_to_client_ms_median": 224.844,
+      "commit_to_read_ms_median": 214.863,
+      "control_commits_work": 20,
+      "control_put_bytes_total": 58871,
+      "control_put_bytes_work": 42073,
+      "control_serialized_bytes_total": 56359,
+      "control_serialized_bytes_work": 42073,
+      "copied_images_max": 0,
+      "copied_images_median": 0.0,
+      "data_put_bytes": 27817,
+      "drain_proxy_requests": 2438,
+      "elapsed_s": 41.324,
+      "first_cold_update_ms": 202.137,
+      "head_serialized_bytes": 26917,
+      "idle_proxy_requests": 411,
+      "indexed_build1_ms": 36.588,
+      "indexed_replace_ms": 39.248,
+      "init_ready_ms": 404.413,
+      "initial_snapshot_ms": 38.037,
+      "inspect_plus_resume_ms": 1061.46,
+      "inspect_stale_ms": 211.171,
+      "issues": [],
+      "matched_commit_to_read_ms_median": 218.522,
+      "max_schedule_miss_ms": 9.796,
+      "observed": true,
+      "offered_transactions": 12,
+      "offline_drain_ms": 204.257,
+      "pair": 0,
+      "postgres_comparator_total_ms": 28.398,
+      "probes_median": 14.0,
+      "provenance": {
+        "binary_sha256": "0a9a60297713a7c2ceed0045a25f1c0fe06e9cdfe66e94465a54f208edf57edf",
+        "docker_daemon_id": "5cfbcc23-d323-498f-a0bd-d841b48ff27a",
+        "postgresql_settings_sha256": "5c07ee5cf774cbd4a27ee152c00d361ae10d163b9804ddbdc5671640b7178086",
+        "postgresql_version": "180007",
+        "silo_image": "pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329",
+        "source_revision": "55c3db366799245e93c70e4836fea6792c2d1a89",
+        "source_tree_sha256": "f4191f25d790bdace2aab55c24cd354d4e215de14272d6761a0cdcddb794d172"
+      },
+      "proxy_operations_total": {
+        "DELETE": {
+          "request_bytes": 0,
+          "requests": 0,
+          "response_bytes": 0
+        },
+        "GET": {
+          "request_bytes": 0,
+          "requests": 3165,
+          "response_bytes": 1207514
+        },
+        "HEAD": {
+          "request_bytes": 0,
+          "requests": 36,
+          "response_bytes": 0
+        },
+        "LIST": {
+          "request_bytes": 0,
+          "requests": 828,
+          "response_bytes": 1242329
+        },
+        "MULTI_DELETE": {
+          "request_bytes": 19364,
+          "requests": 109,
+          "response_bytes": 25141
+        },
+        "PUT": {
+          "request_bytes": 209712,
+          "requests": 144,
+          "response_bytes": 0
+        }
+      },
+      "proxy_operations_work": {
+        "DELETE": {
+          "request_bytes": 0,
+          "requests": 0,
+          "response_bytes": 0
+        },
+        "GET": {
+          "request_bytes": 0,
+          "requests": 615,
+          "response_bytes": 209963
+        },
+        "HEAD": {
+          "request_bytes": 0,
+          "requests": 0,
+          "response_bytes": 0
+        },
+        "LIST": {
+          "request_bytes": 0,
+          "requests": 143,
+          "response_bytes": 357211
+        },
+        "MULTI_DELETE": {
+          "request_bytes": 8320,
+          "requests": 47,
+          "response_bytes": 10811
+        },
+        "PUT": {
+          "request_bytes": 93569,
+          "requests": 54,
+          "response_bytes": 0
+        }
+      },
+      "proxy_peak_bytes": 61090,
+      "proxy_peak_objects": 36,
+      "published_transactions": 12,
+      "recovery_proxy_requests": 382,
+      "resume_ms": 850.289,
+      "seed_images": 31,
+      "settled_by_class_w3": {
+        "compacted": {
+          "bytes": 10964,
+          "objects": 4
+        },
+        "compactions": {
+          "bytes": 498,
+          "objects": 1
+        },
+        "manifest": {
+          "bytes": 1138,
+          "objects": 1
+        },
+        "other": {
+          "bytes": 4,
+          "objects": 2
+        },
+        "wal": {
+          "bytes": 6742,
+          "objects": 3
+        }
+      },
+      "settled_bytes_max": 19394,
+      "settled_objects_max": 11,
+      "staged_row_clones_max": 9,
+      "staged_row_clones_median": 9.0,
+      "total_ex_age_wait_ms": 1265.717,
+      "total_proxy_requests": 4282,
+      "total_put_bytes": 209712,
+      "transport_retries": 0,
+      "visits_median": 6.0,
+      "warmup_data_put_bytes": 3886,
+      "warmup_head_serialized_bytes": 1785,
+      "warmup_proxy_requests": 113,
+      "work_proxy_requests": 859,
+      "work_put_bytes": 93569,
+      "work_worker_cpu_s": 1.07,
+      "worker_exit_cpu_seconds": 5.272,
+      "worker_exit_peak_rss_bytes": 37568512
+    },
+    "control32-1": {
+      "achieved_tx_per_s": 0.2909,
+      "activation_work": 354533948,
+      "affected_keys_median": 2.0,
+      "age_wait_ms": 1202.134,
+      "arm": "control32",
+      "case": "control32-1",
+      "commit_to_client_ms_median": 233.19,
+      "commit_to_read_ms_median": 221.363,
+      "control_commits_work": 20,
+      "control_put_bytes_total": 58873,
+      "control_put_bytes_work": 42081,
+      "control_serialized_bytes_total": 56361,
+      "control_serialized_bytes_work": 42081,
+      "copied_images_max": 0,
+      "copied_images_median": 0.0,
+      "data_put_bytes": 27827,
+      "drain_proxy_requests": 2352,
+      "elapsed_s": 41.257,
+      "first_cold_update_ms": 219.293,
+      "head_serialized_bytes": 26927,
+      "idle_proxy_requests": 449,
+      "indexed_build1_ms": 38.865,
+      "indexed_replace_ms": 45.203,
+      "init_ready_ms": 440.713,
+      "initial_snapshot_ms": 41.828,
+      "inspect_plus_resume_ms": 1254.767,
+      "inspect_stale_ms": 226.498,
+      "issues": [],
+      "matched_commit_to_read_ms_median": 220.687,
+      "max_schedule_miss_ms": 5.126,
+      "observed": true,
+      "offered_transactions": 12,
+      "offline_drain_ms": 202.517,
+      "pair": 1,
+      "postgres_comparator_total_ms": 29.746,
+      "probes_median": 14.0,
+      "provenance": {
+        "binary_sha256": "0a9a60297713a7c2ceed0045a25f1c0fe06e9cdfe66e94465a54f208edf57edf",
+        "docker_daemon_id": "5cfbcc23-d323-498f-a0bd-d841b48ff27a",
+        "postgresql_settings_sha256": "5c07ee5cf774cbd4a27ee152c00d361ae10d163b9804ddbdc5671640b7178086",
+        "postgresql_version": "180007",
+        "silo_image": "pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329",
+        "source_revision": "55c3db366799245e93c70e4836fea6792c2d1a89",
+        "source_tree_sha256": "f4191f25d790bdace2aab55c24cd354d4e215de14272d6761a0cdcddb794d172"
+      },
+      "proxy_operations_total": {
+        "DELETE": {
+          "request_bytes": 0,
+          "requests": 0,
+          "response_bytes": 0
+        },
+        "GET": {
+          "request_bytes": 0,
+          "requests": 3190,
+          "response_bytes": 1214032
+        },
+        "HEAD": {
+          "request_bytes": 0,
+          "requests": 36,
+          "response_bytes": 0
+        },
+        "LIST": {
+          "request_bytes": 0,
+          "requests": 836,
+          "response_bytes": 1264489
+        },
+        "MULTI_DELETE": {
+          "request_bytes": 19364,
+          "requests": 109,
+          "response_bytes": 25141
+        },
+        "PUT": {
+          "request_bytes": 211122,
+          "requests": 147,
+          "response_bytes": 0
+        }
+      },
+      "proxy_operations_work": {
+        "DELETE": {
+          "request_bytes": 0,
+          "requests": 0,
+          "response_bytes": 0
+        },
+        "GET": {
+          "request_bytes": 0,
+          "requests": 650,
+          "response_bytes": 220143
+        },
+        "HEAD": {
+          "request_bytes": 0,
+          "requests": 0,
+          "response_bytes": 0
+        },
+        "LIST": {
+          "request_bytes": 0,
+          "requests": 154,
+          "response_bytes": 368073
+        },
+        "MULTI_DELETE": {
+          "request_bytes": 7460,
+          "requests": 42,
+          "response_bytes": 9686
+        },
+        "PUT": {
+          "request_bytes": 93538,
+          "requests": 53,
+          "response_bytes": 0
+        }
+      },
+      "proxy_peak_bytes": 61074,
+      "proxy_peak_objects": 36,
+      "published_transactions": 12,
+      "recovery_proxy_requests": 388,
+      "resume_ms": 1028.27,
+      "seed_images": 31,
+      "settled_by_class_w3": {
+        "compacted": {
+          "bytes": 10966,
+          "objects": 4
+        },
+        "compactions": {
+          "bytes": 498,
+          "objects": 1
+        },
+        "manifest": {
+          "bytes": 1138,
+          "objects": 1
+        },
+        "other": {
+          "bytes": 4,
+          "objects": 2
+        },
+        "wal": {
+          "bytes": 6744,
+          "objects": 3
+        }
+      },
+      "settled_bytes_max": 19402,
+      "settled_objects_max": 11,
+      "staged_row_clones_max": 9,
+      "staged_row_clones_median": 9.0,
+      "total_ex_age_wait_ms": 1457.284,
+      "total_proxy_requests": 4318,
+      "total_put_bytes": 211122,
+      "transport_retries": 0,
+      "visits_median": 6.0,
+      "warmup_data_put_bytes": 3893,
+      "warmup_head_serialized_bytes": 1792,
+      "warmup_proxy_requests": 121,
+      "work_proxy_requests": 899,
+      "work_put_bytes": 93538,
+      "work_worker_cpu_s": 1.0,
+      "worker_exit_cpu_seconds": 4.123,
+      "worker_exit_peak_rss_bytes": 37552128
+    },
+    "control32-2": {
+      "achieved_tx_per_s": 0.2914,
+      "activation_work": 354534354,
+      "affected_keys_median": 2.0,
+      "age_wait_ms": 1204.178,
+      "arm": "control32",
+      "case": "control32-2",
+      "commit_to_client_ms_median": 219.754,
+      "commit_to_read_ms_median": 210.963,
+      "control_commits_work": 20,
+      "control_put_bytes_total": 58862,
+      "control_put_bytes_work": 42061,
+      "control_serialized_bytes_total": 56350,
+      "control_serialized_bytes_work": 42061,
+      "copied_images_max": 0,
+      "copied_images_median": 0.0,
+      "data_put_bytes": 27821,
+      "drain_proxy_requests": 2417,
+      "elapsed_s": 41.174,
+      "first_cold_update_ms": 216.377,
+      "head_serialized_bytes": 26921,
+      "idle_proxy_requests": 442,
+      "indexed_build1_ms": 35.287,
+      "indexed_replace_ms": 42.028,
+      "init_ready_ms": 413.559,
+      "initial_snapshot_ms": 37.498,
+      "inspect_plus_resume_ms": 1285.992,
+      "inspect_stale_ms": 244.592,
+      "issues": [],
+      "matched_commit_to_read_ms_median": 210.963,
+      "max_schedule_miss_ms": 11.287,
+      "observed": true,
+      "offered_transactions": 12,
+      "offline_drain_ms": 229.123,
+      "pair": 2,
+      "postgres_comparator_total_ms": 27.677,
+      "probes_median": 14.0,
+      "provenance": {
+        "binary_sha256": "0a9a60297713a7c2ceed0045a25f1c0fe06e9cdfe66e94465a54f208edf57edf",
+        "docker_daemon_id": "5cfbcc23-d323-498f-a0bd-d841b48ff27a",
+        "postgresql_settings_sha256": "5c07ee5cf774cbd4a27ee152c00d361ae10d163b9804ddbdc5671640b7178086",
+        "postgresql_version": "180007",
+        "silo_image": "pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329",
+        "source_revision": "55c3db366799245e93c70e4836fea6792c2d1a89",
+        "source_tree_sha256": "f4191f25d790bdace2aab55c24cd354d4e215de14272d6761a0cdcddb794d172"
+      },
+      "proxy_operations_total": {
+        "DELETE": {
+          "request_bytes": 0,
+          "requests": 0,
+          "response_bytes": 0
+        },
+        "GET": {
+          "request_bytes": 0,
+          "requests": 3188,
+          "response_bytes": 1216770
+        },
+        "HEAD": {
+          "request_bytes": 0,
+          "requests": 36,
+          "response_bytes": 0
+        },
+        "LIST": {
+          "request_bytes": 0,
+          "requests": 836,
+          "response_bytes": 1251198
+        },
+        "MULTI_DELETE": {
+          "request_bytes": 19364,
+          "requests": 109,
+          "response_bytes": 25141
+        },
+        "PUT": {
+          "request_bytes": 209713,
+          "requests": 145,
+          "response_bytes": 0
+        }
+      },
+      "proxy_operations_work": {
+        "DELETE": {
+          "request_bytes": 0,
+          "requests": 0,
+          "response_bytes": 0
+        },
+        "GET": {
+          "request_bytes": 0,
+          "requests": 656,
+          "response_bytes": 222353
+        },
+        "HEAD": {
+          "request_bytes": 0,
+          "requests": 0,
+          "response_bytes": 0
+        },
+        "LIST": {
+          "request_bytes": 0,
+          "requests": 158,
+          "response_bytes": 366392
+        },
+        "MULTI_DELETE": {
+          "request_bytes": 8680,
+          "requests": 49,
+          "response_bytes": 11277
+        },
+        "PUT": {
+          "request_bytes": 94227,
+          "requests": 56,
+          "response_bytes": 0
+        }
+      },
+      "proxy_peak_bytes": 61103,
+      "proxy_peak_objects": 36,
+      "published_transactions": 12,
+      "recovery_proxy_requests": 390,
+      "resume_ms": 1041.4,
+      "seed_images": 31,
+      "settled_by_class_w3": {
+        "compacted": {
+          "bytes": 10974,
+          "objects": 4
+        },
+        "compactions": {
+          "bytes": 498,
+          "objects": 1
+        },
+        "manifest": {
+          "bytes": 1138,
+          "objects": 1
+        },
+        "other": {
+          "bytes": 4,
+          "objects": 2
+        },
+        "wal": {
+          "bytes": 6737,
+          "objects": 3
+        }
+      },
+      "settled_bytes_max": 19401,
+      "settled_objects_max": 11,
+      "staged_row_clones_max": 9,
+      "staged_row_clones_median": 9.0,
+      "total_ex_age_wait_ms": 1515.115,
+      "total_proxy_requests": 4314,
+      "total_put_bytes": 209713,
+      "transport_retries": 0,
+      "visits_median": 6.0,
+      "warmup_data_put_bytes": 3888,
+      "warmup_head_serialized_bytes": 1787,
+      "warmup_proxy_requests": 115,
+      "work_proxy_requests": 919,
+      "work_put_bytes": 94227,
+      "work_worker_cpu_s": 1.03,
+      "worker_exit_cpu_seconds": 4.207,
+      "worker_exit_peak_rss_bytes": 37584896
+    },
+    "intermediate256-0": {
+      "achieved_tx_per_s": 0.2862,
+      "activation_work": 417311248,
+      "affected_keys_median": 2.0,
+      "age_wait_ms": 1210.13,
+      "arm": "intermediate256",
+      "case": "intermediate256-0",
+      "commit_to_client_ms_median": 225.311,
+      "commit_to_read_ms_median": 215.001,
+      "control_commits_work": 20,
+      "control_put_bytes_total": 79343,
+      "control_put_bytes_work": 42122,
+      "control_serialized_bytes_total": 56353,
+      "control_serialized_bytes_work": 42122,
+      "copied_images_max": 0,
+      "copied_images_median": 0.0,
+      "data_put_bytes": 27853,
+      "drain_proxy_requests": 2462,
+      "elapsed_s": 41.934,
+      "first_cold_update_ms": 212.771,
+      "head_serialized_bytes": 26953,
+      "idle_proxy_requests": 348,
+      "indexed_build1_ms": 45.44,
+      "indexed_replace_ms": 51.199,
+      "init_ready_ms": 476.293,
+      "initial_snapshot_ms": 33.823,
+      "inspect_plus_resume_ms": 1411.883,
+      "inspect_stale_ms": 224.09,
+      "issues": [],
+      "matched_commit_to_read_ms_median": 215.001,
+      "max_schedule_miss_ms": 10.332,
+      "observed": true,
+      "offered_transactions": 12,
+      "offline_drain_ms": 222.618,
+      "pair": 0,
+      "postgres_comparator_total_ms": 30.094,
+      "probes_median": 14.0,
+      "provenance": {
+        "binary_sha256": "0a9a60297713a7c2ceed0045a25f1c0fe06e9cdfe66e94465a54f208edf57edf",
+        "docker_daemon_id": "5cfbcc23-d323-498f-a0bd-d841b48ff27a",
+        "postgresql_settings_sha256": "5c07ee5cf774cbd4a27ee152c00d361ae10d163b9804ddbdc5671640b7178086",
+        "postgresql_version": "180007",
+        "silo_image": "pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329",
+        "source_revision": "55c3db366799245e93c70e4836fea6792c2d1a89",
+        "source_tree_sha256": "f4191f25d790bdace2aab55c24cd354d4e215de14272d6761a0cdcddb794d172"
+      },
+      "proxy_operations_total": {
+        "DELETE": {
+          "request_bytes": 0,
+          "requests": 0,
+          "response_bytes": 0
+        },
+        "GET": {
+          "request_bytes": 0,
+          "requests": 3169,
+          "response_bytes": 1582904
+        },
+        "HEAD": {
+          "request_bytes": 0,
+          "requests": 36,
+          "response_bytes": 0
+        },
+        "LIST": {
+          "request_bytes": 0,
+          "requests": 820,
+          "response_bytes": 1297373
+        },
+        "MULTI_DELETE": {
+          "request_bytes": 19728,
+          "requests": 111,
+          "response_bytes": 25611
+        },
+        "PUT": {
+          "request_bytes": 372638,
+          "requests": 146,
+          "response_bytes": 0
+        }
+      },
+      "proxy_operations_work": {
+        "DELETE": {
+          "request_bytes": 0,
+          "requests": 0,
+          "response_bytes": 0
+        },
+        "GET": {
+          "request_bytes": 0,
+          "requests": 604,
+          "response_bytes": 296386
+        },
+        "HEAD": {
+          "request_bytes": 0,
+          "requests": 0,
+          "response_bytes": 0
+        },
+        "LIST": {
+          "request_bytes": 0,
+          "requests": 132,
+          "response_bytes": 370053
+        },
+        "MULTI_DELETE": {
+          "request_bytes": 7820,
+          "requests": 44,
+          "response_bytes": 10152
+        },
+        "PUT": {
+          "request_bytes": 118432,
+          "requests": 55,
+          "response_bytes": 0
+        }
+      },
+      "proxy_peak_bytes": 194717,
+      "proxy_peak_objects": 38,
+      "published_transactions": 12,
+      "recovery_proxy_requests": 443,
+      "resume_ms": 1187.793,
+      "seed_images": 255,
+      "settled_by_class_w3": {
+        "compacted": {
+          "bytes": 26289,
+          "objects": 4
+        },
+        "compactions": {
+          "bytes": 498,
+          "objects": 1
+        },
+        "manifest": {
+          "bytes": 1138,
+          "objects": 1
+        },
+        "other": {
+          "bytes": 4,
+          "objects": 2
+        },
+        "wal": {
+          "bytes": 6755,
+          "objects": 3
+        }
+      },
+      "settled_bytes_max": 35874,
+      "settled_objects_max": 12,
+      "staged_row_clones_max": 9,
+      "staged_row_clones_median": 9.0,
+      "total_ex_age_wait_ms": 1634.501,
+      "total_proxy_requests": 4282,
+      "total_put_bytes": 372638,
+      "transport_retries": 0,
+      "visits_median": 6.0,
+      "warmup_data_put_bytes": 14122,
+      "warmup_head_serialized_bytes": 1782,
+      "warmup_proxy_requests": 119,
+      "work_proxy_requests": 835,
+      "work_put_bytes": 118432,
+      "work_worker_cpu_s": 1.21,
+      "worker_exit_cpu_seconds": 6.239,
+      "worker_exit_peak_rss_bytes": 39108608
+    },
+    "target1024-0": {
+      "achieved_tx_per_s": 0.288,
+      "activation_work": 695125046,
+      "affected_keys_median": 2.0,
+      "age_wait_ms": 1205.013,
+      "arm": "target1024",
+      "case": "target1024-0",
+      "commit_to_client_ms_median": 248.875,
+      "commit_to_read_ms_median": 232.48,
+      "control_commits_work": 20,
+      "control_put_bytes_total": 150148,
+      "control_put_bytes_work": 42156,
+      "control_serialized_bytes_total": 56448,
+      "control_serialized_bytes_work": 42156,
+      "copied_images_max": 0,
+      "copied_images_median": 0.0,
+      "data_put_bytes": 27871,
+      "drain_proxy_requests": 2361,
+      "elapsed_s": 41.665,
+      "first_cold_update_ms": 235.739,
+      "head_serialized_bytes": 26971,
+      "idle_proxy_requests": 428,
+      "indexed_build1_ms": 68.041,
+      "indexed_replace_ms": 74.543,
+      "init_ready_ms": 855.842,
+      "initial_snapshot_ms": 36.225,
+      "inspect_plus_resume_ms": 1449.799,
+      "inspect_stale_ms": 315.103,
+      "issues": [],
+      "matched_commit_to_read_ms_median": 233.088,
+      "max_schedule_miss_ms": 10.017,
+      "observed": true,
+      "offered_transactions": 12,
+      "offline_drain_ms": 360.521,
+      "pair": 0,
+      "postgres_comparator_total_ms": 36.133,
+      "probes_median": 14.0,
+      "provenance": {
+        "binary_sha256": "0a9a60297713a7c2ceed0045a25f1c0fe06e9cdfe66e94465a54f208edf57edf",
+        "docker_daemon_id": "5cfbcc23-d323-498f-a0bd-d841b48ff27a",
+        "postgresql_settings_sha256": "5c07ee5cf774cbd4a27ee152c00d361ae10d163b9804ddbdc5671640b7178086",
+        "postgresql_version": "180007",
+        "silo_image": "pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329",
+        "source_revision": "55c3db366799245e93c70e4836fea6792c2d1a89",
+        "source_tree_sha256": "f4191f25d790bdace2aab55c24cd354d4e215de14272d6761a0cdcddb794d172"
+      },
+      "proxy_operations_total": {
+        "DELETE": {
+          "request_bytes": 0,
+          "requests": 0,
+          "response_bytes": 0
+        },
+        "GET": {
+          "request_bytes": 0,
+          "requests": 3247,
+          "response_bytes": 2668394
+        },
+        "HEAD": {
+          "request_bytes": 0,
+          "requests": 36,
+          "response_bytes": 0
+        },
+        "LIST": {
+          "request_bytes": 0,
+          "requests": 818,
+          "response_bytes": 1314460
+        },
+        "MULTI_DELETE": {
+          "request_bytes": 19910,
+          "requests": 112,
+          "response_bytes": 25846
+        },
+        "PUT": {
+          "request_bytes": 928763,
+          "requests": 148,
+          "response_bytes": 0
+        }
+      },
+      "proxy_operations_work": {
+        "DELETE": {
+          "request_bytes": 0,
+          "requests": 0,
+          "response_bytes": 0
+        },
+        "GET": {
+          "request_bytes": 0,
+          "requests": 619,
+          "response_bytes": 492178
+        },
+        "HEAD": {
+          "request_bytes": 0,
+          "requests": 0,
+          "response_bytes": 0
+        },
+        "LIST": {
+          "request_bytes": 0,
+          "requests": 138,
+          "response_bytes": 364674
+        },
+        "MULTI_DELETE": {
+          "request_bytes": 6550,
+          "requests": 37,
+          "response_bytes": 8511
+        },
+        "PUT": {
+          "request_bytes": 189553,
+          "requests": 55,
+          "response_bytes": 0
+        }
+      },
+      "proxy_peak_bytes": 634169,
+      "proxy_peak_objects": 37,
+      "published_transactions": 12,
+      "recovery_proxy_requests": 511,
+      "resume_ms": 1134.696,
+      "seed_images": 1023,
+      "settled_by_class_w3": {
+        "compacted": {
+          "bytes": 80249,
+          "objects": 4
+        },
+        "compactions": {
+          "bytes": 506,
+          "objects": 1
+        },
+        "manifest": {
+          "bytes": 1162,
+          "objects": 1
+        },
+        "other": {
+          "bytes": 4,
+          "objects": 2
+        },
+        "wal": {
+          "bytes": 6757,
+          "objects": 3
+        }
+      },
+      "settled_bytes_max": 88678,
+      "settled_objects_max": 12,
+      "staged_row_clones_max": 9,
+      "staged_row_clones_median": 9.0,
+      "total_ex_age_wait_ms": 1810.32,
+      "total_proxy_requests": 4361,
+      "total_put_bytes": 928763,
+      "transport_retries": 0,
+      "visits_median": 6.0,
+      "warmup_data_put_bytes": 49489,
+      "warmup_head_serialized_bytes": 1794,
+      "warmup_proxy_requests": 132,
+      "work_proxy_requests": 849,
+      "work_put_bytes": 189553,
+      "work_worker_cpu_s": 1.09,
+      "worker_exit_cpu_seconds": 5.444,
+      "worker_exit_peak_rss_bytes": 42582016
+    },
+    "target1024-1": {
+      "achieved_tx_per_s": 0.2877,
+      "activation_work": 695124980,
+      "affected_keys_median": 2.0,
+      "age_wait_ms": 1205.03,
+      "arm": "target1024",
+      "case": "target1024-1",
+      "commit_to_client_ms_median": 235.88,
+      "commit_to_read_ms_median": 222.747,
+      "control_commits_work": 20,
+      "control_put_bytes_total": 150173,
+      "control_put_bytes_work": 42173,
+      "control_serialized_bytes_total": 56473,
+      "control_serialized_bytes_work": 42173,
+      "copied_images_max": 0,
+      "copied_images_median": 0.0,
+      "data_put_bytes": 27871,
+      "drain_proxy_requests": 2395,
+      "elapsed_s": 41.711,
+      "first_cold_update_ms": 218.794,
+      "head_serialized_bytes": 26971,
+      "idle_proxy_requests": 421,
+      "indexed_build1_ms": 66.212,
+      "indexed_replace_ms": 81.416,
+      "init_ready_ms": 916.493,
+      "initial_snapshot_ms": 37.662,
+      "inspect_plus_resume_ms": 1101.01,
+      "inspect_stale_ms": 296.05,
+      "issues": [],
+      "matched_commit_to_read_ms_median": 227.181,
+      "max_schedule_miss_ms": 5.037,
+      "observed": true,
+      "offered_transactions": 12,
+      "offline_drain_ms": 339.056,
+      "pair": 1,
+      "postgres_comparator_total_ms": 35.964,
+      "probes_median": 14.0,
+      "provenance": {
+        "binary_sha256": "0a9a60297713a7c2ceed0045a25f1c0fe06e9cdfe66e94465a54f208edf57edf",
+        "docker_daemon_id": "5cfbcc23-d323-498f-a0bd-d841b48ff27a",
+        "postgresql_settings_sha256": "5c07ee5cf774cbd4a27ee152c00d361ae10d163b9804ddbdc5671640b7178086",
+        "postgresql_version": "180007",
+        "silo_image": "pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329",
+        "source_revision": "55c3db366799245e93c70e4836fea6792c2d1a89",
+        "source_tree_sha256": "f4191f25d790bdace2aab55c24cd354d4e215de14272d6761a0cdcddb794d172"
+      },
+      "proxy_operations_total": {
+        "DELETE": {
+          "request_bytes": 0,
+          "requests": 0,
+          "response_bytes": 0
+        },
+        "GET": {
+          "request_bytes": 0,
+          "requests": 3254,
+          "response_bytes": 2682669
+        },
+        "HEAD": {
+          "request_bytes": 0,
+          "requests": 36,
+          "response_bytes": 0
+        },
+        "LIST": {
+          "request_bytes": 0,
+          "requests": 828,
+          "response_bytes": 1346410
+        },
+        "MULTI_DELETE": {
+          "request_bytes": 19910,
+          "requests": 112,
+          "response_bytes": 25846
+        },
+        "PUT": {
+          "request_bytes": 928794,
+          "requests": 147,
+          "response_bytes": 0
+        }
+      },
+      "proxy_operations_work": {
+        "DELETE": {
+          "request_bytes": 0,
+          "requests": 0,
+          "response_bytes": 0
+        },
+        "GET": {
+          "request_bytes": 0,
+          "requests": 664,
+          "response_bytes": 602338
+        },
+        "HEAD": {
+          "request_bytes": 0,
+          "requests": 0,
+          "response_bytes": 0
+        },
+        "LIST": {
+          "request_bytes": 0,
+          "requests": 146,
+          "response_bytes": 383774
+        },
+        "MULTI_DELETE": {
+          "request_bytes": 6910,
+          "requests": 39,
+          "response_bytes": 8977
+        },
+        "PUT": {
+          "request_bytes": 264290,
+          "requests": 57,
+          "response_bytes": 0
+        }
+      },
+      "proxy_peak_bytes": 639249,
+      "proxy_peak_objects": 38,
+      "published_transactions": 12,
+      "recovery_proxy_requests": 457,
+      "resume_ms": 804.96,
+      "seed_images": 1023,
+      "settled_by_class_w3": {
+        "compacted": {
+          "bytes": 80253,
+          "objects": 4
+        },
+        "compactions": {
+          "bytes": 506,
+          "objects": 1
+        },
+        "manifest": {
+          "bytes": 1162,
+          "objects": 1
+        },
+        "other": {
+          "bytes": 4,
+          "objects": 2
+        },
+        "wal": {
+          "bytes": 6755,
+          "objects": 3
+        }
+      },
+      "settled_bytes_max": 88680,
+      "settled_objects_max": 12,
+      "staged_row_clones_max": 9,
+      "staged_row_clones_median": 9.0,
+      "total_ex_age_wait_ms": 1440.066,
+      "total_proxy_requests": 4377,
+      "total_put_bytes": 928794,
+      "transport_retries": 0,
+      "visits_median": 6.0,
+      "warmup_data_put_bytes": 49486,
+      "warmup_head_serialized_bytes": 1791,
+      "warmup_proxy_requests": 138,
+      "work_proxy_requests": 906,
+      "work_put_bytes": 264290,
+      "work_worker_cpu_s": 0.96,
+      "worker_exit_cpu_seconds": 4.733,
+      "worker_exit_peak_rss_bytes": 41795584
+    },
+    "target1024-2": {
+      "achieved_tx_per_s": 0.2874,
+      "activation_work": 695125092,
+      "affected_keys_median": 2.0,
+      "age_wait_ms": 1203.916,
+      "arm": "target1024",
+      "case": "target1024-2",
+      "commit_to_client_ms_median": 236.993,
+      "commit_to_read_ms_median": 226.919,
+      "control_commits_work": 20,
+      "control_put_bytes_total": 150135,
+      "control_put_bytes_work": 42152,
+      "control_serialized_bytes_total": 56435,
+      "control_serialized_bytes_work": 42152,
+      "copied_images_max": 0,
+      "copied_images_median": 0.0,
+      "data_put_bytes": 27886,
+      "drain_proxy_requests": 2441,
+      "elapsed_s": 41.756,
+      "first_cold_update_ms": 227.528,
+      "head_serialized_bytes": 26986,
+      "idle_proxy_requests": 287,
+      "indexed_build1_ms": 67.613,
+      "indexed_replace_ms": 81.332,
+      "init_ready_ms": 911.56,
+      "initial_snapshot_ms": 38.943,
+      "inspect_plus_resume_ms": 1393.317,
+      "inspect_stale_ms": 327.499,
+      "issues": [],
+      "matched_commit_to_read_ms_median": 227.584,
+      "max_schedule_miss_ms": 5.425,
+      "observed": true,
+      "offered_transactions": 12,
+      "offline_drain_ms": 367.598,
+      "pair": 2,
+      "postgres_comparator_total_ms": 36.661,
+      "probes_median": 14.0,
+      "provenance": {
+        "binary_sha256": "0a9a60297713a7c2ceed0045a25f1c0fe06e9cdfe66e94465a54f208edf57edf",
+        "docker_daemon_id": "5cfbcc23-d323-498f-a0bd-d841b48ff27a",
+        "postgresql_settings_sha256": "5c07ee5cf774cbd4a27ee152c00d361ae10d163b9804ddbdc5671640b7178086",
+        "postgresql_version": "180007",
+        "silo_image": "pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329",
+        "source_revision": "55c3db366799245e93c70e4836fea6792c2d1a89",
+        "source_tree_sha256": "f4191f25d790bdace2aab55c24cd354d4e215de14272d6761a0cdcddb794d172"
+      },
+      "proxy_operations_total": {
+        "DELETE": {
+          "request_bytes": 0,
+          "requests": 0,
+          "response_bytes": 0
+        },
+        "GET": {
+          "request_bytes": 0,
+          "requests": 3257,
+          "response_bytes": 2665330
+        },
+        "HEAD": {
+          "request_bytes": 0,
+          "requests": 36,
+          "response_bytes": 0
+        },
+        "LIST": {
+          "request_bytes": 0,
+          "requests": 826,
+          "response_bytes": 1311446
+        },
+        "MULTI_DELETE": {
+          "request_bytes": 19910,
+          "requests": 112,
+          "response_bytes": 25846
+        },
+        "PUT": {
+          "request_bytes": 928496,
+          "requests": 146,
+          "response_bytes": 0
+        }
+      },
+      "proxy_operations_work": {
+        "DELETE": {
+          "request_bytes": 0,
+          "requests": 0,
+          "response_bytes": 0
+        },
+        "GET": {
+          "request_bytes": 0,
+          "requests": 665,
+          "response_bytes": 506704
+        },
+        "HEAD": {
+          "request_bytes": 0,
+          "requests": 0,
+          "response_bytes": 0
+        },
+        "LIST": {
+          "request_bytes": 0,
+          "requests": 158,
+          "response_bytes": 389775
+        },
+        "MULTI_DELETE": {
+          "request_bytes": 6730,
+          "requests": 38,
+          "response_bytes": 8744
+        },
+        "PUT": {
+          "request_bytes": 189291,
+          "requests": 55,
+          "response_bytes": 0
+        }
+      },
+      "proxy_peak_bytes": 634159,
+      "proxy_peak_objects": 37,
+      "published_transactions": 12,
+      "recovery_proxy_requests": 471,
+      "resume_ms": 1065.818,
+      "seed_images": 1023,
+      "settled_by_class_w3": {
+        "compacted": {
+          "bytes": 80252,
+          "objects": 4
+        },
+        "compactions": {
+          "bytes": 506,
+          "objects": 1
+        },
+        "manifest": {
+          "bytes": 1162,
+          "objects": 1
+        },
+        "other": {
+          "bytes": 4,
+          "objects": 2
+        },
+        "wal": {
+          "bytes": 6757,
+          "objects": 3
+        }
+      },
+      "settled_bytes_max": 88681,
+      "settled_objects_max": 12,
+      "staged_row_clones_max": 9,
+      "staged_row_clones_median": 9.0,
+      "total_ex_age_wait_ms": 1760.915,
+      "total_proxy_requests": 4377,
+      "total_put_bytes": 928496,
+      "transport_retries": 0,
+      "visits_median": 6.0,
+      "warmup_data_put_bytes": 49488,
+      "warmup_head_serialized_bytes": 1793,
+      "warmup_proxy_requests": 140,
+      "work_proxy_requests": 916,
+      "work_put_bytes": 189291,
+      "work_worker_cpu_s": 1.09,
+      "worker_exit_cpu_seconds": 5.074,
+      "worker_exit_peak_rss_bytes": 42827776
+    }
+  },
+  "delta_unrelated_customers": 992,
+  "format": "ms147-v1",
+  "intermediate_256_gate": {
+    "achieved_tx_per_s": 0.2862,
+    "activation_work": 417311248,
+    "affected_keys_median": 2.0,
+    "age_wait_ms": 1210.13,
+    "arm": "intermediate256",
+    "case": "intermediate256-0",
+    "commit_to_client_ms_median": 225.311,
+    "commit_to_read_ms_median": 215.001,
+    "control_commits_work": 20,
+    "control_put_bytes_total": 79343,
+    "control_put_bytes_work": 42122,
+    "control_serialized_bytes_total": 56353,
+    "control_serialized_bytes_work": 42122,
+    "copied_images_max": 0,
+    "copied_images_median": 0.0,
+    "data_put_bytes": 27853,
+    "drain_proxy_requests": 2462,
+    "elapsed_s": 41.934,
+    "first_cold_update_ms": 212.771,
+    "head_serialized_bytes": 26953,
+    "idle_proxy_requests": 348,
+    "indexed_build1_ms": 45.44,
+    "indexed_replace_ms": 51.199,
+    "init_ready_ms": 476.293,
+    "initial_snapshot_ms": 33.823,
+    "inspect_plus_resume_ms": 1411.883,
+    "inspect_stale_ms": 224.09,
+    "issues": [],
+    "matched_commit_to_read_ms_median": 215.001,
+    "max_schedule_miss_ms": 10.332,
+    "observed": true,
+    "offered_transactions": 12,
+    "offline_drain_ms": 222.618,
+    "pair": 0,
+    "postgres_comparator_total_ms": 30.094,
+    "probes_median": 14.0,
+    "provenance": {
+      "binary_sha256": "0a9a60297713a7c2ceed0045a25f1c0fe06e9cdfe66e94465a54f208edf57edf",
+      "docker_daemon_id": "5cfbcc23-d323-498f-a0bd-d841b48ff27a",
+      "postgresql_settings_sha256": "5c07ee5cf774cbd4a27ee152c00d361ae10d163b9804ddbdc5671640b7178086",
+      "postgresql_version": "180007",
+      "silo_image": "pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329",
+      "source_revision": "55c3db366799245e93c70e4836fea6792c2d1a89",
+      "source_tree_sha256": "f4191f25d790bdace2aab55c24cd354d4e215de14272d6761a0cdcddb794d172"
+    },
+    "proxy_operations_total": {
+      "DELETE": {
+        "request_bytes": 0,
+        "requests": 0,
+        "response_bytes": 0
+      },
+      "GET": {
+        "request_bytes": 0,
+        "requests": 3169,
+        "response_bytes": 1582904
+      },
+      "HEAD": {
+        "request_bytes": 0,
+        "requests": 36,
+        "response_bytes": 0
+      },
+      "LIST": {
+        "request_bytes": 0,
+        "requests": 820,
+        "response_bytes": 1297373
+      },
+      "MULTI_DELETE": {
+        "request_bytes": 19728,
+        "requests": 111,
+        "response_bytes": 25611
+      },
+      "PUT": {
+        "request_bytes": 372638,
+        "requests": 146,
+        "response_bytes": 0
+      }
+    },
+    "proxy_operations_work": {
+      "DELETE": {
+        "request_bytes": 0,
+        "requests": 0,
+        "response_bytes": 0
+      },
+      "GET": {
+        "request_bytes": 0,
+        "requests": 604,
+        "response_bytes": 296386
+      },
+      "HEAD": {
+        "request_bytes": 0,
+        "requests": 0,
+        "response_bytes": 0
+      },
+      "LIST": {
+        "request_bytes": 0,
+        "requests": 132,
+        "response_bytes": 370053
+      },
+      "MULTI_DELETE": {
+        "request_bytes": 7820,
+        "requests": 44,
+        "response_bytes": 10152
+      },
+      "PUT": {
+        "request_bytes": 118432,
+        "requests": 55,
+        "response_bytes": 0
+      }
+    },
+    "proxy_peak_bytes": 194717,
+    "proxy_peak_objects": 38,
+    "published_transactions": 12,
+    "recovery_proxy_requests": 443,
+    "resume_ms": 1187.793,
+    "seed_images": 255,
+    "settled_by_class_w3": {
+      "compacted": {
+        "bytes": 26289,
+        "objects": 4
+      },
+      "compactions": {
+        "bytes": 498,
+        "objects": 1
+      },
+      "manifest": {
+        "bytes": 1138,
+        "objects": 1
+      },
+      "other": {
+        "bytes": 4,
+        "objects": 2
+      },
+      "wal": {
+        "bytes": 6755,
+        "objects": 3
+      }
+    },
+    "settled_bytes_max": 35874,
+    "settled_objects_max": 12,
+    "staged_row_clones_max": 9,
+    "staged_row_clones_median": 9.0,
+    "total_ex_age_wait_ms": 1634.501,
+    "total_proxy_requests": 4282,
+    "total_put_bytes": 372638,
+    "transport_retries": 0,
+    "visits_median": 6.0,
+    "warmup_data_put_bytes": 14122,
+    "warmup_head_serialized_bytes": 1782,
+    "warmup_proxy_requests": 119,
+    "work_proxy_requests": 835,
+    "work_put_bytes": 118432,
+    "work_worker_cpu_s": 1.21,
+    "worker_exit_cpu_seconds": 6.239,
+    "worker_exit_peak_rss_bytes": 39108608
+  },
+  "issues": [],
+  "lifecycle_variation": {
+    "activation_work": 712114315,
+    "build4_refused_before_reopen": true,
+    "elapsed_ms": 6200.008,
+    "inline_cancel_verified": true,
+    "issues": [],
+    "observed": true,
+    "post_rebuild_update_verified": true,
+    "provenance": {
+      "binary_sha256": "0a9a60297713a7c2ceed0045a25f1c0fe06e9cdfe66e94465a54f208edf57edf",
+      "docker_daemon_id": "5cfbcc23-d323-498f-a0bd-d841b48ff27a",
+      "postgresql_settings_sha256": "5c07ee5cf774cbd4a27ee152c00d361ae10d163b9804ddbdc5671640b7178086",
+      "postgresql_version": "180007",
+      "silo_image": "pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329",
+      "source_revision": "55c3db366799245e93c70e4836fea6792c2d1a89",
+      "source_tree_sha256": "f4191f25d790bdace2aab55c24cd354d4e215de14272d6761a0cdcddb794d172"
+    },
+    "rebuilt_after_cold_reopen": true,
+    "rebuilt_generation": 5,
+    "rebuilt_plan": "indexed",
+    "seed_images": 1023
+  },
+  "milestone": "MS-147",
+  "observed": true,
+  "paired_comparison_32_vs_1024": {
+    "activation_work": {
+      "control32_median": 354534168,
+      "delta_max": 340591032,
+      "delta_median": 340590878,
+      "delta_min": 340590738,
+      "delta_per_added_row": 343337.5786,
+      "ratio_target_over_control": 1.961,
+      "target1024_median": 695125046
+    },
+    "affected_keys_median": {
+      "control32_median": 2.0,
+      "delta_max": 0.0,
+      "delta_median": 0.0,
+      "delta_min": 0.0,
+      "delta_per_added_row": 0.0,
+      "ratio_target_over_control": 1.0,
+      "target1024_median": 2.0
+    },
+    "age_wait_ms": {
+      "control32_median": 1204.178,
+      "delta_max": 2.896,
+      "delta_median": -0.262,
+      "delta_min": -5.022,
+      "delta_per_added_row": -0.0003,
+      "ratio_target_over_control": 1.001,
+      "target1024_median": 1205.013
+    },
+    "commit_to_client_ms_median": {
+      "control32_median": 224.844,
+      "delta_max": 24.031,
+      "delta_median": 17.239,
+      "delta_min": 2.69,
+      "delta_per_added_row": 0.0174,
+      "ratio_target_over_control": 1.054,
+      "target1024_median": 236.993
+    },
+    "commit_to_read_ms_median": {
+      "control32_median": 214.863,
+      "delta_max": 17.617,
+      "delta_median": 15.956,
+      "delta_min": 1.384,
+      "delta_per_added_row": 0.0161,
+      "ratio_target_over_control": 1.056,
+      "target1024_median": 226.919
+    },
+    "control_commits_work": {
+      "control32_median": 20,
+      "delta_max": 0,
+      "delta_median": 0,
+      "delta_min": 0,
+      "delta_per_added_row": 0.0,
+      "ratio_target_over_control": 1.0,
+      "target1024_median": 20
+    },
+    "control_put_bytes_total": {
+      "control32_median": 58871,
+      "delta_max": 91300,
+      "delta_median": 91277,
+      "delta_min": 91273,
+      "delta_per_added_row": 92.0131,
+      "ratio_target_over_control": 2.55,
+      "target1024_median": 150148
+    },
+    "control_put_bytes_work": {
+      "control32_median": 42073,
+      "delta_max": 92,
+      "delta_median": 91,
+      "delta_min": 83,
+      "delta_per_added_row": 0.0917,
+      "ratio_target_over_control": 1.002,
+      "target1024_median": 42156
+    },
+    "control_serialized_bytes_total": {
+      "control32_median": 56359,
+      "delta_max": 112,
+      "delta_median": 89,
+      "delta_min": 85,
+      "delta_per_added_row": 0.0897,
+      "ratio_target_over_control": 1.002,
+      "target1024_median": 56448
+    },
+    "control_serialized_bytes_work": {
+      "control32_median": 42073,
+      "delta_max": 92,
+      "delta_median": 91,
+      "delta_min": 83,
+      "delta_per_added_row": 0.0917,
+      "ratio_target_over_control": 1.002,
+      "target1024_median": 42156
+    },
+    "copied_images_median": {
+      "control32_median": 0.0,
+      "delta_max": 0.0,
+      "delta_median": 0.0,
+      "delta_min": 0.0,
+      "delta_per_added_row": 0.0,
+      "ratio_target_over_control": 1.0,
+      "target1024_median": 0.0
+    },
+    "data_put_bytes": {
+      "control32_median": 27821,
+      "delta_max": 65,
+      "delta_median": 54,
+      "delta_min": 44,
+      "delta_per_added_row": 0.0544,
+      "ratio_target_over_control": 1.002,
+      "target1024_median": 27871
+    },
+    "drain_proxy_requests": {
+      "control32_median": 2417,
+      "delta_max": 43,
+      "delta_median": 24,
+      "delta_min": -77,
+      "delta_per_added_row": 0.0242,
+      "ratio_target_over_control": 0.991,
+      "target1024_median": 2395
+    },
+    "first_cold_update_ms": {
+      "control32_median": 216.377,
+      "delta_max": 33.602,
+      "delta_median": 11.151,
+      "delta_min": -0.499,
+      "delta_per_added_row": 0.0112,
+      "ratio_target_over_control": 1.052,
+      "target1024_median": 227.528
+    },
+    "head_serialized_bytes": {
+      "control32_median": 26921,
+      "delta_max": 65,
+      "delta_median": 54,
+      "delta_min": 44,
+      "delta_per_added_row": 0.0544,
+      "ratio_target_over_control": 1.002,
+      "target1024_median": 26971
+    },
+    "idle_proxy_requests": {
+      "control32_median": 442,
+      "delta_max": 17,
+      "delta_median": -28,
+      "delta_min": -155,
+      "delta_per_added_row": -0.0282,
+      "ratio_target_over_control": 0.952,
+      "target1024_median": 421
+    },
+    "indexed_build1_ms": {
+      "control32_median": 36.588,
+      "delta_max": 32.326,
+      "delta_median": 31.453,
+      "delta_min": 27.347,
+      "delta_per_added_row": 0.0317,
+      "ratio_target_over_control": 1.848,
+      "target1024_median": 67.613
+    },
+    "indexed_replace_ms": {
+      "control32_median": 42.028,
+      "delta_max": 39.304,
+      "delta_median": 36.213,
+      "delta_min": 35.295,
+      "delta_per_added_row": 0.0365,
+      "ratio_target_over_control": 1.935,
+      "target1024_median": 81.332
+    },
+    "init_ready_ms": {
+      "control32_median": 413.559,
+      "delta_max": 498.001,
+      "delta_median": 475.78,
+      "delta_min": 451.429,
+      "delta_per_added_row": 0.4796,
+      "ratio_target_over_control": 2.204,
+      "target1024_median": 911.56
+    },
+    "initial_snapshot_ms": {
+      "control32_median": 38.037,
+      "delta_max": 1.445,
+      "delta_median": -1.812,
+      "delta_min": -4.166,
+      "delta_per_added_row": -0.0018,
+      "ratio_target_over_control": 0.99,
+      "target1024_median": 37.662
+    },
+    "inspect_plus_resume_ms": {
+      "control32_median": 1254.767,
+      "delta_max": 388.339,
+      "delta_median": 107.325,
+      "delta_min": -153.757,
+      "delta_per_added_row": 0.1082,
+      "ratio_target_over_control": 1.11,
+      "target1024_median": 1393.317
+    },
+    "inspect_stale_ms": {
+      "control32_median": 226.498,
+      "delta_max": 103.932,
+      "delta_median": 82.907,
+      "delta_min": 69.552,
+      "delta_per_added_row": 0.0836,
+      "ratio_target_over_control": 1.391,
+      "target1024_median": 315.103
+    },
+    "matched_commit_to_read_ms_median": {
+      "control32_median": 218.522,
+      "delta_max": 16.621,
+      "delta_median": 14.566,
+      "delta_min": 6.494,
+      "delta_per_added_row": 0.0147,
+      "ratio_target_over_control": 1.041,
+      "target1024_median": 227.584
+    },
+    "offline_drain_ms": {
+      "control32_median": 204.257,
+      "delta_max": 156.264,
+      "delta_median": 138.475,
+      "delta_min": 136.539,
+      "delta_per_added_row": 0.1396,
+      "ratio_target_over_control": 1.765,
+      "target1024_median": 360.521
+    },
+    "postgres_comparator_total_ms": {
+      "control32_median": 28.398,
+      "delta_max": 8.984,
+      "delta_median": 7.735,
+      "delta_min": 6.218,
+      "delta_per_added_row": 0.0078,
+      "ratio_target_over_control": 1.272,
+      "target1024_median": 36.133
+    },
+    "probes_median": {
+      "control32_median": 14.0,
+      "delta_max": 0.0,
+      "delta_median": 0.0,
+      "delta_min": 0.0,
+      "delta_per_added_row": 0.0,
+      "ratio_target_over_control": 1.0,
+      "target1024_median": 14.0
+    },
+    "proxy_peak_bytes": {
+      "control32_median": 61090,
+      "delta_max": 578175,
+      "delta_median": 573079,
+      "delta_min": 573056,
+      "delta_per_added_row": 577.7006,
+      "ratio_target_over_control": 10.381,
+      "target1024_median": 634169
+    },
+    "proxy_peak_objects": {
+      "control32_median": 36,
+      "delta_max": 2,
+      "delta_median": 1,
+      "delta_min": 1,
+      "delta_per_added_row": 0.001,
+      "ratio_target_over_control": 1.028,
+      "target1024_median": 37
+    },
+    "recovery_proxy_requests": {
+      "control32_median": 388,
+      "delta_max": 129,
+      "delta_median": 81,
+      "delta_min": 69,
+      "delta_per_added_row": 0.0817,
+      "ratio_target_over_control": 1.214,
+      "target1024_median": 471
+    },
+    "resume_ms": {
+      "control32_median": 1028.27,
+      "delta_max": 284.407,
+      "delta_median": 24.418,
+      "delta_min": -223.31,
+      "delta_per_added_row": 0.0246,
+      "ratio_target_over_control": 1.037,
+      "target1024_median": 1065.818
+    },
+    "settled_bytes_max": {
+      "control32_median": 19401,
+      "delta_max": 69284,
+      "delta_median": 69280,
+      "delta_min": 69278,
+      "delta_per_added_row": 69.8387,
+      "ratio_target_over_control": 4.571,
+      "target1024_median": 88680
+    },
+    "settled_objects_max": {
+      "control32_median": 11,
+      "delta_max": 1,
+      "delta_median": 1,
+      "delta_min": 1,
+      "delta_per_added_row": 0.001,
+      "ratio_target_over_control": 1.091,
+      "target1024_median": 12
+    },
+    "staged_row_clones_median": {
+      "control32_median": 9.0,
+      "delta_max": 0.0,
+      "delta_median": 0.0,
+      "delta_min": 0.0,
+      "delta_per_added_row": 0.0,
+      "ratio_target_over_control": 1.0,
+      "target1024_median": 9.0
+    },
+    "total_ex_age_wait_ms": {
+      "control32_median": 1457.284,
+      "delta_max": 544.603,
+      "delta_median": 245.8,
+      "delta_min": -17.218,
+      "delta_per_added_row": 0.2478,
+      "ratio_target_over_control": 1.208,
+      "target1024_median": 1760.915
+    },
+    "total_proxy_requests": {
+      "control32_median": 4314,
+      "delta_max": 79,
+      "delta_median": 63,
+      "delta_min": 59,
+      "delta_per_added_row": 0.0635,
+      "ratio_target_over_control": 1.015,
+      "target1024_median": 4377
+    },
+    "total_put_bytes": {
+      "control32_median": 209713,
+      "delta_max": 719051,
+      "delta_median": 718783,
+      "delta_min": 717672,
+      "delta_per_added_row": 724.5796,
+      "ratio_target_over_control": 4.429,
+      "target1024_median": 928763
+    },
+    "visits_median": {
+      "control32_median": 6.0,
+      "delta_max": 0.0,
+      "delta_median": 0.0,
+      "delta_min": 0.0,
+      "delta_per_added_row": 0.0,
+      "ratio_target_over_control": 1.0,
+      "target1024_median": 6.0
+    },
+    "warmup_data_put_bytes": {
+      "control32_median": 3888,
+      "delta_max": 45603,
+      "delta_median": 45600,
+      "delta_min": 45593,
+      "delta_per_added_row": 45.9677,
+      "ratio_target_over_control": 12.728,
+      "target1024_median": 49488
+    },
+    "warmup_head_serialized_bytes": {
+      "control32_median": 1787,
+      "delta_max": 9,
+      "delta_median": 6,
+      "delta_min": -1,
+      "delta_per_added_row": 0.006,
+      "ratio_target_over_control": 1.003,
+      "target1024_median": 1793
+    },
+    "warmup_proxy_requests": {
+      "control32_median": 115,
+      "delta_max": 25,
+      "delta_median": 19,
+      "delta_min": 17,
+      "delta_per_added_row": 0.0192,
+      "ratio_target_over_control": 1.2,
+      "target1024_median": 138
+    },
+    "work_proxy_requests": {
+      "control32_median": 899,
+      "delta_max": 7,
+      "delta_median": -3,
+      "delta_min": -10,
+      "delta_per_added_row": -0.003,
+      "ratio_target_over_control": 1.008,
+      "target1024_median": 906
+    },
+    "work_put_bytes": {
+      "control32_median": 93569,
+      "delta_max": 170752,
+      "delta_median": 95984,
+      "delta_min": 95064,
+      "delta_per_added_row": 96.7581,
+      "ratio_target_over_control": 2.026,
+      "target1024_median": 189553
+    },
+    "work_worker_cpu_s": {
+      "control32_median": 1.03,
+      "delta_max": 0.06,
+      "delta_median": 0.02,
+      "delta_min": -0.04,
+      "delta_per_added_row": 0.0,
+      "ratio_target_over_control": 1.058,
+      "target1024_median": 1.09
+    },
+    "worker_exit_cpu_seconds": {
+      "control32_median": 4.207,
+      "delta_max": 0.867,
+      "delta_median": 0.61,
+      "delta_min": 0.172,
+      "delta_per_added_row": 0.0006,
+      "ratio_target_over_control": 1.206,
+      "target1024_median": 5.074
+    },
+    "worker_exit_peak_rss_bytes": {
+      "control32_median": 37568512,
+      "delta_max": 5242880,
+      "delta_median": 5013504,
+      "delta_min": 4243456,
+      "delta_per_added_row": 5053.9355,
+      "ratio_target_over_control": 1.133,
+      "target1024_median": 42582016
+    }
+  },
+  "provenance": {
+    "binary_sha256": "0a9a60297713a7c2ceed0045a25f1c0fe06e9cdfe66e94465a54f208edf57edf",
+    "docker_daemon_id": "5cfbcc23-d323-498f-a0bd-d841b48ff27a",
+    "postgresql_settings_sha256": "5c07ee5cf774cbd4a27ee152c00d361ae10d163b9804ddbdc5671640b7178086",
+    "postgresql_version": "180007",
+    "silo_image": "pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329",
+    "source_revision": "55c3db366799245e93c70e4836fea6792c2d1a89",
+    "source_tree_sha256": "f4191f25d790bdace2aab55c24cd354d4e215de14272d6761a0cdcddb794d172"
+  },
+  "schedule": [
+    "control32-0",
+    "intermediate256-0",
+    "target1024-0",
+    "target1024-1",
+    "control32-1",
+    "control32-2",
+    "target1024-2"
+  ],
+  "stage3_static_refusal": {
+    "admitted": false,
+    "attempted_rows": 10000,
+    "blocking_ceilings": [
+      "ONLINE_VERSIONS = 8192: 10000 distinct live source versions alone exceed 8,192 before B snapshots, output, owner records, or tombstones",
+      "MS147_SOURCE_ROWS = 1024: 10000 rows exceed the admitted 1,024-row profile cap",
+      "MS147_SOURCE_BYTES = 65536 B (64 KiB): representative 32-byte regions require 558773 B > 65,536 B, exceeding 256-KiB DRAIN_WORK and 512-KiB ONLINE_WAL for B snapshots"
+    ],
+    "contract_requirement": "Reopening 10,000 rows requires a separately authorized physical/recovery contract decision outside MS-147 (docs/planning/ms147.md \u00a79 Stage 3).",
+    "estimated_canonical_source_bytes": 558773,
+    "event": "ms147_stage3_static_refusal",
+    "live_execution_attempted": false,
+    "preserved_profiles": {
+      "ms146_v1_max_rows": 32,
+      "ms147_v1_max_rows": 1024
+    },
+    "stage": "stage_3_static_refusal"
+  },
+  "trace_provenance": {
+    "bytes": 6432316,
+    "lines": 4207,
+    "sha256": "f9e9bb34e8df2c3a428cfa791383cbf13aabf8fd3a3a4347ea984c44a6507520"
+  }
+}
