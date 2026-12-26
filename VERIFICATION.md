@@ -121,8 +121,11 @@ bounds, paired with deterministic Rust boundary/recovery suites
 and the live PostgreSQL 18.7 / pinned Silo [campaign](scripts/native_ms147_diagnostic.py) and
 sanitized [reducer](evidence/ms147/report.py) covering `32` / `256` / `1,024` rows, lifecycle,
 affected-key and output variations, fail-closed one-over refusals (`1,025` rows, `33` orders,
-`17` `Target::Sales` groups), and `10,000`-row static refusal. Formal maintainer acceptance
-remains pending on #765; existing `v11` and `ms105-v1/`–`ms146-v1/` profiles remain unchanged.
+`17` `Target::Sales` groups), and `10,000`-row static refusal. Formally accepted at `main`
+`c59315d88013715007ce61a5d5ec4d1b44cd10d5` ([#765 acceptance](https://github.com/trickle-labs/rockstream2/issues/765#issuecomment-8091371197))
+within the documented 1,024-row developer-profile bounds; production qualification, cloud-provider
+qualification, and unsupported workload sizes remain excluded, and existing `v11` and
+`ms105-v1/`–`ms146-v1/` profiles remain unchanged.
 
 ## 3. Production architecture for deterministic verification
 
