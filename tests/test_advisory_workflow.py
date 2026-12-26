@@ -161,6 +161,39 @@ class AdvisoryWorkflow(unittest.TestCase):
             audit.validate(expired, 'Cargo.lock', audit.EXPIRY + datetime.timedelta(days=1))
         audit.validate(report(), 'Cargo.lock', audit.EXPIRY + datetime.timedelta(days=1))
 
+    def test_december_dispositions_and_january_expiry(self):
+        chrono = ('RUSTSEC-2026-0543', 'chrono', '0.4.45')
+        yaml = ('RUSTSEC-2024-0449', 'unsafe-libyaml', '0.2.11')
+        reviewed = {
+            'Cargo.lock': {chrono, yaml},
+            'probes/g0-2/slate/Cargo.lock': {
+                chrono, yaml, ('RUSTSEC-2025-0141', 'bincode', '1.3.3'),
+                ('RUSTSEC-2024-0436', 'paste', '1.0.15'),
+            },
+            'probes/p55a/datafusion/Cargo.lock': {
+                chrono, ('RUSTSEC-2026-0555', 'chrono-tz', '0.10.4'),
+            },
+        }
+        self.assertEqual(audit.EXCEPTIONS, reviewed)
+        last_day = datetime.date(2027, 1, 18)
+        for lock, allowed in reviewed.items():
+            for identity in set.union(*reviewed.values()):
+                with self.subTest(lock=lock, identity=identity):
+                    item = warning(*identity)
+                    data = report()
+                    data['warnings'] = {'unmaintained': [item]}
+                    if identity not in allowed:
+                        with self.assertRaisesRegex(ValueError, 'unreviewed'):
+                            audit.validate(data, lock, last_day)
+                        continue
+                    audit.validate(data, lock, last_day)
+                    with self.assertRaisesRegex(ValueError, 'expired'):
+                        audit.validate(data, lock, datetime.date(2027, 1, 19))
+                    item['kind'] = item['advisory']['informational'] = 'unsound'
+                    data['warnings'] = {'unsound': [item]}
+                    with self.assertRaisesRegex(ValueError, 'unreviewed'):
+                        audit.validate(data, lock, last_day)
+
     def test_yanked_cargo_warning_fails_closed(self):
         data = report()
         data['warnings'] = {'yanked': []}
