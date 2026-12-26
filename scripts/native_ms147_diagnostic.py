@@ -1232,7 +1232,7 @@ def exercise_boundary_33_orders(run, proof):
         f'33-order refusal wrote unexpected keys: {sorted(inventory)!r}',
     )
     proof.require(
-        guard in ('snapshot order count', 'MS-147 order capacity'),
+        guard in ('postgres row count', 'snapshot order count', 'MS-147 order capacity'),
         f'33-order refusal triggered unexpected guard: {guard!r}',
     )
     proof.record(

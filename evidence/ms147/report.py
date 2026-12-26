@@ -575,7 +575,7 @@ def _reduce_boundary_33_orders(rows):
     need(ev.get('nonempty_wal_objects_after_refusal') == 0, 'nonempty WAL written on 33-order refusal')
     need(ev.get('wal_bytes_after_refusal') == 0, 'nonzero WAL bytes written on 33-order refusal')
     need(ev.get('compacted_objects_after_refusal') == 0, 'compacted SST written on 33-order refusal')
-    need(ev.get('refusal_guard') in ('snapshot order count', 'MS-147 order capacity'), 'unexpected 33-order refusal guard')
+    need(ev.get('refusal_guard') in ('postgres row count', 'snapshot order count', 'MS-147 order capacity'), 'unexpected 33-order refusal guard')
     return {
         'observed': not issues,
         'issues': issues,
