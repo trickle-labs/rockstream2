@@ -158,9 +158,14 @@ impl<'a> CountEngine<'a> {
 
     // INV-07: the reducer remains live while its producer prepares the epoch.
     pub(super) fn retained_bytes(&self) -> Result<usize, Error> {
+        self.retained_state_and_output_bytes()?
+            .checked_add(self.plan_bytes)
+            .ok_or(Error::ByteLimit)
+    }
+
+    pub(super) fn retained_state_and_output_bytes(&self) -> Result<usize, Error> {
         self.retained_output_bytes()?
             .checked_add(self.state_bytes)
-            .and_then(|n| n.checked_add(self.plan_bytes))
             .ok_or(Error::ByteLimit)
     }
 
@@ -597,28 +602,24 @@ impl<'a> CountEngine<'a> {
     /// Complete current COUNT/SUM result state, independent of the last delta.
     /// AVG uses a distinct representation and has no row view here.
     pub fn current_results(&self) -> Result<Vec<(Row, i64)>, Error> {
-        self.current_results_bounded(usize::MAX).0
+        self.current_results_with_budget(&mut self.read_budget(usize::MAX))
     }
 
-    pub(crate) fn current_results_bounded(
-        &self,
-        remaining_work: usize,
-    ) -> (Result<Vec<(Row, i64)>, Error>, usize) {
-        let work_limit = self.limits.work.min(remaining_work);
-        let mut budget = Budget {
+    pub(super) fn read_budget(&self, remaining_work: usize) -> Budget {
+        Budget {
             remaining_bytes: self.limits.bytes,
-            remaining_work: work_limit,
-        };
-        let result = self.current_results_with_budget(&mut budget);
-        (result, work_limit - budget.remaining_work)
+            remaining_work: self.limits.work.min(remaining_work),
+        }
     }
 
-    fn current_results_with_budget(&self, budget: &mut Budget) -> Result<Vec<(Row, i64)>, Error> {
+    pub(super) fn current_results_with_budget(
+        &self,
+        budget: &mut Budget,
+    ) -> Result<Vec<(Row, i64)>, Error> {
         if self.avg_mode || matches!(self.plan.node(), Node::OrderedAggregates { .. }) {
             return Err(Error::UnsupportedPlan);
         }
-        budget.bytes(self.plan_bytes)?;
-        budget.bytes(self.state_bytes)?;
+        budget.bytes(self.retained_bytes()?)?;
         if !self.results.is_empty() || self.groups.is_empty() {
             if self.results.len() > self.limits.output_rows {
                 return Err(Error::OutputLimit);
@@ -2387,6 +2388,79 @@ fn contains_slot_avg(plan: &Plan) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn read_accounts_for_the_retained_delta() {
+        use super::*;
+        use rock_core::{Field, LogicalType};
+        let schema = Schema::new(vec![Field {
+            id: FieldId(1),
+            name: "k".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        }])
+        .unwrap();
+        let plan = Plan::count(
+            Plan::source(RelationId(1), schema.clone()),
+            vec![FieldId(1)],
+            None,
+            FieldId(2),
+            "n".into(),
+        )
+        .unwrap();
+        let populate = |bytes| {
+            let mut e = CountEngine::new(
+                &plan,
+                Limits {
+                    input_rows: 1,
+                    state_rows: 512,
+                    output_rows: 128,
+                    bytes,
+                    work: 100_000_000,
+                },
+            )
+            .unwrap();
+            for i in 0..128 {
+                let row = Row::new(&schema, vec![Value::BigInt(i)]).unwrap();
+                e.apply(e.epoch(), RelationId(1), &vec![(row, 1)]).unwrap();
+            }
+            e
+        };
+        let probe = populate(4_000_000);
+        let retained = probe.plan_bytes
+            + probe.state_bytes
+            + probe.output.capacity() * size_of::<(Row, i64)>()
+            + probe
+                .output
+                .iter()
+                .map(|(row, _)| row.allocated_bytes().unwrap())
+                .sum::<usize>();
+        assert!(probe.state_bytes > 0 && !probe.output.is_empty());
+        assert_eq!(probe.retained_bytes(), Ok(retained));
+        let batch = vec![(Row::new(&schema, vec![Value::BigInt(1)]).unwrap(), -1)];
+        let input =
+            batch.capacity() * size_of::<(Row, i64)>() + batch[0].0.allocated_bytes().unwrap();
+        let admit = |bytes| {
+            let mut budget = Budget {
+                remaining_bytes: bytes,
+                remaining_work: probe.limits.work,
+            };
+            probe.admit_epoch(Epoch(128), RelationId(1), &batch, &mut budget)?;
+            Ok(budget.remaining_bytes)
+        };
+        assert_eq!(admit(retained + input), Ok(0));
+        assert_eq!(admit(retained + input - 1), Err(Error::ByteLimit));
+        let exact = retained + 128 * (size_of::<(Row, i64)>() + 2 * size_of::<Value>());
+        let mut short = populate(exact - 1);
+        let before = short.output().to_vec();
+        assert!(matches!(short.current_results(), Err(Error::ByteLimit)));
+        assert_eq!(short.epoch(), Epoch(128));
+        assert_eq!(short.output(), before);
+        let rows = populate(exact).current_results().unwrap();
+        assert_eq!(rows.len(), 128);
+        short.apply(Epoch(128), RelationId(1), &vec![]).unwrap();
+        assert_eq!(short.current_results(), Ok(rows));
+    }
+
     #[test]
     fn current_results_counts_visited_groups() {
         use super::*;
