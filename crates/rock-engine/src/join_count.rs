@@ -353,6 +353,7 @@ impl<'a> JoinCountEngine<'a> {
             remaining_bytes: self.limits.bytes,
             remaining_work: self.limits.work,
         };
+        budget.bytes(self.count.retained_bytes()?)?;
         let joined = if self.join.has_upstream() {
             let source = self.join.sources().0;
             self.join
@@ -399,6 +400,7 @@ impl<'a> JoinCountEngine<'a> {
                 .ok_or(Error::WorkLimit)?,
         };
         let result = (|| {
+            budget.bytes(self.count.retained_bytes()?)?;
             let joined = self
                 .join
                 .prepare_for_reducer(epoch, left, right, &mut budget)?;
@@ -419,6 +421,7 @@ impl<'a> JoinCountEngine<'a> {
             remaining_bytes: self.limits.bytes,
             remaining_work: self.limits.work,
         };
+        budget.bytes(self.count.retained_bytes()?)?;
         if self.join.has_upstream() {
             let joined = self
                 .join
@@ -801,6 +804,7 @@ mod tests {
             remaining_bytes: high.bytes,
             remaining_work: high.work,
         };
+        budget.bytes(probe.count.retained_bytes().unwrap()).unwrap();
         let joined = probe
             .join
             .prepare_for_reducer(Epoch(0), &small_left, &small_right, &mut budget)

@@ -313,6 +313,7 @@ impl<'a> Engine<'a> {
         &self,
         epoch: Epoch,
         batches: &[(RelationId, &Vec<(Row, i64)>)],
+        retained_bytes: usize,
     ) -> Result<(SourceEpoch, Budget), Error> {
         let second = self.union.as_ref().and_then(|union| union.second.as_ref());
         let expected = if second.is_some() { 2 } else { 1 };
@@ -346,6 +347,7 @@ impl<'a> Engine<'a> {
             return Err(Error::InputLimit);
         }
         let mut budget = Budget::new(self, first_batch, second_batch)?;
+        budget.bytes(retained_bytes)?;
         let mut first_changes =
             collect_source_changes(self.source_schema, first_batch, &mut budget)?;
         validate_source_changes(
@@ -585,7 +587,7 @@ impl<'a> Engine<'a> {
         epoch: Epoch,
         batches: &[(RelationId, &Vec<(Row, i64)>)],
     ) -> Result<&[(Row, i64)], Error> {
-        let (mut prepared, mut budget) = self.prepare_sources(epoch, batches)?;
+        let (mut prepared, mut budget) = self.prepare_sources(epoch, batches, 0)?;
         let (result_changes, output) = prepare_visible_results(
             std::mem::take(&mut prepared.delta),
             &self.result,
@@ -1474,6 +1476,21 @@ impl Budget {
         Ok(())
     }
 
+    #[allow(clippy::ptr_arg)]
+    fn input_batch(&mut self, batch: &Vec<(Row, i64)>) -> Result<(), Error> {
+        self.bytes(
+            batch
+                .capacity()
+                .checked_mul(size_of::<(Row, i64)>())
+                .ok_or(Error::ByteLimit)?,
+        )?;
+        for (row, _) in batch {
+            self.work(row.values().len().checked_add(1).ok_or(Error::WorkLimit)?)?;
+            self.bytes(row.allocated_bytes().ok_or(Error::ByteLimit)?)?;
+        }
+        Ok(())
+    }
+
     fn copy_row(&mut self, row: &Row) -> Result<Row, Error> {
         self.work(row.values().len())?;
         let bytes = row.allocated_bytes().ok_or(Error::ByteLimit)?;
@@ -1552,6 +1569,157 @@ impl Budget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn text_key(id: u64) -> Schema {
+        Schema::new(vec![rock_core::Field {
+            id: FieldId(id),
+            name: "key".into(),
+            data_type: rock_core::LogicalType::BinaryUtf8V1,
+            nullable: false,
+        }])
+        .unwrap()
+    }
+
+    fn text_input(n: usize, weight: i64) -> Vec<(Row, i64)> {
+        vec![(
+            Row::new(&text_key(1), vec![Value::Text("a".repeat(n))]).unwrap(),
+            weight,
+        )]
+    }
+
+    #[test]
+    fn child_and_peer_are_admitted_before_source_validation_copies() {
+        let child = Plan::count(
+            Plan::source(RelationId(1), text_key(1)),
+            vec![FieldId(1)],
+            None,
+            FieldId(3),
+            "n".repeat(64 * 1024),
+        )
+        .unwrap();
+        let plan = Plan::inner_join(
+            child,
+            Plan::source(RelationId(2), text_key(2)),
+            vec![(FieldId(1), FieldId(2))],
+        )
+        .unwrap();
+        let mut engine = JoinEngine::new(
+            &plan,
+            Limits {
+                input_rows: 2,
+                state_rows: 16,
+                output_rows: 4,
+                bytes: 224 * 1024,
+                work: 100_000_000,
+            },
+        )
+        .unwrap();
+        let large = text_input(40 * 1024, 1);
+        let peer = text_input(40 * 1024, 1);
+        w1_observe::reset();
+        assert_eq!(
+            engine.apply_sources(Epoch(0), &[(RelationId(1), &large), (RelationId(2), &peer)]),
+            Err(Error::ByteLimit)
+        );
+        assert_eq!(w1_observe::snapshot().copied_bytes, 0);
+        assert_eq!(engine.epoch(), Epoch(0));
+        assert!(engine.output().is_empty());
+        let expected = Row::new(
+            plan.schema(),
+            vec![
+                Value::Text("a".into()),
+                Value::BigInt(1),
+                Value::Text("a".into()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            engine
+                .apply_sources(
+                    Epoch(0),
+                    &[
+                        (RelationId(1), &text_input(1, 1)),
+                        (RelationId(2), &text_input(1, 1))
+                    ]
+                )
+                .unwrap(),
+            &[(expected, 1)]
+        );
+    }
+
+    fn check_reducer_reservation(join: bool) {
+        let left = Plan::source(RelationId(1), text_key(1));
+        let input = if join {
+            Plan::inner_join(
+                left,
+                Plan::source(RelationId(2), text_key(2)),
+                vec![(FieldId(1), FieldId(2))],
+            )
+            .unwrap()
+        } else {
+            Plan::union_all(left.clone(), left).unwrap()
+        };
+        let plan = Plan::count(input, vec![], None, FieldId(3), "n".repeat(256 * 1024)).unwrap();
+        let limits = Limits {
+            input_rows: 4,
+            state_rows: 16,
+            output_rows: 4,
+            bytes: 384 * 1024,
+            work: 100_000_000,
+        };
+        let seed = text_input(1, 1);
+        let large = text_input(80 * 1024, 1);
+        let drain = text_input(1, -1);
+        let count = |n| Row::new(plan.schema(), vec![Value::BigInt(n)]).unwrap();
+        // The reducer plan and input fit, but the first owned copy would exceed 384 KiB.
+        if join {
+            let mut engine = JoinCountEngine::new(&plan, limits).unwrap();
+            engine.apply(Epoch(0), &seed, &seed).unwrap();
+            let before = engine.output().to_vec();
+            w1_observe::reset();
+            assert_eq!(
+                engine.apply(Epoch(1), &large, &vec![]),
+                Err(Error::ByteLimit)
+            );
+            assert_eq!(w1_observe::snapshot().copied_bytes, 0);
+            assert_eq!(engine.epoch(), Epoch(1));
+            assert_eq!(engine.output(), before);
+            assert_eq!(
+                engine.apply(Epoch(1), &drain, &drain).unwrap(),
+                &[(count(1), -1), (count(0), 1)]
+            );
+        } else {
+            let mut engine = UnionCountEngine::new(&plan, limits).unwrap();
+            engine
+                .apply_sources(Epoch(0), &[(RelationId(1), &seed)])
+                .unwrap();
+            let before = engine.output().to_vec();
+            w1_observe::reset();
+            assert_eq!(
+                engine.apply_sources(Epoch(1), &[(RelationId(1), &large)]),
+                Err(Error::ByteLimit)
+            );
+            assert_eq!(w1_observe::snapshot().copied_bytes, 0);
+            assert_eq!(engine.epoch(), Epoch(1));
+            assert_eq!(engine.output(), before);
+            assert_eq!(
+                engine
+                    .apply_sources(Epoch(1), &[(RelationId(1), &drain)])
+                    .unwrap(),
+                &[(count(2), -1), (count(0), 1)]
+            );
+        }
+    }
+
+    #[test]
+    fn union_retained_reducer_before_copy() {
+        check_reducer_reservation(false);
+    }
+
+    #[test]
+    fn join_retained_reducer_before_copy() {
+        check_reducer_reservation(true);
+    }
 
     #[test]
     fn numeric_observation_comparison_is_precharged() {

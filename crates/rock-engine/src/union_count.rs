@@ -73,7 +73,9 @@ impl<'a> UnionCountEngine<'a> {
         epoch: Epoch,
         batches: &[(RelationId, &Vec<(Row, i64)>)],
     ) -> Result<&[(Row, i64)], Error> {
-        let (mut produced, mut budget) = self.source.prepare_sources(epoch, batches)?;
+        let (mut produced, mut budget) =
+            self.source
+                .prepare_sources(epoch, batches, self.count.retained_bytes()?)?;
         // A validated physical-row old-to-new delta has magnitude at most M =
         // i64::MAX. The checked, allocated contributions Vec contains at most
         // usize::MAX entries, including both roles and projection collisions.
@@ -213,7 +215,9 @@ mod tests {
             let changes = vec![(b.clone(), 1)];
             let batches = [(RelationId(1), &changes)];
             let prepare = |e: &UnionCountEngine<'_>| -> Result<(SourceEpoch, Budget), Error> {
-                let (mut produced, mut budget) = e.source.prepare_sources(Epoch(1), &batches)?;
+                let (mut produced, mut budget) =
+                    e.source
+                        .prepare_sources(Epoch(1), &batches, e.count.retained_bytes()?)?;
                 consolidate(&mut produced.delta, &mut budget)?;
                 budget.work(
                     produced

@@ -148,6 +148,22 @@ pub struct CountEngine<'a> {
 }
 
 impl<'a> CountEngine<'a> {
+    fn retained_output_bytes(&self) -> Result<usize, Error> {
+        self.output
+            .capacity()
+            .checked_mul(size_of::<(Row, i64)>())
+            .and_then(|n| n.checked_add(self.output_bytes))
+            .ok_or(Error::ByteLimit)
+    }
+
+    // INV-07: the reducer remains live while its producer prepares the epoch.
+    pub(super) fn retained_bytes(&self) -> Result<usize, Error> {
+        self.retained_output_bytes()?
+            .checked_add(self.state_bytes)
+            .and_then(|n| n.checked_add(self.plan_bytes))
+            .ok_or(Error::ByteLimit)
+    }
+
     pub(super) fn accounted_state(&self) -> (usize, usize) {
         (self.state_rows, self.state_bytes)
     }
@@ -674,17 +690,18 @@ impl<'a> CountEngine<'a> {
             remaining_bytes: self.limits.bytes,
             remaining_work: self.limits.work,
         };
-        let prepared = self.prepare_epoch(epoch, source, changes, &mut budget)?;
+        let next = self.admit_epoch(epoch, source, changes, &mut budget)?;
+        let prepared = self.prepare_admitted_epoch(next, changes, &mut budget)?;
         self.commit_epoch(prepared);
         Ok(&self.output)
     }
-    pub(super) fn prepare_epoch(
+    pub(super) fn admit_epoch(
         &self,
         epoch: Epoch,
         source: RelationId,
         changes: &Vec<(Row, i64)>,
         budget: &mut Budget,
-    ) -> Result<CountEpoch, Error> {
+    ) -> Result<Epoch, Error> {
         if source != self.source {
             return Err(Error::WrongSource);
         }
@@ -695,30 +712,18 @@ impl<'a> CountEngine<'a> {
         if changes.len() > self.limits.input_rows {
             return Err(Error::InputLimit);
         }
-        budget.bytes(self.plan_bytes)?;
-        budget.bytes(self.state_bytes)?;
-        budget.bytes(self.output_bytes)?;
-        let output_capacity = self
-            .output
-            .capacity()
-            .checked_mul(size_of::<(Row, i64)>())
-            .ok_or(Error::ByteLimit)?;
-        budget.bytes(output_capacity)?;
-        budget.work(
-            output_capacity
-                .checked_add(self.output_bytes)
-                .ok_or(Error::WorkLimit)?,
-        )?;
-        budget.bytes(
-            changes
-                .capacity()
-                .checked_mul(size_of::<(Row, i64)>())
-                .ok_or(Error::ByteLimit)?,
-        )?;
-        for (row, _) in changes {
-            budget.work(row.values().len().checked_add(1).ok_or(Error::WorkLimit)?)?;
-            budget.bytes(row.allocated_bytes().ok_or(Error::ByteLimit)?)?;
-        }
+        budget.bytes(self.retained_bytes()?)?;
+        budget.input_batch(changes)?;
+        Ok(next)
+    }
+
+    pub(super) fn prepare_admitted_epoch(
+        &self,
+        next: Epoch,
+        changes: &[(Row, i64)],
+        budget: &mut Budget,
+    ) -> Result<CountEpoch, Error> {
+        budget.work(self.retained_output_bytes()?)?;
         let prepared = prepare(
             changes,
             self.schema,
@@ -1396,20 +1401,7 @@ impl<'a> CountEngine<'a> {
             return Err(Error::WrongEpoch);
         }
         let next = epoch.checked_next().ok_or(Error::EpochOverflow)?;
-        budget.bytes(self.plan_bytes)?;
-        budget.bytes(self.state_bytes)?;
-        budget.bytes(self.output_bytes)?;
-        let output_capacity = self
-            .output
-            .capacity()
-            .checked_mul(size_of::<(Row, i64)>())
-            .ok_or(Error::ByteLimit)?;
-        budget.bytes(output_capacity)?;
-        budget.work(
-            output_capacity
-                .checked_add(self.output_bytes)
-                .ok_or(Error::WorkLimit)?,
-        )?;
+        budget.work(self.retained_output_bytes()?)?;
         if matches!(self.plan.node(), Node::OrderedAggregates { .. }) {
             let mut groups = Vec::new();
             budget.reserve(&mut groups, changes.len())?;
@@ -2963,6 +2955,7 @@ mod tests {
             remaining_bytes: limits.bytes,
             remaining_work: limits.work,
         };
+        budget.bytes(engine.retained_bytes().unwrap()).unwrap();
         let prepared = engine
             .prepare_contribution_epoch(
                 Epoch(0),

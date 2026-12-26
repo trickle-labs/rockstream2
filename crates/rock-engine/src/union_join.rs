@@ -370,81 +370,38 @@ impl<'a> join::JoinEngine<'a> {
         if batches.len() != self.role_state.first().expect("role state").sources.len() {
             return Err(Error::WrongSource);
         }
-        let mut input_len = 0usize;
-        for source in &self.role_state.first().expect("role state").sources {
-            let batch = batches
+        let sources = &self.role_state.first().expect("role state").sources;
+        let batch_for = |id| {
+            batches
                 .iter()
-                .find(|(id, _)| *id == source.id)
-                .map(|(_, rows)| *rows)
-                .ok_or(Error::WrongSource)?;
+                .find(|(source, _)| *source == id)
+                .map(|(_, batch)| *batch)
+                .ok_or(Error::WrongSource)
+        };
+        let mut input_len = 0usize;
+        for source in sources {
             input_len = input_len
-                .checked_add(batch.len())
+                .checked_add(batch_for(source.id)?.len())
                 .ok_or(Error::InputLimit)?;
         }
         if input_len > self.limits.input_rows {
             return Err(Error::InputLimit);
         }
-        let mut ordered: Vec<&Vec<(Row, i64)>> = Vec::new();
-        // At most two caller-owned batch references; backing is admitted below.
-        budget.bytes(self.plan_bytes)?;
-        budget.bytes(self.result_bytes)?;
-        budget.bytes(self.output_bytes)?;
-        let output_capacity = self
-            .output
-            .capacity()
-            .checked_mul(size_of::<(Row, i64)>())
-            .ok_or(Error::ByteLimit)?;
-        budget.bytes(output_capacity)?;
-        budget.work(
-            output_capacity
-                .checked_add(self.output_bytes)
-                .ok_or(Error::WorkLimit)?,
-        )?;
-        budget.reserve(
-            &mut ordered,
-            self.role_state.first().expect("role state").sources.len(),
-        )?;
-        for source in &self.role_state.first().expect("role state").sources {
-            let batch = batches
-                .iter()
-                .find(|(id, _)| *id == source.id)
-                .map(|(_, rows)| *rows)
-                .ok_or(Error::WrongSource)?;
-            budget.bytes(
-                batch
-                    .capacity()
-                    .checked_mul(size_of::<(Row, i64)>())
-                    .ok_or(Error::ByteLimit)?,
-            )?;
-            for (row, _) in batch {
-                budget.work(row.values().len().checked_add(1).ok_or(Error::WorkLimit)?)?;
-                budget.bytes(row.allocated_bytes().ok_or(Error::ByteLimit)?)?;
-            }
-            budget.bytes(source.store.bytes)?;
-            ordered.push(batch);
-        }
-        for role in &self.role_state.first().expect("role state").roles {
-            budget.bytes(role.store.bytes)?;
+        self.charge_retained(budget)?;
+        for source in sources {
+            budget.input_batch(batch_for(source.id)?)?;
         }
         let mut physical = Vec::new();
-        budget.reserve(
-            &mut physical,
-            self.role_state.first().expect("role state").sources.len(),
-        )?;
+        budget.reserve(&mut physical, sources.len())?;
         // Every physical source is fully validated before any role expression.
-        for (source, batch) in self
-            .role_state
-            .first()
-            .expect("role state")
-            .sources
-            .iter()
-            .zip(ordered)
-        {
-            physical.push(
-                source
-                    .store
-                    .prepare(batch, source.schema, &[], None, budget)?,
-            );
+        for source in sources {
+            physical.push(source.store.prepare(
+                batch_for(source.id)?,
+                source.schema,
+                &[],
+                None,
+                budget,
+            )?);
         }
         let mut role_pending = Vec::new();
         budget.reserve(
