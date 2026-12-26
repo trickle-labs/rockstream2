@@ -2406,6 +2406,47 @@ fn contains_slot_avg(plan: &Plan) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn initial_scalar_read_reserves_a_second_row() {
+        use super::*;
+        use rock_core::{Field, LogicalType};
+        let input = Schema::new(vec![Field {
+            id: FieldId(1),
+            name: "k".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        }])
+        .unwrap();
+        let plan = Plan::count(
+            Plan::source(RelationId(1), input),
+            vec![],
+            None,
+            FieldId(2),
+            "n".into(),
+        )
+        .unwrap();
+        let new = |bytes| {
+            CountEngine::new(
+                &plan,
+                Limits {
+                    input_rows: 1,
+                    state_rows: 1,
+                    output_rows: 1,
+                    bytes,
+                    work: 1_000_000,
+                },
+            )
+            .unwrap()
+        };
+        let exact = new(1_000_000).plan_bytes + 2 * (size_of::<(Row, i64)>() + size_of::<Value>());
+        let zero = Row::new(plan.schema(), vec![Value::BigInt(0)]).unwrap();
+        let short = new(exact - 1);
+        assert_eq!(short.current_results(), Err(Error::ByteLimit));
+        assert_eq!(short.epoch(), Epoch(0));
+        assert_eq!(short.output(), &[(zero.clone(), 1)]);
+        assert_eq!(new(exact).current_results(), Ok(vec![(zero, 1)]));
+    }
+
+    #[test]
     fn read_accounts_for_the_retained_delta() {
         use super::*;
         use rock_core::{Field, LogicalType};
