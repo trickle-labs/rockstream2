@@ -98,6 +98,47 @@ class Recovery(unittest.TestCase):
         reduced = verification(32, 32, 5, 68) + verification(32, 32, 0, 0)
         self.assertEqual(variable - reduced - records, 780550040)
 
+    def test_correlated_meter(self):
+        # One-row cold epochs on the pinned 64-bit layout. Price all self
+        # probes even on an empty side and both output signs on every match.
+        def fixed(d, r):
+            return (3*(d+1) + d + 2*r + 4*(r+48) + 2*(48+72+48)
+                    + 1+2+1 + (d+2+48+r+1) + 1)
+
+        def own(i, d, r):
+            steps = 22 * (2*i.bit_length() + (i+1).bit_length())
+            return fixed(d, r) + 3*(d+2) + (48+r+96)*steps
+
+        emit = 2*(64+352) + 4
+        drop = 32+176
+        match = (181 + 2*272 + 2*48 + 6 + 4*(272+48) + 48+6
+                 + 2*(192+32+48) + 2*80 + 2*(2+216*2048) + 32+1)
+        customers = sum(own(i, 2, 128) for i in range(1024))
+        order_extra = max(
+            own(i, 3, 144) - own(i, 2, 128) + 2
+            + 5 + 288*22*i.bit_length() + match + 2*(emit+drop)
+            for i in range(1024)
+        )
+        read = 32 * (2 + 216*22*(32).bit_length() + emit)
+        kernel = customers + 32*order_extra + read
+        self.assertEqual((customers, order_extra, kernel),
+                         (167070528, 964125, 198861728))
+        # The two equal streams in the 16-region selector witness.
+        self.assertEqual(197751198 + 16*emit + 15*drop + 16*(2+216*110+emit),
+                         198161262)
+
+        h, o = 8+1, 8*2+1
+        self.assertLess(h*98304, 1 << 20)
+        stock = verification(h, o, 64, 66)
+        first = verification(h, o, 64, 68)
+        post = verification(h, o, 0, 0)
+        self.assertEqual((stock, first, post), (563523425, 563527317, 248265744))
+        live = 2114 * (5*(33+1024) + 65*121) + 65536
+        common = 336268646 + 3000000 + 364 + live + 2*kernel
+        for scans, expected in ((stock, 1328380527), (first+post, 1576650163)):
+            self.assertEqual(common + scans, expected)
+            self.assertLess(expected + 210773846, 2000000000)
+
     def test_reconciliation(self):
         old, new = ledger(False), ledger(True)
         self.assertEqual(

@@ -1599,6 +1599,11 @@ async fn ms147_native_format_env_selector_exercises_real_subscription_configurat
             .to_string();
         let exe = std::env::current_exe()?;
         let run_case = |mode: &str, ms146: Option<&str>| -> Outcome<std::process::Output> {
+            let query = if mode == "prefix" {
+                ApplicationQuery::NotIn
+            } else {
+                ApplicationQuery::Semi
+            };
             let mut cmd = std::process::Command::new(&exe);
             cmd.args([
                 "--exact",
@@ -1608,7 +1613,7 @@ async fn ms147_native_format_env_selector_exercises_real_subscription_configurat
             .env_clear()
             .env(CHILD, mode)
             .env("ROCKSTREAM_NATIVE_RESULTS", "5")
-            .env("ROCKSTREAM_NATIVE_SQL", if mode == "prefix" { ApplicationQuery::NotIn.sql() } else { ApplicationQuery::Semi.sql() })
+            .env("ROCKSTREAM_NATIVE_SQL", query.sql())
             .env("ROCKSTREAM_NATIVE_MS120", "1")
             .env("ROCKSTREAM_NATIVE_MS140", &key_path)
             .env("ROCKSTREAM_NATIVE_TARGET", "sales")

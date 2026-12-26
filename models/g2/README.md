@@ -270,7 +270,7 @@ conformance tests.
 
 ## MS-148 recovery admission proposal
 
-The `lowRecovery` module in [maintenance.qnt](maintenance.qnt) uses [measured Low/709 prices](../../evidence/ms148/supervision.md#model-correspondence). It models two prepaid dispatches, suspension, a separately authorized final attempt and refusal before fencing. The Rust one-short witness instead consumes the last fence. Run [check.sh](check.sh) for nine directed schedules, 1,000 seed-557 samples and Apalache bounded safety through 14 steps. This diagnostic abstraction leaves the historical modules intact and provides no global work or progress guarantee.
+The `lowRecovery` module in [maintenance.qnt](maintenance.qnt) uses [measured Low/709 prices](../../evidence/ms148/supervision.md#model-correspondence). It models two prepaid dispatches, suspension, a separately authorized final attempt and refusal before fencing. The Rust one-short witness instead consumes the last fence. Run [check.sh](check.sh) for nine Low and cumulative controls, one separate [Q10 prefix and funding projection](../../evidence/ms148/prefix.md), 1,000 seed-557 Low samples and Apalache bounded safety through 14 steps. This diagnostic abstraction leaves the historical modules intact and provides no global work or progress guarantee.
 
 ## MS-148 fixed-size lifetime
 

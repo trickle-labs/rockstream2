@@ -261,4 +261,21 @@ module lowRecovery {
   // Reconciliation's separate Normal seed, cumulative vs independent debits.
   run carriedTest = init.expect(2 * 750794690 <= cap and 3 * 750794690 == 2252384070
     and 2252384070 > cap and 750794690 + floorWork <= cap)
+
+  // Separate Normal Q10 projection, independent of Low's k. Distinct C keys,
+  // then one NULL order. Only complete customer-only turns can emit anything.
+  pure def peak(customers, orderFirst) =
+    if (orderFirst) 0 else (customers / 32) * 32
+  pure def meter(drain) = if (drain) 1576650163 else 1328380527
+  pure def covered(drain, balance) = balance >= meter(drain) + floorWork and balance <= cap
+  pure def canRestore(customers, orderFirst, drain, balance) =
+    covered(drain, balance) and peak(customers, orderFirst) <= 32
+  run prefixTest = init.expect(Set(true, false).forall(drain =>
+    and {
+      canRestore(63, false, drain, meter(drain) + floorWork),
+      not(covered(drain, meter(drain) + floorWork - 1)),
+      covered(drain, cap),
+      not(canRestore(64, false, drain, cap)),
+      canRestore(64, true, drain, cap)
+    }))
 }

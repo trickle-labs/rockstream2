@@ -68,7 +68,7 @@ trap 'rm -rf "$work"' EXIT
     done
     "$quint" test "$models/maintenance.qnt" --main lowRecovery --backend typescript --seed 557 \
         --out-itf 'lowRecovery-{test}.json'
-    for case in continuation exhausted short exact reset lostCleanup extraSlot stealRetry carried; do
+    for case in continuation exhausted short exact reset lostCleanup extraSlot stealRetry carried prefix; do
         test -s "lowRecovery-${case}Test.json" || { echo "missing Low case: $case" >&2; exit 1; }
     done
     "$quint" run "$models/maintenance.qnt" --main lowRecovery --backend typescript --invariant safe \
