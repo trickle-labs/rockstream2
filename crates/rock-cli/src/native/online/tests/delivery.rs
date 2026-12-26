@@ -132,7 +132,11 @@ async fn flush_fixture(db: &Db) -> Outcome<()> {
     Ok(())
 }
 
-async fn delivery_control(db: &Db, state: &mut State, cmd: &str) -> Outcome<(Value, bool)> {
+pub(super) async fn delivery_control(
+    db: &Db,
+    state: &mut State,
+    cmd: &str,
+) -> Outcome<(Value, bool)> {
     let result = state.delivery_request(cmd, subscription::now()?)?;
     if result.1 {
         state.begin_delivery()?;
@@ -157,7 +161,7 @@ async fn retained_wal_files(db: &Db, store: Arc<dyn object_store::ObjectStore>) 
         .files)
 }
 
-async fn lifecycle_control(db: &Db, state: &mut State, cmd: Control) -> Outcome<()> {
+pub(super) async fn lifecycle_control(db: &Db, state: &mut State, cmd: Control) -> Outcome<()> {
     if !state.pending() {
         checkpoint(db).await?;
     }
@@ -181,7 +185,7 @@ fn simultaneous_delivery_reservations_fit_the_existing_caps() {
     assert_eq!(output_rows, LIMITS.output_rows);
 }
 
-fn pull_end(state: &mut State, slot: usize, token: &str) -> Outcome<String> {
+pub(super) fn pull_end(state: &mut State, slot: usize, token: &str) -> Outcome<String> {
     let mut token = token.to_owned();
     for _ in 0..8 {
         let (frame, changed) = state.delivery_request(

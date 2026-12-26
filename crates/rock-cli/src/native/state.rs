@@ -1059,11 +1059,18 @@ impl State {
             self.advance_delivery(super::subscription::now()?)?;
         }
         self.validate_lifecycle(self.counts())?;
-        let mut head = self.encode_head()?;
-        if self.pending() && head.len() > self.head_limit() {
-            self.cancel_in_source_batch()?;
-            head = self.encode_head()?;
-        }
+        let head = if self.pending() {
+            match self.try_encode_head()? {
+                Some(head) if head.len() <= self.head_limit() => head,
+                _ => {
+                    self.cancel_in_source_batch()?;
+                    self.validate_lifecycle(self.counts())?;
+                    self.encode_head()?
+                }
+            }
+        } else {
+            self.encode_head()?
+        };
         // Emit b'B' snapshot tombstones after any inline capacity cancellation
         // (advance_view !b.fits, plus defense-in-depth after cancel_in_source_batch).
         let tombstones = self.emit_snapshot_tombstones(&mut batch, &mut batch_rows)?;

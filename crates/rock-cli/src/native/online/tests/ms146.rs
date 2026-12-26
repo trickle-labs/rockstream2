@@ -1277,3 +1277,180 @@ async fn cross_format_isolation_and_warm_locality_proof() -> Outcome<()> {
     }
     Ok(())
 }
+
+fn repeated_order_updates(end: u64, text: &str) -> Tx {
+    let order = |n| Row::O(i64::MIN, i64::MIN, n);
+    tx(
+        end,
+        (0..32)
+            .map(|i| Change {
+                note: Some(((i > 0).then(|| text.repeat(32)), Some(text.repeat(32)))),
+                ..upd(order(9998 + i % 2), order(9999 - i % 2))
+            })
+            .collect(),
+    )
+}
+
+#[tokio::test]
+async fn escaped_receipt_with_pending_replacement() -> Outcome<()> {
+    use super::delivery::{delivery_control, lifecycle_control};
+    let region = "\u{1}".repeat(32);
+    let order = |n| Row::O(i64::MIN, i64::MIN, n);
+    for (text, pending) in [("a", true), ("\u{1}", false), ("\u{1}", true)] {
+        let rows = (0..31)
+            .map(|i| Row::C(i64::MIN + i, region.clone()))
+            .chain([order(9998)])
+            .collect();
+        let (db, store, mut s, mut engine) =
+            seed_store(MS140_PATH, false, ApplicationQuery::Left, rows).await?;
+        delivery_control(&db, &mut s, "grant 0 1 1").await?;
+        lifecycle_control(&db, &mut s, Control::Build(1, 0, SourceEnd(1))).await?;
+        assert!(s.run_step(1, true)?);
+        lifecycle_control(&db, &mut s, Control::Activate(1, SourceEnd(1))).await?;
+        let (page, _) = delivery_control(&db, &mut s, "sub 0 0 1 register").await?;
+        let pull = format!("sub 0 1 0 pull {}", page["token"].as_str().unwrap());
+        let frame = s.delivery_request(&pull, subscription::now()?)?;
+        let rows = format!("sub 0 1 0 pull {}", frame.0["token"].as_str().unwrap());
+        let snapshot = s.delivery_request(&rows, subscription::now()?)?;
+        assert_eq!(
+            snapshot.0["rows"],
+            serde_json::json!([[region, 1, "9998", 1]])
+        );
+        if pending {
+            lifecycle_control(&db, &mut s, Control::Build(2, 1, SourceEnd(1))).await?;
+        }
+        // The same receipt is retained in the pending tail. JSON expands each
+        // control byte sixfold, while the original source transaction fits.
+        let updates = repeated_order_updates(2, text);
+        append(&db, s.apply_bound(&mut engine, &updates, SOURCE, 2)?).await?;
+        drop((s, engine));
+        let mut cold = make_engine()?;
+        cold.counters.begin_work();
+        cold.counters.charge_work(subscription::TURN_WORK)?;
+        cold.counters
+            .charge_work(lifecycle::activation_work(false)?)?;
+        cold.counters.charge_read_work(cold.init_work()?)?;
+        recovery_tail::verify_with_work(
+            store.clone(),
+            MS140_PATH,
+            &db.manifest(),
+            &mut cold.counters,
+        )
+        .await?
+        .check_definition(Some(ApplicationQuery::Left))?;
+        db.close().await?;
+        let db = open_mem(MS140_PATH, store).await?;
+        let mut resumed = State::restore_mode(&db, &mut cold, Some(5)).await?;
+        assert_eq!(resumed.sequence.0, 2);
+        assert_eq!(resumed.read("view")["generation"], 1);
+        assert_eq!(
+            resumed.delivery_request(&pull, subscription::now()?)?,
+            frame
+        );
+        assert_eq!(
+            resumed.delivery_request(&rows, subscription::now()?)?,
+            snapshot
+        );
+        assert_eq!(resumed.pending(), pending && text == "a");
+        if pending && text != "a" {
+            let status = resumed.status();
+            assert_eq!(status["operation"], 2);
+            assert_eq!(status["status"], "cancelled");
+            assert_eq!(status["reason"], "capacity");
+            let end = super::delivery::pull_end(&mut resumed, 0, page["token"].as_str().unwrap())?;
+            let ack = format!("sub 0 1 2 ack {end}");
+            assert_eq!(
+                delivery_control(&db, &mut resumed, &ack).await?.0["status"],
+                "acked"
+            );
+            let tail = format!("sub 0 1 0 pull {end}");
+            let (begin, _) = resumed.delivery_request(&tail, subscription::now()?)?;
+            assert_eq!(begin["sequence"], 2);
+            assert_eq!(begin["snapshot"], false);
+        }
+        assert!(
+            resumed
+                .apply_bound(&mut cold, &updates, SOURCE, 2)?
+                .is_empty()
+        );
+        let next = tx(
+            3,
+            vec![Change {
+                note: Some((Some(text.repeat(32)), None)),
+                ..upd(order(9998), order(9999))
+            }],
+        );
+        cold.counters.begin_work();
+        append(&db, resumed.apply_bound(&mut cold, &next, SOURCE, 2)?).await?;
+        assert_eq!(
+            resumed.read("sales")["rows"],
+            serde_json::json!([[region, 1, "9999"]])
+        );
+        let mut conflict = next;
+        conflict.changes[0].note = Some((None, None));
+        assert_eq!(
+            resumed
+                .apply_bound(&mut cold, &conflict, SOURCE, 2)
+                .err()
+                .unwrap()
+                .to_string(),
+            "conflicting replay"
+        );
+        db.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn escaped_receipt_releases_keyed_snapshot_in_the_source_batch() -> Outcome<()> {
+    use super::delivery::lifecycle_control;
+    let rows: Vec<_> = (1u8..=21)
+        .filter(|n| !matches!(n, 8..=10 | 12 | 13))
+        .enumerate()
+        .flat_map(|(i, ch)| {
+            let id = i64::MIN + i as i64;
+            [
+                Row::C(id, char::from(ch).to_string().repeat(32)),
+                Row::O(id, id, 9998),
+            ]
+        })
+        .collect();
+    assert_eq!(rows.len(), 32);
+    let (db, store, mut s, mut engine) = seed_store(
+        MS146_PATH,
+        true,
+        ApplicationQuery::RegionalSales,
+        rows[..8].to_vec(),
+    )
+    .await?;
+    for (i, part) in rows[8..].chunks(8).enumerate() {
+        append(
+            &db,
+            s.apply_bound(
+                &mut engine,
+                &tx(i as u64 + 2, part.iter().cloned().map(ins).collect()),
+                SOURCE,
+                1,
+            )?,
+        )
+        .await?;
+    }
+    lifecycle_control(&db, &mut s, Control::Build(1, 0, SourceEnd(4))).await?;
+    assert!(s.run_step(1, true)?);
+    lifecycle_control(&db, &mut s, Control::Activate(1, SourceEnd(4))).await?;
+    lifecycle_control(&db, &mut s, Control::Build(2, 1, SourceEnd(4))).await?;
+    assert_eq!(count_live_b_keys(&db).await?, 32);
+    let updates = repeated_order_updates(5, "\u{1}");
+    append(&db, s.apply_bound(&mut engine, &updates, SOURCE, 2)?).await?;
+    assert_eq!(s.status()["status"], "cancelled");
+    assert_eq!(count_live_b_keys(&db).await?, 0);
+    recovery_tail::verify(store.clone(), MS146_PATH, &db.manifest()).await?;
+    db.close().await?;
+    let db = open_mem(MS146_PATH, store).await?;
+    let mut cold = make_engine()?;
+    let resumed = State::restore_mode_ms146(&db, &mut cold, Some(5), NativeFormat::Ms146).await?;
+    assert_eq!(resumed.status()["reason"], "capacity");
+    assert_eq!(resumed.read("view")["generation"], 1);
+    db.close().await?;
+    Ok(())
+}
