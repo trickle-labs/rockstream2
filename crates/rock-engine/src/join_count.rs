@@ -300,9 +300,20 @@ impl<'a> JoinCountEngine<'a> {
     /// Excludes plan descriptors and allocator/container overhead.
     pub fn accounted_state(&self) -> Option<(usize, usize)> {
         let (count_rows, count_bytes) = self.count.accounted_state();
+        let (child_rows, child_bytes) = self
+            .join
+            .upstream
+            .as_ref()
+            .map_or((0, 0), |(child, _)| child.accounted_state());
         Some((
-            self.join.state_rows.checked_add(count_rows)?,
-            self.join.state_bytes.checked_add(count_bytes)?,
+            self.join
+                .state_rows
+                .checked_add(count_rows)?
+                .checked_add(child_rows)?,
+            self.join
+                .state_bytes
+                .checked_add(count_bytes)?
+                .checked_add(child_bytes)?,
         ))
     }
     pub fn epoch(&self) -> Epoch {
@@ -541,6 +552,12 @@ mod tests {
         };
         let probe = populate(8_000_000);
         let child = &probe.join.upstream.as_ref().unwrap().0;
+        // Child inputs and groups, both join inputs and final groups.
+        let state = Some((
+            5 * 128,
+            child.accounted_state().1 + probe.join.state_bytes + probe.count.accounted_state().1,
+        ));
+        assert_eq!(probe.accounted_state(), state);
         let exact = probe.join.plan_bytes
             + probe.join.state_bytes
             + child.retained_bytes().unwrap()
@@ -564,6 +581,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(short.current_results(), Ok(rows));
+        assert_eq!(short.accounted_state(), state);
     }
 
     #[test]
