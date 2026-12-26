@@ -285,8 +285,12 @@ discards uncommitted frames and starts again from its snapshot handle or
 previous acknowledged end. A lost acknowledgement can be retried with the
 same request number and token. A pending acknowledgement makes no durable
 promise. Resolve it before consuming the next unit. On `RS_CURSOR_EXPIRED`
-(SQLSTATE `55000`) register a new snapshot. At the upper, `current` means
-no successor yet and `end` means the stream has been sealed by drop.
+(SQLSTATE `55000`) register a new snapshot. If a renewal reply was
+lost, ask for `status` on the same generation first. For an authorized slot,
+the expiry error on `status` includes `generation` and the last committed
+`request`. Register with that generation and the next request number.
+Expired cursors cannot pull frames. At the upper, `current` means no successor
+yet and `end` means the stream has been sealed by drop.
 
 The owner uses `protect N`, `protected N` and `release N` with increasing pin
 IDs beginning at 1. For a view the response identifies the logical generation,

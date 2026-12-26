@@ -540,7 +540,13 @@ def exercise(run, base, proof, case):
                     _wait_until_ms(run, expiry_wait_ms)
                     if _supervised_ms(run) < expiry_wait_ms:
                         raise AssertionError('expiry wait ended early')
-                    _expired(sub.status(ask), last=boundary(follow)[0])
+                    status = sub.status(ask)
+                    if (type(status) is not dict or type(status.get('generation')) is not int
+                            or type(status.get('request')) is not int
+                            or status['generation'] != 1 or status['request'] != 5):
+                        raise AssertionError('expired status lost the last committed request')
+                    _expired({k: v for k, v in status.items() if k not in ('generation', 'request')},
+                             last=boundary(follow)[0])
                     _expired(sub.mutate(ask, 'renew'), last=boundary(follow)[0])
                     _expired(sub.pull(ask, sub.ack_token), last=boundary(follow)[0])
                     old_token = sub.ack_token
