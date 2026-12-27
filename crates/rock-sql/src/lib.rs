@@ -16,6 +16,7 @@ use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 #[derive(Debug, PartialEq, Eq)]
 pub enum BindError {
     InvalidSql,
+    ConstantOverflow,
     ResourceLimit,
     Unsupported,
     UnknownRelation,
@@ -376,6 +377,7 @@ fn bind_select(
     };
     if let Some(predicate) = selection {
         let (expr, _) = expression(&predicate, plan.schema(), &qualifier)?;
+        constant_bigint(&expr)?;
         plan = Plan::filter(plan, expr).map_err(BindError::InvalidPlan)?;
     }
     if has_function(&projection) || !groups.is_empty() {
@@ -409,6 +411,7 @@ fn bind_select(
         if result_type.is_none() {
             return Err(BindError::Unsupported);
         }
+        constant_bigint(&bound)?;
         expressions.push(Projection {
             id: FieldId(u64::try_from(index).map_err(|_| BindError::Unsupported)?),
             name,
@@ -1064,6 +1067,7 @@ fn aggregate_argument(
                 return Err(BindError::Unsupported);
             }
             if allow_expression || matches!(expr, Expr::Column(_)) {
+                constant_bigint(&expr)?;
                 Ok(Some(expr))
             } else {
                 Err(BindError::Unsupported)
@@ -1096,6 +1100,31 @@ fn unqualified_column_name(name: &Ident) -> Result<String, BindError> {
         return Err(BindError::Unsupported);
     }
     Ok(folded)
+}
+
+// PostgreSQL can fail on constant arithmetic even at Q(empty). Check both
+// operands for overflowing subtrees without reassociating additions across
+// columns or changing the plan. One walk per token-bounded expression.
+fn constant_bigint(expr: &Expr) -> Result<Option<i64>, BindError> {
+    match expr {
+        Expr::Literal {
+            value: Value::BigInt(n),
+            ..
+        } => Ok(Some(*n)),
+        Expr::Add(left, right) => match (constant_bigint(left)?, constant_bigint(right)?) {
+            (Some(a), Some(b)) => a
+                .checked_add(b)
+                .map(Some)
+                .ok_or(BindError::ConstantOverflow),
+            _ => Ok(None),
+        },
+        Expr::Equal(left, right) | Expr::Greater(left, right) => {
+            constant_bigint(left)?;
+            constant_bigint(right)?;
+            Ok(None)
+        }
+        Expr::Column(_) | Expr::CastDecimal { .. } | Expr::Literal { .. } => Ok(None),
+    }
 }
 
 fn expression(
@@ -1557,6 +1586,7 @@ fn bind_join_parts(
     let mut plan = Plan::inner_join(left, right, keys).map_err(BindError::InvalidPlan)?;
     if let Some(predicate) = selection {
         let (expr, _) = join_expression(&predicate, &columns, plan.schema())?;
+        constant_bigint(&expr)?;
         plan = Plan::filter(plan, expr).map_err(BindError::InvalidPlan)?;
     }
     if has_function(&projection) || !groups.is_empty() {
@@ -1580,13 +1610,14 @@ fn bind_join_parts(
         }
         return Ok(aggregate);
     }
-    project_join(plan, &projection, &columns)
+    project_join(plan, &projection, &columns, derived_projection)
 }
 
 fn project_join(
     plan: Plan,
     projection: &[SelectItem],
     columns: &[JoinColumn],
+    derived_projection: bool,
 ) -> Result<Plan, BindError> {
     let mut output = Vec::with_capacity(projection.len());
     for (index, item) in projection.iter().enumerate() {
@@ -1598,6 +1629,11 @@ fn project_join(
         let (expr, data_type) = join_expression(expr, columns, plan.schema())?;
         if data_type.is_none() {
             return Err(BindError::Unsupported);
+        }
+        // PostgreSQL can discard unused derived join targets. Their evaluation
+        // depends on the outer query and is tracked separately in #803.
+        if !derived_projection {
+            constant_bigint(&expr)?;
         }
         output.push(Projection {
             id: FieldId(index as u64),
@@ -1721,6 +1757,7 @@ fn bind_union_join(
     let mut joined = Plan::inner_join(left, right, keys).map_err(BindError::InvalidPlan)?;
     if let Some(predicate) = selection {
         let (expr, _) = join_expression(&predicate, &columns, joined.schema())?;
+        constant_bigint(&expr)?;
         joined = Plan::filter(joined, expr).map_err(BindError::InvalidPlan)?;
     }
     if !has_function(&projection) {
@@ -1728,7 +1765,7 @@ fn bind_union_join(
             return Err(BindError::Unsupported);
         }
         if derived_projection {
-            return project_join(joined, &projection, &columns);
+            return project_join(joined, &projection, &columns, derived_projection);
         }
         let Node::InnerJoin { left, .. } = joined.node() else {
             return Err(BindError::Unsupported);
@@ -1747,7 +1784,7 @@ fn bind_union_join(
         if !plain_branch(first) || !plain_branch(second) {
             return Err(BindError::Unsupported);
         }
-        let output = project_join(joined, &projection, &columns)?;
+        let output = project_join(joined, &projection, &columns, derived_projection)?;
         if !matches!(output.node(), Node::Project { expressions, .. } if expressions.iter().all(|p| matches!(p.expr, Expr::Column(_))))
         {
             return Err(BindError::Unsupported);

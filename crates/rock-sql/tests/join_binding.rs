@@ -419,6 +419,31 @@ fn ungrouped_join_count_empty_returns_zero() {
             1
         )]))
     );
+    for sql in [
+        "SELECT COUNT(9223372036854775807 + 1) FROM lefts l JOIN rights r ON l.id=r.id",
+        "SELECT l.value FROM lefts l JOIN rights r ON l.id=r.id WHERE r.value > (-9223372036854775808 + (-1))",
+        "SELECT 9223372036854775807 + 1 FROM lefts l JOIN rights r ON l.id=r.id",
+        "SELECT COUNT(*) FROM (SELECT id FROM lefts UNION ALL SELECT id FROM rights) u JOIN lefts l ON u.id=l.id WHERE l.value = (9223372036854775807 + 1)",
+    ] {
+        assert_eq!(
+            bind_join(sql, &relations),
+            Err(BindError::ConstantOverflow),
+            "{sql}"
+        );
+    }
+    for sql in [
+        "SELECT COUNT(9223372036854775807 + 0) FROM lefts l JOIN rights r ON l.id=r.id",
+        // A derived projection can be unused. Keep its existing evaluation rules (#803).
+        "SELECT COUNT(*) FROM (SELECT 9223372036854775807+1 AS unused FROM lefts l JOIN rights r ON l.id=r.id) d",
+    ] {
+        let plan = bind_join(sql, &relations).unwrap();
+        let zero = Row::new(plan.schema(), vec![Value::BigInt(0)]).unwrap();
+        assert_eq!(
+            evaluate(&plan, &sources, limits()),
+            Ok(BTreeMap::from([(zero, 1)])),
+            "{sql}"
+        );
+    }
 }
 
 #[test]

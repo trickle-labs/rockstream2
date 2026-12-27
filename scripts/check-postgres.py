@@ -1829,6 +1829,20 @@ if negative_overflow.returncode == 0 or '22003' not in negative_overflow.stderr:
     raise AssertionError(f'PostgreSQL BIGINT underflow was not reported: {negative_overflow!r}')
 print('PostgreSQL original negative literal SQL cuts, types, underflow and wrong-column control passed')
 
+# Constant arithmetic is checked before the first row, unlike a filtered
+# column addition. Keep the original SQL in sync with rock-sql/tests/binding.rs.
+constant_overflow = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-v', 'VERBOSITY=verbose', '-q', '-A', '-t', '-d', 'postgres'],
+    input="""CREATE TEMP TABLE orders (amount bigint);
+SELECT COUNT(9223372036854775807 + 0), SUM(amount) FROM orders WHERE amount > 0;
+SELECT COUNT(9223372036854775807 + 1), SUM(amount) FROM orders WHERE amount > 0;
+""", text=True, capture_output=True, env=os.environ,
+)
+if (constant_overflow.stdout.splitlines() != ['0|'] or constant_overflow.returncode != 3
+        or '22003' not in constant_overflow.stderr):
+    raise AssertionError(f'PostgreSQL empty-input BIGINT control failed: {constant_overflow!r}')
+print('PostgreSQL empty-input BIGINT constant and overflow checks passed')
+
 # Exact original SQL for the selected SMALLINT/INTEGER projection and filter.
 narrow_sql = subprocess.run(
     ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'narrow_sql', '--', '--sql'],
