@@ -1,4 +1,4 @@
-//! Carry the accounting across invocations. Only the object store supplies state.
+//! Compare independently funded invocations with the historical cumulative debit.
 use super::*;
 use crate::native::{db, recovery_dispatch::MEMORY};
 use futures_util::TryStreamExt;
@@ -107,33 +107,43 @@ async fn low_retry(store: Arc<InMemory>, end: LowEnd) -> Outcome<()> {
             return Ok(());
         }
         // Additional empty fences change neither the selected tables nor the
-        // fetched bytes. Inject only the last construction allowance.
+        // fetched bytes. Challenge both restore and command allowances.
         let short = k == 2 && matches!(end, LowEnd::Short);
-        let mut engine = if short {
-            cold(Counters::with_work_budget(exact - 1))?
-        } else {
-            entry()?
-        };
+        if short {
+            let before = store.list(None).try_collect::<Vec<_>>().await?;
+            for limit in [exact - 1, MS147_RECOVERY_WORK - 1] {
+                let mut underfunded = cold(Counters::with_work_budget(limit))?;
+                let error = open(&mut underfunded, false)
+                    .await
+                    .err()
+                    .ok_or("underfunded Low open spent the last fence")?;
+                assert_eq!(error.to_string(), "MS-147 recovery allocation");
+                assert_eq!(store.list(None).try_collect::<Vec<_>>().await?, before);
+            }
+        }
+        let mut engine = entry()?;
         let a = open(&mut engine, false).await?;
         assert_eq!(a.epoch, 4 + k);
         let before_restore = engine.counters.work_spent();
-        let restored = State::restore_overlap_ms146(&a.db, &mut engine, 5, FORMAT).await;
         if short {
-            let err = restored.err().ok_or("unexpected short restore")?;
-            assert_eq!(err.to_string(), "restoring filtered");
-            eprintln!("Low short limit={} error={err}", exact - 1);
-            let mut replay = cold(Counters::with_work_budget(exact))?;
-            replay
-                .counters
-                .charge_work(before_restore - replay.counters.work_spent())?;
-            let s = State::restore_overlap_ms146(&a.db, &mut replay, 5, FORMAT).await?;
-            sales(&s, 2);
-            assert_eq!(replay.counters.work_limit(), 0);
-            a.db.close_with_options(slatedb::config::CloseOptions { flush_type: None })
-                .await?;
-            continue;
+            // Exercise the old restore-only boundary against this funded snapshot.
+            for limit in [exact - 1, exact] {
+                let mut replay = cold(Counters::with_work_budget(limit))?;
+                replay
+                    .counters
+                    .charge_work(before_restore - replay.counters.work_spent())?;
+                let restored = State::restore_overlap_ms146(&a.db, &mut replay, 5, FORMAT).await;
+                if limit < exact {
+                    let err = restored.err().ok_or("unexpected short restore")?;
+                    assert_eq!(err.to_string(), "restoring filtered");
+                    eprintln!("Low short limit={limit} error={err}");
+                } else {
+                    sales(&restored?, 2);
+                    assert_eq!(replay.counters.work_limit(), 0);
+                }
+            }
         }
-        let mut s = restored?;
+        let mut s = State::restore_overlap_ms146(&a.db, &mut engine, 5, FORMAT).await?;
         sales(&s, 2);
         assert_eq!(s.cut, SourceEnd(1));
         let work = engine.counters.work_spent();
@@ -143,17 +153,56 @@ async fn low_retry(store: Arc<InMemory>, end: LowEnd) -> Outcome<()> {
             exact = work;
         }
         assert_eq!(work, exact);
-        if k == 2 && matches!(end, LowEnd::Complete) {
+        if k == 2 && !matches!(end, LowEnd::Interrupted) {
             activate(&a, &mut s, &mut engine, work).await?;
             assert!(a.admit_ms147_ordinary_data()?);
             subscription::barrier(&a).await?;
             change(&a, &mut s, &mut engine, 2, 3).await?;
+            // Seven Low rounds less two failed fences, the current fence and owner.
+            updates(&a, &mut s, &mut engine, 2..=17).await?;
+            assert_eq!(a.ms148_ledger().remaining(), 7050);
+            assert_eq!(a.db.snapshot()?.seq(), 20);
+            finish(a, store.clone()).await?;
+            drop((s, engine));
+            let mut engine = entry()?;
+            let a = open(&mut engine, false).await?;
+            assert_eq!(a.epoch, 7);
+            let mut s = State::restore_overlap_ms146(&a.db, &mut engine, 5, FORMAT).await?;
+            sales(&s, 19);
+            assert_eq!(s.cut, SourceEnd(18));
+            let work = engine.counters.work_spent();
+            assert!(work + RETRY <= MS147_RECOVERY_WORK);
+            activate(&a, &mut s, &mut engine, work).await?;
+            // Fresh authorization at Low/392 buys six rounds less the fence and owner.
+            updates(&a, &mut s, &mut engine, 18..=33).await?;
+            assert_eq!(s.cut, SourceEnd(34));
             return finish(a, store).await;
         }
         a.db.close_with_options(slatedb::config::CloseOptions { flush_type: None })
             .await?;
     }
     unreachable!()
+}
+
+async fn updates(
+    a: &Authority,
+    s: &mut State,
+    engine: &mut Engine<'_>,
+    range: std::ops::RangeInclusive<i64>,
+) -> Outcome<()> {
+    for n in range {
+        assert!(a.admit_ms147_ordinary_data()?);
+        subscription::barrier(a).await?;
+        change(a, s, engine, n + 1, n + 2).await?;
+    }
+    let seq = a.db.snapshot()?.seq();
+    let versions = a.ms148_ledger().remaining();
+    assert!(a.admit_ms147_ordinary_data()?);
+    let error = subscription::barrier(a).await.unwrap_err();
+    assert_eq!(error.to_string(), "MS-147 WAL identifier reserve");
+    assert_eq!(a.db.snapshot()?.seq(), seq);
+    assert_eq!(a.ms148_ledger().remaining(), versions);
+    a.check()
 }
 
 async fn fresh(
@@ -209,8 +258,9 @@ async fn seed(pending: bool) -> Outcome<()> {
 async fn interrupted_twice(store: Arc<InMemory>) -> Outcome<()> {
     seed(false).await?;
     let mut shared = Counters::with_work_budget(MS147_RECOVERY_WORK);
+    shared.begin_work();
     for epoch in 2..=3 {
-        let mut engine = cold(shared)?;
+        let mut engine = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
         let a = open(&mut engine, false).await?;
         let s = State::restore_overlap_ms146(&a.db, &mut engine, 5, FORMAT).await?;
         sales(&s, 2);
@@ -222,7 +272,7 @@ async fn interrupted_twice(store: Arc<InMemory>) -> Outcome<()> {
         );
         a.db.close_with_options(slatedb::config::CloseOptions { flush_type: None })
             .await?;
-        shared = engine.counters;
+        shared.charge_work(engine.counters.work_spent())?;
     }
     let prior = Admin::builder(MS147_PATH.to_owned(), store.clone())
         .build()
@@ -382,9 +432,20 @@ async fn history(store: Arc<InMemory>, pending: bool, overlap: bool) -> Outcome<
     );
     assert_eq!((prior.writer_epoch(), v.epoch), (2, 1));
 
-    let mut drain = cold(failed.counters)?;
+    let before = store.list(None).try_collect::<Vec<_>>().await?;
+    for mut short in [
+        cold(failed.counters)?,
+        cold(Counters::with_work_budget(MS147_RECOVERY_WORK - 1))?,
+    ] {
+        let error = db::drain(0, "test", &mut short, Some(5), QUERY)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "MS-147 recovery allocation");
+        assert_eq!(store.list(None).try_collect::<Vec<_>>().await?, before);
+    }
+    let mut drain = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
     db::drain(0, "test", &mut drain, Some(5), QUERY).await?;
-    let second = drain.counters.work_spent();
+    let second = first + drain.counters.work_spent();
     let post = admin.read_manifest(None).await?.unwrap();
     let mut check = Counters::with_work_budget(MS147_RECOVERY_WORK);
     check.begin_work();
@@ -412,12 +473,12 @@ async fn history(store: Arc<InMemory>, pending: bool, overlap: bool) -> Outcome<
         (3, 0, recovery_tail::Continuation::Low)
     );
 
-    let mut engine = cold(drain.counters)?;
+    let mut engine = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
     let a = open(&mut engine, false).await?;
-    let verified = engine.counters.work_spent();
+    let verified = second + engine.counters.work_spent();
     assert_eq!(a.ms148_ledger().remaining(), left);
     let mut s = State::restore_overlap_ms146(&a.db, &mut engine, 5, FORMAT).await?;
-    let total = engine.counters.work_spent();
+    let total = second + engine.counters.work_spent();
     eprintln!(
         "pending={pending} overlap={overlap} first={first} drain={second} verified={verified} total={total}"
     );
@@ -433,9 +494,12 @@ async fn history(store: Arc<InMemory>, pending: bool, overlap: bool) -> Outcome<
     for work in [first, second - first, total - second] {
         assert!(work > RETRY && work + RETRY <= MS147_RECOVERY_WORK);
     }
-    let remaining = engine.counters.work_limit();
-    assert_eq!(remaining, MS147_RECOVERY_WORK - total);
-    assert!(remaining < RETRY);
+    // All three commands together would have invaded the protected floor.
+    assert!(MS147_RECOVERY_WORK - total < RETRY);
+    assert_eq!(
+        engine.counters.work_limit(),
+        MS147_RECOVERY_WORK - RETRY - (total - second)
+    );
     sales(&s, if pending { 9 } else { 2 });
     activate(&a, &mut s, &mut engine, total - second).await?;
     assert_eq!(s.pending(), pending);
@@ -492,12 +556,16 @@ async fn activate(
     s.check_delivery_time()?;
     // Store only the last command's work, as a real new process would.
     s.record_activation_work(work)?;
-    engine.counters.finish_activation();
-    engine.counters.set_work_budget(MS147_AGGREGATE_LIMITS.work);
     a.commit(WriteBatch::new(), BatchKind::Owner, 0).await?;
     a.activate().await?;
     s.set_owner_sequence(a.db.snapshot()?.seq());
     a.startup_collect().await?;
+    assert_eq!(
+        engine.counters.work_limit(),
+        MS147_RECOVERY_WORK - RETRY - work
+    );
+    engine.counters.finish_activation();
+    engine.counters.set_work_budget(MS147_AGGREGATE_LIMITS.work);
     Ok(())
 }
 
@@ -510,7 +578,7 @@ async fn change(
 ) -> Outcome<()> {
     let left = a.ms148_ledger().remaining();
     let order = |amount| Row::O(10_000, 0, amount);
-    let end = if old == 9 { 3 } else { 2 };
+    let end = s.cut.0.checked_add(1).ok_or("cut overflow")?;
     let batch = s.apply_bound(
         engine,
         &tx(end, vec![upd(order(old), order(new))]),

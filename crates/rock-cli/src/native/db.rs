@@ -348,10 +348,16 @@ async fn prepare(
     overlap: bool,
     drain: bool,
     query: Option<rock_sql::ApplicationQuery>,
-    evaluation: Option<&mut super::counters::Counters>,
+    mut evaluation: Option<&mut super::counters::Counters>,
 ) -> Outcome<Prepared> {
     let online = super::online_profile()?;
     let format = super::native_format(query)?;
+    if !fresh && format == super::NativeFormat::Ms147 {
+        evaluation
+            .as_deref_mut()
+            .ok_or("missing recovery meter")?
+            .protect_ms147_recovery()?;
+    }
     let version = match format {
         super::NativeFormat::Ms147 => "ms147-v1",
         super::NativeFormat::Ms146 => "ms146-v1",
@@ -446,12 +452,20 @@ async fn prepare(
                     return Err("invalid online compaction".into());
                 }
             }
-            let (verified, verified_versions_left) =
-                recovery_tail::verify_with_versions(store.clone(), &path, &manifest, evaluation)
-                    .await?;
+            let (verified, verified_versions_left) = recovery_tail::verify_with_versions(
+                store.clone(),
+                &path,
+                &manifest,
+                evaluation.as_deref_mut(),
+            )
+            .await?;
             // A valid but different SQL definition must not spend a writer fence.
             verified.check_definition(query)?;
             if format == super::NativeFormat::Ms147 {
+                // Before either offline collection fallback or the epoch claim.
+                evaluation
+                    .ok_or("missing recovery meter")?
+                    .check_ms147_continuation(drain)?;
                 versions_left = Some(verified_versions_left);
             }
             files = verified.files;
@@ -1593,7 +1607,11 @@ pub(super) async fn interrupt_ms148_open(engine: &mut super::Engine<'_>) -> Outc
 #[cfg(test)]
 impl Authority {
     // Isolate command admission from HTTP dispatch and concurrent compaction.
-    pub(super) async fn ms148_fixture(path: &str, store: Arc<dyn ObjectStore>) -> Outcome<Self> {
+    pub(super) async fn ms148_fixture(
+        path: &str,
+        store: Arc<dyn ObjectStore>,
+        compact: bool,
+    ) -> Outcome<Self> {
         let format = super::NativeFormat::Ms147;
         let budget = Budget::new(path);
         budget.attach_ids(
@@ -1602,10 +1620,14 @@ impl Authority {
         )?;
         let budget = budget.activate_fresh(Cost::default(), 0, u64::MAX, 0)?;
         budget.reserve_builder()?;
-        let mut settings = writer_settings(true, path);
-        settings.compactor_options = None;
-        let db = Db::builder(path, store.clone())
-            .with_settings(settings)
+        let builder = if compact {
+            writer_builder(path.to_owned(), store.clone(), Some(&budget))?
+        } else {
+            let mut settings = writer_settings(true, path);
+            settings.compactor_options = None;
+            Db::builder(path.to_owned(), store.clone()).with_settings(settings)
+        };
+        let db = builder
             .with_db_cache_disabled()
             .with_expected_epoch(0)
             .build()
