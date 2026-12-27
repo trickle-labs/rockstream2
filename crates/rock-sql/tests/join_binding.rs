@@ -1,5 +1,5 @@
 //! P1.4 binding-only join cases with independently specified complete bags.
-use rock_algebra::{PlanError, ReferenceLimits, Sources, evaluate};
+use rock_algebra::{EvaluationError, PlanError, ReferenceLimits, Sources, evaluate};
 use rock_core::{Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
 use rock_sql::{BindError, Relation, bind_join};
 use std::collections::BTreeMap;
@@ -478,6 +478,78 @@ fn joined_constants_are_checked_after_binding_and_before_reading_rows() {
             "{sql}"
         );
     }
+}
+
+#[test]
+fn resolved_derived_join_uses_check_constants_without_pruning_targets() {
+    let s = schema(1);
+    let relations = [("lefts", 1), ("rights", 2)].map(|(name, id)| Relation {
+        name,
+        id: RelationId(id),
+        schema: &s,
+    });
+    let overflowing = [
+        "SELECT COUNT(d.x) FROM (SELECT 9223372036854775807+1 AS x FROM lefts l JOIN rights r ON l.id=r.id) d",
+        "SELECT COUNT(*) FROM (SELECT 9223372036854775807+1 AS x FROM lefts l JOIN rights r ON l.id=r.id) d WHERE d.x>0",
+        "SELECT COUNT(d.x) FROM (SELECT 9223372036854775807+1 AS x FROM lefts l JOIN rights r ON l.id=r.id) d WHERE false",
+        "SELECT COUNT(*) FROM (SELECT 9223372036854775807+1 AS x FROM lefts l JOIN rights r ON l.id=r.id) d GROUP BY d.x",
+        "SELECT COUNT(d.x+1) FROM (SELECT 9223372036854775807 AS x FROM lefts l JOIN rights r ON l.id=r.id) d",
+    ];
+    for sql in overflowing {
+        for binder in [bind_join, rock_sql::bind_relations] {
+            assert_eq!(
+                binder(sql, &relations),
+                Err(BindError::ConstantOverflow),
+                "{sql}"
+            );
+        }
+    }
+
+    let ambiguous = "SELECT COUNT(d.x) FROM (SELECT 9223372036854775807+1 AS x, value AS duplicate FROM lefts l JOIN rights r ON l.id=r.id) d";
+    for binder in [bind_join, rock_sql::bind_relations] {
+        assert_eq!(
+            binder(ambiguous, &relations),
+            Err(BindError::AmbiguousField("value".into()))
+        );
+    }
+
+    let row_dependent =
+        "SELECT COUNT(d.x) FROM (SELECT l.value+1 AS x FROM lefts l JOIN rights r ON l.id=r.id) d";
+    let plan = bind_join(row_dependent, &relations).unwrap();
+    let empty = Sources::from([(RelationId(1), vec![]), (RelationId(2), vec![])]);
+    let zero = Row::new(plan.schema(), vec![Value::BigInt(0)]).unwrap();
+    assert_eq!(
+        evaluate(&plan, &empty, limits()),
+        Ok(BTreeMap::from([(zero.clone(), 1)]))
+    );
+    let matching = Sources::from([
+        (RelationId(1), vec![(row(&s, Some(1), i64::MAX), 1)]),
+        (RelationId(2), vec![(row(&s, Some(1), 1), 1)]),
+    ]);
+    assert_eq!(
+        evaluate(&plan, &matching, limits()),
+        Err(EvaluationError::Overflow)
+    );
+
+    let unused_but_referenced_elsewhere = "SELECT COUNT(d.safe) FROM (SELECT 9223372036854775807+1 AS unused, l.value AS safe FROM lefts l JOIN rights r ON l.id=r.id) d";
+    let plan = bind_join(unused_but_referenced_elsewhere, &relations).unwrap();
+    let unused_zero = Row::new(plan.schema(), vec![Value::BigInt(0)]).unwrap();
+    assert_eq!(
+        evaluate(&plan, &empty, limits()),
+        Ok(BTreeMap::from([(unused_zero, 1)]))
+    );
+    assert_eq!(
+        evaluate(&plan, &matching, limits()),
+        Err(EvaluationError::Overflow)
+    );
+
+    let constant_subtree = "SELECT COUNT(d.x) FROM (SELECT l.value+(9223372036854775807+1) AS x FROM lefts l JOIN rights r ON l.id=r.id) d";
+    assert_eq!(
+        bind_join(constant_subtree, &relations),
+        Err(BindError::ConstantOverflow)
+    );
+    let row_dependent_order = "SELECT COUNT(d.x) FROM (SELECT (l.value+9223372036854775807)+1 AS x FROM lefts l JOIN rights r ON l.id=r.id) d";
+    assert!(bind_join(row_dependent_order, &relations).is_ok());
 }
 
 #[test]

@@ -99,5 +99,54 @@ def main():
     assert observed == raw, (observed, raw)
     print('PostgreSQL original SQL and negative controls match all raw cuts')
 
+    # Independent PostgreSQL discriminator for constant overflow through used
+    # derived outputs. Keep unused and row-dependent cuts as explicit controls.
+    ddl = 'CREATE TEMP TABLE lefts (id bigint, value bigint); CREATE TEMP TABLE rights (id bigint, value bigint);'
+    matched = 'INSERT INTO lefts VALUES (1,1); INSERT INTO rights VALUES (1,1);'
+
+    def check_sql(label, sql, state=None, expected=()):
+        result = subprocess.run(
+            ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-v', 'VERBOSITY=verbose', '-qAt', '-d', 'postgres'],
+            input=sql,
+            text=True,
+            capture_output=True,
+            env=os.environ,
+            check=False,
+        )
+        rows = result.stdout.splitlines()
+        if state is not None:
+            assert result.returncode == 3 and f'{state}:' in result.stderr and not rows, (label, result)
+        else:
+            assert result.returncode == 0 and rows == list(expected), (label, result)
+
+    for cut, seed in (('empty', ''), ('matching', matched)):
+        derived = 'SELECT 9223372036854775807+1 AS x FROM lefts l JOIN rights r ON l.id=r.id'
+        for name, query in (
+            ('count', f'SELECT COUNT(d.x) FROM ({derived}) d'),
+            ('predicate', f'SELECT COUNT(*) FROM ({derived}) d WHERE d.x>0'),
+            ('group', f'SELECT COUNT(*) FROM ({derived}) d GROUP BY d.x'),
+            ('false-filter', f'SELECT COUNT(d.x) FROM ({derived}) d WHERE false'),
+        ):
+            check_sql(f'{cut} {name}', ddl + seed + query + ';', state='22003')
+        outer_add = ('SELECT COUNT(d.x+1) FROM (SELECT 9223372036854775807 AS x '
+                     'FROM lefts l JOIN rights r ON l.id=r.id) d')
+        check_sql(f'{cut} outer-add', ddl + seed + outer_add + ';', state='22003')
+        constant_child = ('SELECT COUNT(d.x) FROM (SELECT l.value+(9223372036854775807+1) AS x '
+                          'FROM lefts l JOIN rights r ON l.id=r.id) d')
+        check_sql(f'{cut} constant-child', ddl + seed + constant_child + ';', state='22003')
+
+    unused = ('SELECT COUNT(*) FROM (SELECT 9223372036854775807+1 AS unused '
+              'FROM lefts l JOIN rights r ON l.id=r.id) d')
+    check_sql('unused target at empty and matching cuts', ddl + unused + ';' + matched + unused + ';',
+              expected=('0', '1'))
+    row_order = ('SELECT COUNT(d.x) FROM (SELECT (l.value+9223372036854775807)+1 AS x '
+                 'FROM lefts l JOIN rights r ON l.id=r.id) d')
+    check_sql('row-dependent order at empty cut', ddl + row_order + ';', expected=('0',))
+    check_sql('row-dependent order at matching cut', ddl + matched + row_order + ';', state='22003')
+    ambiguous = ('SELECT COUNT(d.x) FROM (SELECT 9223372036854775807+1 AS x, value AS duplicate '
+                 'FROM lefts l JOIN rights r ON l.id=r.id) d')
+    check_sql('ambiguous-name precedence', ddl + ambiguous + ';', state='42702')
+    print('PostgreSQL resolved derived-join constant-use and non-use controls passed')
+
 if __name__ == '__main__':
     main()
