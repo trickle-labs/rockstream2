@@ -130,26 +130,38 @@ def commit(sql, dml):
     """))
 
 
+SALES_SQL = f"""
+    SELECT coalesce(json_agg(json_build_array(region,order_count,
+               CASE WHEN pg_typeof(order_count)='bigint'::regtype
+                     AND pg_typeof(revenue)='numeric'::regtype AND scale(revenue)=2
+                    THEN (revenue*100)::numeric(30,0)::text END)
+                    ORDER BY region), '[]') FROM ({QUERY}) AS original
+"""
+ORDERS_SQL = """
+    SELECT coalesce(json_agg(json_build_array(order_id,(amount*100)::bigint,
+                    (amount::numeric(4,2)*100)::bigint) ORDER BY order_id), '[]') FROM orders
+"""
+CONFIRMED_SQL = "SELECT confirmed_flush_lsn - '0/0'" + SLOT
+
+
+def active_orders(cut, rows):
+    return {"cut": cut, "failed": None, "rows": rows, "definition": 1,
+            "status": "active", "error_code": None}
+
+
+def active_sales(cut, rows):
+    return {"cut": cut, "definition": 1, "status": "active", "rows": rows}
+
+
 def oracle(sql, cut, frozen=None):
-    sales = json.loads(sql(f"""
-        SELECT coalesce(json_agg(json_build_array(region,order_count,
-                   CASE WHEN pg_typeof(order_count)='bigint'::regtype
-                         AND pg_typeof(revenue)='numeric'::regtype AND scale(revenue)=2
-                        THEN (revenue*100)::numeric(30,0)::text END)
-                        ORDER BY region), '[]') FROM ({QUERY}) AS original
-    """))
+    sales = active_sales(cut, json.loads(sql(SALES_SQL)))
     if frozen is None:
-        rows = json.loads(sql("""
-            SELECT coalesce(json_agg(json_build_array(order_id,(amount*100)::bigint,
-                            (amount::numeric(4,2)*100)::bigint) ORDER BY order_id), '[]') FROM orders
-        """))
-        frozen = {"cut": cut, "failed": None, "rows": rows, "definition": 1,
-                  "status": "active", "error_code": None}
-    return {"cut": cut, "definition": 1, "status": "active", "rows": sales}, frozen
+        frozen = active_orders(cut, json.loads(sql(ORDERS_SQL)))
+    return sales, frozen
 
 
 def confirmed(sql):
-    return int(sql("SELECT confirmed_flush_lsn - '0/0'" + SLOT))
+    return int(sql(CONFIRMED_SQL))
 
 
 def drain(sql, cut):
@@ -252,6 +264,9 @@ class Run:
             raise AssertionError("source cut order")
         self.cuts.append(cut)
         return cut
+
+    def check_pressure(self, ask, cut):
+        check(ask, oracle(self.sql, cut))
 
     @contextmanager
     def worker(self, mode, fault=None, exclusive=True, diagnostics=subprocess.PIPE,
@@ -923,8 +938,32 @@ def stalled_compaction(run):
         check(ask, expected)
 
 
+def pressure_feedback(sql, child, cut, new):
+    deadline = time.monotonic() + 5
+    while (position := confirmed(sql)) == cut:
+        if select.select([child.stdout], [], [], 0.01)[0]:
+            # Acknowledgement can race the pressure refusal.
+            position = confirmed(sql)
+            break
+        if time.monotonic() >= deadline:
+            raise AssertionError("missing pressure decision")
+    if position == cut:
+        return None
+    equal(position, new)
+    feedback, sales, rows = json.loads(sql(
+        f"SELECT json_build_array(({CONFIRMED_SQL}), ({SALES_SQL}), ({ORDERS_SQL}))"))
+    equal(feedback, new)
+    return active_sales(new, sales), active_orders(new, rows)
+
+
+def pressure_stats(_inventory, stats):
+    print("pressure drain", stats["request_budget"], "peak", stats["peak_count"],
+          "failed deletes", stats["failed_deletes"], stats["operations"], flush=True)
+
+
 def pressure(run):
     sql, bucket = run.sql, run.bucket
+    bucket.stop_observer = pressure_stats
     change = "UPDATE orders SET amount=21-amount WHERE order_id=101;"
     # The idle monitor and the next admission can both detect pressure.
     # Require the real refusal, then kill a replacement under the same debt
@@ -938,15 +977,10 @@ def pressure(run):
         prior = oracle(sql, cut)
         for _ in range(256):
             new = run.change(change)
-            deadline = time.monotonic() + 5
-            while confirmed(sql) == cut and not select.select([child.stdout], [], [], 0.01)[0]:
-                if time.monotonic() >= deadline:
-                    raise AssertionError("missing pressure decision")
-            if confirmed(sql) == cut:
+            current = pressure_feedback(sql, child, cut, new)
+            if current is None:
                 break
-            equal(confirmed(sql), new)
-            cut = new
-            prior = oracle(sql, cut)
+            cut, prior = new, current
             if bucket.stats()["live_count"] >= 256:
                 break
         else:
@@ -972,11 +1006,11 @@ def pressure(run):
     with run.process() as (ask, _):
         equal(ask(), {"ready": cut})
         drain(sql, new)
-        check(ask, oracle(sql, new))
+        run.check_pressure(ask, new)
         print("pressure", settled(run, ask, new), bucket.stats())
         cut = run.change(change)
         drain(sql, cut)
-        check(ask, oracle(sql, cut))
+        run.check_pressure(ask, cut)
 
 
 def idle(run, cut):
