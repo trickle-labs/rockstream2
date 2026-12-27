@@ -1156,6 +1156,101 @@ def interrupted(run, fault):
         run.inspect(c)
 
 
+def snapshot_timeout(run):
+    a = setup(run)
+    prepare(run, a, B.format(hidden=-2))
+    timeout_setting = "idle_in_transaction_session_timeout"
+
+    def configure(command, expected):
+        run.sql(command)
+        equal(run.sql("SELECT pg_reload_conf()"), "t")
+        equal(run.sql("SHOW " + timeout_setting), expected)
+
+    configure("ALTER SYSTEM SET idle_in_transaction_session_timeout = '1s'", "1s")
+    log = run.root / "postgres.log"
+    log_offset = log.stat().st_size
+    try:
+        with run.process(
+            "resnapshot", fault="snapshot", error="Broken pipe"
+        ) as (_, child):
+            gate(child, "snapshot")
+            activity_sql = """
+                SELECT coalesce(json_agg(json_build_object('pid',pid,'query',query) ORDER BY pid),'[]')
+                FROM pg_stat_activity
+                WHERE application_name='rockstream' AND state LIKE 'idle in transaction%'
+                  AND position('public.customers' in query)>0
+            """
+            importing = json.loads(run.sql(activity_sql))
+            equal(len(importing), 1)
+            pid = importing[0]["pid"]
+            require(
+                not select.select([child.stdout], [], [], 0)[0],
+                "READY during timed-out snapshot",
+            )
+            deadline = time.monotonic() + 5
+            timeout_lines = []
+            log_lines = []
+            remaining = importing
+            while time.monotonic() < deadline:
+                log_lines = log.read_bytes()[log_offset:].decode("utf-8", "replace").splitlines()
+                timeout_lines = [line for line in log_lines if "idle-in-transaction timeout" in line]
+                remaining = json.loads(run.sql(activity_sql))
+                if timeout_lines and not remaining:
+                    break
+                time.sleep(0.05)
+            record(
+                "timeout_observation",
+                importer_pid=pid,
+                server_log_tail=log_lines[-10:],
+                remaining_importers=remaining,
+            )
+            require(
+                any(re.search(
+                    rf"\[{pid}\] FATAL:\s+terminating connection due to idle-in-transaction timeout",
+                    line,
+                )
+                    for line in timeout_lines)
+                and not remaining,
+                "PostgreSQL importer timeout not observed",
+            )
+            record("importer_timeout", server_log=timeout_lines[-1], importing_backend=pid)
+            try:
+                print("continue", file=child.stdin, flush=True)
+            except BrokenPipeError:
+                require(child.poll() is not None, "snapshot worker closed input while still running")
+        orphan_slot = run.slot
+        equal(run.sql("SELECT count(*) FROM pg_replication_slots"), "0")
+        record("request_slot_cleanup", slot=orphan_slot, status="absent")
+    finally:
+        configure("ALTER SYSTEM RESET idle_in_transaction_session_timeout", "0")
+
+    orphan_slot = run.slot
+    request = run.request
+    with run.process("resnapshot", error="stale replacement request"):
+        pass
+    equal(run.sql("SELECT count(*) FROM pg_replication_slots"), "0")
+    record("same_operation_retry", request=request, error="stale replacement request")
+
+    epoch = run.inspect(a)
+    fresh_request(run, a, epoch)
+    require(run.request["operation"] != request["operation"], "fresh retry reused operation")
+    record("fresh_operation_retry", operation=run.request["operation"], slot=run.slot,
+           disposition="explicit retry after automatic owned-slot cleanup")
+    with run.process("resnapshot", fault="snapshot") as (ask, child):
+        gate(child, "snapshot")
+        seed = run.snapshot(a)
+        concurrent = run.change(seed, "UPDATE orders SET amount=25 WHERE order_id=102;", [("O", 102)])
+        print("continue", file=child.stdin, flush=True)
+        marker, value = base.line(child.stderr).split(" ", 1)
+        equal(marker, "SEEDED")
+        actual = json.loads(value)
+        equal(verify_inspection(actual, seed, run.count), run.request["epoch"] + 1)
+        run.feedback(seed["cut"])
+        equal(ask("continue"), {"ready": seed["cut"]})
+        run.observe(ask, concurrent)
+    run.inspect(concurrent)
+
+
 def lost_seed_reply(run):
     prior = setup(run)
     prepare(run, prior, B.format(hidden=-2))
@@ -3497,6 +3592,7 @@ CASES = (
     "auth",
     "note",
     "schema-cycle",
+    "snapshot-timeout",
     *DDL,
     *STREAM,
 )
@@ -3888,6 +3984,8 @@ def main():
             additive(run)
         elif name == "schema-cycle":
             schema_cycle(run)
+        elif name == "snapshot-timeout":
+            snapshot_timeout(run)
         elif name in DDL:
             reject_ddl(run, name)
         elif name in STREAM:
