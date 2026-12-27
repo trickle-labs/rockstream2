@@ -92,7 +92,11 @@ async fn empty_delta_keeps_rows_and_advances_the_parent_after_reopen() {
     empty.changes.clear();
     second.identity.sequence = Sequence(3);
     for input in [first, empty, second] {
-        publish_healthy(&mut runtime, input).await;
+        let token = publish_healthy(&mut runtime, input).await;
+        runtime
+            .wait_for_group_publication(BAD, token)
+            .await
+            .unwrap();
     }
     drop(runtime);
     let recovered = open(&store, 2, &plan, &schemas, 2).await.unwrap();
@@ -101,8 +105,12 @@ async fn empty_delta_keeps_rows_and_advances_the_parent_after_reopen() {
         if upper == Epoch(3) {
             expected.insert("unrelated-1".to_owned(), (1, "1.01".to_owned()));
         }
-        let pin = recovered.pin_cut(upper).unwrap();
-        assert_eq!(observed(&pin.read().await.unwrap()), expected);
+        for pin in [
+            recovered.pin_cut(upper),
+            recovered.pin_group_cut(BAD, upper),
+        ] {
+            assert_eq!(observed(&pin.unwrap().read().await.unwrap()), expected);
+        }
     }
 }
 
