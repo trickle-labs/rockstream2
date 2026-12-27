@@ -1052,6 +1052,25 @@ impl State {
         Ok(())
     }
 
+    pub(super) fn unbound_cuts_fit(&self, seed: SourceEnd) -> bool {
+        // Orders already require a published seed. R3 can fail at the seed itself.
+        if self
+            .overlap
+            .as_ref()
+            .is_some_and(|o| o.r3_failed.is_some() && o.r3_cut.0 != 0 && o.r3_cut < seed)
+        {
+            return false;
+        }
+        self.group_cuts_fit(
+            Boundary {
+                sequence: 1,
+                end: seed,
+                xid: 0,
+            },
+            self.boundary(),
+        )
+    }
+
     // A group's last good cut and first failure are consecutive transactions.
     // Check every known interval, including individual retained changes.
     fn group_cuts_fit(&self, from: Boundary, to: Boundary) -> bool {
