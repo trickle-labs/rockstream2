@@ -174,6 +174,35 @@ conversion, drop and failure unwind. A later `run_step` also repeats
 `check_live`. A NULL change over 1,023 existing customers can then touch the
 whole set. Those service turns must be priced separately.
 
+There is a stronger repetition bound for the ten indexed applications
+during cold restore. In forward order only the last two chunks can include
+orders. All earlier chunks have empty order buckets. In reverse order all
+orders occur in the first chunk and each customer occurs once thereafter.
+Each order can therefore be traversed in at most two chunks per endpoint.
+With 32 orders this gives v = 128 indexed order visits across both endpoints.
+For RegionalAvg each visit may produce an old and new value. Verification
+adds at most 32 more, giving 288 calls to `postgres_numeric_average`.
+A sum of 32 NUMERIC(18,2) coefficients has at most 20 digits, count is at
+most 32, leading quotient weight at least −2 and decimal scale at most 24.
+The scaled numerator uses at most 42 digits.
+
+| Candidate discrete operations | Upper count | Derivation |
+| --- | ---: | --- |
+| Two pending replays | 2,560 | Twice 1,024 references and 4×32 edits of each sign |
+| Staging | 9,248 | Per row changed key, two occupancy checks, staging, undo lookup and four image edits including rollback. Plus 32 for global expansion |
+| Indexed staging | 576 | 18 per order for probes, staging and two apply/rollback pairs including empty bucket removal |
+| Endpoint probes | 4,608 | Two endpoints × (two probes per 1,056 affected keys plus four flag or scalar accesses per chunk) + v |
+| Regional operations | 256 | Two map operations per visited order |
+| Emissions | 2,432 | One per affected key per endpoint + 2v + one scalar per endpoint per chunk |
+| Application clones | 2,048 | 32 pairs of 32-row and 32-total copies |
+| Verification | 3,265 | 64 index edits, 1,024 mapped rows, 1,024 customer and 64 additional probes or totals, 1,024 emissions plus 64 additional order and regional outputs and a flag |
+| **Total** | **24,993** | At a nominal four-level 4,992 per operation, 124,765,056 |
+
+This leaves room to investigate the uncovered operations within the original
+286,531,584 lifecycle prepayment. It does not prove each action costs 4,992.
+Retain the entire depth surcharge until the omitted work and action prices
+are independently bounded.
+
 ### Repeated local index reads
 
 `selected` fetches to an immutable in-memory store without a reader cache.
@@ -202,6 +231,74 @@ unit per visited byte in both passes would exceed the 64-head drain
 threshold by 17,718,466. Four per byte on the conditional 19-head calculation
 would leave 6,427,503. Neither rate is an established work price. Combining
 these ceilings cannot demonstrate an actual overrun.
+
+### Tighter calculation on the canonical writer
+
+From introduction of the MS-147 writer in
+[7c0ef5b2](https://github.com/trickle-labs/rockstream2/commit/7c0ef5b247ba4b794afc0305be6e2ec2e3dbcf6d)
+through the [allocation change](prefix.md#command-funding-before-mutation),
+the source, Sales, paired, catalog and snapshot encodings are unchanged.
+The pending overflow and private traversal repairs change control decisions
+or copy order. They retain the following widths, which the replay checks
+separately from the wider pre-mutation prices.
+
+| Record | Key bytes | Value bound | Writer constraint |
+| --- | ---: | ---: | --- |
+| C or O | 9 | 223 | Compact escaped customer or three signed i64s |
+| B | 18 | 223 | `control_batch_measured` emits identical source values under generation keys |
+| P | 9 | 43 | `project` writes two signed i64s, or preserves the prior projection on failure |
+| S | ≤33 | 64 | `sale` and the decimal encoding above |
+| Catalog | 7 | 1,024 | Only on initial publication |
+
+At each non-head data position n set p = 129 + 11 × max(1,bit_length(n)).
+The variable portion of R can use max(18p + 5×223, 33p + 5×64, 7p + 5×1,024).
+Keep the rest including every tree allocation. Relative to the correlated
+table this saves 8,930,580 on P at w = 64, 9,014,380 at w = 19, and
+7,225,065 on Q. The additional 1,185 possible overlapping rows use n = 0.
+
+A complete source admits 65,536 bytes including keys. The single pending
+snapshot comes from an admitted source and adds nine bytes per key. Even a
+frozen projection came from at most 32 orders. Allow 32 Sales rows as well.
+Together these records need at most U = 2×65,536 + 9×1,024 + 32×(52+97)
+= 145,056 key and value bytes. Apply the production live row prices to these
+widths. The restore debit is at most 5×(U+1,031+121) +
+121×(1,024×91 + 32×106 + 39+37) + 65,536 = 12,491,468.
+Capture substitutes a 98,309-byte head for the owner, uses 44 comparisons
+per actual key byte and retains all movement terms. That sensitivity becomes
+9,205,878. For Q keep both 44×33 probes, allow 241 bytes per equality plus
+adjustments for nine heads and the single catalog. This gives 26,647,242.
+All depth and metadata sensitivities remain in full.
+
+| Revised maximum X | Writable or inspection | Drain |
+| --- | ---: | ---: |
+| 64 physical WAL heads | 385,191,509 | 95,333,975 |
+| Conditional 19 | 597,271,006 | 307,413,472 |
+
+The same writer shape also limits concentration of local index reads.
+Group selected files by L0 or sorted run, at most nine groups. Under the
+retention argument, each group ends at a complete batch boundary and keeps
+at most one non-owner version per key. A retained put is current at that
+group's end. A superseded key with a later delete in the same group can
+contribute a tombstone or disappear. This uses contiguous oldest compaction
+and disjoint output ranges, including on resume. Thus each group contributes
+at most U bytes of non-head, non-catalog live data even with many tombstones.
+
+For a group with n non-owner versions, pay 56 bytes for key and framing on
+*every* row in addition to U and allow two owners of 144 bytes each. By
+`sst_builder.rs::add` and `format/block_v2.rs::would_fit`, a nonfinal block
+before an ordinary row contains at least 4,096−264+1−2 = 3,831 bytes
+excluding the two-byte restart count. Exempt blocks containing or immediately
+preceding a head or catalog. These can disrupt four boundaries per group,
+at most twenty overall. Write e for the sum of bᵢ−1 in one group. Then
+3,831e ≤ A + 56n where A = U + 288 + 4×3,831. With Σn ≤ N the total
+excess is bounded by floor((9U + 17×144 + 56N)/3,831) + 20 = 481.
+The sum of the squares of individual excesses is at most Σe², which is
+at most floor((9A² + 2A×56N + (56N)²)/3,831²) = 40,213. Inserting both
+bounds into Σ(1+bᵢ)(96bᵢ+64) gives **4,275,520 visited bytes per pass**.
+Even four illustrative units per byte on both passes would leave 61,129,815
+under the 64-head drain estimate. This refinement requires the full group
+and codec premises. It does not price block validation, engine scans or
+failed reads. No cache or durable encoding change is assumed.
 
 ## Remaining route obligations
 
