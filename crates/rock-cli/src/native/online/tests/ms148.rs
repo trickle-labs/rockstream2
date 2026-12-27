@@ -417,6 +417,9 @@ async fn cold_ack_precedes_input_even_when_queued_hint_was_lost() -> Outcome<()>
         assert!(!s.pending());
         let started = Instant::now();
         assert!(turns.responding(started));
+        // The owner resumes late after settlement. An Ack could have
+        // arrived at 1,999 ms while the worker was off CPU.
+        assert!(!turns.after_settle(&s, true, started + Duration::from_millis(2001))?);
         // Even if a poll immediately preceding the deadline sees no command,
         // the owner owes another poll before advancing over a queued retry.
         assert!(!turns.input_allowed(
