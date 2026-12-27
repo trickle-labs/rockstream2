@@ -3191,6 +3191,106 @@ def reject_ddl(run, name):
     unchanged(run, a)
 
 
+def schema_cycle(run):
+    a = setup(run, healthy=True)
+    rows_a = images(run.sql)
+    to_b = "UPDATE orders SET amount=13 WHERE order_id=102;"
+    to_a = "UPDATE orders SET amount=21 WHERE order_id=102;"
+    keys = [("O", 102)]
+
+    # The same row changes must succeed under A across a worker restart.
+    with run.process() as (ask, _):
+        equal(ask(), {"ready": a["cut"]})
+        moved = run.change(a, to_b, keys)
+        run.observe(ask, moved)
+    run.inspect(moved)
+    with run.process() as (ask, _):
+        equal(ask(), {"ready": moved["cut"]})
+        reset = run.change(moved, to_a, keys)
+        run.observe(ask, reset)
+    run.inspect(reset)
+    equal(images(run.sql), rows_a)
+
+    # Record the same row updates under A -> B -> A for retained-WAL replay.
+    equal(run.sql("SELECT relreplident FROM pg_class WHERE oid='public.orders'::regclass"), "f")
+    run.sql("ALTER TABLE orders REPLICA IDENTITY DEFAULT;")
+    equal(run.sql("SELECT relreplident FROM pg_class WHERE oid='public.orders'::regclass"), "d")
+    b_start = run.sql("SELECT pg_current_wal_insert_lsn()")
+    b_cut = base.commit(run.sql, to_b)
+    b_xid = int(run.sql(f"""
+        SELECT xid FROM pg_get_wal_records_info('{b_start}',pg_current_wal_flush_lsn())
+        WHERE end_lsn-'0/0'={b_cut} AND resource_manager='Transaction' AND record_type='COMMIT'
+    """))
+    run.sql("ALTER TABLE orders REPLICA IDENTITY FULL;")
+    equal(run.sql("SELECT relreplident FROM pg_class WHERE oid='public.orders'::regclass"), "f")
+    final_a_start = run.sql("SELECT pg_current_wal_insert_lsn()")
+    final_a_cut = base.commit(run.sql, to_a)
+    final_a_xid = int(run.sql(f"""
+        SELECT xid FROM pg_get_wal_records_info('{final_a_start}',pg_current_wal_flush_lsn())
+        WHERE end_lsn-'0/0'={final_a_cut} AND resource_manager='Transaction' AND record_type='COMMIT'
+    """))
+    require(reset["cut"] < b_cut < final_a_cut, "schema-cycle WAL order")
+    equal(images(run.sql), rows_a)
+    equal(run.slot_status()["confirmed"], reset["cut"])
+    require(not run.slot_status()["active"], "schema-cycle worker still active")
+
+    frames = json.loads(
+        run.sql("""
+        SELECT coalesce(
+            json_agg(json_build_object('lsn',lsn-'0/0','xid',xid,'data',encode(data,'hex'))
+                ORDER BY lsn),
+            '[]'
+        )
+        FROM pg_logical_slot_peek_binary_changes('wfslot',NULL,NULL,
+            'proto_version','1','publication_names','wfpub')
+        WHERE get_byte(data,0)=82
+    """)
+    )
+    order_relations = []
+    for message in frames:
+        frame = bytes.fromhex(message["data"])
+        require(frame.startswith(b"R"), "invalid retained relation frame")
+        schema_end = frame.find(b"\0", 5)
+        require(schema_end >= 5, "missing retained relation namespace")
+        table_start = schema_end + 1
+        table_end = frame.find(b"\0", table_start)
+        require(table_end >= table_start, "missing retained relation name")
+        if frame[5:schema_end] == b"public" and frame[table_start:table_end] == b"orders":
+            identity_at = table_end + 1
+            require(identity_at < len(frame), "missing retained relation identity")
+            order_relations.append(
+                dict(message, identity=chr(frame[identity_at]))
+            )
+    record(
+        "retained_schema_cycle",
+        durable_cut=reset["cut"],
+        replica_identity_b_start=b_start,
+        replica_identity_b_cut=b_cut,
+        replica_identity_b_xid=b_xid,
+        final_a_start=final_a_start,
+        final_a_cut=final_a_cut,
+        final_a_xid=final_a_xid,
+        confirmed=run.slot_status()["confirmed"],
+        catalog_replica_identity=run.sql(
+            "SELECT relreplident FROM pg_class WHERE oid='public.orders'::regclass"
+        ),
+        relation_frames=frames,
+        orders_relation_frames=order_relations,
+    )
+    require(
+        any(frame["identity"] == "d" and frame["xid"] == str(b_xid) for frame in order_relations),
+        "retained B relation identity frame not visible",
+    )
+    require(
+        any(frame["identity"] == "f" and frame["xid"] == str(final_a_xid) for frame in order_relations),
+        "retained final A relation identity frame not visible",
+    )
+    with run.process(error="relation identity") as (ask, _):
+        equal(ask(), {"ready": reset["cut"]})
+    unchanged(run, reset)
+    print("A->B->A retained replica identity refused at the prior cut", reset["cut"], b_cut, final_a_cut)
+
+
 def reject_stream(run, name):
     a = setup(run, healthy=True)
     dml, reason = STREAM[name]
@@ -3396,6 +3496,7 @@ CASES = (
     "bytes16385",
     "auth",
     "note",
+    "schema-cycle",
     *DDL,
     *STREAM,
 )
@@ -3785,6 +3886,8 @@ def main():
             authentication(run)
         elif name == "note":
             additive(run)
+        elif name == "schema-cycle":
+            schema_cycle(run)
         elif name in DDL:
             reject_ddl(run, name)
         elif name in STREAM:
