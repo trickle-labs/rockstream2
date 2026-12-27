@@ -2304,6 +2304,12 @@ impl Budget {
         if online && effective.pressure() && replay.is_none() {
             return Err("storage pressure".into());
         }
+        if next.is_some() && ledger.prefix.starts_with("ms147-v1/") {
+            // Only the serialized owner can append. Probe both ID limits here and debit at dispatch.
+            let mut ids = ledger.ids.ok_or("missing online identifiers")?;
+            ids.take(IdCounter::WalId, 1)
+                .ok_or("MS-147 WAL identifier reserve")?;
+        }
         if let Some(replay) = replay {
             if !online {
                 return Err("wrong budget profile".into());
@@ -2974,6 +2980,54 @@ mod tests {
             IdDemand::low_for_tail(rows, LOW_AFTER_DRAIN_TAIL)?,
             from_high
         );
+        Ok(())
+    }
+
+    #[test]
+    fn ms148_pending_cancellation_cannot_spend_the_next_wal_twice() -> Outcome<()> {
+        use super::super::recovery_tail::{Continuation::Low, MS147_MAX_BATCH_ROWS};
+        // Low/1264 has 111 WAL IDs, of which 108 must survive for Low/1080.
+        let current = IdDemand::low_for_tail_with_cleanup(MS147_MAX_BATCH_ROWS, 1264, false)?;
+        assert_eq!(current.wal_ids, 111);
+        for extra in 0..=1 {
+            let control = Budget::new("ms147-v1/test");
+            let last = u64::MAX - 128 - 111 - extra;
+            control.attach_ids(IdHighwater::new(0, 0, 0, 0, 0, last, 0), current)?;
+            let empty = Cost::default();
+            let writer = control.activate_transition(
+                empty,
+                last,
+                false,
+                u64::MAX,
+                0,
+                false,
+                Low,
+                Low,
+                1264,
+            )?;
+            assert_eq!(writer.ready_tail()?, 1080);
+            let wal = |n: u64| format!("ms147-v1/test/wal/{:020}.sst", last + n);
+            writer.reserve_builder()?;
+            assert!(writer.charge(Some((&wal(1), 0))));
+            writer.reserve_sequence_rows(1)?;
+            assert!(writer.charge(Some((&wal(2), 216))));
+            assert!(!writer.refresh_pending(empty, empty, last + 3, 2)?);
+            writer.reserve_sequence_rows(1025)?;
+            assert!(writer.charge(Some((&wal(3), 84_736))));
+            let next = writer.refresh(empty, empty, Some(last + 4));
+            if extra == 0 {
+                assert_eq!(
+                    next.unwrap_err().to_string(),
+                    "MS-147 WAL identifier reserve"
+                );
+                // No append was granted. Monitoring and normal close are still possible.
+                writer.refresh(empty, empty, None)?;
+            } else {
+                next?;
+                assert!(writer.charge(Some((&wal(4), 100))));
+            }
+            writer.check()?;
+        }
         Ok(())
     }
 

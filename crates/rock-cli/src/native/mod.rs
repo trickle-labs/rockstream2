@@ -590,7 +590,8 @@ async fn start(
     if keyed && (overlap != Some(5) || replacement.is_some()) {
         return Err("invalid keyed profile".into());
     }
-    let startup_work_budget = if format == NativeFormat::Ms147 && !fresh {
+    let recovering_ms147 = format == NativeFormat::Ms147 && !fresh;
+    let startup_work_budget = if recovering_ms147 {
         MS147_RECOVERY_WORK
     } else {
         aggregate_limits(format).work
@@ -761,10 +762,12 @@ async fn start(
     }
     if online {
         state.record_activation_work(engine.counters.work_spent())?;
-        engine.counters.finish_activation();
-        engine
-            .counters
-            .set_work_budget(aggregate_limits(format).work);
+        if !recovering_ms147 {
+            engine.counters.finish_activation();
+            engine
+                .counters
+                .set_work_budget(aggregate_limits(format).work);
+        }
     }
     let seed_rows = state.batch_rows();
     let seed_wal_rows = state.wal_rows();
@@ -823,7 +826,9 @@ async fn start(
         state = next;
         source = Some(fresh);
     }
-    engine.counters.finish_activation();
+    if !recovering_ms147 {
+        engine.counters.finish_activation();
+    }
     if Instant::now() >= deadline {
         return Err("activation deadline".into());
     }
@@ -921,6 +926,16 @@ fn ready_write(fd: impl std::os::fd::AsFd, bytes: &[u8], deadline: Instant) -> O
     result
 }
 
+// A pending build skipped ordinary admission. Expiry can spend its last WAL before feedback or READY.
+async fn expire_before_ready(authority: &Authority, state: &mut State) -> Outcome<()> {
+    let pending = state.ms147() && state.pending();
+    online::expire(authority, state).await?;
+    if pending && !state.pending() {
+        bounded("post-expiry WAL admission", authority.admit()).await?;
+    }
+    Ok(())
+}
+
 async fn serve(
     authority: &Authority,
     mut source: Option<Source>,
@@ -957,7 +972,7 @@ async fn serve(
             bounded("initial WAL admission", authority.admit()).await?;
         }
     }
-    online::expire(authority, state).await?;
+    expire_before_ready(authority, state).await?;
     state.check_delivery_time()?;
     if let Some(source) = &mut source {
         source.ack(state.cut, Some(deadline))?;
@@ -986,7 +1001,7 @@ async fn serve(
     let (outbox, replies) = mpsc::sync_channel(1);
     // Slow clients cannot hold the writer or an expired snapshot.
     if authority.ms110() {
-        online::expire(authority, state).await?;
+        expire_before_ready(authority, state).await?;
         let ready = if state.direct_mode() {
             json!({
                 "ready":state.cut,
@@ -1000,6 +1015,12 @@ async fn serve(
             json!({"ready":state.cut})
         };
         ready_write(io::stdout(), format!("{ready}\n").as_bytes(), deadline)?;
+        // Inspection and drain exit on their recovery budget. Only a ready
+        // writer can start separately funded service turns.
+        if state.ms147() {
+            engine.counters.finish_activation();
+            engine.counters.set_work_budget(MS147_AGGREGATE_LIMITS.work);
+        }
         thread::spawn(move || {
             let mut input = io::stdin().lock();
             let mut output = io::stdout().lock();

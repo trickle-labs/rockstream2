@@ -348,10 +348,16 @@ async fn prepare(
     overlap: bool,
     drain: bool,
     query: Option<rock_sql::ApplicationQuery>,
-    evaluation: Option<&mut super::counters::Counters>,
+    mut evaluation: Option<&mut super::counters::Counters>,
 ) -> Outcome<Prepared> {
     let online = super::online_profile()?;
     let format = super::native_format(query)?;
+    if !fresh && format == super::NativeFormat::Ms147 {
+        evaluation
+            .as_deref_mut()
+            .ok_or("missing recovery meter")?
+            .protect_ms147_recovery()?;
+    }
     let version = match format {
         super::NativeFormat::Ms147 => "ms147-v1",
         super::NativeFormat::Ms146 => "ms146-v1",
@@ -446,12 +452,20 @@ async fn prepare(
                     return Err("invalid online compaction".into());
                 }
             }
-            let (verified, verified_versions_left) =
-                recovery_tail::verify_with_versions(store.clone(), &path, &manifest, evaluation)
-                    .await?;
+            let (verified, verified_versions_left) = recovery_tail::verify_with_versions(
+                store.clone(),
+                &path,
+                &manifest,
+                evaluation.as_deref_mut(),
+            )
+            .await?;
             // A valid but different SQL definition must not spend a writer fence.
             verified.check_definition(query)?;
             if format == super::NativeFormat::Ms147 {
+                // Before either offline collection fallback or the epoch claim.
+                evaluation
+                    .ok_or("missing recovery meter")?
+                    .check_ms147_continuation(drain)?;
                 versions_left = Some(verified_versions_left);
             }
             files = verified.files;

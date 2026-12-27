@@ -313,6 +313,35 @@ async fn update(a: &Authority, s: &mut State, engine: &mut Engine<'_>, n: usize)
 }
 
 #[tokio::test]
+async fn startup_expiry_rechecks_ordinary_admission_after_reserved_cancellation() -> Outcome<()> {
+    use object_store::{ObjectStoreExt, path::Path};
+    for pressure in [false, true] {
+        let (a, store, mut s, _) = seed(PATH, false).await?;
+        assert_eq!(command(&a, &mut s, BUILD).await?["status"], "pending");
+        recover(&a, &mut s).await?;
+        crate::native::expire_before_ready(&a, &mut s).await?;
+        assert!(s.pending());
+        if pressure {
+            for id in 0..256 {
+                let key = Path::from(format!("{PATH}/compacted/{id:026}.sst"));
+                store.put(&key, vec![0].into()).await?;
+            }
+        }
+        s.age_pending_build();
+        let ready = crate::native::expire_before_ready(&a, &mut s).await;
+        assert_eq!(s.status()["reason"], "timeout");
+        check_wal(&store, 1025, 0, 1024).await?;
+        if pressure {
+            assert_eq!(ready.unwrap_err().to_string(), "storage pressure");
+        } else {
+            ready?;
+        }
+        a.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn physical_inventory_can_refuse_a_funded_build() -> Outcome<()> {
     use object_store::{ObjectStoreExt, path::Path};
     for objects in [26, 27] {

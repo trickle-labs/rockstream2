@@ -874,6 +874,15 @@ impl State {
                 .and_then(|l| l.scratch.as_ref())
                 .is_none_or(|s| s.verified.is_none())
     }
+    #[cfg(test)]
+    pub(in crate::native) fn age_pending_build(&mut self) {
+        let last = self.lifecycle.as_mut().unwrap().last.as_mut().unwrap();
+        let Phase::Pending(build) = &mut last.phase else {
+            panic!("pending build required")
+        };
+        build.started_ms = 0;
+    }
+
     pub(in crate::native) fn expired(&self) -> bool {
         self.lifecycle
             .as_ref()
