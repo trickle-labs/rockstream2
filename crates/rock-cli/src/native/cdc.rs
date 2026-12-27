@@ -1438,6 +1438,9 @@ mod tests {
 
     #[test]
     fn exact_images_and_commit_boundary() {
+        assert_eq!(cents("90071992547409.93"), Ok(9007199254740993));
+        assert_eq!(cents("90071992547409.92"), Ok(9007199254740992));
+        assert_eq!(cents("-90071992547409.92"), Ok(-9007199254740992));
         assert_eq!(cents("-9999999999999999.99"), Ok(-999999999999999999));
         for val in ["NaN", "11.010", "1.0", "10000000000000000.00"] {
             assert!(cents(val).is_err());
