@@ -148,6 +148,17 @@ fn nested_position_calls_within_existing_parser_limits_remain_unsupported() {
 
 #[test]
 fn constant_overflow_is_visible_before_any_rows_are_read() {
+    assert_eq!(
+        bind(
+            "SELECT amount FROM orders WHERE 9223372036854775807 + 1",
+            "orders",
+            RelationId(7),
+            schema(),
+        ),
+        Err(BindError::InvalidPlan(
+            rock_algebra::PlanError::WrongExpressionType
+        ))
+    );
     for sql in [
         "SELECT COUNT(9223372036854775807 + 1), SUM(amount) FROM orders WHERE amount > 0",
         "SELECT COUNT(-9223372036854775808 + (-1)) FROM orders",

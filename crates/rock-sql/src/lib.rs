@@ -377,8 +377,7 @@ fn bind_select(
     };
     if let Some(predicate) = selection {
         let (expr, _) = expression(&predicate, plan.schema(), &qualifier)?;
-        constant_bigint(&expr)?;
-        plan = Plan::filter(plan, expr).map_err(BindError::InvalidPlan)?;
+        plan = bind_filter(plan, expr)?;
     }
     if has_function(&projection) || !groups.is_empty() {
         let aggregate = bind_aggregate(
@@ -1102,6 +1101,14 @@ fn unqualified_column_name(name: &Ident) -> Result<String, BindError> {
     Ok(folded)
 }
 
+fn bind_filter(input: Plan, predicate: Expr) -> Result<Plan, BindError> {
+    // Type errors in WHERE take precedence over constant evaluation.
+    let constants = constant_bigint(&predicate);
+    let plan = Plan::filter(input, predicate).map_err(BindError::InvalidPlan)?;
+    constants?;
+    Ok(plan)
+}
+
 // PostgreSQL can fail on constant arithmetic even at Q(empty). Check both
 // operands for overflowing subtrees without reassociating additions across
 // columns or changing the plan. One walk per token-bounded expression.
@@ -1586,8 +1593,7 @@ fn bind_join_parts(
     let mut plan = Plan::inner_join(left, right, keys).map_err(BindError::InvalidPlan)?;
     if let Some(predicate) = selection {
         let (expr, _) = join_expression(&predicate, &columns, plan.schema())?;
-        constant_bigint(&expr)?;
-        plan = Plan::filter(plan, expr).map_err(BindError::InvalidPlan)?;
+        plan = bind_filter(plan, expr)?;
     }
     if has_function(&projection) || !groups.is_empty() {
         let simple_distinct_join = source_ids[0] != source_ids[1] && !computed;
@@ -1757,8 +1763,7 @@ fn bind_union_join(
     let mut joined = Plan::inner_join(left, right, keys).map_err(BindError::InvalidPlan)?;
     if let Some(predicate) = selection {
         let (expr, _) = join_expression(&predicate, &columns, joined.schema())?;
-        constant_bigint(&expr)?;
-        joined = Plan::filter(joined, expr).map_err(BindError::InvalidPlan)?;
+        joined = bind_filter(joined, expr)?;
     }
     if !has_function(&projection) {
         if !groups.is_empty() {
