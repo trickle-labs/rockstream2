@@ -1,6 +1,10 @@
 //! Compare independently funded invocations with the historical cumulative debit.
 use super::*;
-use crate::native::{db, recovery_dispatch::MEMORY};
+use crate::native::{
+    db,
+    recovery_dispatch::MEMORY,
+    supervision::{Settlement, Step, Supervisor},
+};
 use futures_util::TryStreamExt;
 use object_store::{ObjectStore, ObjectStoreExt};
 use slatedb::{VersionedManifest, admin::Admin};
@@ -22,11 +26,14 @@ fn cold(counters: Counters) -> Outcome<Engine<'static>> {
 
 async fn open(engine: &mut Engine<'_>, fresh: bool) -> Outcome<Authority> {
     Authority::open(
-        0,
-        "test",
+        Supervisor::explicit(
+            0,
+            "test",
+            crate::native::application_query(&engine.schemas)?,
+        )
+        .dispatch()?,
         fresh,
-        true,
-        crate::native::application_query(&engine.schemas)?,
+        Some(5),
         Some(engine.init_work()?),
         &mut engine.counters,
     )
@@ -62,8 +69,15 @@ async fn low_retry(store: Arc<InMemory>, end: LowEnd) -> Outcome<()> {
     let entry = || cold(Counters::with_work_budget(MS147_RECOVERY_WORK));
     seed(false).await?;
     db::interrupt_ms148_open(&mut entry()?).await?;
-    db::drain(0, "test", &mut entry()?, Some(5), QUERY).await?;
+    db::drain(
+        Supervisor::explicit(0, "test", QUERY).dispatch()?,
+        &mut entry()?,
+        Some(5),
+    )
+    .await?;
     let admin = Admin::builder(MS147_PATH.to_owned(), store.clone()).build();
+    let mut supervisor =
+        Supervisor::authorize(0, "test", ApplicationQuery::Semi, Step::Open, 4_000_000_000)?;
     let mut exact = 0;
     for k in 0..=3 {
         let manifest = admin.read_manifest(None).await?.unwrap();
@@ -80,9 +94,13 @@ async fn low_retry(store: Arc<InMemory>, end: LowEnd) -> Outcome<()> {
             for drain in [false, true] {
                 let mut attempt = entry()?;
                 let error = if drain {
-                    db::drain(0, "test", &mut attempt, Some(5), QUERY)
-                        .await
-                        .unwrap_err()
+                    db::drain(
+                        Supervisor::explicit(0, "test", QUERY).dispatch()?,
+                        &mut attempt,
+                        Some(5),
+                    )
+                    .await
+                    .unwrap_err()
                 } else {
                     open(&mut attempt, false)
                         .await
@@ -121,8 +139,52 @@ async fn low_retry(store: Arc<InMemory>, end: LowEnd) -> Outcome<()> {
                 assert_eq!(store.list(None).try_collect::<Vec<_>>().await?, before);
             }
         }
+        if k > 0 {
+            // The interrupted worker has closed and the fresh inventory still selects Low stock.
+            supervisor.settle(Settlement::VerifiedRetry(Step::Open));
+        }
+        let mut explicit;
+        let launch = if k < 2 {
+            supervisor.dispatch()?
+        } else {
+            assert!(supervisor.dispatch().is_err());
+            // Even independent automatic funding cannot consume the last legal opportunity.
+            let before = store.list(None).try_collect::<Vec<_>>().await?;
+            let mut replacement = Supervisor::authorize(
+                0,
+                "test",
+                ApplicationQuery::Semi,
+                Step::Open,
+                4_000_000_000,
+            )?;
+            let grant = replacement.dispatch()?;
+            let mut probe = entry()?;
+            let error = Authority::open(
+                grant,
+                false,
+                Some(5),
+                Some(probe.init_work()?),
+                &mut probe.counters,
+            )
+            .await
+            .err()
+            .ok_or("automatic final attempt")?;
+            assert_eq!(error.to_string(), "explicit recovery required");
+            assert_eq!(store.list(None).try_collect::<Vec<_>>().await?, before);
+            replacement.settle(Settlement::Stop);
+            assert!(replacement.dispatch().is_err());
+            explicit = Supervisor::explicit(0, "test", QUERY);
+            explicit.dispatch()?
+        };
         let mut engine = entry()?;
-        let a = open(&mut engine, false).await?;
+        let a = Authority::open(
+            launch,
+            false,
+            Some(5),
+            Some(engine.init_work()?),
+            &mut engine.counters,
+        )
+        .await?;
         assert_eq!(a.epoch, 4 + k);
         let before_restore = engine.counters.work_spent();
         if short {
@@ -437,14 +499,26 @@ async fn history(store: Arc<InMemory>, pending: bool, overlap: bool) -> Outcome<
         cold(failed.counters)?,
         cold(Counters::with_work_budget(MS147_RECOVERY_WORK - 1))?,
     ] {
-        let error = db::drain(0, "test", &mut short, Some(5), QUERY)
-            .await
-            .unwrap_err();
+        let error = db::drain(
+            Supervisor::explicit(0, "test", QUERY).dispatch()?,
+            &mut short,
+            Some(5),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.to_string(), "MS-147 recovery allocation");
         assert_eq!(store.list(None).try_collect::<Vec<_>>().await?, before);
     }
+    let mut supervisor = Supervisor::authorize(
+        0,
+        "test",
+        ApplicationQuery::Semi,
+        Step::Drain,
+        4_000_000_000,
+    )?;
+    let launch = supervisor.dispatch()?;
     let mut drain = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
-    db::drain(0, "test", &mut drain, Some(5), QUERY).await?;
+    db::drain(launch, &mut drain, Some(5)).await?;
     let second = first + drain.counters.work_spent();
     let post = admin.read_manifest(None).await?.unwrap();
     let mut check = Counters::with_work_budget(MS147_RECOVERY_WORK);
@@ -473,8 +547,18 @@ async fn history(store: Arc<InMemory>, pending: bool, overlap: bool) -> Outcome<
         (3, 0, recovery_tail::Continuation::Low)
     );
 
+    supervisor.settle(Settlement::Drained(v.continuation));
+    let launch = supervisor.dispatch()?;
     let mut engine = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
-    let a = open(&mut engine, false).await?;
+    let a = Authority::open(
+        launch,
+        false,
+        Some(5),
+        Some(engine.init_work()?),
+        &mut engine.counters,
+    )
+    .await?;
+    assert!(supervisor.dispatch().is_err());
     let verified = second + engine.counters.work_spent();
     assert_eq!(a.ms148_ledger().remaining(), left);
     let mut s = State::restore_overlap_ms146(&a.db, &mut engine, 5, FORMAT).await?;
@@ -707,7 +791,12 @@ async fn prefix_history(
     assert_eq!(manifest.writer_epoch(), 1 + u64::from(drain));
     if drain {
         let mut engine = entry()?;
-        let result = db::drain(0, "test", &mut engine, Some(5), Some(query)).await;
+        let result = db::drain(
+            Supervisor::explicit(0, "test", Some(query)).dispatch()?,
+            &mut engine,
+            Some(5),
+        )
+        .await;
         let work = engine.counters.work_spent();
         eprintln!("prefix customers={customers} drain left={left} spent={work}");
         assert!(work <= 1_576_650_163);

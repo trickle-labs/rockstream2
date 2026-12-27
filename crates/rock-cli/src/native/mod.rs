@@ -16,6 +16,7 @@ mod recovery_tail;
 mod retry_notifications;
 mod state;
 mod subscription;
+mod supervision;
 mod view;
 
 use subscription::delivery_key;
@@ -591,6 +592,8 @@ async fn start(
         return Err("invalid keyed profile".into());
     }
     let recovering_ms147 = format == NativeFormat::Ms147 && !fresh;
+    let mut supervisor = supervision::Supervisor::explicit(port, bucket, query);
+    let launch = supervisor.dispatch()?;
     let startup_work_budget = if recovering_ms147 {
         MS147_RECOVERY_WORK
     } else {
@@ -629,11 +632,7 @@ async fn start(
         }
     }
     if drain {
-        bounded(
-            "drain",
-            db::drain(port, bucket, &mut engine, overlap, query),
-        )
-        .await?;
+        bounded("drain", db::drain(launch, &mut engine, overlap)).await?;
         writeln!(io::stdout(), "{}", json!({"drained":true}))?;
         return Ok(());
     }
@@ -645,11 +644,9 @@ async fn start(
     let authority = bounded(
         "Authority::open",
         Authority::open(
-            port,
-            bucket,
+            launch,
             fresh,
-            overlap.is_some(),
-            query,
+            overlap,
             initial_engine_work,
             &mut engine.counters,
         ),
