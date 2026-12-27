@@ -260,9 +260,31 @@ fn writer_builder(
     Ok(builder.with_settings(settings))
 }
 
+#[derive(Default)]
 pub(super) struct Maintenance {
-    manifest: slatedb::VersionedManifest,
-    revision: u64,
+    progress: Option<(slatedb::VersionedManifest, u64)>,
+    polls_until_collection: u8,
+}
+
+impl Maintenance {
+    // A failed job can return to Scheduled indefinitely, writing new
+    // .compactions versions even without input and with successful GC.
+    fn observe(&mut self, manifest: slatedb::VersionedManifest, revision: u64) -> Outcome<()> {
+        if let Some((old, start)) = &self.progress
+            && old.compacted() == manifest.compacted()
+            && old.last_compacted_l0_sst_view_id() == manifest.last_compacted_l0_sst_view_id()
+        {
+            let attempts = revision
+                .checked_sub(*start)
+                .ok_or("compaction regression")?;
+            if attempts >= 32 {
+                return Err("compaction stalled".into());
+            }
+        } else {
+            self.progress = Some((manifest, revision));
+        }
+        Ok(())
+    }
 }
 
 fn bounded_commit_rows(
@@ -1309,7 +1331,19 @@ impl Authority {
         self.check()
     }
 
-    pub async fn monitor(&self, previous: &mut Option<Maintenance>) -> Outcome<()> {
+    pub async fn monitor(&self, monitor: &mut Maintenance) -> Outcome<()> {
+        // MS105/106: sample every poll, but avoid retrying every denied
+        // deletion on every poll. Pressure always forces a sweep and fresh LIST.
+        if !self.ms110() && monitor.polls_until_collection > 0 {
+            self.check()?;
+            let sample = inventory(self.store.as_ref(), &self.path).await?;
+            self.check()?;
+            monitor.observe(self.db.manifest(), sample.compactions)?;
+            if !sample.cost.pressure() {
+                monitor.polls_until_collection -= 1;
+                return Ok(());
+            }
+        }
         self.collect().await?;
         let before = self.budget.as_ref().map(Budget::before_list).transpose()?;
         let total = inventory(self.store.as_ref(), &self.path).await?;
@@ -1319,27 +1353,8 @@ impl Authority {
         if total.cost.pressure() && self.budget.is_none() {
             return Err("storage pressure".into());
         }
-        // A failed job can return to Scheduled indefinitely, writing new
-        // .compactions versions even without input and with successful GC.
-        let manifest = self.db.manifest();
-        if let Some(old) = previous
-            && old.manifest.compacted() == manifest.compacted()
-            && old.manifest.last_compacted_l0_sst_view_id()
-                == manifest.last_compacted_l0_sst_view_id()
-        {
-            let attempts = total
-                .compactions
-                .checked_sub(old.revision)
-                .ok_or("compaction regression")?;
-            if attempts >= 32 {
-                return Err("compaction stalled".into());
-            }
-        } else {
-            *previous = Some(Maintenance {
-                manifest,
-                revision: total.compactions,
-            });
-        }
+        monitor.observe(self.db.manifest(), total.compactions)?;
+        monitor.polls_until_collection = 2;
         Ok(())
     }
 

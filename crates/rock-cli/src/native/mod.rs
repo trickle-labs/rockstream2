@@ -948,7 +948,7 @@ async fn serve(
     let mut waiting = None;
     online::expire(authority, state).await?;
     let mut lag = source.as_mut().map_or(Ok(0), Source::retention)?;
-    let mut maintenance = None;
+    let mut maintenance = db::Maintenance::default();
     let mut monitored = Instant::now();
     authority.check()?;
     if authority.ms110() {
