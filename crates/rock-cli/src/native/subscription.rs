@@ -209,6 +209,9 @@ use std::time::{Duration, Instant};
 /// grant pays for them. A crash loses only the hint. The client retries.
 #[derive(Default)]
 pub(super) struct Turns {
+    // A crash can lose a pending Ack or its durable reply. Carry the possible
+    // obligation through lag 0..2, never across a new registration.
+    recovered: [Option<u64>; 3],
     ready: [Option<String>; 3],
     grace: [Option<Instant>; 3],
     graced: [Option<u64>; 3],
@@ -235,6 +238,18 @@ fn ack_identity(cmd: &str) -> Outcome<(usize, u64)> {
 }
 
 impl Turns {
+    pub(super) fn on_ready(s: &State) -> Self {
+        let mut turns = Self::default();
+        if s.ms147() {
+            turns.recovered = s.live_generations();
+        }
+        turns
+    }
+
+    fn awaiting_retry(&self, s: &State, index: usize) -> bool {
+        self.recovered[index].is_some() && self.recovered[index] == s.live_generations()[index]
+    }
+
     pub(super) async fn handle(
         &mut self,
         a: &Authority,
@@ -269,7 +284,7 @@ impl Turns {
         if s.delivery_revision() != revision {
             self.exclude_blocking_turn(started, Instant::now())?;
         }
-        if result["status"] == "acked" {
+        if result["status"] == "acked" && (!s.ms147() || s.delivery_revision() != revision) {
             let (index, request_id) = ack_identity(cmd)?;
             self.acknowledged(s, index, request_id, Instant::now(), now()?)?;
         }
@@ -289,28 +304,56 @@ impl Turns {
         Ok(json!({"status":"pending"}))
     }
 
-    pub(super) async fn settle(&mut self, a: &Authority, s: &mut State) -> Outcome<()> {
+    pub(super) async fn settle(&mut self, a: &Authority, s: &mut State) -> Outcome<bool> {
         if s.pending() {
-            return Ok(());
+            return Ok(false);
         }
         let mut acknowledged = [false; 3];
+        let blocked = (s.ms147() && self.ready.iter().any(Option::is_some)).then(Instant::now);
         for index in 0..self.ready.len() {
             if let Some(ack) = self.ready[index].take() {
+                let revision = s.delivery_revision();
                 let result = request(a, s, &ack).await?;
                 if result["status"] == "acked" {
                     let (ack_slot, request_id) = ack_identity(&ack)?;
                     if ack_slot != index {
                         return Err("invalid acknowledgement slot".into());
                     }
-                    acknowledged[index] = self.observe_ack(s, index, request_id, now()?)?;
+                    if !s.ms147() || revision != s.delivery_revision() {
+                        acknowledged[index] = self.observe_ack(s, index, request_id, now()?)?;
+                    }
                 } else if result["error"].is_null() {
                     return Err("unresolved delivery control".into());
                 }
             }
         }
+        if let Some(start) = blocked {
+            self.exclude_blocking_turn(start, Instant::now())?;
+        }
+        // Pending resolution can itself publish a terminal batch. Only an
+        // ordinary checkpoint can make the retry window serviceable.
+        if self.recovered.iter().any(Option::is_some) {
+            let mut checkpoint = false;
+            let ms = now()?;
+            for (i, arm) in acknowledged.iter_mut().enumerate() {
+                if !self.awaiting_retry(s, i) {
+                    self.recovered[i] = None;
+                } else if s.lag_three(i, ms)? {
+                    self.recovered[i] = None;
+                    *arm = true;
+                    checkpoint = true;
+                }
+            }
+            if checkpoint {
+                let start = Instant::now();
+                bounded("cold acknowledgement admission", barrier(a)).await?;
+                self.exclude_blocking_turn(start, Instant::now())?;
+            }
+        }
         // Another durable acknowledgement may block this owner for longer than
         // the response window. No subscriber can pull until all writes return.
-        self.start_grace(acknowledged, Instant::now())
+        self.start_grace(acknowledged, Instant::now())?;
+        Ok(acknowledged.contains(&true))
     }
 
     // Only serviceable time counts toward the response opportunity. Lease
@@ -344,6 +387,7 @@ impl Turns {
             .graced
             .get_mut(index)
             .ok_or("bad acknowledgement slot")?;
+        self.recovered[index] = None;
         let newly_seen = *graced != Some(request_id);
         *graced = Some(request_id);
         if newly_seen {
@@ -391,14 +435,25 @@ impl Turns {
         }
         if s.pending() {
             for (index, held) in self.ready.iter().enumerate() {
-                if held.is_some() && s.lag_three(index, now()?)? {
+                if (held.is_some() || self.awaiting_retry(s, index))
+                    && s.lag_three(index, now()?)?
+                {
                     online::cancel(a, s, super::state::lifecycle::Reason::Capacity).await?;
                     break;
                 }
             }
         }
-        self.settle(a, s).await?;
-        self.input_allowed(s, Instant::now(), now()?)
+        let armed = self.settle(a, s).await?;
+        self.after_settle(s, armed, Instant::now())
+    }
+
+    pub(super) fn after_settle(&mut self, s: &State, armed: bool, at: Instant) -> Outcome<bool> {
+        // Settlement can create grace after the inbox poll. Even if we
+        // resume past its deadline, poll once more before crossing it.
+        if armed && s.ms147() {
+            return Ok(false);
+        }
+        self.input_allowed(s, at, now()?)
     }
 }
 

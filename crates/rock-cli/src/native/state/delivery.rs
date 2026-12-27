@@ -204,6 +204,12 @@ impl State {
         Ok(s.live() && !s.expired(ms))
     }
 
+    pub(in crate::native) fn live_generations(&self) -> [Option<u64>; 3] {
+        self.delivery.as_ref().map_or([None; 3], |d| {
+            d.slots.map(|slot| slot.live().then_some(slot.generation.0))
+        })
+    }
+
     pub(in crate::native) fn lag_three(&self, index: usize, ms: u64) -> Outcome<bool> {
         let d = self.delivery.as_ref().ok_or("missing delivery")?;
         if ms < d.ms {
