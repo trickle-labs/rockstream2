@@ -2476,8 +2476,22 @@ mod tests {
         let mut state = State::restore(&db, &mut cold).await?;
         assert_eq!(state.read("orders")["rows"], json!([]));
         assert_eq!(state.read("sales")["rows"], json!([]));
-        let reuse = transaction(3, vec![insert(Row::O(7, 2, 300))]);
+        let reuse = transaction(3, vec![insert(Row::O(7, 3, 300))]);
         db.write(state.apply(&mut cold, &reuse)?)
+            .await?
+            .await_durable()
+            .await?;
+        assert_eq!(state.read("orders")["rows"], json!([[7, 300, 300]]));
+        assert_eq!(state.read("sales")["rows"], json!([]));
+        db.close().await?;
+
+        let db = Db::open("final-delete-reuse", store.clone()).await?;
+        let mut cold = fresh(&plan, &schemas);
+        let mut state = State::restore(&db, &mut cold).await?;
+        assert_eq!(state.read("orders")["rows"], json!([[7, 300, 300]]));
+        assert_eq!(state.read("sales")["rows"], json!([]));
+        let move_into_group = transaction(4, vec![update(Row::O(7, 3, 300), Row::O(7, 2, 300))]);
+        db.write(state.apply(&mut cold, &move_into_group)?)
             .await?
             .await_durable()
             .await?;
