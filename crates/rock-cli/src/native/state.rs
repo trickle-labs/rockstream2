@@ -1613,7 +1613,27 @@ impl State {
 
     fn verify(&self, engine: &mut Engine<'_>) -> Outcome<()> {
         engine.counters.recovery(self.images.len(), 0)?;
+        // INV-07: a first failure requires a healthy parent. Count net
+        // changes so repeated edits to one order cancel within the receipt.
+        let check_orders = self.binding.is_none() && self.failed == Some(self.cut);
+        let check_r3 = self.binding.is_none()
+            && self
+                .overlap
+                .as_ref()
+                .is_some_and(|o| o.r3_failed == Some(self.cut));
+        let invalid_order = |row: &Option<Row>| {
+            i64::from(matches!(row, Some(Row::O(_, _, n)) if !(-9999..=9999).contains(n)))
+        };
+        let mut added_overflows = 0i64;
+        let mut changed = false;
         for change in &self.receipt.2 {
+            if check_orders {
+                added_overflows = added_overflows
+                    .checked_add(invalid_order(&change.new))
+                    .and_then(|n| n.checked_sub(invalid_order(&change.old)))
+                    .ok_or("order overflow count")?;
+            }
+            changed |= check_r3 && change.old != change.new;
             engine.counters.recovery(
                 usize::from(change.new.is_some()) + usize::from(change.old.is_some()),
                 0,
@@ -1655,9 +1675,13 @@ impl State {
             }
         }
         let mut orders = 0usize;
-        let mut order_overflow = false;
+        let mut order_overflows = 0i64;
         for (id, _, n) in self.order_images() {
-            order_overflow |= !(-9999..=9999).contains(&n);
+            if check_orders && !(-9999..=9999).contains(&n) {
+                order_overflows = order_overflows
+                    .checked_add(1)
+                    .ok_or("order overflow count")?;
+            }
             orders = orders.checked_add(1).ok_or("order count overflow")?;
             if self.ms147 && orders > MS147_MAX_ORDERS {
                 return Err("MS-147 order capacity".into());
@@ -1674,7 +1698,8 @@ impl State {
             Some(lsn) => {
                 self.orders_cut.0 > 0
                     && self.valid_failure(false, self.orders_cut, lsn)
-                    && (self.binding.is_some() || lsn != self.cut || order_overflow)
+                    && (!check_orders
+                        || (order_overflows > 0 && order_overflows == added_overflows))
             }
         };
         if !valid {
@@ -1700,7 +1725,7 @@ impl State {
         for (row, w) in actual {
             engine.counters.recovery(0, 1)?;
             let (region, n, cents) = sale(&row)?;
-            sales_overflow |= !(-9999..=9999).contains(&cents);
+            sales_overflow |= check_r3 && !(-9999..=9999).contains(&cents);
             if w != 1 || self.sales.get(&region) != Some(&(n, cents.to_string())) {
                 return Err("inconsistent sales cut".into());
             }
@@ -1740,7 +1765,8 @@ impl State {
                     Some(failed) => {
                         (o.r3_cut.0 != 0 || o.r3.is_empty())
                             && self.valid_failure(true, o.r3_cut, failed)
-                            && (self.binding.is_some() || failed != self.cut || sales_overflow)
+                            // An identity receipt cannot cause a new regional overflow.
+                            && (!check_r3 || (changed && sales_overflow))
                     }
                 };
                 if !valid {
@@ -2141,6 +2167,67 @@ mod tests {
             }
             db.close().await?;
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn current_cut_overflow_must_be_new_to_the_receipt() -> Outcome<()> {
+        let (plan, schemas) = w1g_profile()?;
+        let order = |n| Row::O(1, 1, n);
+        let mut errors = Vec::new();
+        for sales in [false, true] {
+            // Unmatched order for the orders-only failure. Two in-range orders
+            // for the R3-only failure. Only the failure date will be changed.
+            let db = Db::open("continued-overflow", Arc::new(InMemory::new())).await?;
+            let mut state = State::new_overlap("a:1".into(), 5);
+            let mut engine = fresh_overlap(&plan, &schemas);
+            let mut seed = vec![insert(order(0))];
+            if sales {
+                seed.extend([insert(Row::C(1, "N".into())), insert(Row::O(2, 1, 5000))]);
+            }
+            let limit = if sales { 4999 } else { 9999 };
+            let bad = limit + 1;
+            let change = |a, b| update(order(a), order(b));
+            for tx in [
+                transaction(1, seed),
+                transaction(10, vec![change(0, limit)]),
+                transaction(
+                    20,
+                    vec![change(limit, bad), change(bad, limit), change(limit, bad)],
+                ),
+                transaction(30, vec![change(bad, if sales { bad } else { 11000 })]),
+            ] {
+                db.write(state.apply(&mut engine, &tx)?)
+                    .await?
+                    .await_durable()
+                    .await?;
+                let mut cold =
+                    State::restore_overlap(&db, &mut fresh_overlap(&plan, &schemas), 5).await?;
+                if tx.lsn.0 < 20 {
+                    continue;
+                }
+                let failure = if sales {
+                    &mut cold.overlap.as_mut().unwrap().r3_failed
+                } else {
+                    &mut cold.failed
+                };
+                assert_eq!(*failure, Some(SourceEnd(20)));
+                if tx.lsn.0 == 30 {
+                    *failure = Some(tx.lsn);
+                    db.put(b"0head", cold.encode_head()?).await?;
+                    let result =
+                        State::restore_overlap(&db, &mut fresh_overlap(&plan, &schemas), 5).await;
+                    errors.push(match result {
+                        Ok(s) => s
+                            .read(if sales { "r3 stale" } else { "orders stale" })
+                            .to_string(),
+                        Err(e) => e.to_string(),
+                    });
+                }
+            }
+            db.close().await?;
+        }
+        assert_eq!(errors, ["inconsistent order group", "inconsistent r3"]);
         Ok(())
     }
 
