@@ -185,24 +185,30 @@ def decimal_cancellation(run):
         orders_stale = dict(orders_before, failed=large, status="quarantined", error_code="22003")
         verify_decimal(run, ask, large, orders_stale=orders_stale)
 
+    verify_decimal_inspection(run, large, None, orders_stale)
+    run.cache_snapshots = False
+    with run.process(fault="after", kill=True) as (ask, child):
+        base.equal(ask(), {"ready": large})
         balanced = run.change(
             "UPDATE orders SET amount=90071992547409.92 WHERE order_id=104;"
         )
-        base.drain(run.sql, balanced)
+        base.equal(base.line(child.stderr), "HIT after")
+        base.equal(base.confirmed(run.sql), large)
         assert_decimal_oracle(run, 0, 9007199254740992)
-        verify_decimal(run, ask, balanced, orders_stale=orders_stale)
 
     verify_decimal_inspection(run, balanced, None, orders_stale)
     previous_r3 = bench.expected(run.sql, 2)
-    run.cache_snapshots = False
-    with run.process(fault="after", kill=True) as (ask, child):
+    with run.process(fault="redeliver") as (ask, child):
         base.equal(ask(), {"ready": balanced})
+        base.equal(base.line(child.stderr), f"HIT duplicate {balanced} {len(run.cuts)}")
+        base.equal(ask("stats")["sequence"], len(run.cuts))
+        verify_decimal(run, ask, balanced, orders_stale=orders_stale)
         failed = run.change("DELETE FROM orders WHERE order_id=105;")
-        base.equal(base.line(child.stderr), "HIT after")
-        base.equal(base.confirmed(run.sql), balanced)
+        base.drain(run.sql, failed)
+        assert_decimal_oracle(run, 9007199254740992, 9007199254740992)
         r3_frozen = {"cut": balanced, "definition": 1, "failed": failed,
                      "rows": previous_r3, "status": "quarantined", "error_code": "22003"}
-        assert_decimal_oracle(run, 9007199254740992, 9007199254740992)
+        verify_decimal(run, ask, failed, r3_frozen, orders_stale)
 
     verify_decimal_inspection(run, failed, r3_frozen, orders_stale)
     with run.process() as (ask, _):
