@@ -304,9 +304,9 @@ impl Turns {
         Ok(json!({"status":"pending"}))
     }
 
-    pub(super) async fn settle(&mut self, a: &Authority, s: &mut State) -> Outcome<()> {
+    pub(super) async fn settle(&mut self, a: &Authority, s: &mut State) -> Outcome<bool> {
         if s.pending() {
-            return Ok(());
+            return Ok(false);
         }
         let mut acknowledged = [false; 3];
         let blocked = (s.ms147() && self.ready.iter().any(Option::is_some)).then(Instant::now);
@@ -352,7 +352,8 @@ impl Turns {
         }
         // Another durable acknowledgement may block this owner for longer than
         // the response window. No subscriber can pull until all writes return.
-        self.start_grace(acknowledged, Instant::now())
+        self.start_grace(acknowledged, Instant::now())?;
+        Ok(acknowledged.contains(&true))
     }
 
     // Only serviceable time counts toward the response opportunity. Lease
@@ -442,8 +443,17 @@ impl Turns {
                 }
             }
         }
-        self.settle(a, s).await?;
-        self.input_allowed(s, Instant::now(), now()?)
+        let armed = self.settle(a, s).await?;
+        self.after_settle(s, armed, Instant::now())
+    }
+
+    pub(super) fn after_settle(&mut self, s: &State, armed: bool, at: Instant) -> Outcome<bool> {
+        // Settlement can create grace after the inbox poll. Even if we
+        // resume past its deadline, poll once more before crossing it.
+        if armed && s.ms147() {
+            return Ok(false);
+        }
+        self.input_allowed(s, at, now()?)
     }
 }
 
