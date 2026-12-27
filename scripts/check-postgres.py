@@ -1843,6 +1843,27 @@ if (constant_overflow.stdout.splitlines() != ['0|'] or constant_overflow.returnc
     raise AssertionError(f'PostgreSQL empty-input BIGINT control failed: {constant_overflow!r}')
 print('PostgreSQL empty-input BIGINT constant and overflow checks passed')
 
+union_constant_overflow = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-v', 'VERBOSITY=verbose', '-q', '-A', '-t', '-d', 'postgres'],
+    input="""CREATE TEMP TABLE orders (amount bigint);
+SELECT COUNT(*) FROM (
+    SELECT 9223372036854775807 + 1 AS x FROM orders
+    UNION ALL SELECT amount FROM orders
+) d;
+""",
+    text=True,
+    capture_output=True,
+    env=os.environ,
+    check=False,
+)
+if (
+    union_constant_overflow.returncode != 3
+    or '22003:' not in union_constant_overflow.stderr
+    or union_constant_overflow.stdout
+):
+    raise AssertionError(f'PostgreSQL derived UNION BIGINT overflow was not reported: {union_constant_overflow!r}')
+print('PostgreSQL empty-input derived UNION BIGINT overflow check passed')
+
 # Exact original SQL for the selected SMALLINT/INTEGER projection and filter.
 narrow_sql = subprocess.run(
     ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'narrow_sql', '--', '--sql'],
