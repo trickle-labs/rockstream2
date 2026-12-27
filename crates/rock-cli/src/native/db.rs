@@ -1354,6 +1354,14 @@ impl Authority {
                 super::hit("owner-durable")?;
             }
             self.check()?;
+            // Model an ambiguous caller result only after the remote batch is durable.
+            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+            if matches!(kind, BatchKind::Data)
+                && std::env::var("ROCKSTREAM_NATIVE_FAULT").as_deref() == Ok("handoff-lostreply")
+            {
+                eprintln!("HIT handoff-seed-reply-lost");
+                return Err("test lost seed commit reply".into());
+            }
         }
         Ok(())
     }

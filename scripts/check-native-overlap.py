@@ -114,6 +114,125 @@ def verify(run, ask, cut, frozen=None):
             base.equal(value["rows"], bench.expected(run.sql, i))
 
 
+def assert_decimal_oracle(run, total_cents, positive_cents):
+    total = {row[0]: row[2] for row in bench.expected(run.sql, 0)}
+    positive = {row[0]: row[1] for row in bench.expected(run.sql, 4)}
+    observed = total["East"], positive["East"]
+    base.equal(observed, (str(total_cents), str(positive_cents)))
+    print("East total and positive cents", *observed)
+
+
+def verify_decimal(run, ask, cut, r3_frozen=None, orders_stale=None):
+    verify(run, ask, cut, r3_frozen)
+    if orders_stale is not None:
+        base.equal(ask("orders"), {"error": "quarantined"})
+        base.equal(ask("orders stale"), orders_stale)
+
+
+def verify_decimal_inspection(run, cut, r3_frozen, orders_stale):
+    for mode, stale in (("inspect", False), ("inspect-stale", True)):
+        with run.worker(mode) as child:
+            result = json.loads(inspection_line(child.stdout))
+            base.equal(child.wait(timeout=20), 0)
+        base.equal(result["cut"], cut)
+        base.equal(result["source"], run.source)
+        base.equal(result["sequence"], run.cuts.index(cut) + 1)
+        for i in (0, 1, 3, 4):
+            command = "sales" if i == 0 else f"r{i + 1}"
+            recovered_result(result[command], cut, bench.expected(run.sql, i))
+        if r3_frozen is None:
+            recovered_result(result["r3"], cut, bench.expected(run.sql, 2))
+        else:
+            base.equal(result["r3"], r3_frozen if stale else {"error": "quarantined"})
+        base.equal(result["orders"], orders_stale if stale else {"error": "quarantined"})
+        run.drain()
+
+
+def decimal_initial_overflow(run):
+    run.sql("""
+        INSERT INTO customers VALUES (3, 'East');
+        INSERT INTO orders VALUES
+            (104, 3, 90071992547409.93),
+            (105, 3, -90071992547409.92);
+    """)
+    assert_decimal_oracle(run, 1, 9007199254740993)
+    east_r3 = {row[0]: row[1] for row in bench.expected(run.sql, 2)}
+    base.equal(east_r3["East"], "1")
+    run.reject("invalid initial order projection", mode="init")
+    print("initial narrow order overflow refused before READY")
+
+
+def decimal_cancellation(run):
+    exact_cents = 9007199254740993 - 9007199254740992
+    rounded_control_cents = 9007199254740992 - 9007199254740992
+    base.equal((exact_cents, rounded_control_cents), (1, 0))
+    print("exact and rounded coefficient control cents", exact_cents, rounded_control_cents)
+    orders_stale = None
+    with run.process("init") as (ask, _):
+        ready = ask()
+        cut = run.seed()
+        base.equal(ready, {"ready": cut})
+        orders_before = ask("orders")
+
+        large = run.change("""
+            INSERT INTO customers VALUES (3, 'East');
+            INSERT INTO orders VALUES
+                (104, 3, 90071992547409.93),
+                (105, 3, -90071992547409.92);
+        """)
+        base.drain(run.sql, large)
+        assert_decimal_oracle(run, 1, 9007199254740993)
+        orders_stale = dict(orders_before, failed=large, status="quarantined", error_code="22003")
+        verify_decimal(run, ask, large, orders_stale=orders_stale)
+
+    verify_decimal_inspection(run, large, None, orders_stale)
+    run.cache_snapshots = False
+    with run.process(fault="after", kill=True) as (ask, child):
+        base.equal(ask(), {"ready": large})
+        balanced = run.change(
+            "UPDATE orders SET amount=90071992547409.92 WHERE order_id=104;"
+        )
+        base.equal(base.line(child.stderr), "HIT after")
+        base.equal(base.confirmed(run.sql), large)
+        assert_decimal_oracle(run, 0, 9007199254740992)
+
+    verify_decimal_inspection(run, balanced, None, orders_stale)
+    previous_r3 = bench.expected(run.sql, 2)
+    with run.process(fault="redeliver") as (ask, child):
+        base.equal(ask(), {"ready": balanced})
+        base.equal(base.line(child.stderr), f"HIT duplicate {balanced} {len(run.cuts)}")
+        base.equal(ask("stats")["sequence"], len(run.cuts))
+        verify_decimal(run, ask, balanced, orders_stale=orders_stale)
+        failed = run.change("DELETE FROM orders WHERE order_id=105;")
+        base.drain(run.sql, failed)
+        assert_decimal_oracle(run, 9007199254740992, 9007199254740992)
+        r3_frozen = {"cut": balanced, "definition": 1, "failed": failed,
+                     "rows": previous_r3, "status": "quarantined", "error_code": "22003"}
+        verify_decimal(run, ask, failed, r3_frozen, orders_stale)
+
+    verify_decimal_inspection(run, failed, r3_frozen, orders_stale)
+    with run.process() as (ask, _):
+        base.equal(ask(), {"ready": failed})
+        base.drain(run.sql, failed)
+        verify_decimal(run, ask, failed, r3_frozen, orders_stale)
+        resumed = run.change(
+            "UPDATE orders SET amount=90071992547409.93 WHERE order_id=104;"
+        )
+        base.drain(run.sql, resumed)
+        assert_decimal_oracle(run, 9007199254740993, 9007199254740993)
+        verify_decimal(run, ask, resumed, r3_frozen, orders_stale)
+        reversed_values = run.change("""
+            UPDATE orders SET amount=-90071992547409.92 WHERE order_id=104;
+            INSERT INTO orders VALUES (105, 3, 90071992547409.93);
+        """)
+        base.drain(run.sql, reversed_values)
+        assert_decimal_oracle(run, 1, 9007199254740993)
+        verify_decimal(run, ask, reversed_values, r3_frozen, orders_stale)
+    verify_decimal_inspection(run, reversed_values, r3_frozen, orders_stale)
+    print("one-cent decimal cancellation, independent freezes and cold continuation passed",
+          cut, large, balanced, failed, resumed, reversed_values)
+
+
 def group_failure(run, amount):
     with run.process("init") as (ask, _):
         ready = ask()
@@ -439,11 +558,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--capacity", action="store_true")
+    parser.add_argument("--decimal", action="store_true")
     parser.add_argument("--trace", action="store_true")
     parser.add_argument("--modes", action="store_true")
     binary = parser.parse_args().binary.resolve(strict=True)
     signal.signal(signal.SIGALRM, base.timeout)
     with bench.silo() as store:
+        if parser.parse_args().decimal:
+            with base.scenario(binary, store, "decimal initial overflow") as (base_run, _):
+                run = Run(binary, base_run.root, base_run.sql, base_run.bucket)
+                decimal_initial_overflow(run)
+            with base.scenario(binary, store, "decimal cancellation") as (base_run, _):
+                run = Run(binary, base_run.root, base_run.sql, base_run.bucket)
+                decimal_cancellation(run)
+            return
         if parser.parse_args().modes:
             modes(binary, store)
             print("MS-106 one- and two-result process checks passed")

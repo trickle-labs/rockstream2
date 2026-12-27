@@ -894,18 +894,28 @@ pub(super) struct Source {
     pending: VecDeque<u64>,
     pub(super) peak_queued: usize,
 }
+pub(super) enum SnapshotPhase {
+    CustomerScanComplete,
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    SnapshotComplete,
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    StreamStarted,
+}
+
 impl Source {
     pub(super) fn incarnation(&self) -> &str {
         &self.identity
     }
 
-    pub(super) fn bootstrap(pause: impl FnOnce() -> Result<()>) -> Result<(Source, Tx, String)> {
+    pub(super) fn bootstrap(
+        pause: impl FnMut(SnapshotPhase) -> Result<()>,
+    ) -> Result<(Source, Tx, String)> {
         Self::snapshot(false, "wfslot", None, super::NativeFormat::Legacy, pause)
     }
 
     pub(super) fn bootstrap_native_for_format(
         format: super::NativeFormat,
-        pause: impl FnOnce() -> Result<()>,
+        pause: impl FnMut(SnapshotPhase) -> Result<()>,
     ) -> Result<(Source, Tx, String)> {
         Self::snapshot(true, "wfslot", None, format, pause)
     }
@@ -915,7 +925,7 @@ impl Source {
         slot_name: &str,
         prior: Option<&str>,
         format: super::NativeFormat,
-        pause: impl FnOnce() -> Result<()>,
+        mut pause: impl FnMut(SnapshotPhase) -> Result<()>,
     ) -> Result<(Source, Tx, String)> {
         let mut setup = Startup::connect(slot_name, native)?;
         let query = if let Some(prior) = prior {
@@ -985,7 +995,7 @@ impl Source {
             setup.sql.query(&customers_sql)?
         };
         append_snapshot_for_format(&mut tx, 0, customers, format)?;
-        pause()?;
+        pause(SnapshotPhase::CustomerScanComplete)?;
         let orders_sql = format!(
             "SELECT order_id, customer_id, amount::text
              FROM public.orders ORDER BY order_id LIMIT {order_limit}"
@@ -993,7 +1003,11 @@ impl Source {
         let orders = setup.sql.query(&orders_sql)?;
         append_snapshot_for_format(&mut tx, 1, orders, format)?;
         setup.sql.query("COMMIT")?;
+        #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+        pause(SnapshotPhase::SnapshotComplete)?;
         let src = setup.stream(id.clone(), base, base, version)?;
+        #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+        pause(SnapshotPhase::StreamStarted)?;
         Ok((src, tx, id))
     }
 
@@ -1002,7 +1016,7 @@ impl Source {
     pub(super) fn replacement_snapshot(
         prior: &str,
         slot_name: &str,
-        pause: impl FnOnce() -> Result<()>,
+        pause: impl FnMut(SnapshotPhase) -> Result<()>,
     ) -> Result<(Source, Tx, String)> {
         Self::snapshot(
             true,
@@ -1438,6 +1452,9 @@ mod tests {
 
     #[test]
     fn exact_images_and_commit_boundary() {
+        assert_eq!(cents("90071992547409.93"), Ok(9007199254740993));
+        assert_eq!(cents("90071992547409.92"), Ok(9007199254740992));
+        assert_eq!(cents("-90071992547409.92"), Ok(-9007199254740992));
         assert_eq!(cents("-9999999999999999.99"), Ok(-999999999999999999));
         for val in ["NaN", "11.010", "1.0", "10000000000000000.00"] {
             assert!(cents(val).is_err());

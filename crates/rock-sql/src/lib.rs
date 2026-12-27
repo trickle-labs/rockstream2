@@ -16,6 +16,7 @@ use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 #[derive(Debug, PartialEq, Eq)]
 pub enum BindError {
     InvalidSql,
+    ConstantOverflow,
     ResourceLimit,
     Unsupported,
     UnknownRelation,
@@ -274,10 +275,12 @@ pub fn bind_relations(sql: &str, relations: &[Relation<'_>]) -> Result<Plan, Bin
             return Err(BindError::Unsupported);
         }
     }
-    match body {
+    let plan = match body {
         SetExpr::Select(select) => bind_select(select_parts(*select)?, relations, true),
         set => bind_union(set, relations),
-    }
+    }?;
+    check_constants(&plan, true)?;
+    Ok(plan)
 }
 
 fn bind_union(body: SetExpr, relations: &[Relation<'_>]) -> Result<Plan, BindError> {
@@ -1098,6 +1101,149 @@ fn unqualified_column_name(name: &Ident) -> Result<String, BindError> {
     Ok(folded)
 }
 
+// Finish name, type and capability checks before reporting arithmetic errors.
+// Only the statement and UNION branch targets are unconditional here. A
+// derived join target can be unused (#803). Always check its input predicates.
+fn check_constants(plan: &Plan, check_targets: bool) -> Result<(), BindError> {
+    let input = match plan.node() {
+        Node::Source(_) => return Ok(()),
+        Node::InnerJoin { left, right, .. } | Node::UnionAll { left, right } => {
+            check_constants(left, true)?;
+            return check_constants(right, true);
+        }
+        Node::Project { input, expressions } => {
+            if check_targets {
+                for projection in expressions {
+                    constant_bigint(&projection.expr, input)?;
+                }
+            }
+            input
+        }
+        Node::Filter {
+            input,
+            predicate: expr,
+        } => {
+            constant_bigint(expr, input)?;
+            input
+        }
+        Node::Count {
+            input,
+            groups,
+            expr,
+            ..
+        } => {
+            constant_groups(groups, input)?;
+            if let Some(expr) = expr {
+                constant_bigint(expr, input)?;
+            }
+            input
+        }
+        Node::SumBigInt {
+            input,
+            groups,
+            expr,
+        }
+        | Node::AvgBigInt {
+            input,
+            groups,
+            expr,
+        } => {
+            constant_groups(groups, input)?;
+            constant_bigint(expr, input)?;
+            input
+        }
+        Node::OrderedAggregates {
+            input,
+            groups,
+            slots,
+            ..
+        } => {
+            constant_groups(groups, input)?;
+            for slot in slots {
+                match slot {
+                    AggregateSlot::Count { field, .. }
+                    | AggregateSlot::SumInteger { field, .. }
+                    | AggregateSlot::SumDecimal { field, .. }
+                    | AggregateSlot::AvgDecimal { field, .. }
+                    | AggregateSlot::AvgInteger { field, .. } => {
+                        constant_bigint(&Expr::Column(*field), input)?;
+                    }
+                    AggregateSlot::CountExpr { expr, .. } => {
+                        constant_bigint(expr, input)?;
+                    }
+                    AggregateSlot::CountStar { .. } => {}
+                }
+            }
+            input
+        }
+        Node::CountSumDecimal { input, groups, .. }
+        | Node::SumDecimal { input, groups, .. }
+        | Node::AvgDecimal { input, groups, .. } => {
+            constant_groups(groups, input)?;
+            input
+        }
+    };
+    check_constants(input, false)
+}
+
+// PostgreSQL can fail on constant arithmetic even at Q(empty). Check both
+// operands for overflowing subtrees without reassociating additions across
+// columns or changing the plan.
+fn constant_bigint(expr: &Expr, input: &Plan) -> Result<Option<i64>, BindError> {
+    match expr {
+        Expr::Literal {
+            value: Value::BigInt(n),
+            ..
+        } => Ok(Some(*n)),
+        Expr::Add(left, right) => match (
+            constant_bigint(left, input)?,
+            constant_bigint(right, input)?,
+        ) {
+            (Some(a), Some(b)) => a
+                .checked_add(b)
+                .map(Some)
+                .ok_or(BindError::ConstantOverflow),
+            _ => Ok(None),
+        },
+        Expr::Equal(left, right) | Expr::Greater(left, right) => {
+            constant_bigint(left, input)?;
+            constant_bigint(right, input)?;
+            Ok(None)
+        }
+        Expr::Column(id) => constant_column(*id, input),
+        Expr::CastDecimal { .. } | Expr::Literal { .. } => Ok(None),
+    }
+}
+
+fn constant_column(id: FieldId, plan: &Plan) -> Result<Option<i64>, BindError> {
+    match plan.node() {
+        Node::Project { input, expressions } => expressions
+            .iter()
+            .find(|projection| projection.id == id)
+            .map_or(Ok(None), |projection| {
+                constant_bigint(&projection.expr, input)
+            }),
+        Node::Filter { input, .. } => constant_column(id, input),
+        Node::Source(_)
+        | Node::InnerJoin { .. }
+        | Node::UnionAll { .. }
+        | Node::Count { .. }
+        | Node::SumBigInt { .. }
+        | Node::AvgBigInt { .. }
+        | Node::AvgDecimal { .. }
+        | Node::SumDecimal { .. }
+        | Node::CountSumDecimal { .. }
+        | Node::OrderedAggregates { .. } => Ok(None),
+    }
+}
+
+fn constant_groups(groups: &[FieldId], input: &Plan) -> Result<(), BindError> {
+    for group in groups {
+        constant_bigint(&Expr::Column(*group), input)?;
+    }
+    Ok(())
+}
+
 fn expression(
     expr: &SqlExpr,
     schema: &Schema,
@@ -1446,15 +1592,18 @@ fn join_keys(
 pub fn bind_join(sql: &str, relations: &[Relation<'_>]) -> Result<Plan, BindError> {
     let parts = parse_select(sql)?;
     check_catalog(relations)?;
-    if let TableFactor::Derived { subquery, .. } = &parts.0[0].relation
+    let plan = if let TableFactor::Derived { subquery, .. } = &parts.0[0].relation
         && parts.0[0].joins.is_empty()
     {
         if !matches!(subquery.body.as_ref(), SetExpr::Select(_)) {
             return Err(BindError::Unsupported);
         }
-        return bind_select(parts, relations, true);
-    }
-    bind_join_parts(parts, relations, false)
+        bind_select(parts, relations, true)?
+    } else {
+        bind_join_parts(parts, relations, false)?
+    };
+    check_constants(&plan, true)?;
+    Ok(plan)
 }
 
 fn check_join_schema(schema: &Schema) -> Result<(), BindError> {
