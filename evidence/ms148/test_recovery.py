@@ -86,6 +86,26 @@ def verification(heads, owners, wal_heads, files, data_key=33):
 
 
 class Recovery(unittest.TestCase):
+    def test_inherited_inventory(self):
+        n = 768
+        capture = n * 1024
+        queries = 2 * (n.bit_length() + 1) * 128 * n
+        moves = sum(8 * i for i in range(n))
+        visits = 4 * (2 << 20)
+        total = capture + queries + moves + visits
+        self.assertEqual(total, 13693952)
+        self.assertLessEqual(total + 11 * 128 + 9 * n, 16 << 20)
+        self.assertLessEqual((128 + 2048) * n, 2 << 20)
+        fixed = 339269010
+        restore = 27864636 + 2 * 198861728
+        wide = verification(9, 17, 64, 66)
+        used = fixed + restore + wide + (16 << 20)
+        self.assertEqual(used, 1345157743)
+        self.assertEqual(2000000000 - 210773846 - used, 444068411)
+        for price, x, revised in ((capture, 360101329, 384405077),
+                                  (16 << 20, 344110545, 368414293)):
+            self.assertEqual((360887761 - price, 385191509 - price), (x, revised))
+
     def test_contract_envelope(self):
         stock = verification(128, 8192, 64, 66)
         first = verification(128, 8192, 64, 68)
