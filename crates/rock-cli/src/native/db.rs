@@ -6,6 +6,7 @@ use super::{
         Budget, Cost, HIGH_DRAIN_ENTRY_TAIL, IdDemand, IdHighwater, MAX_MANIFEST_BYTES,
     },
     recovery_dispatch, recovery_tail,
+    supervision::Launch,
 };
 use futures_util::TryStreamExt;
 use object_store::ObjectStore;
@@ -342,16 +343,24 @@ struct Prepared {
 }
 
 async fn prepare(
-    port: u16,
-    bucket: &str,
+    launch: Launch<'_>,
     fresh: bool,
-    overlap: bool,
+    overlap: Option<u8>,
     drain: bool,
-    query: Option<rock_sql::ApplicationQuery>,
     mut evaluation: Option<&mut super::counters::Counters>,
 ) -> Outcome<Prepared> {
     let online = super::online_profile()?;
+    let query = launch.query();
     let format = super::native_format(query)?;
+    let (port, bucket, automatic) = launch.consume(fresh, drain, format)?;
+    if automatic
+        && (overlap != Some(5)
+            || super::direct::enabled()
+            || !super::subscription::enabled()
+            || super::subscription::target() != super::state::Target::Sales)
+    {
+        return Err("wrong automatic recovery profile".into());
+    }
     if !fresh && format == super::NativeFormat::Ms147 {
         evaluation
             .as_deref_mut()
@@ -373,7 +382,7 @@ async fn prepare(
             } else {
                 match std::env::var("ROCKSTREAM_NATIVE_MS110") {
                     Ok(value) if value == "1" => "ms110-v3",
-                    Err(std::env::VarError::NotPresent) if overlap => "ms106-v1",
+                    Err(std::env::VarError::NotPresent) if overlap.is_some() => "ms106-v1",
                     Err(std::env::VarError::NotPresent) => "ms105-v1",
                     _ => return Err("invalid native format".into()),
                 }
@@ -520,8 +529,17 @@ async fn prepare(
                 verified.continuation,
                 verified.ready_tail,
             ) && !low_manifest_retry;
+            if automatic
+                && ownerless_fences
+                    .checked_add(epoch_gap)
+                    .is_none_or(|debt| debt >= 2)
+            {
+                return Err("explicit recovery required".into());
+            }
             if requires_drain != drain
-                && !(drain && early_drain_allowed(verified.files, epoch_gap, verified.continuation))
+                && (automatic
+                    || !(drain
+                        && early_drain_allowed(verified.files, epoch_gap, verified.continuation)))
             {
                 return Err(if drain {
                     "drain requires a 63–68 file suffix or an interrupted open"
@@ -596,6 +614,9 @@ async fn prepare(
             fresh,
             drain,
         )?;
+        if automatic && terminal {
+            return Err("explicit recovery required".into());
+        }
         let max_batch_rows = format.max_batch_rows();
         let demand = if terminal {
             IdDemand::terminal_drain().with_cleanup_manifest(checkpoint_prune_id_needed)?
@@ -647,6 +668,9 @@ async fn prepare(
             )?
         };
         if let Err(error) = control.attach_ids(id_highwater, demand) {
+            if automatic {
+                return Err(error);
+            }
             // ID refusal cannot be repaired by checkpoint pruning: a
             // deletion-only collection may release eligible objects, but it
             // cannot advance a durable ID counter or change protected refs.
@@ -707,8 +731,19 @@ async fn prepare(
             )
         };
         match admission {
-            Ok(writer) => Some(writer),
-            Err(error) if error.to_string() == "recovery reserve" => {
+            Ok(writer) => {
+                if automatic {
+                    writer.check_automatic(
+                        total.cost,
+                        files,
+                        drain,
+                        epoch_gap,
+                        versions_left.ok_or("missing version ledger")?,
+                    )?;
+                }
+                Some(writer)
+            }
+            Err(error) if !automatic && error.to_string() == "recovery reserve" => {
                 // Excluded predecessors, validated authority and no writer. A
                 // cleanup-only invocation may release old debt before the
                 // current activation grant. Reopen only on a new invocation
@@ -879,11 +914,9 @@ fn high_recovery_tail(
 }
 
 pub(super) async fn drain(
-    port: u16,
-    bucket: &str,
+    launch: Launch<'_>,
     engine: &mut super::Engine<'_>,
     mode: Option<u8>,
-    query: Option<rock_sql::ApplicationQuery>,
 ) -> Outcome<()> {
     let evaluation = if super::online_profile()? {
         let work = engine.init_work()?;
@@ -892,7 +925,7 @@ pub(super) async fn drain(
     } else {
         None
     };
-    let prepared = prepare(port, bucket, false, mode.is_some(), true, query, evaluation).await?;
+    let prepared = prepare(launch, false, mode, true, evaluation).await?;
     let (manifest, verified) = prepared.maintenance.ok_or("missing replay evidence")?;
     let ready_tail = prepared
         .budget
@@ -1030,11 +1063,9 @@ impl Authority {
     }
 
     pub async fn open(
-        port: u16,
-        bucket: &str,
+        launch: Launch<'_>,
         fresh: bool,
-        overlap: bool,
-        query: Option<rock_sql::ApplicationQuery>,
+        overlap: Option<u8>,
         init_work: Option<usize>,
         counters: &mut super::counters::Counters,
     ) -> Outcome<Self> {
@@ -1051,7 +1082,7 @@ impl Authority {
             through,
             continuation,
             ..
-        } = prepare(port, bucket, fresh, overlap, false, query, evaluation).await?;
+        } = prepare(launch, fresh, overlap, false, evaluation).await?;
         let version_ledger = versions_left
             .map(recovery_tail::ProfileVersionLedger::from_verified)
             .transpose()?
@@ -1580,12 +1611,15 @@ pub(super) async fn interrupt_ms148_open(engine: &mut super::Engine<'_>) -> Outc
     let init = engine.init_work()?;
     precharge_initial_engine(&mut engine.counters, init, true)?;
     let p = prepare(
-        0,
-        "test",
+        super::supervision::Supervisor::explicit(
+            0,
+            "test",
+            super::application_query(&engine.schemas)?,
+        )
+        .dispatch()?,
         false,
-        true,
+        Some(5),
         false,
-        super::application_query(&engine.schemas)?,
         Some(&mut engine.counters),
     )
     .await?;

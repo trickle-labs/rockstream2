@@ -1,6 +1,51 @@
 # MS-148 · Recovery after the last Low retry
 
-**BLOCKED at independent design review.** Decision proposal for [#773](https://github.com/trickle-labs/rockstream2/issues/773) following [reconciliation](recovery.md). No change to [ADR 0024](../../docs/adr/0024-object-native-commit.md), [PI-01](../../docs/planning/requirements.md#binding-product-invariants-p0), accepted profiles or production. L3, L4 and dependent L6 remain open. The historical subtraction identifies no executable retry. A decision has to say what to repeat and who can authorize the last attempt.
+**Original proposal blocked at independent design review.** Decision proposal for [#773](https://github.com/trickle-labs/rockstream2/issues/773) following [reconciliation](recovery.md). That proposal made no change to [ADR 0024](../../docs/adr/0024-object-native-commit.md), [PI-01](../../docs/planning/requirements.md#binding-product-invariants-p0), accepted profiles or production. L3, L4 and dependent L6 remain open. The historical subtraction identifies no executable retry.
+
+## Isolated dispatch and recovery checks
+
+The [launcher](../../crates/rock-cli/src/native/mod.rs) now dispatches a single explicit
+[permission](../../crates/rock-cli/src/native/supervision.rs) per existing invocation.
+[Prepare](../../crates/rock-cli/src/native/db.rs) consumes it on entry. There is no
+automatic CLI issuer or controller restart. Both inspection commands still require
+exclusive custody. The earlier proposal and observations below describe the original
+decision boundary.
+
+Only a debug test built with `test-publication-gate` can issue two automatic slots
+of 2B each. Every dispatch spends one before starting work. The
+[selector](../../crates/rock-cli/src/native/online/tests/ms148_recovery.rs)
+binds the installation, Sales CDC profile, overlap mode 5, query and route.
+Its independent inspection of durable state supplies the next step after interruption
+or a successful mandatory drain. The driver assumes exclusive custody and settled
+effects. These diagnostic reads are outside both slots. Operational use would
+require a priced routing probe and evidence of settlement, including late effects.
+Any real process or tool invoking an explicit command remains responsible for its
+authorization. No object, restart or unspent balance represents such authorization.
+
+On the automatic path a wrong step, terminal grant, two prior fences or gaps,
+or inadequate reserve stops before fencing or fallback collection.
+[Budget checks](../../crates/rock-cli/src/native/recovery_budget.rs) probe all seven
+identifier counters on a copy, retaining their protected successor. Stock checks
+one failed fence and one Low round plus seven more WALs. The cancellation,
+six acknowledgements and next update need up to 1,025 + 6 + 129 = 1,160
+non-owner versions. The existing 1,186 sequence allowance also covers the owner.
+Stock with more than 62 files suspends, including 62 growing to 63 after a fence.
+A first 67–68 file drain checks six grants, or five after one gap. Explicit
+dispatches keep existing inventory thresholds. These are necessary checks for
+the isolated histories. They do not prove admission across every barrier, close,
+resource limit and physical successor.
+
+Run the feature selector in [Replay](recovery.md#replay), then repeat the same
+command with filter `ms148`. At Low/709 two interrupted automatic opens exhaust
+the controller. Even an independent automatic authorization refuses the last
+opportunity with unchanged inventory. A separate explicit open completes it,
+or a third interruption leaves both routes exhausted. The completed branch
+checks the WAL refusal before update 18, durable sequence 20, 7,050 remaining
+versions, and 16 more updates after a separately funded reopen. This uses
+SlateDB with an in-memory object store. The loss test exits child processes
+without destructors before and after dispatch and checks that replacement
+processes get only the explicit single command. It exercises volatile permission
+loss separately from storage recovery and covers no real worker handoff.
 
 ## Maintainer decision
 
