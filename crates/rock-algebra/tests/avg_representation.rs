@@ -146,3 +146,40 @@ fn generic_source_fails_closed_on_numeric_representation_collision() {
         Err(EvaluationError::UnsupportedRepresentationPlan)
     );
 }
+
+#[test]
+fn scalar_avg_materializes_one_result_after_group_and_snapshot() {
+    let schema = Schema::new(vec![Field {
+        id: FieldId(1),
+        name: "x".into(),
+        data_type: LogicalType::BigInt,
+        nullable: false,
+    }])
+    .unwrap();
+    let plan = Plan::avg_bigint(
+        Plan::source(RelationId(1), schema),
+        vec![],
+        FieldId(1),
+        FieldId(2),
+        "avg".into(),
+    )
+    .unwrap();
+    let sources = Sources::from([(RelationId(1), vec![])]);
+    let run = |rows| {
+        evaluate_avg_representations(
+            &plan,
+            &sources,
+            ReferenceLimits {
+                rows,
+                work: 2_000_000_000,
+                bytes: 10_000_000,
+            },
+        )
+    };
+    let result = run(3).unwrap();
+    assert_eq!(result.len(), 1);
+    let (row, count) = result.first_key_value().unwrap();
+    assert_eq!(row.values(), &[Value::Null]);
+    assert_eq!(*count, 1);
+    assert_eq!(run(2), Err(EvaluationError::RowLimit));
+}

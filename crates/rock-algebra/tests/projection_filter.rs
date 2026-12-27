@@ -2,7 +2,10 @@
 //! typed source, filter and projection. The batch interpreter owns no engine
 //! state. SQL binding, delta execution and full G1 operators remain uncovered.
 
-use rock_algebra::{EvaluationError, Expr, Plan, PlanError, Projection, Sources};
+use rock_algebra::{
+    EvaluationError, Expr, Plan, PlanError, Projection, ReferenceLimits, Sources,
+    evaluate_representations,
+};
 use rock_core::{Field, FieldId, LogicalType, RelationId, Row, RowError, Schema, Value};
 use std::collections::BTreeMap;
 
@@ -223,6 +226,23 @@ fn invisible_projection_collision_followed_by_false_filter() {
     )]);
     assert_eq!(evaluate(&plan, &sources), Ok(BTreeMap::new()));
     assert_eq!(
+        evaluate_representations(&plan, &sources, limits()),
+        Ok(BTreeMap::new())
+    );
+    assert_eq!(
+        evaluate_representations(&projected, &sources, limits()),
+        Err(EvaluationError::Overflow)
+    );
+    let duplicate = sources[&RelationId(7)][0].0.clone();
+    let invalid = Sources::from([(
+        RelationId(7),
+        vec![(duplicate.clone(), i64::MAX), (duplicate, 1)],
+    )]);
+    assert_eq!(
+        evaluate_representations(&plan, &invalid, limits()),
+        Err(EvaluationError::Overflow)
+    );
+    assert_eq!(
         evaluate(&projected, &sources),
         Err(EvaluationError::Overflow)
     );
@@ -246,6 +266,37 @@ fn invisible_projection_collision_followed_by_false_filter() {
     let after = overflowing(Plan::filter(source(), false_expr()).unwrap());
     assert_eq!(evaluate(&before, &bad), Err(EvaluationError::Overflow));
     assert_eq!(evaluate(&after, &bad), Ok(BTreeMap::new()));
+}
+
+#[test]
+fn only_visible_projection_collisions_must_fit() {
+    let input = source_schema();
+    let make = |region: &str, amount| row(&input, vec![Value::Text(region.into()), amount]);
+    let projected = Plan::project(source(), vec![project(11, col(2))]).unwrap();
+    let keep = Plan::filter(projected, greater(col(11), int(-2))).unwrap();
+    let renamed = Plan::project(keep.clone(), vec![project(12, col(11))]).unwrap();
+    let filtered = Plan::filter(renamed, greater(col(12), int(0))).unwrap();
+    for discarded in [Value::Null, Value::BigInt(-1)] {
+        let sources = Sources::from([(
+            RelationId(7),
+            vec![
+                (make("A", discarded.clone()), i64::MAX),
+                (make("B", discarded.clone()), 1),
+                (make("C", Value::BigInt(2)), 3),
+            ],
+        )]);
+        let actual = evaluate_representations(&filtered, &sources, limits()).unwrap();
+        assert_eq!(actual.len(), 1);
+        let (result, weight) = actual.first_key_value().unwrap();
+        assert_eq!(result.values(), &[Value::BigInt(2)]);
+        assert_eq!(*weight, 3);
+        if discarded != Value::Null {
+            assert_eq!(
+                evaluate_representations(&keep, &sources, limits()),
+                Err(EvaluationError::Overflow)
+            );
+        }
+    }
 }
 
 #[test]
@@ -361,15 +412,15 @@ fn evaluate(
     plan: &rock_algebra::Plan,
     sources: &rock_algebra::Sources,
 ) -> Result<rock_algebra::Bag, rock_algebra::EvaluationError> {
-    rock_algebra::evaluate(
-        plan,
-        sources,
-        rock_algebra::ReferenceLimits {
-            work: 10_000_000,
-            rows: 100_000,
-            bytes: 100_000_000,
-        },
-    )
+    rock_algebra::evaluate(plan, sources, limits())
+}
+
+fn limits() -> ReferenceLimits {
+    ReferenceLimits {
+        work: 10_000_000,
+        rows: 100_000,
+        bytes: 100_000_000,
+    }
 }
 
 #[test]

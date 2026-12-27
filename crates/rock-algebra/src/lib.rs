@@ -1758,14 +1758,15 @@ fn add_representation(
     Ok(())
 }
 
-fn finish_representations(
+fn finish_representations<W, E>(
     wide: BTreeMap<RepresentationRow, i128>,
     budget: &mut Budget,
-) -> Result<BTreeMap<RepresentationRow, i64>, EvaluationError> {
+    weight: impl Fn(i128) -> Result<W, E>,
+) -> Result<BTreeMap<RepresentationRow, W>, EvaluationError> {
     let mut output = BTreeMap::new();
     for (row, count) in wide {
         if count != 0 {
-            let count = i64::try_from(count).map_err(|_| EvaluationError::Overflow)?;
+            let count = weight(count).map_err(|_| EvaluationError::Overflow)?;
             let bytes = budget.row_bytes(&row.0)?;
             representation_entry(budget, output.len(), bytes, &row.0)?;
             output.insert(row, count);
@@ -3361,13 +3362,15 @@ fn evaluate_representations_inner(
     limits: ReferenceLimits,
     allow_sources: bool,
 ) -> Result<BTreeMap<RepresentationRow, i64>, EvaluationError> {
-    fn eval(
+    // INV-01: linear stages cannot increase total support beyond usize::MAX * i64::MAX.
+    // Carry i128 between stages and narrow in the existing public result map.
+    fn eval<W: From<i64> + TryFrom<i128>>(
         plan: &Plan,
         sources: &Sources,
         budget: &mut Budget,
         depth: usize,
         allow_sources: bool,
-    ) -> Result<BTreeMap<RepresentationRow, i64>, EvaluationError> {
+    ) -> Result<BTreeMap<RepresentationRow, W>, EvaluationError> {
         if depth >= 128 {
             return Err(EvaluationError::WorkLimit);
         }
@@ -3397,10 +3400,11 @@ fn evaluate_representations_inner(
                     let copy = budget.clone_row(row)?;
                     add_representation(&mut wide, copy, i128::from(*count), budget)?;
                 }
-                finish_representations(wide, budget)
+                // Source rows must fit even if a later filter hides them.
+                finish_representations(wide, budget, |count| i64::try_from(count).map(W::from))
             }
             Node::Filter { input, predicate } if allow_sources => {
-                let rows = eval(input, sources, budget, depth + 1, allow_sources)?;
+                let rows = eval::<i128>(input, sources, budget, depth + 1, allow_sources)?;
                 let mut output = BTreeMap::new();
                 for (row, count) in rows {
                     if expression(predicate, &plan.schema, &row.0, budget, 0)?
@@ -3408,12 +3412,17 @@ fn evaluate_representations_inner(
                     {
                         let bytes = budget.row_bytes(&row.0)?;
                         representation_entry(budget, output.len(), bytes, &row.0)?;
-                        output.insert(row, count);
+                        output.insert(
+                            row,
+                            W::try_from(count).map_err(|_| EvaluationError::Overflow)?,
+                        );
                     }
                 }
                 Ok(output)
             }
-            Node::AvgBigInt { .. } | Node::AvgDecimal { .. } => {
+            Node::AvgBigInt { .. }
+            | Node::AvgDecimal { .. }
+            | Node::OrderedAggregates { has_avg: true, .. } => {
                 // The aggregate output still includes its group keys here, so
                 // scale-distinct values have not been collapsed by projection.
                 let rows = evaluate_node_boundary(plan, sources, budget, depth + 1, true)?;
@@ -3423,20 +3432,7 @@ fn evaluate_representations_inner(
                     representation_entry(budget, output.len(), bytes, &row)?;
                     output.insert(
                         RepresentationRow(row),
-                        count.to_i64().expect("aggregate row weight"),
-                    );
-                }
-                Ok(output)
-            }
-            Node::OrderedAggregates { has_avg: true, .. } => {
-                let rows = evaluate_node_boundary(plan, sources, budget, depth + 1, true)?;
-                let mut output = BTreeMap::new();
-                for (row, count) in rows {
-                    let bytes = budget.row_bytes(&row)?;
-                    representation_entry(budget, output.len(), bytes, &row)?;
-                    output.insert(
-                        RepresentationRow(row),
-                        count.to_i64().expect("aggregate row weight"),
+                        W::from(count.to_i64().expect("aggregate row weight")),
                     );
                 }
                 Ok(output)
@@ -3449,7 +3445,7 @@ fn evaluate_representations_inner(
                 {
                     return Err(EvaluationError::UnsupportedRepresentationPlan);
                 }
-                let rows = eval(input, sources, budget, depth + 1, allow_sources)?;
+                let rows = eval::<i128>(input, sources, budget, depth + 1, allow_sources)?;
                 let mut wide: BTreeMap<RepresentationRow, i128> = BTreeMap::new();
                 for (row, count) in rows {
                     let mut values = budget.values(expressions.len())?;
@@ -3463,9 +3459,9 @@ fn evaluate_representations_inner(
                         )?);
                     }
                     let row = Row::new(&plan.schema, values).expect("validated projection");
-                    add_representation(&mut wide, row, i128::from(count), budget)?;
+                    add_representation(&mut wide, row, count, budget)?;
                 }
-                finish_representations(wide, budget)
+                finish_representations(wide, budget, W::try_from)
             }
             _ => Err(EvaluationError::UnsupportedRepresentationPlan),
         }
