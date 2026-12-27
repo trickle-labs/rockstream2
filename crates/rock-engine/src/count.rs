@@ -1458,15 +1458,25 @@ impl<'a> CountEngine<'a> {
                 continue;
             }
             let weight = change.weight;
-            let mut key = Vec::new();
-            budget.reserve(&mut key, self.indices.len())?;
-            for &index in &self.indices {
-                key.push(clone_value(&row.values()[index], budget)?);
-            }
+            let fields = || self.indices.iter().map(|&index| &row.values()[index]);
             let mut found = None;
             for (i, group) in groups.iter().enumerate() {
-                charge_group(budget, &key)?;
-                if group.key == key {
+                // Charge the incoming projection, independent of the width of
+                // unrelated pending keys. Plan::count excludes NUMERIC keys.
+                budget.work(self.indices.len().checked_add(1).ok_or(Error::WorkLimit)?)?;
+                let allocated = fields().try_fold(0usize, |bytes, value| {
+                    let text = match value {
+                        Value::Text(s) => s.len(),
+                        Value::Numeric(_) => unreachable!("validated group key"),
+                        _ => 0,
+                    };
+                    bytes
+                        .checked_add(size_of::<Value>())
+                        .and_then(|n| n.checked_add(text))
+                        .ok_or(Error::ByteLimit)
+                })?;
+                charge_group_probe(budget, allocated, 0, PROBE_STEPS)?;
+                if fields().eq(group.key.iter()) {
                     found = Some(i);
                     break;
                 }
@@ -1474,6 +1484,11 @@ impl<'a> CountEngine<'a> {
             let i = if let Some(i) = found {
                 i
             } else {
+                let mut key = Vec::new();
+                budget.reserve(&mut key, self.indices.len())?;
+                for value in fields() {
+                    key.push(clone_value(value, budget)?);
+                }
                 charge_group(budget, &key)?;
                 observe!(probes, 1);
                 let prior = self.groups.get(&key);
@@ -2250,6 +2265,14 @@ fn charge_group_at_rows(budget: &mut Budget, key: &Key, rows: usize) -> Result<(
 fn charge_group_with_steps(budget: &mut Budget, key: &Key, steps: usize) -> Result<(), Error> {
     budget.work(key.len().checked_add(1).ok_or(Error::WorkLimit)?)?;
     let (allocated, numeric_count) = key_accounting(key)?;
+    charge_group_probe(budget, allocated, numeric_count, steps)
+}
+fn charge_group_probe(
+    budget: &mut Budget,
+    allocated: usize,
+    numeric_count: usize,
+    steps: usize,
+) -> Result<(), Error> {
     let bytes = allocated
         .checked_add(size_of::<(Key, Group)>() + size_of::<usize>())
         .and_then(|n| n.checked_add(rock_core::numeric_comparison_work_for_count(numeric_count)?))
