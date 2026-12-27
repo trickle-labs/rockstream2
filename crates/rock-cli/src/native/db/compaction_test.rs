@@ -2,7 +2,7 @@ use super::*;
 use async_trait::async_trait;
 use futures_util::stream::BoxStream;
 use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStoreExt,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as StoreResult,
     path::Path,
 };
@@ -22,13 +22,37 @@ use std::{
 
 const PATH: &str = "ms120-v1/online";
 
-struct CountPuts {
+#[derive(Default)]
+pub(in crate::native) struct CountPuts {
     inner: Arc<InMemory>,
     non_wal_puts: AtomicUsize,
     delay: std::sync::atomic::AtomicBool,
+    inventory_lists: AtomicUsize,
+    fail_list: AtomicUsize,
+    directory_lists: AtomicUsize,
+    deletes: Arc<AtomicUsize>,
+    refuse_deletes: std::sync::atomic::AtomicBool,
 }
 
 impl CountPuts {
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    pub(in crate::native) fn track(inner: Arc<InMemory>) -> Self {
+        Self {
+            inner,
+            ..Default::default()
+        }
+    }
+
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    pub(in crate::native) fn arm(&self) {
+        self.delay.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    pub(in crate::native) fn delayed(&self) -> bool {
+        !self.delay.load(Ordering::SeqCst)
+    }
+
     fn charge(&self, path: &Path) {
         if !path.as_ref().split('/').any(|part| part == "wal") {
             self.non_wal_puts.fetch_add(1, Ordering::Relaxed);
@@ -76,9 +100,35 @@ impl ObjectStore for CountPuts {
         &self,
         paths: BoxStream<'static, StoreResult<Path>>,
     ) -> BoxStream<'static, StoreResult<Path>> {
-        self.inner.delete_stream(paths)
+        let deletes = self.deletes.clone();
+        let denied = self.refuse_deletes.load(Ordering::Relaxed);
+        self.inner
+            .delete_stream(Box::pin(paths.and_then(move |path| {
+                deletes.fetch_add(1, Ordering::Relaxed);
+                std::future::ready(if denied {
+                    Err(object_store::Error::Generic {
+                        store: "in-memory",
+                        source: "delete denied".into(),
+                    })
+                } else {
+                    Ok(path)
+                })
+            })))
     }
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StoreResult<ObjectMeta>> {
+        if prefix.is_none() {
+            let list = self.inventory_lists.fetch_add(1, Ordering::Relaxed) + 1;
+            if list == self.fail_list.load(Ordering::Relaxed) {
+                return Box::pin(futures_util::stream::once(async {
+                    Err(object_store::Error::Generic {
+                        store: "in-memory",
+                        source: "inventory unavailable".into(),
+                    })
+                }));
+            }
+        } else {
+            self.directory_lists.fetch_add(1, Ordering::Relaxed);
+        }
         self.inner.list(prefix)
     }
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StoreResult<ListResult> {
@@ -100,13 +150,190 @@ async fn flush(db: &Db) -> Outcome<()> {
     Ok(())
 }
 
+async fn legacy_writer(store: Arc<CountPuts>) -> Outcome<Authority> {
+    let path = "ms106-v1/pressure";
+    let mut settings = writer_settings(false, path);
+    settings.compactor_options = None;
+    let db = Db::builder(path, store.clone())
+        .with_settings(settings)
+        .with_expected_epoch(0)
+        .build()
+        .await?;
+    Ok(Authority {
+        db,
+        epoch: 1,
+        store,
+        path: path.into(),
+        format: super::super::NativeFormat::Legacy,
+        budget: None,
+        version_ledger: None,
+        through: 0,
+        continuation: Default::default(),
+        control_serialized_bytes: Default::default(),
+        control_put_bytes: Default::default(),
+        control_commits: Default::default(),
+    })
+}
+
+async fn fill_objects(writer: &Authority, target: usize) -> Outcome<()> {
+    let count = inventory(writer.store.as_ref(), &writer.path)
+        .await?
+        .cost
+        .objects;
+    for i in count..target {
+        let path = Path::from(format!("{}/padding/{i}", writer.path));
+        writer.store.put(&path, PutPayload::default()).await?;
+    }
+    Ok(())
+}
+
+async fn age_backlog(writer: &Authority, store: &CountPuts) -> Outcome<()> {
+    for value in [b"old", b"new"] {
+        writer.db.put(b"k", value).await?;
+        flush(&writer.db).await?;
+    }
+    // Make the fixed backlog eligible under the real one-second minimum age.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    store.refuse_deletes.store(true, Ordering::Relaxed);
+    writer.startup_collect().await
+}
+
+#[tokio::test]
+async fn legacy_idle_monitor_limits_repeated_deletes_and_drains_on_relief() -> Outcome<()> {
+    let store = Arc::new(CountPuts::default());
+    let writer = legacy_writer(store.clone()).await?;
+    age_backlog(&writer, &store).await?;
+    let stock = inventory(store.as_ref(), &writer.path).await?;
+    let mut monitor = Maintenance::default();
+    let mut attempts = [0; 6];
+    for count in &mut attempts {
+        let lists = store.inventory_lists.load(Ordering::Relaxed);
+        let directories = store.directory_lists.load(Ordering::Relaxed);
+        let deletes = store.deletes.load(Ordering::Relaxed);
+        writer.monitor(&mut monitor).await?;
+        assert_eq!(store.inventory_lists.load(Ordering::Relaxed), lists + 1);
+        *count = store.deletes.load(Ordering::Relaxed) - deletes;
+        assert_eq!(
+            store.directory_lists.load(Ordering::Relaxed) > directories,
+            *count > 0
+        );
+    }
+    let n = attempts[0];
+    assert!(n > 0);
+    assert_eq!(attempts, [n, 0, 0, n, 0, 0]);
+    assert_eq!(
+        inventory(store.as_ref(), &writer.path).await?.cost,
+        stock.cost
+    );
+    store.refuse_deletes.store(false, Ordering::Relaxed);
+    writer.monitor(&mut monitor).await?;
+    assert!(inventory(store.as_ref(), &writer.path).await?.cost.objects < stock.cost.objects);
+    assert_eq!(writer.db.get(b"k").await?.unwrap().as_ref(), b"new");
+    writer.close().await
+}
+
+#[tokio::test]
+async fn legacy_idle_monitor_observes_stalls_even_on_deferred_polls() -> Outcome<()> {
+    let store = Arc::new(CountPuts::default());
+    let writer = legacy_writer(store.clone()).await?;
+    let mut monitor = Maintenance::default();
+    writer.monitor(&mut monitor).await?;
+    let head = writer.db.manifest();
+    let mut anchor = Maintenance::default();
+    anchor.observe(head.clone(), 7)?;
+    assert!(anchor.observe(head.clone(), 6).is_err());
+    assert!(anchor.observe(head, 40).is_err());
+    fill_objects(&writer, 254).await?;
+    let lists = store.inventory_lists.load(Ordering::Relaxed);
+    let directories = store.directory_lists.load(Ordering::Relaxed);
+    // Model just the revisions seen by inventory, outside the collector's directories.
+    for revision in [31, 32] {
+        let key = Path::from(format!("{}/sample/{revision}.compactions", writer.path));
+        store.inner.put(&key, PutPayload::default()).await?;
+        let result = writer.monitor(&mut monitor).await;
+        if revision == 31 {
+            result?;
+        } else {
+            assert_eq!(result.unwrap_err().to_string(), "compaction stalled");
+        }
+    }
+    // Revision 32 also reaches pressure. A sweep must not mask the first stall sample.
+    assert_eq!(store.directory_lists.load(Ordering::Relaxed), directories);
+    assert_eq!(store.inventory_lists.load(Ordering::Relaxed), lists + 2);
+    writer.close().await
+}
+
+#[tokio::test]
+async fn legacy_idle_monitor_rechecks_pressure_before_claiming_relief() -> Outcome<()> {
+    for bytes in [false, true] {
+        let store = Arc::new(CountPuts::default());
+        let writer = legacy_writer(store.clone()).await?;
+        age_backlog(&writer, &store).await?;
+        let mut monitor = Maintenance::default();
+        writer.monitor(&mut monitor).await?;
+        let stock = inventory(store.as_ref(), &writer.path).await?.cost;
+        if bytes {
+            let size = (16 << 20) - 1 - usize::try_from(stock.bytes)?;
+            let path = Path::from(format!("{}/padding", writer.path));
+            store.inner.put(&path, vec![0; size].into()).await?;
+        } else {
+            fill_objects(&writer, 255).await?;
+        }
+        let initial = store.deletes.load(Ordering::Relaxed);
+        let lists = store.inventory_lists.load(Ordering::Relaxed);
+        writer.monitor(&mut monitor).await?;
+        assert_eq!(store.deletes.load(Ordering::Relaxed), initial);
+        assert_eq!(store.inventory_lists.load(Ordering::Relaxed), lists + 1);
+        let key = Path::from(format!("{}/one", writer.path));
+        store.inner.put(&key, vec![1].into()).await?;
+        store.refuse_deletes.store(bytes, Ordering::Relaxed);
+        let result = writer.monitor(&mut monitor).await;
+        assert_eq!(store.inventory_lists.load(Ordering::Relaxed), lists + 3);
+        assert!(store.deletes.load(Ordering::Relaxed) > initial);
+        if bytes {
+            assert_eq!(result.unwrap_err().to_string(), "storage pressure");
+        } else {
+            result?;
+            assert!(inventory(store.as_ref(), &writer.path).await?.cost.objects < 256);
+        }
+        assert_eq!(writer.db.get(b"k").await?.unwrap().as_ref(), b"new");
+        writer.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_idle_monitor_requires_inventory_before_and_after_pressure_gc() -> Outcome<()> {
+    for failed in [1, 2] {
+        let store = Arc::new(CountPuts::default());
+        let writer = legacy_writer(store.clone()).await?;
+        let mut monitor = Maintenance::default();
+        writer.monitor(&mut monitor).await?;
+        let directories = store.directory_lists.load(Ordering::Relaxed);
+        fill_objects(&writer, 256).await?;
+        let lists = store.inventory_lists.load(Ordering::Relaxed);
+        store.fail_list.store(lists + failed, Ordering::Relaxed);
+        let error = writer.monitor(&mut monitor).await.unwrap_err();
+        assert!(
+            error.to_string().contains("inventory unavailable"),
+            "{error}"
+        );
+        assert_eq!(
+            store.inventory_lists.load(Ordering::Relaxed),
+            lists + failed
+        );
+        assert_eq!(
+            store.directory_lists.load(Ordering::Relaxed) > directories,
+            failed == 2
+        );
+        writer.close().await?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn inherited_mixed_job_releases_l0_and_keeps_latest_deletion() -> Outcome<()> {
-    let store = Arc::new(CountPuts {
-        inner: Arc::new(InMemory::new()),
-        non_wal_puts: AtomicUsize::new(0),
-        delay: false.into(),
-    });
+    let store = Arc::new(CountPuts::default());
     let admin = Admin::builder(PATH, store.clone()).build();
     let build = || writer_builder(PATH.into(), store.clone(), Some(&Budget::new(PATH)));
     let db = build()?.build().await?;

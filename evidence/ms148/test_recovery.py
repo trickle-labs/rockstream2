@@ -1,6 +1,8 @@
 """Independent integer replay of the two MS-147 profile constructions."""
 
+import json
 import unittest
+from collections import deque
 
 
 def ledger(current):
@@ -57,7 +59,7 @@ def ledger(current):
 
 # Upper envelope of current debits on a successful MS-147 verification.
 # Reserve at most one extra physical WAL batch for exact overlap.
-def verification(heads, owners, wal_heads, files):
+def verification(heads, owners, wal_heads, files, data_key=33):
     def index(k, n):
         levels = 1 + sum(n + 1 >= threshold for threshold in (11,71,431,2591))
         return ((k+8)*11*max(1,n.bit_length()) + k*121
@@ -75,15 +77,35 @@ def verification(heads, owners, wal_heads, files):
     # Give non-heads the deepest positions. The first WAL head may
     # occupy the overlap allowance instead of a fresh version slot.
     guaranteed = heads + max(0, wal_heads - 1)
-    other = sum(row(33, 1024, n) for n in range(guaranteed, 8192))
+    other = sum(row(data_key, 1024, n) for n in range(guaranteed, 8192))
     if files:
-        other += 1185 * row(33, 1024, 0)
+        other += 1185 * row(data_key, 1024, 0)
     owner = owners*row(5,116,8192) + files*row(5,116,0)
     seeds = 1454080 * (2 if wal_heads else 1)
     return selected + wal + other + owner + seeds + (48<<20)
 
 
 class Recovery(unittest.TestCase):
+    def test_inherited_inventory(self):
+        n = 768
+        capture = n * 1024
+        queries = 2 * (n.bit_length() + 1) * 128 * n
+        moves = sum(8 * i for i in range(n))
+        visits = 4 * (2 << 20)
+        total = capture + queries + moves + visits
+        self.assertEqual(total, 13693952)
+        self.assertLessEqual(total + 11 * 128 + 9 * n, 16 << 20)
+        self.assertLessEqual((128 + 2048) * n, 2 << 20)
+        fixed = 339269010
+        restore = 27864636 + 2 * 198861728
+        wide = verification(9, 17, 64, 66)
+        used = fixed + restore + wide + (16 << 20)
+        self.assertEqual(used, 1345157743)
+        self.assertEqual(2000000000 - 210773846 - used, 444068411)
+        for price, x, revised in ((capture, 360101329, 384405077),
+                                  (16 << 20, 344110545, 368414293)):
+            self.assertEqual((360887761 - price, 385191509 - price), (x, revised))
+
     def test_contract_envelope(self):
         stock = verification(128, 8192, 64, 66)
         first = verification(128, 8192, 64, 68)
@@ -138,6 +160,146 @@ class Recovery(unittest.TestCase):
         for scans, expected in ((stock, 1328380527), (first+post, 1576650163)):
             self.assertEqual(common + scans, expected)
             self.assertLess(expected + 210773846, 2000000000)
+
+    def test_recovery_continuation(self):
+        # Independent extremes for the native writer's Sales encoding.
+        sale = f'[{2**63 - 1},"{-2**127}"]'
+        self.assertEqual(len(sale), 64)
+        for n in range(8192):
+            # Cost of 15 more key bytes at this index population.
+            extra = 15 * (8 + 121 + 11 * max(1, n.bit_length()))
+            self.assertLessEqual(extra, 5 * (1024 - len(sale)))
+            self.assertGreater(extra, 0)  # a 1,024-byte S value would invalidate this
+
+        fixed = 336268646 + 3000000 + 364
+        protected = 210773846
+        available = 2000000000 - protected - fixed
+        restore = 2114 * (5*(33+1024) + 65*121) + 65536 + 2*198861728
+        for drain, needed in ((False, 425588092), (True, 673853836)):
+            first = verification(9, 17, 64, 68 if drain else 66)
+            post = verification(9, 17, 0, 0) if drain else 0
+            self.assertEqual(restore + post, needed)
+            self.assertGreaterEqual(available - first, needed)
+
+        # The depth and metadata surcharges are sensitivities. Keep both
+        # passes even if compaction could remove many of the same versions.
+        depth = (36*2048 + 2*128) * (11*32 + 12*64)
+        capture = 2114*(44*33 + 4*12*48 + 3*12*24 + 5 + 5*1057) + 5*(98304-1024)
+        compare = 8192*(2*44*33 + 1057) + 9*(98304-1024)
+        metadata = 8192*(3*55*8 + 5*12*48 + 4*12*24 + 6 + 17*8) + 9*55*8
+        budget = available - restore - depth - metadata
+        drain = budget - capture - compare - metadata
+        independent = verification(9, 17, 64, 68) + verification(9, 17, 0, 0)
+        self.assertEqual(drain - independent, -15067877)
+
+        # The seed allowance cancels. The first head displaces one data row.
+        head = (verification(1, 17, 0, 0, 18) - verification(0, 17, 0, 0, 18)
+                + 8*18 + 5*1024 + 26*11 + 18*121 + 578)
+        self.assertEqual(head, 4989538)
+        extra = 1454080 + 5*(116-80) + head
+        for wal, stock_left, drain_left in (
+            (64, 360887761, 44898110), (19, 572883458, 256893807)
+        ):
+            stock = verification(9, 17, wal, 66, 18)
+            both = verification(9, 17, wal, 68, 18) + verification(9, 17, 0, 0, 18)
+            self.assertEqual(budget - stock - extra, stock_left)
+            self.assertEqual(drain - both - extra, drain_left)
+
+    def test_conditional_wal_heads(self):
+        # Local above durable, issued above local, pending tails (-1 idle).
+        # Ignore physical limits and the stronger Build checkpoint.
+        def explore(pipeline):
+            work, seen = deque([(0, 0, -1)]), set()
+            while work:
+                a, d, t = work.popleft()
+                if (a, d, t) in seen:
+                    continue
+                if a+d > 18:
+                    return a, d, t
+                seen.add((a, d, t))
+                if t < 0 and d <= 3:
+                    work.extend([(a, d+1, -1), (a, d+1, 0)])
+                if t >= 0:
+                    work.append((a, d+1, -1))  # terminal, including inline fifth
+                    if t < 4:
+                        work.append((a, d+1, t+1))
+                if not a or pipeline:
+                    for step in range(1, d+1):
+                        work.append((a+step, d-step, t))
+                work.append((0, d, t))  # confirmed
+                work.append((0, 0, t))  # restart requires confirmed activation
+            return len(seen), max(a+d for a, d, _ in seen)
+
+        self.assertEqual(explore(False), (395, 18))
+        self.assertEqual(explore(True), (10, 9, -1))
+
+    def test_repeated_index_sensitivity(self):
+        # Conditional uncompressed V2 writer. High escape expansion on C.
+        customer = len(json.dumps({"C": [-(2**63), "\x01"*32]}, separators=(",", ":")))
+        self.assertEqual(customer, 223)
+        self.assertLessEqual(15*(customer+18+23) + 2, 4096)
+        tables = 768
+        excess = (8192 + 17)//15 + 2*(9+1)
+        once = 96*(excess+tables) + 64*tables
+        repeats = 96*(excess**2 + 2*excess + tables) + 64*(excess+tables)
+        self.assertEqual((once, repeats), (177312, 31130976))
+        self.assertEqual(44898110 - 2*(once+repeats), -17718466)
+        self.assertEqual(256893807 - 2*4*(once+repeats), 6427503)
+
+    def test_canonical_widths_and_table_concentration(self):
+        # C/O and B encode the same rows. P is two signed i64 fields.
+        # Keep full Sales count and coefficient widths even on this profile.
+        source = 65536
+        payload = 2*source + 9*1024 + 32*(9+43 + 33+64)
+        live = (5*(payload+7+1024+5+116)
+                + 121*(1024*(41+50) + 32*(41+65) + 39+37) + 65536)
+        capture = (5*(payload+7+1024+5+98304)
+                   + 44*(1024*(9+18) + 32*(9+33) + 7+5)
+                   + 2114*(4*12*48 + 3*12*24 + 5))
+        compare = 8192*(2*44*33+241) + 9*(98309-241) + (1031-241)
+        self.assertEqual((live, capture, compare), (12491468, 9205878, 26647242))
+
+        def credit(n):
+            # Keep every position, including overlap. Each term uses the
+            # same preceding population as the original verification price.
+            p = 129 + 11*max(1, n.bit_length())
+            return 18*p + 5*1024 - max(18*p+5*223, 33*p+5*64, 7*p+5*1024)
+
+        post = sum(credit(n) for n in range(9, 8192))
+        for wal, stock, drain, expected in (
+            (64, 360887761, 44898110, (385191509, 95333975)),
+            (19, 572883458, 256893807, (597271006, 307413472))
+        ):
+            first = sum(credit(n) for n in range(9+wal-1, 8192)) + 1185*credit(0)
+            common = first + 27864636 - live
+            extra = post + 21436140 - capture + 33324032 - compare
+            self.assertEqual((stock + common, drain + common + extra), expected)
+
+        # Counts of nonfinal blocks in the eight L0s plus one run. A
+        # normal block preceding another normal entry must exceed 3,832
+        # bytes including the 2-byte restart count. The square bound
+        # allows the entire variable term to concentrate in one group.
+        minimum = 4096 - 264 + 1 - 2
+        base = payload + 2*144 + 4*minimum
+        variable = 56*8192
+        excess = (9*payload + 17*144 + variable)//minimum + 20
+        squares = (9*base**2 + 2*base*variable + variable**2)//minimum**2
+        visits = 96*(squares + 3*excess + 2*768) + 64*(excess + 2*768)
+        self.assertEqual((excess, squares, visits), (481, 40213, 4275520))
+
+    def test_cold_indexed_visits(self):
+        # Forward chunks can visit all earlier orders in a final partial
+        # chunk. Reverse chunks visit an order once at insertion and at
+        # most once more for its unique matching customer.
+        most = 0
+        for images in range(1, 1025):
+            for orders in range(min(32, images)+1):
+                with_orders = (images+31)//32 - (images-orders)//32 if orders else 0
+                most = max(most, 2*orders*with_orders, 4*orders)
+        self.assertEqual(most, 128)
+        self.assertEqual(2*most + 32, 288)
+        self.assertEqual(len(str(32*(10**18-1))), 20)
+        self.assertEqual(len(str(32*(10**18-1)*10**22)), 42)
 
     def test_reconciliation(self):
         old, new = ledger(False), ledger(True)

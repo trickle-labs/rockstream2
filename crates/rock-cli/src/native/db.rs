@@ -6,6 +6,7 @@ use super::{
         Budget, Cost, HIGH_DRAIN_ENTRY_TAIL, IdDemand, IdHighwater, MAX_MANIFEST_BYTES,
     },
     recovery_dispatch, recovery_tail,
+    supervision::Launch,
 };
 use futures_util::TryStreamExt;
 use object_store::ObjectStore;
@@ -35,6 +36,8 @@ pub(super) enum BatchKind {
     Drop,
 }
 
+mod inherited;
+
 const ONLINE_L0: usize = 4;
 const CHECKPOINT_LIFETIME: Duration = Duration::from_secs(2);
 
@@ -48,6 +51,14 @@ struct Inventory {
 }
 
 async fn inventory(store: &dyn ObjectStore, path: &str) -> Outcome<Inventory> {
+    inventory_with_snapshot(store, path, None).await
+}
+
+async fn inventory_with_snapshot(
+    store: &dyn ObjectStore,
+    path: &str,
+    mut snapshot: Option<&mut inherited::Snapshot>,
+) -> Outcome<Inventory> {
     let mut list = store.list(None);
     let mut total = Inventory::default();
     let prefix = format!("{path}/");
@@ -108,8 +119,11 @@ async fn inventory(store: &dyn ObjectStore, path: &str) -> Outcome<Inventory> {
             .bytes
             .checked_add(item.size)
             .ok_or("inventory overflow")?;
-        if total.cost.objects > 768 || total.cost.bytes > 48 * 1024 * 1024 {
+        if total.cost.objects > inherited::MAX_OBJECTS || total.cost.bytes > 48 * 1024 * 1024 {
             return Err("recovery reserve".into());
+        }
+        if let Some(record) = snapshot.as_deref_mut() {
+            record.record(item);
         }
     }
     Ok(total)
@@ -180,7 +194,7 @@ struct OnlineScheduler(Box<dyn CompactionScheduler>);
 pub(super) struct OnlineSupplier;
 
 #[cfg(test)]
-mod compaction_test;
+pub(super) mod compaction_test;
 
 impl CompactionSchedulerSupplier for OnlineSupplier {
     fn compaction_scheduler(
@@ -260,9 +274,31 @@ fn writer_builder(
     Ok(builder.with_settings(settings))
 }
 
+#[derive(Default)]
 pub(super) struct Maintenance {
-    manifest: slatedb::VersionedManifest,
-    revision: u64,
+    progress: Option<(slatedb::VersionedManifest, u64)>,
+    polls_until_collection: u8,
+}
+
+impl Maintenance {
+    // A failed job can return to Scheduled indefinitely, writing new
+    // .compactions versions even without input and with successful GC.
+    fn observe(&mut self, manifest: slatedb::VersionedManifest, revision: u64) -> Outcome<()> {
+        if let Some((old, start)) = &self.progress
+            && old.compacted() == manifest.compacted()
+            && old.last_compacted_l0_sst_view_id() == manifest.last_compacted_l0_sst_view_id()
+        {
+            let attempts = revision
+                .checked_sub(*start)
+                .ok_or("compaction regression")?;
+            if attempts >= 32 {
+                return Err("compaction stalled".into());
+            }
+        } else {
+            self.progress = Some((manifest, revision));
+        }
+        Ok(())
+    }
 }
 
 fn bounded_commit_rows(
@@ -307,6 +343,7 @@ pub(super) struct Authority {
 }
 
 struct Prepared {
+    inherited: Option<inherited::Worker>,
     path: String,
     format: super::NativeFormat,
     store: Arc<dyn ObjectStore>,
@@ -320,16 +357,31 @@ struct Prepared {
 }
 
 async fn prepare(
-    port: u16,
-    bucket: &str,
+    launch: Launch<'_>,
     fresh: bool,
-    overlap: bool,
+    overlap: Option<u8>,
     drain: bool,
-    query: Option<rock_sql::ApplicationQuery>,
-    evaluation: Option<&mut super::counters::Counters>,
+    mut evaluation: Option<&mut super::counters::Counters>,
 ) -> Outcome<Prepared> {
     let online = super::online_profile()?;
+    let query = launch.query();
     let format = super::native_format(query)?;
+    let (port, bucket, automatic) = launch.consume(fresh, drain, format)?;
+    if automatic
+        && (overlap != Some(5)
+            || super::direct::enabled()
+            || !super::subscription::enabled()
+            || super::subscription::target() != super::state::Target::Sales)
+    {
+        return Err("wrong automatic recovery profile".into());
+    }
+    if !fresh && format == super::NativeFormat::Ms147 {
+        let meter = evaluation.as_deref_mut().ok_or("missing recovery meter")?;
+        meter.protect_ms147_recovery()?;
+        if !drain {
+            meter.charge_read_work(inherited::CAPTURE_WORK)?;
+        }
+    }
     let version = match format {
         super::NativeFormat::Ms147 => "ms147-v1",
         super::NativeFormat::Ms146 => "ms146-v1",
@@ -345,7 +397,7 @@ async fn prepare(
             } else {
                 match std::env::var("ROCKSTREAM_NATIVE_MS110") {
                     Ok(value) if value == "1" => "ms110-v3",
-                    Err(std::env::VarError::NotPresent) if overlap => "ms106-v1",
+                    Err(std::env::VarError::NotPresent) if overlap.is_some() => "ms106-v1",
                     Err(std::env::VarError::NotPresent) => "ms105-v1",
                     _ => return Err("invalid native format".into()),
                 }
@@ -367,7 +419,9 @@ async fn prepare(
         Some(b) => recovery_dispatch::store(port, bucket, Arc::new(b.clone()))?,
         None => super::super::silo_store(port, bucket, 1)?,
     };
-    let total = inventory(store.as_ref(), &path).await?;
+    let mut snapshot = inherited::Snapshot::for_open(format, fresh, drain);
+    let total = inventory_with_snapshot(store.as_ref(), &path, snapshot.as_mut()).await?;
+    let mut inherited = None;
     if fresh != (total.cost.objects == 0) {
         return Err("wrong store identity".into());
     }
@@ -416,20 +470,36 @@ async fn prepare(
             }
             if online {
                 let mut active = jobs.recent_compactions().filter(|job| job.active());
+                let first = active.next();
                 if manifest.compacted().len() > 1
                     || manifest.compacted().iter().any(|r| r.id != 0)
-                    || active.next().is_some_and(|job| !online_job(job.spec()))
+                    || first.is_some_and(|job| !online_job(job.spec()))
                     || active.next().is_some()
                 {
                     return Err("invalid online compaction".into());
                 }
+                if let (Some(record), Some(job)) = (snapshot.take(), first) {
+                    inherited = record.running(
+                        manifest.l0().len(),
+                        job.status(),
+                        job.worker().map(|w| w.last_heartbeat_ms),
+                    );
+                }
             }
-            let (verified, verified_versions_left) =
-                recovery_tail::verify_with_versions(store.clone(), &path, &manifest, evaluation)
-                    .await?;
+            let (verified, verified_versions_left) = recovery_tail::verify_with_versions(
+                store.clone(),
+                &path,
+                &manifest,
+                evaluation.as_deref_mut(),
+            )
+            .await?;
             // A valid but different SQL definition must not spend a writer fence.
             verified.check_definition(query)?;
             if format == super::NativeFormat::Ms147 {
+                // Before either offline collection fallback or the epoch claim.
+                evaluation
+                    .ok_or("missing recovery meter")?
+                    .check_ms147_continuation(drain)?;
                 versions_left = Some(verified_versions_left);
             }
             files = verified.files;
@@ -484,8 +554,17 @@ async fn prepare(
                 verified.continuation,
                 verified.ready_tail,
             ) && !low_manifest_retry;
+            if automatic
+                && ownerless_fences
+                    .checked_add(epoch_gap)
+                    .is_none_or(|debt| debt >= 2)
+            {
+                return Err("explicit recovery required".into());
+            }
             if requires_drain != drain
-                && !(drain && early_drain_allowed(verified.files, epoch_gap, verified.continuation))
+                && (automatic
+                    || !(drain
+                        && early_drain_allowed(verified.files, epoch_gap, verified.continuation)))
             {
                 return Err(if drain {
                     "drain requires a 63–68 file suffix or an interrupted open"
@@ -560,6 +639,9 @@ async fn prepare(
             fresh,
             drain,
         )?;
+        if automatic && terminal {
+            return Err("explicit recovery required".into());
+        }
         let max_batch_rows = format.max_batch_rows();
         let demand = if terminal {
             IdDemand::terminal_drain().with_cleanup_manifest(checkpoint_prune_id_needed)?
@@ -611,6 +693,9 @@ async fn prepare(
             )?
         };
         if let Err(error) = control.attach_ids(id_highwater, demand) {
+            if automatic {
+                return Err(error);
+            }
             // ID refusal cannot be repaired by checkpoint pruning: a
             // deletion-only collection may release eligible objects, but it
             // cannot advance a durable ID counter or change protected refs.
@@ -671,8 +756,19 @@ async fn prepare(
             )
         };
         match admission {
-            Ok(writer) => Some(writer),
-            Err(error) if error.to_string() == "recovery reserve" => {
+            Ok(writer) => {
+                if automatic {
+                    writer.check_automatic(
+                        total.cost,
+                        files,
+                        drain,
+                        epoch_gap,
+                        versions_left.ok_or("missing version ledger")?,
+                    )?;
+                }
+                Some(writer)
+            }
+            Err(error) if !automatic && error.to_string() == "recovery reserve" => {
                 // Excluded predecessors, validated authority and no writer. A
                 // cleanup-only invocation may release old debt before the
                 // current activation grant. Reopen only on a new invocation
@@ -728,6 +824,7 @@ async fn prepare(
         activation_continuation
     };
     Ok(Prepared {
+        inherited,
         path,
         format,
         store,
@@ -843,11 +940,9 @@ fn high_recovery_tail(
 }
 
 pub(super) async fn drain(
-    port: u16,
-    bucket: &str,
+    launch: Launch<'_>,
     engine: &mut super::Engine<'_>,
     mode: Option<u8>,
-    query: Option<rock_sql::ApplicationQuery>,
 ) -> Outcome<()> {
     let evaluation = if super::online_profile()? {
         let work = engine.init_work()?;
@@ -856,7 +951,7 @@ pub(super) async fn drain(
     } else {
         None
     };
-    let prepared = prepare(port, bucket, false, mode.is_some(), true, query, evaluation).await?;
+    let prepared = prepare(launch, false, mode, true, evaluation).await?;
     let (manifest, verified) = prepared.maintenance.ok_or("missing replay evidence")?;
     let ready_tail = prepared
         .budget
@@ -994,17 +1089,17 @@ impl Authority {
     }
 
     pub async fn open(
-        port: u16,
-        bucket: &str,
+        launch: Launch<'_>,
         fresh: bool,
-        overlap: bool,
-        query: Option<rock_sql::ApplicationQuery>,
+        overlap: Option<u8>,
         init_work: Option<usize>,
         counters: &mut super::counters::Counters,
     ) -> Outcome<Self> {
+        let opened = tokio::time::Instant::now();
         precharge_initial_engine(counters, init_work.unwrap_or(0), init_work.is_some())?;
-        let evaluation = init_work.map(|_| counters);
+        let evaluation = init_work.map(|_| &mut *counters);
         let Prepared {
+            inherited,
             path,
             format,
             store,
@@ -1015,7 +1110,7 @@ impl Authority {
             through,
             continuation,
             ..
-        } = prepare(port, bucket, fresh, overlap, false, query, evaluation).await?;
+        } = prepare(launch, fresh, overlap, false, evaluation).await?;
         let version_ledger = versions_left
             .map(recovery_tail::ProfileVersionLedger::from_verified)
             .transpose()?
@@ -1024,7 +1119,12 @@ impl Authority {
         if let Some(budget) = &budget {
             budget.reserve_builder()?;
         }
-        let db = writer_builder(path.clone(), writer, budget.as_ref())?
+        let mut builder = writer_builder(path.clone(), writer, budget.as_ref())?;
+        if let Some(worker) = inherited {
+            let clock = worker.wait(&path, store.as_ref(), counters, opened).await?;
+            builder = builder.with_system_clock(clock);
+        }
+        let db = builder
             .with_db_cache_disabled()
             .with_expected_epoch(expected)
             .build()
@@ -1309,7 +1409,19 @@ impl Authority {
         self.check()
     }
 
-    pub async fn monitor(&self, previous: &mut Option<Maintenance>) -> Outcome<()> {
+    pub async fn monitor(&self, monitor: &mut Maintenance) -> Outcome<()> {
+        // MS105/106: sample every poll, but avoid retrying every denied
+        // deletion on every poll. Pressure always forces a sweep and fresh LIST.
+        if !self.ms110() && monitor.polls_until_collection > 0 {
+            self.check()?;
+            let sample = inventory(self.store.as_ref(), &self.path).await?;
+            self.check()?;
+            monitor.observe(self.db.manifest(), sample.compactions)?;
+            if !sample.cost.pressure() {
+                monitor.polls_until_collection -= 1;
+                return Ok(());
+            }
+        }
         self.collect().await?;
         let before = self.budget.as_ref().map(Budget::before_list).transpose()?;
         let total = inventory(self.store.as_ref(), &self.path).await?;
@@ -1319,27 +1431,8 @@ impl Authority {
         if total.cost.pressure() && self.budget.is_none() {
             return Err("storage pressure".into());
         }
-        // A failed job can return to Scheduled indefinitely, writing new
-        // .compactions versions even without input and with successful GC.
-        let manifest = self.db.manifest();
-        if let Some(old) = previous
-            && old.manifest.compacted() == manifest.compacted()
-            && old.manifest.last_compacted_l0_sst_view_id()
-                == manifest.last_compacted_l0_sst_view_id()
-        {
-            let attempts = total
-                .compactions
-                .checked_sub(old.revision)
-                .ok_or("compaction regression")?;
-            if attempts >= 32 {
-                return Err("compaction stalled".into());
-            }
-        } else {
-            *previous = Some(Maintenance {
-                manifest,
-                revision: total.compactions,
-            });
-        }
+        monitor.observe(self.db.manifest(), total.compactions)?;
+        monitor.polls_until_collection = 2;
         Ok(())
     }
 
@@ -1551,12 +1644,15 @@ pub(super) async fn interrupt_ms148_open(engine: &mut super::Engine<'_>) -> Outc
     let init = engine.init_work()?;
     precharge_initial_engine(&mut engine.counters, init, true)?;
     let p = prepare(
-        0,
-        "test",
+        super::supervision::Supervisor::explicit(
+            0,
+            "test",
+            super::application_query(&engine.schemas)?,
+        )
+        .dispatch()?,
         false,
-        true,
+        Some(5),
         false,
-        super::application_query(&engine.schemas)?,
         Some(&mut engine.counters),
     )
     .await?;
@@ -1578,7 +1674,11 @@ pub(super) async fn interrupt_ms148_open(engine: &mut super::Engine<'_>) -> Outc
 #[cfg(test)]
 impl Authority {
     // Isolate command admission from HTTP dispatch and concurrent compaction.
-    pub(super) async fn ms148_fixture(path: &str, store: Arc<dyn ObjectStore>) -> Outcome<Self> {
+    pub(super) async fn ms148_fixture(
+        path: &str,
+        store: Arc<dyn ObjectStore>,
+        compact: bool,
+    ) -> Outcome<Self> {
         let format = super::NativeFormat::Ms147;
         let budget = Budget::new(path);
         budget.attach_ids(
@@ -1587,10 +1687,14 @@ impl Authority {
         )?;
         let budget = budget.activate_fresh(Cost::default(), 0, u64::MAX, 0)?;
         budget.reserve_builder()?;
-        let mut settings = writer_settings(true, path);
-        settings.compactor_options = None;
-        let db = Db::builder(path, store.clone())
-            .with_settings(settings)
+        let builder = if compact {
+            writer_builder(path.to_owned(), store.clone(), Some(&budget))?
+        } else {
+            let mut settings = writer_settings(true, path);
+            settings.compactor_options = None;
+            Db::builder(path.to_owned(), store.clone()).with_settings(settings)
+        };
+        let db = builder
             .with_db_cache_disabled()
             .with_expected_epoch(0)
             .build()

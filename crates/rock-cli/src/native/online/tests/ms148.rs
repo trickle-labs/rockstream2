@@ -10,6 +10,14 @@ async fn seed(
     path: &str,
     view: bool,
 ) -> Outcome<(Authority, Arc<InMemory>, State, Engine<'static>)> {
+    seed_with_compaction(path, view, false).await
+}
+
+async fn seed_with_compaction(
+    path: &str,
+    view: bool,
+    compact: bool,
+) -> Outcome<(Authority, Arc<InMemory>, State, Engine<'static>)> {
     static PROFILE: std::sync::OnceLock<(rock_algebra::Plan, [rock_meta::RelationSchema; 2])> =
         std::sync::OnceLock::new();
     let (plan, schemas) = PROFILE.get_or_init(|| crate::w1g_profile().unwrap());
@@ -21,7 +29,7 @@ async fn seed(
     };
     subscription::test_key();
     let store = Arc::new(InMemory::new());
-    let a = Authority::ms148_fixture(path, store.clone()).await?;
+    let a = Authority::ms148_fixture(path, store.clone(), compact).await?;
     let source = if path == DIRECT {
         direct::source_identity("test", NativeFormat::Ms147)
     } else {
@@ -305,6 +313,35 @@ async fn update(a: &Authority, s: &mut State, engine: &mut Engine<'_>, n: usize)
 }
 
 #[tokio::test]
+async fn startup_expiry_rechecks_ordinary_admission_after_reserved_cancellation() -> Outcome<()> {
+    use object_store::{ObjectStoreExt, path::Path};
+    for pressure in [false, true] {
+        let (a, store, mut s, _) = seed(PATH, false).await?;
+        assert_eq!(command(&a, &mut s, BUILD).await?["status"], "pending");
+        recover(&a, &mut s).await?;
+        crate::native::expire_before_ready(&a, &mut s).await?;
+        assert!(s.pending());
+        if pressure {
+            for id in 0..256 {
+                let key = Path::from(format!("{PATH}/compacted/{id:026}.sst"));
+                store.put(&key, vec![0].into()).await?;
+            }
+        }
+        s.age_pending_build();
+        let ready = crate::native::expire_before_ready(&a, &mut s).await;
+        assert_eq!(s.status()["reason"], "timeout");
+        check_wal(&store, 1025, 0, 1024).await?;
+        if pressure {
+            assert_eq!(ready.unwrap_err().to_string(), "storage pressure");
+        } else {
+            ready?;
+        }
+        a.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn physical_inventory_can_refuse_a_funded_build() -> Outcome<()> {
     use object_store::{ObjectStoreExt, path::Path};
     for objects in [26, 27] {
@@ -367,4 +404,82 @@ async fn tick_then_sealed_view_blocks_rebuild_until_subscriber_retires() -> Outc
     );
     check_wal(&store, 1_025, 0, 1_024).await?;
     close_full_l0(&a).await
+}
+
+#[tokio::test]
+async fn cold_ack_precedes_input_even_when_queued_hint_was_lost() -> Outcome<()> {
+    use std::time::{Duration, Instant};
+    for crash_lag in [2, 3] {
+        let (a, store, mut s, mut engine) = seed_with_compaction(PATH, false, true).await?;
+        let mut ends = Vec::new();
+        for i in 0..3 {
+            subscription::request(&a, &mut s, &format!("grant {i} 1 1")).await?;
+            let reply = subscription::request(&a, &mut s, &format!("sub {i} 0 1 register")).await?;
+            ends.push(super::delivery::pull_end(
+                &mut s,
+                i,
+                reply["token"].as_str().ok_or("snapshot")?,
+            )?);
+        }
+        let first = format!("sub 0 1 2 ack {}", ends[0]);
+        let lost = format!("sub 1 1 2 ack {}", ends[1]);
+        assert_eq!(
+            subscription::request(&a, &mut s, &lost).await?["status"],
+            "acked"
+        );
+        assert_eq!(command(&a, &mut s, BUILD).await?["status"], "pending");
+        let mut old = subscription::Turns::default();
+        assert_eq!(old.handle(&a, &mut s, &first).await?["status"], "pending");
+        for n in 0..crash_lag {
+            update(&a, &mut s, &mut engine, n).await?;
+        }
+        drop(old);
+        let mut turns = subscription::Turns::on_ready(&s);
+        if crash_lag == 2 {
+            assert!(turns.before_input(&a, &mut s).await?);
+            update(&a, &mut s, &mut engine, 2).await?;
+        }
+        assert!(
+            !turns.before_input(&a, &mut s).await?,
+            "cannot evict an unconfirmed Ack"
+        );
+        assert!(!s.pending());
+        let started = Instant::now();
+        assert!(turns.responding(started));
+        // The owner resumes late after settlement. An Ack could have
+        // arrived at 1,999 ms while the worker was off CPU.
+        assert!(!turns.after_settle(&s, true, started + Duration::from_millis(2001))?);
+        // Even if a poll immediately preceding the deadline sees no command,
+        // the owner owes another poll before advancing over a queued retry.
+        assert!(!turns.input_allowed(
+            &s,
+            started + Duration::from_millis(1900),
+            subscription::now()?
+        )?);
+        let rev = s.delivery_revision();
+        assert_eq!(turns.handle(&a, &mut s, &lost).await?["status"], "acked");
+        assert_eq!(rev, s.delivery_revision());
+        assert!(!turns.responding(started + Duration::from_secs(2)));
+        assert_eq!(turns.handle(&a, &mut s, &first).await?["status"], "acked");
+        let end = super::delivery::pull_end(&mut s, 0, &ends[0])?;
+        assert_eq!(
+            turns
+                .handle(&a, &mut s, &format!("sub 0 1 3 ack {end}"))
+                .await?["status"],
+            "acked"
+        );
+        assert!(!s.lag_three(0, subscription::now()?)?);
+        assert!(
+            !turns.before_input(&a, &mut s).await?,
+            "siblings retain independent opportunities"
+        );
+        assert!(turns.input_allowed(
+            &s,
+            Instant::now() + Duration::from_secs(2),
+            subscription::now()?
+        )?);
+        bounded("close", a.close()).await?;
+        recovery_tail::verify(store, PATH, &a.db.manifest()).await?;
+    }
+    Ok(())
 }

@@ -22,7 +22,7 @@ base = overlap.base
 
 
 class FaultBucket(native_silo.Bucket):
-    def __init__(self, port):
+    def __init__(self, *args, **kwargs):
         self.capture_lock = threading.Lock()
         self.records = []
         self.capture_overflow = False
@@ -31,7 +31,7 @@ class FaultBucket(native_silo.Bucket):
         self.persistent = False
         self.target = None
         self.done_admin = False
-        super().__init__(port)
+        super().__init__(*args, **kwargs)
 
     def arm_admin(self, mode):
         with self.capture_lock:

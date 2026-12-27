@@ -49,6 +49,11 @@ class Run(base.Run):
             self.snapshots[cut] = bench.expected_snapshot(self.sql, self.count())
         return cut
 
+    def check_pressure(self, ask, cut):
+        super().check_pressure(ask, cut)
+        for i in range(1, self.count()):
+            recovered_result(ask(f"r{i + 1}"), cut, self.snapshots[cut][i])
+
     @contextmanager
     def worker(self, mode, fault=None, exclusive=True, diagnostics=subprocess.PIPE,
                output=subprocess.PIPE):

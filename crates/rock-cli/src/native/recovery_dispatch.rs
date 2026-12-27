@@ -12,7 +12,7 @@ use slatedb_common::retry::NonRetryable;
 use std::{fmt::Debug, io, sync::Arc, time::Duration};
 
 // Match the Silo proxy's per-request and per-response ceilings.
-const BODY_BYTES: usize = 2 << 20;
+pub(super) const BODY_BYTES: usize = 2 << 20;
 
 pub(super) trait Charge: Debug + Send + Sync {
     fn charge(&self, put: Option<(&str, u64)>) -> bool;
@@ -35,7 +35,7 @@ pub(super) fn store(
     if port == 0
         && let Ok(store) = MEMORY.try_with(Arc::clone)
     {
-        return Ok(store);
+        return Ok(Arc::new(memory::Charged(store, charge)));
     }
     // A redirect or transport retry below the connector would bypass admission.
     let client = reqwest::Client::builder()
@@ -559,5 +559,86 @@ mod tests {
         assert!(!should_retry(&error));
         assert!(charge.denied.load(Ordering::SeqCst));
         assert!(store.list(None).try_next().await.is_err());
+    }
+}
+
+#[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+mod memory {
+    use super::*;
+    use futures_util::stream::BoxStream;
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+        Result as StoreResult, path::Path,
+    };
+    // Exercise PUT and inventory LIST accounting without pretending to measure HTTP retries or pagination.
+    #[derive(Debug)]
+    pub(super) struct Charged(pub Arc<dyn ObjectStore>, pub Arc<dyn Charge>);
+    impl std::fmt::Display for Charged {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("charged in-memory store")
+        }
+    }
+    #[async_trait]
+    impl ObjectStore for Charged {
+        async fn put_opts(
+            &self,
+            path: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> StoreResult<PutResult> {
+            let len = u64::try_from(payload.content_length()).unwrap();
+
+            if !self.1.charge(Some((path.as_ref(), len))) {
+                return Err(object_store::Error::NotSupported {
+                    source: "in-memory dispatch refused".into(),
+                });
+            }
+            let result = self.0.put_opts(path, payload, opts).await;
+            if result.is_ok() {
+                self.1.confirmed(len);
+            }
+            result
+        }
+        async fn put_multipart_opts(
+            &self,
+            path: &Path,
+            opts: PutMultipartOptions,
+        ) -> StoreResult<Box<dyn MultipartUpload>> {
+            panic!("unexpected multipart {path} {opts:?}");
+        }
+        async fn get_opts(&self, path: &Path, opts: GetOptions) -> StoreResult<GetResult> {
+            self.0.get_opts(path, opts).await
+        }
+        fn delete_stream(
+            &self,
+            paths: BoxStream<'static, StoreResult<Path>>,
+        ) -> BoxStream<'static, StoreResult<Path>> {
+            self.0.delete_stream(paths)
+        }
+        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StoreResult<ObjectMeta>> {
+            if prefix.is_none() && !self.1.charge(None) {
+                return Box::pin(futures_util::stream::once(async {
+                    Err(object_store::Error::NotSupported {
+                        source: "in-memory inventory refused".into(),
+                    })
+                }));
+            }
+            self.0.list(prefix)
+        }
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StoreResult<ListResult> {
+            self.0.list_with_delimiter(prefix).await
+        }
+        async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> StoreResult<()> {
+            self.0.copy_opts(from, to, opts).await
+        }
+        async fn rename_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            opts: RenameOptions,
+        ) -> StoreResult<()> {
+            self.0.rename_opts(from, to, opts).await
+        }
     }
 }

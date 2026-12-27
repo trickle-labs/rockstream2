@@ -130,6 +130,8 @@ impl Default for Counters {
     }
 }
 
+const MS147_CONSTRUCTION: usize = super::MS147_RECOVERY_WORK - 210_773_846;
+
 impl Counters {
     pub(super) fn with_work_budget(work_budget: usize) -> Self {
         Self {
@@ -156,6 +158,41 @@ impl Counters {
             self.replacement_work_remaining = Some(limit);
             self.replacement_work_budget = Some(limit);
         }
+    }
+
+    // INV-07. Require the complete command and exactly the startup debits. Hold
+    // the retry floor outside spendable work without reporting it as execution.
+    pub(super) fn protect_ms147_recovery(&mut self) -> Result<(), &'static str> {
+        // Activation (including cleanup), delivery turn and both engine initializations.
+        const FIXED: usize = 336_268_646 + super::subscription::TURN_WORK + 364;
+        if self.replacement_work_budget != Some(super::MS147_RECOVERY_WORK)
+            || self.replacement_work_remaining != Some(super::MS147_RECOVERY_WORK - FIXED)
+        {
+            return Err("MS-147 recovery allocation");
+        }
+        self.replacement_work_budget = Some(MS147_CONSTRUCTION);
+        self.replacement_work_remaining = Some(MS147_CONSTRUCTION - FIXED);
+        Ok(())
+    }
+
+    // Canonical metered continuation from evidence/ms148/prefix.md. The
+    // verifier and hydration still debit actual work against this same balance.
+    pub(super) fn check_ms147_continuation(&self, drain: bool) -> Result<(), &'static str> {
+        const RESTORE: usize = 27_864_636 + 2 * 198_861_728;
+        const DRAIN_VERIFY: usize = 248_265_744;
+        let required = if drain {
+            RESTORE + DRAIN_VERIFY
+        } else {
+            RESTORE
+        };
+        if self.replacement_work_budget != Some(MS147_CONSTRUCTION)
+            || self
+                .replacement_work_remaining
+                .is_none_or(|left| left < required)
+        {
+            return Err("MS-147 recovery continuation");
+        }
+        Ok(())
     }
 
     pub fn begin_hydration(&mut self) {
@@ -391,6 +428,43 @@ impl Counters {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ms147_recovery_requires_one_active_command_and_preserves_the_retry_floor() {
+        let mut counts = Counters::with_work_budget(2_000_000_000);
+        assert!(counts.protect_ms147_recovery().is_err());
+        assert!(counts.check_ms147_continuation(false).is_err());
+        for (budget, spent) in [
+            (2_000_000_000, 339_269_009),
+            (2_000_000_000, 339_269_011),
+            (4_000_000_000, 339_269_010),
+            (1_999_999_999, 339_269_010),
+        ] {
+            let mut counts = Counters::with_work_budget(budget);
+            counts.begin_work();
+            counts.charge_work(spent).unwrap();
+            assert!(counts.protect_ms147_recovery().is_err());
+            assert_eq!(counts.work_spent(), spent);
+        }
+        for (drain, needed) in [(false, 425_588_092), (true, 673_853_836)] {
+            let mut counts = Counters::with_work_budget(2_000_000_000);
+            counts.begin_work();
+            counts.charge_work(339_269_010).unwrap();
+            assert!(counts.check_ms147_continuation(drain).is_err());
+            counts.protect_ms147_recovery().unwrap();
+            assert_eq!(counts.work_spent(), 339_269_010);
+            counts.begin_work();
+            assert!(counts.protect_ms147_recovery().is_err());
+            assert_eq!(counts.work_limit(), 1_449_957_144);
+            counts.charge_work(1_449_957_144 - needed).unwrap();
+            counts.check_ms147_continuation(drain).unwrap();
+            counts.charge_work(1).unwrap();
+            assert!(counts.check_ms147_continuation(drain).is_err());
+            counts.charge_work(needed - 1).unwrap();
+            assert_eq!(counts.work_spent(), 1_789_226_154);
+            assert!(counts.charge_work(1).is_err());
+        }
+    }
 
     #[test]
     fn map_counts_are_checked_and_uninstrumented_counts_are_explicit() {

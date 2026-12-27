@@ -2191,6 +2191,70 @@ impl Budget {
         })
     }
 
+    // INV-07. An automatic launch must leave a paid interruption and the selected successor.
+    pub(super) fn check_automatic(
+        &self,
+        inventory: Cost,
+        files: usize,
+        drain: bool,
+        gap: u64,
+        versions_left: usize,
+    ) -> Outcome<()> {
+        let ledger = self.ledger.lock().map_err(|_| "storage accounting")?;
+        let mut ids = ledger.ids.ok_or("missing online identifiers")?;
+        let required = if drain {
+            if files > 66 {
+                // First High owes six grants even where the older standalone guard checks five.
+                let reserve = match gap {
+                    0 => HIGH_DRAIN_RESERVE,
+                    1 => HIGH_DRAIN_RESERVE.sub(RECOVERY).ok_or("High reserve")?,
+                    _ => return Err("explicit recovery required".into()),
+                };
+                if !inventory.fits(reserve, u64::MAX) {
+                    return Err("explicit recovery required".into());
+                }
+            }
+            IdDemand::drain_step().mul(2)?
+        } else {
+            // An ownerless stock fence and a complete stock round, including cancellation,
+            // six possible Snapshot/Tail acknowledgements and the first data WAL.
+            let reserve = HEADROOM
+                .add(RECOVERY)
+                .and_then(|c| c.add(RECOVERY))
+                .ok_or("stock reserve")?;
+            use super::recovery_tail::{MS147_MAX_BATCH_ROWS, MS147_MAX_ORDINARY_DATA_VERSIONS};
+            const ACKS: usize = 3 * 2;
+            const VERSIONS: usize =
+                super::state::MS147_SOURCE_ROWS + 1 + ACKS + MS147_MAX_ORDINARY_DATA_VERSIONS;
+            // Low stage adds one more sequence row for the owner.
+            const _: () = assert!(VERSIONS <= MS147_MAX_BATCH_ROWS);
+            if files > 62 || versions_left < VERSIONS || !inventory.fits(reserve, u64::MAX) {
+                return Err("explicit recovery required".into());
+            }
+            let stock = IdDemand::low_stage(MS147_MAX_BATCH_ROWS, 1, 0)?;
+            stock.plus(IdDemand::ownerless_fence())?.plus(IdDemand {
+                wal_ids: 1 + u64::try_from(ACKS)?,
+                ..IdDemand::default()
+            })?
+        };
+        for (counter, amount) in [
+            (IdCounter::ManifestRevision, required.manifest_revisions),
+            (
+                IdCounter::CompactionsRevision,
+                required.compactions_revisions,
+            ),
+            (IdCounter::WriterEpoch, required.writer_epochs),
+            (IdCounter::CompactorEpoch, required.compactor_epochs),
+            (IdCounter::SequenceRows, required.sequence_rows),
+            (IdCounter::WalId, required.wal_ids),
+            (IdCounter::SortedRunId, required.sorted_run_ids),
+        ] {
+            ids.take(counter, amount)
+                .ok_or("explicit recovery required")?;
+        }
+        Ok(())
+    }
+
     // Snapshot BEFORE starting LIST. Concurrent PUTs can appear in both terms,
     // but can never fall between them. Aborted and ambiguous PUTs stay charged.
     pub fn before_list(&self) -> Outcome<Cost> {
@@ -2303,6 +2367,12 @@ impl Budget {
         let online = super::online_prefix(&ledger.prefix);
         if online && effective.pressure() && replay.is_none() {
             return Err("storage pressure".into());
+        }
+        if next.is_some() && ledger.prefix.starts_with("ms147-v1/") {
+            // Only the serialized owner can append. Probe both ID limits here and debit at dispatch.
+            let mut ids = ledger.ids.ok_or("missing online identifiers")?;
+            ids.take(IdCounter::WalId, 1)
+                .ok_or("MS-147 WAL identifier reserve")?;
         }
         if let Some(replay) = replay {
             if !online {
@@ -2974,6 +3044,162 @@ mod tests {
             IdDemand::low_for_tail(rows, LOW_AFTER_DRAIN_TAIL)?,
             from_high
         );
+        Ok(())
+    }
+
+    #[test]
+    fn ms148_automatic_grant_protects_every_counter_and_successor() -> Outcome<()> {
+        use IdCounter::*;
+        let budget = Budget::new("ms147-v1/test");
+        let stock = IdSpend {
+            manifest: 246,
+            compactions: 219,
+            writer_epoch: 4,
+            compactor_epoch: 2,
+            sequence: 1_186,
+            wal: 11,
+            sorted_run: 223,
+        };
+        let drains = IdSpend {
+            manifest: 124,
+            compactions: 108,
+            writer_epoch: 2,
+            compactor_epoch: 2,
+            sequence: 2,
+            wal: 2,
+            sorted_run: 112,
+        };
+        for (spendable, drain, files) in [(stock, false, 62), (drains, true, 68)] {
+            let exact = IdLedger {
+                remaining: spendable,
+                spendable,
+                successor: None,
+            };
+            let check = |candidate| {
+                budget.ledger.lock().unwrap().ids = Some(candidate);
+                budget.check_automatic(Cost::default(), files, drain, 0, 1_160)
+            };
+            check(exact)?;
+            assert_eq!(
+                budget.ledger.lock().unwrap().ids.unwrap().spendable,
+                spendable
+            );
+            for axis in [
+                ManifestRevision,
+                CompactionsRevision,
+                WriterEpoch,
+                CompactorEpoch,
+                SequenceRows,
+                WalId,
+                SortedRunId,
+            ] {
+                let mut short = exact;
+                short.take(axis, 1).unwrap();
+                assert!(
+                    check(IdLedger {
+                        spendable: short.spendable,
+                        ..exact
+                    })
+                    .is_err()
+                );
+                // Full local grant, but one required durable ID belongs to the successor.
+                let mut protected = IdSpend::default();
+                *match axis {
+                    ManifestRevision => &mut protected.manifest,
+                    CompactionsRevision => &mut protected.compactions,
+                    WriterEpoch => &mut protected.writer_epoch,
+                    CompactorEpoch => &mut protected.compactor_epoch,
+                    SequenceRows => &mut protected.sequence,
+                    WalId => &mut protected.wal,
+                    SortedRunId => &mut protected.sorted_run,
+                } = 1;
+                assert!(
+                    check(IdLedger {
+                        successor: Some(protected),
+                        ..exact
+                    })
+                    .is_err()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ms148_automatic_grant_preserves_physical_retry() -> Outcome<()> {
+        let budget = Budget::new("ms147-v1/test");
+        budget.attach_ids(
+            IdHighwater::new(0, 0, 0, 0, 0, 0, 0),
+            IdDemand::fresh(1_185)?,
+        )?;
+        let stock = Cost {
+            objects: 127,
+            bytes: 10_485_759,
+        };
+        budget.check_automatic(stock, 62, false, 0, 1_160)?;
+        assert!(budget.check_automatic(stock, 62, false, 0, 1_159).is_err());
+        assert!(budget.check_automatic(stock, 63, false, 0, 1_160).is_err());
+        for (files, gap, objects, bytes) in [(67, 0, 257, 19_398_655), (68, 1, 321, 23_592_959)] {
+            let check = |objects, bytes| {
+                budget.check_automatic(Cost { objects, bytes }, files, true, gap, 0)
+            };
+            check(objects, bytes)?;
+            assert!(check(objects + 1, bytes).is_err());
+            assert!(check(objects, bytes + 1).is_err());
+        }
+        assert!(
+            budget
+                .check_automatic(Cost::default(), 67, true, 2, 0)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ms148_pending_cancellation_cannot_spend_the_next_wal_twice() -> Outcome<()> {
+        use super::super::recovery_tail::{Continuation::Low, MS147_MAX_BATCH_ROWS};
+        // Low/1264 has 111 WAL IDs, of which 108 must survive for Low/1080.
+        let current = IdDemand::low_for_tail_with_cleanup(MS147_MAX_BATCH_ROWS, 1264, false)?;
+        assert_eq!(current.wal_ids, 111);
+        for extra in 0..=1 {
+            let control = Budget::new("ms147-v1/test");
+            let last = u64::MAX - 128 - 111 - extra;
+            control.attach_ids(IdHighwater::new(0, 0, 0, 0, 0, last, 0), current)?;
+            let empty = Cost::default();
+            let writer = control.activate_transition(
+                empty,
+                last,
+                false,
+                u64::MAX,
+                0,
+                false,
+                Low,
+                Low,
+                1264,
+            )?;
+            assert_eq!(writer.ready_tail()?, 1080);
+            let wal = |n: u64| format!("ms147-v1/test/wal/{:020}.sst", last + n);
+            writer.reserve_builder()?;
+            assert!(writer.charge(Some((&wal(1), 0))));
+            writer.reserve_sequence_rows(1)?;
+            assert!(writer.charge(Some((&wal(2), 216))));
+            assert!(!writer.refresh_pending(empty, empty, last + 3, 2)?);
+            writer.reserve_sequence_rows(1025)?;
+            assert!(writer.charge(Some((&wal(3), 84_736))));
+            let next = writer.refresh(empty, empty, Some(last + 4));
+            if extra == 0 {
+                assert_eq!(
+                    next.unwrap_err().to_string(),
+                    "MS-147 WAL identifier reserve"
+                );
+                // No append was granted. Monitoring and normal close are still possible.
+                writer.refresh(empty, empty, None)?;
+            } else {
+                next?;
+                assert!(writer.charge(Some((&wal(4), 100))));
+            }
+            writer.check()?;
+        }
         Ok(())
     }
 
