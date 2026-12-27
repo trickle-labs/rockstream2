@@ -34,17 +34,31 @@ RESULTS = (
 )
 
 
-def expected(sql, index):
-    """Execute the independent SQL definition and return sorted typed rows."""
+def _expected_query(index):
     query = RESULTS[index]
     fields = ("region, n, (amount * 100)::numeric(30,0)::text",
               "region, n", "region, (amount * 100)::numeric(30,0)::text",
               "region, n", "region, (amount * 100)::numeric(30,0)::text")[index]
     aliases = ("region,n,amount", "region,n", "region,amount", "region,n", "region,amount")[index]
-    return json.loads(sql(f"""
+    return f"""
         SELECT coalesce(json_agg(json_build_array({fields}) ORDER BY region), '[]')
         FROM ({query}) AS expected({aliases})
-    """))
+    """
+
+
+def expected(sql, index):
+    """Execute the independent SQL definition and return sorted typed rows."""
+    return json.loads(sql(_expected_query(index)))
+
+
+def expected_snapshot(sql, count):
+    """Read all selected PostgreSQL results at one statement snapshot."""
+    queries = ", ".join(f"({_expected_query(i)})" for i in range(count))
+    snapshot = json.loads(sql(f"SELECT json_build_array({queries})"))
+    if (not isinstance(snapshot, list) or len(snapshot) != count
+            or any(not isinstance(rows, list) for rows in snapshot)):
+        raise AssertionError(f"expected {count} PostgreSQL result arrays")
+    return snapshot
 
 
 def delta(before, after):

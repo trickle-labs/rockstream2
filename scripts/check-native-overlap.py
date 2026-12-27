@@ -39,16 +39,14 @@ class Run(base.Run):
 
     def seed(self):
         cut = super().seed()
-        self.snapshots = {cut: [bench.expected(self.sql, i) for i in range(self.count())]}
+        self.snapshots = {cut: bench.expected_snapshot(self.sql, self.count())}
         self.cache_snapshots = True
         return cut
 
     def change(self, dml):
-        if self.cache_snapshots:
-            self.snapshots[self.cuts[-1]] = [bench.expected(self.sql, i) for i in range(self.count())]
         cut = super().change(dml)
         if self.cache_snapshots:
-            self.snapshots[cut] = [bench.expected(self.sql, i) for i in range(self.count())]
+            self.snapshots[cut] = bench.expected_snapshot(self.sql, self.count())
         return cut
 
     @contextmanager
@@ -80,6 +78,7 @@ class Run(base.Run):
     def inspect(self, expected, stale=False):
         sales, orders = expected
         cut = sales["cut"]
+        snapshot = self.snapshots[cut]
         with self.worker("inspect-stale" if stale else "inspect") as child:
             result = json.loads(inspection_line(child.stdout))
             base.equal(child.wait(timeout=20), 0)
@@ -87,9 +86,8 @@ class Run(base.Run):
         base.equal(result["cut"], cut)
         base.equal(result["source"], self.source)
         base.equal(result["sequence"], self.cuts.index(cut) + 1)
-        if cut in self.snapshots:
-            for i in range(1, self.count()):
-                recovered_result(result[f"r{i + 1}"], cut, self.snapshots[cut][i])
+        for i in range(self.count()):
+            recovered_result(result["sales" if i == 0 else f"r{i + 1}"], cut, snapshot[i])
         base.equal(result["orders"], orders if stale or orders["failed"] is None
                    else {"error": "quarantined"})
         self.drain()
