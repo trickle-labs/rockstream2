@@ -617,6 +617,11 @@ impl<'a> CountEngine<'a> {
         }
     }
 
+    pub(super) fn result_indexed(&self) -> bool {
+        const { assert!(RESULT_NODE >= size_of::<(Row, i64)>()) };
+        self.collapsing
+    }
+
     /// Complete current COUNT/SUM result state, independent of the last delta.
     /// AVG uses a distinct representation and has no row view here.
     pub fn current_results(&self) -> Result<Vec<(Row, i64)>, Error> {

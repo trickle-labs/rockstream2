@@ -311,16 +311,234 @@ fn result_row_count_tracks_distinct_rows_after_projection() {
             &schemas,
         );
         let mut engine = JoinCountEngine::new(&plan, limits).unwrap();
-        let (left, right) =
+        let (mut left, mut right) =
             source_changes(&input, &schemas, engine.sources(), limits.input_rows).unwrap();
         assert_eq!(engine.result_row_count(), before);
+        let slot = size_of::<(Row, i64)>() + size_of::<Value>();
+        let initial = before * slot;
+        assert_eq!(unindexed_bytes(0, &engine), Some(initial));
         engine.apply(Epoch(0), &left, &right).unwrap();
         assert_eq!(engine.result_row_count(), after);
+        let populated = unindexed_bytes(initial, &engine).unwrap();
         if before == 0 && after == 1 {
             let count = Row::new(plan.schema(), vec![Value::BigInt(1)]).unwrap();
             assert_eq!(engine.current_results().unwrap(), [(count, 2)]);
+            assert_eq!(populated, 0);
+        } else if after == 2 {
+            assert_eq!(
+                populated,
+                2 * (slot + 2 * size_of::<Value>() + "unrelated-0".len())
+            );
+        } else {
+            assert_eq!(populated, slot);
         }
         engine.apply(Epoch(1), &Vec::new(), &Vec::new()).unwrap();
         assert_eq!(engine.result_row_count(), after);
+        assert_eq!(unindexed_bytes(populated, &engine), Some(populated));
+        for (_, weight) in left.iter_mut().chain(&mut right) {
+            *weight = -*weight;
+        }
+        engine.apply(Epoch(2), &left, &right).unwrap();
+        assert_eq!(engine.result_row_count(), before);
+        assert_eq!(unindexed_bytes(populated, &engine), Some(initial));
+    }
+}
+
+#[test]
+fn exact_fit_fold_preserves_six_rows_and_releases_retracted_bytes() {
+    let schema = Schema::new(vec![field(100, "value", LogicalType::BigInt)]).unwrap();
+    let rows: WeightedRows = (0..6)
+        .map(|n| (Row::new(&schema, vec![Value::BigInt(n)]).unwrap(), 1))
+        .collect();
+    let unit = size_of::<(Row, i64)>() + size_of::<Value>();
+    let fold = |limit| apply_result_delta(rows[..4].to_vec(), rows[4..].to_vec(), 8, limit);
+    assert!(matches!(
+        fold(6 * unit - 1),
+        Err(RuntimeError::ResourceLimit)
+    ));
+    let complete = fold(6 * unit).unwrap();
+    assert_eq!(complete, rows);
+    let first = rows[0].0.clone();
+    let second = rows[1].0.clone();
+    let delta = vec![(first.clone(), -1), (second.clone(), 2)];
+    let remaining = apply_result_delta(complete, delta, 5, 5 * unit).unwrap();
+    assert_eq!(remaining[0], (second, 3));
+    assert_eq!(&remaining[1..], &rows[2..]);
+    assert!(matches!(
+        apply_result_delta(remaining, vec![(first, -1)], 8, 8 * unit),
+        Err(RuntimeError::Corrupt)
+    ));
+}
+
+#[tokio::test]
+async fn accumulated_bytes_bound_coupled_publication_and_legacy_replay() {
+    const WIDTH: usize = 1024;
+    const EXACT: usize = 8 * (size_of::<(Row, i64)>() + 33 * size_of::<Value>() + 32 * WIDTH);
+    const GROUP: PublicationGroupId = COUPLED_QUARANTINE_GROUP;
+    use rock_algebra::{Expr, Node, Projection};
+    let (_, schemas) = plans();
+    let small = count_plan(&schemas);
+    let count = match small.node() {
+        Node::Project { input, .. } => input.as_ref(),
+        _ => &small,
+    };
+    assert!(matches!(count.node(), Node::Count { .. }));
+    let plan = Plan::project(
+        count.clone(),
+        (0..=32)
+            .map(|i| Projection {
+                id: FieldId(100 + i),
+                name: format!("field{i}"),
+                expr: Expr::Column(count.schema().fields()[usize::from(i == 32)].id),
+            })
+            .collect(),
+    )
+    .unwrap();
+    let (mut durable, mut limits) = runtime_limits();
+    durable.max_input_segments = 10;
+    limits.max_snapshot_bytes = 128 << 10;
+    durable.max_segment_bytes = limits.max_snapshot_bytes;
+    let members = |bytes| {
+        coupled_quarantine_views(
+            &small,
+            &plan,
+            EngineLimits {
+                output_rows: 8,
+                bytes,
+                ..limits.engine
+            },
+            limits.engine,
+        )
+    };
+    let (mut input, _, _) = unrelated_populated_groups(fence(1), &schemas, 8);
+    let mut customers = std::mem::take(&mut input.changes);
+    let orders = customers.split_off(8);
+    let mut history = Vec::new();
+    for (i, (mut c, o)) in customers.into_iter().zip(orders).enumerate() {
+        let id = 10_000 + i as i64;
+        c.after = Some(
+            Row::new(
+                &schemas[0].image,
+                vec![Value::BigInt(id), Value::Text(format!("{i:0WIDTH$}"))],
+            )
+            .unwrap(),
+        );
+        input.changes = vec![c, o];
+        input.identity.sequence = Sequence(i as u64 + 1);
+        history.push(input.clone());
+    }
+    input.changes.clear();
+    input.identity.sequence = Sequence(9);
+    history.push(input.clone());
+    for (initial, reopened) in [(EXACT - 1, EXACT - 1), (EXACT, EXACT), (EXACT, EXACT - 1)] {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let open = |owner, bytes| {
+            let store = store.clone();
+            let schemas = schemas.clone();
+            let views = members(bytes);
+            async move {
+                DurableJoinCount::open_views(
+                    store,
+                    Path::from("metadata/root"),
+                    scope(),
+                    fence(owner),
+                    durable,
+                    limits,
+                    schemas,
+                    &views,
+                )
+                .await
+            }
+        };
+        let mut runtime = open(1, initial).await.unwrap();
+        runtime
+            .register_generation(CLIENT, GENERATION)
+            .await
+            .unwrap();
+        for tx in &history {
+            let upper = Epoch(tx.identity.sequence.0);
+            let token = publish_healthy(&mut runtime, tx.clone()).await;
+            let pin = runtime
+                .wait_for_view_publication(GROUP, COUPLED_GOOD_VIEW, token)
+                .await;
+            if initial < EXACT && upper >= Epoch(8) {
+                assert!(matches!(
+                    pin,
+                    Err(RuntimeError::ViewQuarantined {
+                        published_upper: Epoch(7),
+                        ..
+                    })
+                ));
+            } else {
+                pin.unwrap();
+            }
+        }
+        let published = if initial == EXACT { Epoch(9) } else { Epoch(7) };
+        let last = runtime
+            .admission
+            .group_publications(GROUP)
+            .last()
+            .unwrap()
+            .clone();
+        assert_eq!(last.upper, published);
+        drop(runtime);
+        let mut runtime = open(2, reopened).await.unwrap();
+        let mut next = input.clone();
+        next.fence = fence(2);
+        next.identity.sequence = Sequence(10);
+        let token = publish_healthy(&mut runtime, next).await;
+        let result = runtime
+            .wait_for_view_publication(GROUP, COUPLED_BAD_VIEW, token)
+            .await;
+        if reopened == EXACT {
+            assert_eq!(result.unwrap().read().await.unwrap().rows.len(), 8);
+        } else {
+            assert!(
+                matches!(result, Err(RuntimeError::ViewQuarantined {published_upper, quarantine}) if published_upper==published && quarantine.code==QuarantineCode::ResourceLimit)
+            );
+            assert_eq!(
+                runtime
+                    .status_for(GROUP)
+                    .unwrap()
+                    .quarantine
+                    .unwrap()
+                    .replay_state,
+                rock_meta::ReplayState::BackfillRequired
+            );
+        }
+        drop(runtime);
+        let runtime = open(3, reopened).await.unwrap();
+        let good = runtime.pin_cut(Epoch(10)).unwrap().read().await.unwrap();
+        assert_eq!(
+            observed_counts(&good),
+            (0..8).map(|i| (format!("{i:0WIDTH$}"), 1)).collect()
+        );
+        let rows = runtime
+            .pin_view_cut(GROUP, COUPLED_BAD_VIEW, published)
+            .unwrap()
+            .read()
+            .await;
+        if initial != reopened {
+            // A legacy writer published a too-large eighth cut and an empty ninth delta.
+            assert!(matches!(rows, Err(RuntimeError::ResourceLimit)));
+            assert_eq!(runtime.admission.group_replay_floor(GROUP).unwrap(), None);
+            pending::write_stage(&runtime.views[&GROUP].db, &last.snapshot_key, b"different").await;
+            drop(runtime);
+            assert!(matches!(
+                open(4, reopened).await,
+                Err(RuntimeError::Corrupt)
+            ));
+        } else {
+            let rows = rows.unwrap().rows;
+            assert_eq!(rows.len(), if initial == EXACT { 8 } else { 7 });
+            for (i, (row, weight)) in rows.iter().enumerate() {
+                assert_eq!(*weight, 1);
+                assert_eq!(
+                    &row.values()[..32],
+                    vec![Value::Text(format!("{i:0WIDTH$}")); 32]
+                );
+                assert_eq!(row.values()[32], Value::BigInt(1));
+            }
+        }
     }
 }
