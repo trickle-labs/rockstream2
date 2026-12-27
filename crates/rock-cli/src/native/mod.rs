@@ -900,8 +900,12 @@ fn snapshot_gate(phase: cdc::SnapshotPhase) -> Result<()> {
         let fault = env::var("ROCKSTREAM_NATIVE_FAULT").unwrap_or_default();
         let site = match (fault.as_str(), phase) {
             ("snapshot", SnapshotPhase::CustomerScanComplete) => Some("snapshot"),
-            ("handoff-after", SnapshotPhase::SnapshotComplete) => Some("handoff-after-final-scan"),
-            ("handoff-after", SnapshotPhase::StreamStarted) => Some("handoff-after-stream-start"),
+            ("handoff" | "handoff-after", SnapshotPhase::SnapshotComplete) => {
+                Some("handoff-after-final-scan")
+            }
+            ("handoff" | "handoff-after", SnapshotPhase::StreamStarted) => {
+                Some("handoff-after-stream-start")
+            }
             _ => None,
         };
         if let Some(site) = site {

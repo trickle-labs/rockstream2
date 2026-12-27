@@ -896,7 +896,9 @@ pub(super) struct Source {
 }
 pub(super) enum SnapshotPhase {
     CustomerScanComplete,
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
     SnapshotComplete,
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
     StreamStarted,
 }
 
@@ -1001,8 +1003,10 @@ impl Source {
         let orders = setup.sql.query(&orders_sql)?;
         append_snapshot_for_format(&mut tx, 1, orders, format)?;
         setup.sql.query("COMMIT")?;
+        #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
         pause(SnapshotPhase::SnapshotComplete)?;
         let src = setup.stream(id.clone(), base, base, version)?;
+        #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
         pause(SnapshotPhase::StreamStarted)?;
         Ok((src, tx, id))
     }
