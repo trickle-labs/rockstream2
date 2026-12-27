@@ -146,3 +146,6 @@ This guard covers the listed debits only. The [completion gaps](#metered-subtota
 remain open, including the unpriced work after the last restore debit. Keeping
 the meter active does not account for a call that never charges it. No change
 to physical grants, storage format, publication or automatic launch authority.
+
+[Work by route](funding.md) reconciles the Sales record width, repeated
+validation and storage visits, protected amounts and remaining obligations.
