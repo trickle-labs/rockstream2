@@ -1114,7 +1114,7 @@ fn check_constants(plan: &Plan, check_targets: bool) -> Result<(), BindError> {
         Node::Project { input, expressions } => {
             if check_targets {
                 for projection in expressions {
-                    constant_bigint(&projection.expr)?;
+                    constant_bigint(&projection.expr, input)?;
                 }
             }
             input
@@ -1122,45 +1122,83 @@ fn check_constants(plan: &Plan, check_targets: bool) -> Result<(), BindError> {
         Node::Filter {
             input,
             predicate: expr,
-        }
-        | Node::Count {
-            input,
-            expr: Some(expr),
-            ..
-        }
-        | Node::SumBigInt { input, expr, .. }
-        | Node::AvgBigInt { input, expr, .. } => {
-            constant_bigint(expr)?;
+        } => {
+            constant_bigint(expr, input)?;
             input
         }
-        Node::OrderedAggregates { input, slots, .. } => {
+        Node::Count {
+            input,
+            groups,
+            expr,
+            ..
+        } => {
+            constant_groups(groups, input)?;
+            if let Some(expr) = expr {
+                constant_bigint(expr, input)?;
+            }
+            input
+        }
+        Node::SumBigInt {
+            input,
+            groups,
+            expr,
+        }
+        | Node::AvgBigInt {
+            input,
+            groups,
+            expr,
+        } => {
+            constant_groups(groups, input)?;
+            constant_bigint(expr, input)?;
+            input
+        }
+        Node::OrderedAggregates {
+            input,
+            groups,
+            slots,
+            ..
+        } => {
+            constant_groups(groups, input)?;
             for slot in slots {
-                if let AggregateSlot::CountExpr { expr, .. } = slot {
-                    constant_bigint(expr)?;
+                match slot {
+                    AggregateSlot::Count { field, .. }
+                    | AggregateSlot::SumInteger { field, .. }
+                    | AggregateSlot::SumDecimal { field, .. }
+                    | AggregateSlot::AvgDecimal { field, .. }
+                    | AggregateSlot::AvgInteger { field, .. } => {
+                        constant_bigint(&Expr::Column(*field), input)?;
+                    }
+                    AggregateSlot::CountExpr { expr, .. } => {
+                        constant_bigint(expr, input)?;
+                    }
+                    AggregateSlot::CountStar { .. } => {}
                 }
             }
             input
         }
-        Node::Count {
-            input, expr: None, ..
+        Node::CountSumDecimal { input, groups, .. }
+        | Node::SumDecimal { input, groups, .. }
+        | Node::AvgDecimal { input, groups, .. } => {
+            constant_groups(groups, input)?;
+            input
         }
-        | Node::CountSumDecimal { input, .. }
-        | Node::SumDecimal { input, .. }
-        | Node::AvgDecimal { input, .. } => input,
     };
     check_constants(input, false)
 }
 
 // PostgreSQL can fail on constant arithmetic even at Q(empty). Check both
 // operands for overflowing subtrees without reassociating additions across
-// columns or changing the plan. One walk per token-bounded expression.
-fn constant_bigint(expr: &Expr) -> Result<Option<i64>, BindError> {
+// columns or changing the plan.
+fn constant_bigint(expr: &Expr, input: &Plan) -> Result<Option<i64>, BindError> {
     match expr {
         Expr::Literal {
             value: Value::BigInt(n),
             ..
         } => Ok(Some(*n)),
-        Expr::Add(left, right) => match (constant_bigint(left)?, constant_bigint(right)?) {
+        Expr::Add(left, right) => match (
+            constant_bigint(left, input)?,
+            constant_bigint(right, input)?,
+        ) {
             (Some(a), Some(b)) => a
                 .checked_add(b)
                 .map(Some)
@@ -1168,12 +1206,42 @@ fn constant_bigint(expr: &Expr) -> Result<Option<i64>, BindError> {
             _ => Ok(None),
         },
         Expr::Equal(left, right) | Expr::Greater(left, right) => {
-            constant_bigint(left)?;
-            constant_bigint(right)?;
+            constant_bigint(left, input)?;
+            constant_bigint(right, input)?;
             Ok(None)
         }
-        Expr::Column(_) | Expr::CastDecimal { .. } | Expr::Literal { .. } => Ok(None),
+        Expr::Column(id) => constant_column(*id, input),
+        Expr::CastDecimal { .. } | Expr::Literal { .. } => Ok(None),
     }
+}
+
+fn constant_column(id: FieldId, plan: &Plan) -> Result<Option<i64>, BindError> {
+    match plan.node() {
+        Node::Project { input, expressions } => expressions
+            .iter()
+            .find(|projection| projection.id == id)
+            .map_or(Ok(None), |projection| {
+                constant_bigint(&projection.expr, input)
+            }),
+        Node::Filter { input, .. } => constant_column(id, input),
+        Node::Source(_)
+        | Node::InnerJoin { .. }
+        | Node::UnionAll { .. }
+        | Node::Count { .. }
+        | Node::SumBigInt { .. }
+        | Node::AvgBigInt { .. }
+        | Node::AvgDecimal { .. }
+        | Node::SumDecimal { .. }
+        | Node::CountSumDecimal { .. }
+        | Node::OrderedAggregates { .. } => Ok(None),
+    }
+}
+
+fn constant_groups(groups: &[FieldId], input: &Plan) -> Result<(), BindError> {
+    for group in groups {
+        constant_bigint(&Expr::Column(*group), input)?;
+    }
+    Ok(())
 }
 
 fn expression(
