@@ -181,10 +181,9 @@ class FakeRun(SourceRun):
         return value
 
     def expired_result(self, slot):
-        now = self.clock.now_ms
         last = slot['cursor'] if slot['acknowledged'] else None
         return {'error': 'RS_CURSOR_EXPIRED', 'sqlstate': '55000', 'last': last,
-                'earliest': self.history[0]['sequence'], 'resnapshot': True}
+                'earliest': self.sequence, 'resnapshot': True}
 
     def is_expired(self, slot):
         if slot['status'] == 'Expired':
@@ -214,9 +213,12 @@ class FakeRun(SourceRun):
             return self.app_error('invalid identity')
         expired = self.is_expired(slot)
         if expired and (action != 'Register' or retry):
-            return self.expired_result(slot)
+            result = self.expired_result(slot)
+            if operation == 'status':
+                result.update(generation=slot['generation'], request=slot['request'])
+            return result
         if operation == 'status':
-            return {'status': 'Expired' if expired else slot['status'],
+            return {'status': slot['status'],
                     'generation': slot['generation'], 'request': slot['request'],
                     'last': slot['cursor'] if slot['acknowledged'] else None}
         if operation == 'pull':
@@ -492,6 +494,17 @@ class FaultScheduleTests(unittest.TestCase):
             return result
         with patch.object(FakeRun, 'app', forget):
             with self.assertRaises(AssertionError):
+                self.run_case('expiry-renew-replay')
+
+    def test_expired_status_must_identify_the_last_request(self):
+        original = FakeRun.app
+        def lose_request(run, words):
+            result = original(run, words)
+            if words[5] == 'status' and result.get('error') == 'RS_CURSOR_EXPIRED':
+                result.pop('request')
+            return result
+        with patch.object(FakeRun, 'app', lose_request):
+            with self.assertRaisesRegex(AssertionError, 'expiry response'):
                 self.run_case('expiry-renew-replay')
 
     def test_renewal_replay_expiry_and_resnapshot(self):

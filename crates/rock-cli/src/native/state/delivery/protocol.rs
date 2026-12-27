@@ -235,10 +235,18 @@ impl State {
         }
         let expired = old.status == Status::Expired || old.live() && old.expired(ms);
         if expired && (action != Action::Register || retry) {
-            return Ok((
-                json!({"error":"RS_CURSOR_EXPIRED","sqlstate":"55000","last":old.acknowledged.then_some(old.cursor),"earliest":d.history.first().map(|v|v.delivery_sequence),"resnapshot":true}),
-                false,
-            ));
+            let mut result = json!({
+                "error": "RS_CURSOR_EXPIRED", "sqlstate": "55000",
+                "last": old.acknowledged.then_some(old.cursor),
+                "earliest": d.history.first().map(|v| v.delivery_sequence),
+                "resnapshot": true,
+            });
+            // Resolve a lost reply without guessing the next registration request.
+            if operation == "status" {
+                result["generation"] = json!(old.generation);
+                result["request"] = json!(old.request);
+            }
+            return Ok((result, false));
         }
         if operation == "status" {
             return Ok((
