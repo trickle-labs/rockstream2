@@ -1841,6 +1841,14 @@ mod tests {
         head["receipt"] = json!([1, 2, vec![change; 33]]);
         assert!(serde_json::from_value::<State>(head.clone()).is_err());
 
+        let binding = json!({"source":"a:1","mapping":1,"gaps":[],
+            "orders":null,"r3":null,"future_required":true});
+        let error = match serde_json::from_value::<Binding>(binding) {
+            Ok(_) => return Err("unsupported binding field accepted".into()),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("future_required"), "{error}");
+
         let gap = json!({"request":{"installation":"x","parent":"x","cut":1,
             "epoch":1,"operation":"x"},"sequence":1,"mapping":1,
             "reason":"missing","seed":1});
@@ -1922,6 +1930,83 @@ mod tests {
                 .to_string(),
             "receipt parent"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restore_rejects_unknown_receipt_fields_without_rewriting_head() -> Outcome<()> {
+        let store = Arc::new(InMemory::new());
+        let db = Db::open("future-receipt", store).await?;
+        let (plan, schemas) = w1g_profile()?;
+        let mut engine = fresh(&plan, &schemas);
+        let mut state = State::new("a:1".into());
+        let seed = transaction(
+            1,
+            vec![
+                insert(Row::C(1, "N".into())),
+                insert(Row::O(1, 1, 5_000)),
+                insert(Row::O(2, 9, 1_000)),
+            ],
+        );
+        db.write(state.apply(&mut engine, &seed)?)
+            .await?
+            .await_durable()
+            .await?;
+        assert_eq!(state.read("sales")["rows"], json!([["N", 1, "5000"]]));
+
+        let mut recovered_engine = fresh(&plan, &schemas);
+        let mut resumed = State::restore(&db, &mut recovered_engine).await?;
+        let distinguish = transaction(2, vec![update(Row::O(2, 9, 1_000), Row::O(2, 1, 1_000))]);
+        db.write(resumed.apply(&mut recovered_engine, &distinguish)?)
+            .await?
+            .await_durable()
+            .await?;
+        assert_eq!(resumed.read("sales")["rows"], json!([["N", 2, "6000"]]));
+
+        let current = db.get(b"0head").await?.ok_or("missing head")?;
+        let mut verify_engine = fresh(&plan, &schemas);
+        let verified = State::restore(&db, &mut verify_engine).await?;
+        assert_eq!(verified.read("sales")["rows"], json!([["N", 2, "6000"]]));
+
+        let marker = b"\"old\":{\"O\":[2,9,1000]},\"new\":{\"O\":[2,1,1000]}}";
+        let start = current
+            .windows(marker.len())
+            .position(|window| window == marker)
+            .ok_or("receipt marker")?;
+        let end = start + marker.len() - 1;
+        let field = b",\"future_required\":true";
+        let mut future = Vec::with_capacity(current.len() + field.len());
+        future.extend_from_slice(&current[..end]);
+        future.extend_from_slice(field);
+        future.extend_from_slice(&current[end..]);
+        assert_eq!(&future[..end], &current[..end]);
+        assert_eq!(&future[end + field.len()..], &current[end..]);
+        db.put(b"0head", future.clone()).await?;
+        let mut scan = db.scan(..).await?;
+        let mut before = Vec::new();
+        while let Some(entry) = scan.next().await? {
+            before.push((entry.key.to_vec(), entry.value.to_vec()));
+        }
+
+        let result = State::restore(&db, &mut fresh(&plan, &schemas)).await;
+        assert!(result.is_err());
+        assert_eq!(db.get(b"0head").await?.as_deref(), Some(future.as_slice()));
+        let mut scan = db.scan(..).await?;
+        let mut after = Vec::new();
+        while let Some(entry) = scan.next().await? {
+            after.push((entry.key.to_vec(), entry.value.to_vec()));
+        }
+        assert_eq!(before, after);
+        db.close().await?;
+
+        let empty = Db::open("empty-receipt", Arc::new(InMemory::new())).await?;
+        let result = State::restore(&empty, &mut fresh(&plan, &schemas)).await;
+        assert_eq!(
+            result.err().ok_or("empty store restored")?.to_string(),
+            "missing head"
+        );
+        assert!(empty.get(b"0head").await?.is_none());
+        empty.close().await?;
         Ok(())
     }
 
