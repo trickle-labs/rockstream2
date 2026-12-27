@@ -944,7 +944,6 @@ async fn serve(
         }
     };
     let mut reader = Pin::None;
-    let mut turns = subscription::Turns::default();
     let mut waiting = None;
     online::expire(authority, state).await?;
     let mut lag = source.as_mut().map_or(Ok(0), Source::retention)?;
@@ -1051,6 +1050,7 @@ async fn serve(
         outbox.try_send(json!({"ready":state.cut}))?;
     }
 
+    let mut turns = subscription::Turns::on_ready(state);
     loop {
         authority.check()?;
         // Do not spend a lag-three subscriber's response window in maintenance.
@@ -1068,6 +1068,9 @@ async fn serve(
             online::tick(authority, state).await?;
         }
         turns.settle(authority, state).await?;
+        // If grace expires between an empty poll and the input gate, poll
+        // again before advancing over an Ack queued during that interval.
+        let polled_at = Instant::now();
         match inbox.try_recv() {
             Ok(cmd)
                 if state.delivering()
@@ -1166,9 +1169,12 @@ async fn serve(
             Err(mpsc::TryRecvError::Empty) => {}
         }
         // Polling may synchronously recheck the source catalog.
-        if turns.responding(Instant::now())
-            && !turns.input_allowed(state, Instant::now(), subscription::now()?)?
-        {
+        let gate = if state.ms147() {
+            polled_at
+        } else {
+            Instant::now()
+        };
+        if turns.responding(gate) && !turns.input_allowed(state, gate, subscription::now()?)? {
             thread::sleep(Duration::from_millis(2));
             continue;
         }

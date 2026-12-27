@@ -1593,7 +1593,11 @@ pub(super) async fn interrupt_ms148_open(engine: &mut super::Engine<'_>) -> Outc
 #[cfg(test)]
 impl Authority {
     // Isolate command admission from HTTP dispatch and concurrent compaction.
-    pub(super) async fn ms148_fixture(path: &str, store: Arc<dyn ObjectStore>) -> Outcome<Self> {
+    pub(super) async fn ms148_fixture(
+        path: &str,
+        store: Arc<dyn ObjectStore>,
+        compact: bool,
+    ) -> Outcome<Self> {
         let format = super::NativeFormat::Ms147;
         let budget = Budget::new(path);
         budget.attach_ids(
@@ -1602,10 +1606,14 @@ impl Authority {
         )?;
         let budget = budget.activate_fresh(Cost::default(), 0, u64::MAX, 0)?;
         budget.reserve_builder()?;
-        let mut settings = writer_settings(true, path);
-        settings.compactor_options = None;
-        let db = Db::builder(path, store.clone())
-            .with_settings(settings)
+        let builder = if compact {
+            writer_builder(path.to_owned(), store.clone(), Some(&budget))?
+        } else {
+            let mut settings = writer_settings(true, path);
+            settings.compactor_options = None;
+            Db::builder(path.to_owned(), store.clone()).with_settings(settings)
+        };
+        let db = builder
             .with_db_cache_disabled()
             .with_expected_epoch(0)
             .build()
