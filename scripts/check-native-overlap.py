@@ -276,7 +276,7 @@ def modes(binary, store):
             run = Run(binary, Path(name), sql, bucket)
             run.result_count = str(mode)
             base.pressure(run)
-            print("deletion pressure, refusal and cold recovery passed", mode)
+        print("deletion pressure, refusal and cold recovery passed", mode, bucket.request_budget.stats())
 
 
 def publication_trace(run, receiver):
@@ -481,7 +481,7 @@ def main():
         with (store.bucket() as bucket, tempfile.TemporaryDirectory(dir="/private/tmp") as name,
               base.postgres(Path(name)) as (sql, _)):
             base.pressure(Run(binary, Path(name), sql, bucket))
-            print("Deletion pressure and recovery passed")
+        print("Deletion pressure and recovery passed", bucket.request_budget.stats())
     print("MS-106 focused process checks passed")
 
 
