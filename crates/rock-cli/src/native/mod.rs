@@ -926,6 +926,16 @@ fn ready_write(fd: impl std::os::fd::AsFd, bytes: &[u8], deadline: Instant) -> O
     result
 }
 
+// A pending build skipped ordinary admission. Expiry can spend its last WAL before feedback or READY.
+async fn expire_before_ready(authority: &Authority, state: &mut State) -> Outcome<()> {
+    let pending = state.ms147() && state.pending();
+    online::expire(authority, state).await?;
+    if pending && !state.pending() {
+        bounded("post-expiry WAL admission", authority.admit()).await?;
+    }
+    Ok(())
+}
+
 async fn serve(
     authority: &Authority,
     mut source: Option<Source>,
@@ -962,7 +972,7 @@ async fn serve(
             bounded("initial WAL admission", authority.admit()).await?;
         }
     }
-    online::expire(authority, state).await?;
+    expire_before_ready(authority, state).await?;
     state.check_delivery_time()?;
     if let Some(source) = &mut source {
         source.ack(state.cut, Some(deadline))?;
@@ -991,7 +1001,7 @@ async fn serve(
     let (outbox, replies) = mpsc::sync_channel(1);
     // Slow clients cannot hold the writer or an expired snapshot.
     if authority.ms110() {
-        online::expire(authority, state).await?;
+        expire_before_ready(authority, state).await?;
         let ready = if state.direct_mode() {
             json!({
                 "ready":state.cut,

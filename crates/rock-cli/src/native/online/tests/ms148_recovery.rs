@@ -158,12 +158,51 @@ async fn low_retry(store: Arc<InMemory>, end: LowEnd) -> Outcome<()> {
             assert!(a.admit_ms147_ordinary_data()?);
             subscription::barrier(&a).await?;
             change(&a, &mut s, &mut engine, 2, 3).await?;
+            // Seven Low rounds less two failed fences, the current fence and owner.
+            updates(&a, &mut s, &mut engine, 2..=17).await?;
+            assert_eq!(a.ms148_ledger().remaining(), 7050);
+            assert_eq!(a.db.snapshot()?.seq(), 20);
+            finish(a, store.clone()).await?;
+            drop((s, engine));
+            let mut engine = entry()?;
+            let a = open(&mut engine, false).await?;
+            assert_eq!(a.epoch, 7);
+            let mut s = State::restore_overlap_ms146(&a.db, &mut engine, 5, FORMAT).await?;
+            sales(&s, 19);
+            assert_eq!(s.cut, SourceEnd(18));
+            let work = engine.counters.work_spent();
+            assert!(work + RETRY <= MS147_RECOVERY_WORK);
+            activate(&a, &mut s, &mut engine, work).await?;
+            // Fresh authorization at Low/392 buys six rounds less the fence and owner.
+            updates(&a, &mut s, &mut engine, 18..=33).await?;
+            assert_eq!(s.cut, SourceEnd(34));
             return finish(a, store).await;
         }
         a.db.close_with_options(slatedb::config::CloseOptions { flush_type: None })
             .await?;
     }
     unreachable!()
+}
+
+async fn updates(
+    a: &Authority,
+    s: &mut State,
+    engine: &mut Engine<'_>,
+    range: std::ops::RangeInclusive<i64>,
+) -> Outcome<()> {
+    for n in range {
+        assert!(a.admit_ms147_ordinary_data()?);
+        subscription::barrier(a).await?;
+        change(a, s, engine, n + 1, n + 2).await?;
+    }
+    let seq = a.db.snapshot()?.seq();
+    let versions = a.ms148_ledger().remaining();
+    assert!(a.admit_ms147_ordinary_data()?);
+    let error = subscription::barrier(a).await.unwrap_err();
+    assert_eq!(error.to_string(), "MS-147 WAL identifier reserve");
+    assert_eq!(a.db.snapshot()?.seq(), seq);
+    assert_eq!(a.ms148_ledger().remaining(), versions);
+    a.check()
 }
 
 async fn fresh(
@@ -539,7 +578,7 @@ async fn change(
 ) -> Outcome<()> {
     let left = a.ms148_ledger().remaining();
     let order = |amount| Row::O(10_000, 0, amount);
-    let end = if old == 9 { 3 } else { 2 };
+    let end = s.cut.0.checked_add(1).ok_or("cut overflow")?;
     let batch = s.apply_bound(
         engine,
         &tx(end, vec![upd(order(old), order(new))]),
