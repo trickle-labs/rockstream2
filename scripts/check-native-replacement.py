@@ -1156,6 +1156,46 @@ def interrupted(run, fault):
         run.inspect(c)
 
 
+def lost_seed_reply(run):
+    prior = setup(run)
+    prepare(run, prior, B.format(hidden=-2))
+    with run.process(
+        "resnapshot", fault="handoff-lostreply", error="test lost seed commit reply"
+    ) as (_, child):
+        gate(child, "handoff-after-final-scan")
+        seed = run.snapshot(prior)
+        x = run.change(seed, "UPDATE customers SET region='East' WHERE customer_id=1;", [("C", 1)])
+        require(seed["cut"] < x["cut"], "X after replacement snapshot")
+        print("continue", file=child.stdin, flush=True)
+
+        gate(child, "handoff-after-stream-start")
+        status = run.slot_status()
+        equal([status["active"], status["confirmed"]], [True, seed["cut"]])
+        y = run.change(x, "UPDATE orders SET amount=25 WHERE order_id=102;", [("O", 102)])
+        require(x["cut"] < y["cut"], "Y after X")
+        print("continue", file=child.stdin, flush=True)
+        gate(child, "handoff-seed-reply-lost")
+
+    run.inspect(seed)
+    status = run.slot_status()
+    equal([status["active"], status["confirmed"]], [False, seed["cut"]])
+
+    with run.process(fault="after", kill=True) as (ask, child):
+        equal(ask(), {"ready": seed["cut"]})
+        gate(child, "after")
+        equal(run.slot_status()["confirmed"], seed["cut"])
+    run.inspect(x)
+    with run.process(fault="redeliver") as (ask, child):
+        equal(ask(), {"ready": x["cut"]})
+        equal(base.line(child.stderr), f"HIT duplicate {x['cut']} {x['sequence']}")
+        run.observe(ask, y)
+        deleted = run.change(y, "DELETE FROM orders WHERE order_id=101;", [("O", 101)])
+        run.observe(ask, deleted)
+    run.inspect(deleted)
+    record("lost_seed_commit_reply", seed=seed["cut"], x=x["cut"], y=y["cut"],
+           deletion=deleted["cut"], resolution="cold object inspection selected complete replacement")
+
+
 def replacement_guard(run, name):
     a = setup(run)
     offline = B.format(hidden=-2)
@@ -3343,6 +3383,7 @@ PINNED = ("admission",) + RECOVERY + PHYSICAL
 INVALIDATED = ("idle_timeout", "wal_removed")
 CASES = (
     "settle",
+    "handoff-lostreply",
     *INVALIDATED,
     *TWINS,
     *FAULTS,
@@ -3691,6 +3732,8 @@ def main():
             continuation(run, -2 if name.endswith("a") else -7, repeat=name == "twin5a")
         elif name == "settle":
             settlement(run)
+        elif name == "handoff-lostreply":
+            lost_seed_reply(run)
         elif name in INVALIDATED:
             invalidated(run, name)
         elif name in FAULTS:
