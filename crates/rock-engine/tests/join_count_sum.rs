@@ -149,6 +149,65 @@ fn count_only_changes_null_sum_and_retracts_to_empty() {
             .unwrap(),
         &[(three, -1), (zero, 1)]
     );
+    assert_eq!(e.current_results().unwrap(), [(result(&p, 0, None), 1)]);
+}
+
+#[test]
+fn projected_scalar_read_charges_work_and_survives_rejection() {
+    let (p, left, right) = ungrouped(2);
+    let p = Plan::project(
+        p,
+        vec![
+            Projection {
+                id: FieldId(6),
+                name: "sum".into(),
+                expr: Expr::Column(FieldId(5)),
+            },
+            Projection {
+                id: FieldId(7),
+                name: "count".into(),
+                expr: Expr::Column(FieldId(4)),
+            },
+        ],
+    )
+    .unwrap();
+    let mut e = JoinCountEngine::new(&p, limits()).unwrap();
+    let empty = Row::new(p.schema(), vec![Value::Null, Value::BigInt(0)]).unwrap();
+    assert_eq!(e.output(), &[(empty.clone(), 1)]);
+    assert!(e.apply(Epoch(0), &vec![], &vec![]).unwrap().is_empty());
+    let (rows, work) = e.current_results_bounded(usize::MAX);
+    assert_eq!(rows.unwrap(), [(empty.clone(), 1)]);
+    assert!(work > 0);
+    let (refused, charged) = e.current_results_bounded(work - 1);
+    assert_eq!(refused, Err(Error::WorkLimit));
+    assert!(charged > 0 && charged < work);
+    assert_eq!(
+        e.current_results_bounded(work),
+        (Ok(vec![(empty.clone(), 1)]), work)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert!(e.output().is_empty());
+
+    let l = Row::new(&left, vec![Value::BigInt(1)]).unwrap();
+    let r = amount(&right, Some(123));
+    let sum = Value::Numeric(ScaledNumeric::new(246.into(), 2).unwrap());
+    let full = Row::new(p.schema(), vec![sum, Value::BigInt(2)]).unwrap();
+    assert_eq!(
+        e.apply(Epoch(1), &vec![(l.clone(), 1)], &vec![(r, 2)])
+            .unwrap(),
+        &[(empty.clone(), -1), (full.clone(), 1)]
+    );
+    assert_eq!(e.current_results().unwrap(), [(full.clone(), 1)]);
+    assert_eq!(
+        e.apply(Epoch(2), &vec![(l.clone(), -2)], &vec![]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(e.current_results().unwrap(), [(full.clone(), 1)]);
+    assert_eq!(
+        e.apply(Epoch(2), &vec![(l, -1)], &vec![]).unwrap(),
+        &[(full, -1), (empty.clone(), 1)]
+    );
+    assert_eq!(e.current_results().unwrap(), [(empty, 1)]);
 }
 
 #[test]

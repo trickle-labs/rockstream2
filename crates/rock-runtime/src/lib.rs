@@ -1810,6 +1810,17 @@ impl<'plan> DurableJoinCount<'plan> {
             GroupStatus::Quarantined(quarantine) => Some(quarantine),
             GroupStatus::Dropped { .. } => return Err(RuntimeError::ViewDropped),
         };
+        // INV-01: genesis is Q(empty), verifiable even after replay history expires.
+        if let Some(genesis) = self.admission.group_publications(group_id).first() {
+            if genesis.upper != Epoch(0) {
+                return Err(RuntimeError::Corrupt);
+            }
+            self.verify_snapshot(group_id, genesis).await?;
+        } else if persisted_quarantine.is_some() {
+            return Err(RuntimeError::Corrupt);
+        } else {
+            self.stage_and_publish(group_id, Epoch(0)).await?;
+        }
         if persisted_quarantine.is_some_and(|quarantine| {
             quarantine.replay_state == rock_meta::ReplayState::BackfillRequired
         }) {
@@ -1831,22 +1842,6 @@ impl<'plan> DurableJoinCount<'plan> {
             } else {
                 Err(RuntimeError::Corrupt)
             };
-        }
-        if self.admission.group_publications(group_id).is_empty() {
-            if persisted_quarantine.is_some() {
-                return Err(RuntimeError::Corrupt);
-            }
-            self.stage_and_publish(group_id, Epoch(0)).await?;
-        } else {
-            let genesis = self
-                .admission
-                .group_publications(group_id)
-                .first()
-                .ok_or(RuntimeError::Corrupt)?;
-            if genesis.upper != Epoch(0) {
-                return Err(RuntimeError::Corrupt);
-            }
-            self.verify_snapshot(group_id, genesis).await?;
         }
 
         for accepted_input in accepted {

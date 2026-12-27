@@ -620,7 +620,7 @@ impl<'a> CountEngine<'a> {
             return Err(Error::UnsupportedPlan);
         }
         budget.bytes(self.retained_bytes()?)?;
-        if !self.results.is_empty() || self.groups.is_empty() {
+        if self.collapsing {
             if self.results.len() > self.limits.output_rows {
                 return Err(Error::OutputLimit);
             }
@@ -634,12 +634,26 @@ impl<'a> CountEngine<'a> {
             return Ok(rows);
         }
 
-        if self.groups.len() > self.limits.output_rows {
+        // INV-01: an empty scalar aggregate has one visible row but no retained group.
+        let empty_scalar = self.indices.is_empty() && self.groups.is_empty();
+        let row_count = if empty_scalar { 1 } else { self.groups.len() };
+        if row_count > self.limits.output_rows {
             return Err(Error::OutputLimit);
         }
         let mut rows = Vec::new();
-        budget.reserve(&mut rows, self.groups.len())?;
+        budget.reserve(&mut rows, row_count)?;
         let mut bytes = 0usize;
+        if empty_scalar {
+            push_output(
+                self.plan.schema(),
+                &Key::new(),
+                self.output_values(i256::ZERO, 0, i256::ZERO)?,
+                1,
+                &mut rows,
+                &mut bytes,
+                budget,
+            )?;
+        }
         for (key, group) in &self.groups {
             observe!(visits, 1);
             // Current results walk retained groups directly; only map probes need charging.
@@ -649,11 +663,7 @@ impl<'a> CountEngine<'a> {
             }
             observe!(probes, 1);
             let (count, value) = if let Some(wide) = self.wide_groups.get(key) {
-                let count = self.output_values(group.total, group.count, group.sum)?.0;
-                (
-                    count,
-                    wide_value(self.sum_scale, wide.support, wide.sum, budget)?,
-                )
+                (None, self.wide_group_value(wide.support, wide.sum, budget)?)
             } else {
                 self.output_values(group.total, group.count, group.sum)?
             };
@@ -1581,6 +1591,43 @@ impl<'a> CountEngine<'a> {
             budget,
         )
     }
+    fn narrow_sum(&self) -> bool {
+        self.sum_mode
+            && !self.avg_mode
+            && self
+                .plan
+                .schema()
+                .fields()
+                .last()
+                .expect("aggregate field")
+                .data_type
+                == LogicalType::BigInt
+    }
+
+    fn wide_group_value(
+        &self,
+        support: i256,
+        sum: Wide,
+        budget: &mut Budget,
+    ) -> Result<Value, Error> {
+        if self.avg_mode {
+            if support == i256::ZERO {
+                return Ok(Value::Null);
+            }
+            crate::avg_decimal::joined_avg_finalizer::finalize_joined(
+                sum,
+                support,
+                self.sum_scale,
+                budget,
+            )
+            .map(Value::Numeric)
+        } else if self.narrow_sum() {
+            narrow_wide_value(support, sum, budget)
+        } else {
+            wide_value(self.sum_scale, support, sum, budget)
+        }
+    }
+
     fn output_values(
         &self,
         total: i256,
@@ -1597,17 +1644,7 @@ impl<'a> CountEngine<'a> {
         } else {
             None
         };
-        let value = if self.sum_mode
-            && !self.avg_mode
-            && self
-                .plan
-                .schema()
-                .fields()
-                .last()
-                .expect("aggregate field")
-                .data_type
-                == rock_core::LogicalType::BigInt
-        {
+        let value = if self.narrow_sum() {
             if count == 0 {
                 Value::Null
             } else {
@@ -1653,43 +1690,16 @@ impl<'a> CountEngine<'a> {
                 let w = &wide_groups[index];
                 charge_wide_group(budget, &w.key)?;
                 let old = self.wide_groups.get(&w.key);
-                let narrow = self
-                    .plan
-                    .schema()
-                    .fields()
-                    .last()
-                    .expect("aggregate field")
-                    .data_type
-                    == rock_core::LogicalType::BigInt;
-                let finalize = |support, sum, budget: &mut Budget| {
-                    if self.avg_mode {
-                        if support == i256::ZERO {
-                            Ok(Value::Null)
-                        } else {
-                            crate::avg_decimal::joined_avg_finalizer::finalize_joined(
-                                sum,
-                                support,
-                                self.sum_scale,
-                                budget,
-                            )
-                            .map(Value::Numeric)
-                        }
-                    } else if narrow {
-                        narrow_wide_value(support, sum, budget)
-                    } else {
-                        wide_value(self.sum_scale, support, sum, budget)
-                    }
-                };
                 (
                     (
                         None,
-                        finalize(
+                        self.wide_group_value(
                             old.map_or(i256::ZERO, |v| v.support),
                             old.map_or(Wide::ZERO, |v| v.sum),
                             budget,
                         )?,
                     ),
-                    (None, finalize(w.support, w.sum, budget)?),
+                    (None, self.wide_group_value(w.support, w.sum, budget)?),
                 )
             } else if decimal_mode {
                 (
@@ -2388,6 +2398,47 @@ fn contains_slot_avg(plan: &Plan) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn initial_scalar_read_reserves_a_second_row() {
+        use super::*;
+        use rock_core::{Field, LogicalType};
+        let input = Schema::new(vec![Field {
+            id: FieldId(1),
+            name: "k".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        }])
+        .unwrap();
+        let plan = Plan::count(
+            Plan::source(RelationId(1), input),
+            vec![],
+            None,
+            FieldId(2),
+            "n".into(),
+        )
+        .unwrap();
+        let new = |bytes| {
+            CountEngine::new(
+                &plan,
+                Limits {
+                    input_rows: 1,
+                    state_rows: 1,
+                    output_rows: 1,
+                    bytes,
+                    work: 1_000_000,
+                },
+            )
+            .unwrap()
+        };
+        let exact = new(1_000_000).plan_bytes + 2 * (size_of::<(Row, i64)>() + size_of::<Value>());
+        let zero = Row::new(plan.schema(), vec![Value::BigInt(0)]).unwrap();
+        let short = new(exact - 1);
+        assert_eq!(short.current_results(), Err(Error::ByteLimit));
+        assert_eq!(short.epoch(), Epoch(0));
+        assert_eq!(short.output(), &[(zero.clone(), 1)]);
+        assert_eq!(new(exact).current_results(), Ok(vec![(zero, 1)]));
+    }
+
     #[test]
     fn read_accounts_for_the_retained_delta() {
         use super::*;

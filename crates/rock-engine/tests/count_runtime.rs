@@ -111,8 +111,10 @@ fn zero_column_projection_counts_groups_and_initial_ungrouped_row() {
             .unwrap(),
         &[(empty.clone(), -2)]
     );
+    assert!(e.current_results().unwrap().is_empty());
     let ungrouped = Plan::project(plan(false, false), vec![]).unwrap();
     let mut u = CountEngine::new(&ungrouped, limits()).unwrap();
+    assert_eq!(u.current_results().unwrap(), [(empty, 1)]);
     assert_eq!(
         u.output(),
         &[(Row::new(ungrouped.schema(), vec![]).unwrap(), 1)]
@@ -192,6 +194,8 @@ fn ungrouped_initial_zero_and_epoch_transitions() {
         &observed,
         BTreeMap::from([(result(&p, None, 0), 1)]),
     );
+    let zero = [(result(&p, None, 0), 1)];
+    assert_eq!(engine.current_results().unwrap(), zero);
     let a = row(Some("A"), None);
     let b = row(Some("B"), Some(4));
     accumulate(
@@ -210,6 +214,10 @@ fn ungrouped_initial_zero_and_epoch_transitions() {
         &observed,
         BTreeMap::from([(result(&p, None, 3), 1)]),
     );
+    assert_eq!(
+        engine.current_results().unwrap(),
+        [(result(&p, None, 3), 1)]
+    );
     accumulate(
         &mut observed,
         engine
@@ -222,12 +230,14 @@ fn ungrouped_initial_zero_and_epoch_transitions() {
         &observed,
         BTreeMap::from([(result(&p, None, 0), 1)]),
     );
+    assert_eq!(engine.current_results().unwrap(), zero);
     assert!(
         engine
             .apply(Epoch(2), RelationId(1), &vec![])
             .unwrap()
             .is_empty()
     );
+    assert_eq!(engine.current_results().unwrap(), zero);
 }
 
 #[test]
@@ -235,6 +245,7 @@ fn grouped_count_expr_keeps_null_groups_until_last_row_leaves() {
     let p = plan(true, true);
     let mut engine = CountEngine::new(&p, limits()).unwrap();
     assert!(engine.output().is_empty());
+    assert!(engine.current_results().unwrap().is_empty());
     let a = row(Some("A"), None);
     let b = row(Some("A"), Some(7));
     let null_group = row(None, None);
@@ -280,6 +291,7 @@ fn grouped_count_expr_keeps_null_groups_until_last_row_leaves() {
             .unwrap(),
     );
     check(&p, vec![], &observed, BTreeMap::new());
+    assert!(engine.current_results().unwrap().is_empty());
 }
 
 #[test]
