@@ -302,6 +302,103 @@ fn plan(customers: &Schema, orders: &Schema) -> Plan {
     .unwrap()
 }
 
+#[test]
+fn w1_move_copies_group_keys_once() {
+    let (customers, orders) = schemas();
+    let plan = plan(&customers, &orders);
+    let measure = |n: i64, from: &str, to: &str| {
+        let limits = Limits {
+            input_rows: 32,
+            state_rows: 512,
+            output_rows: 32,
+            bytes: 16_000_000,
+            work: 150_000_000,
+        };
+        let mut engine = JoinCountEngine::new(&plan, limits).unwrap();
+        let prior = customer(&customers, 1, from);
+        let seed = (1..=n).map(|id| (order(&orders, id, 1, 125), 1)).collect();
+        let old = expected_row(plan.schema(), from, n, i128::from(n) * 125);
+        let new = expected_row(plan.schema(), to, n, i128::from(n) * 125);
+        assert_eq!(
+            engine
+                .apply(Epoch(0), &vec![(prior.clone(), 1)], &seed)
+                .unwrap(),
+            &[(old.clone(), 1)]
+        );
+        let moved = vec![(prior, -1), (customer(&customers, 1, to), 1)];
+        let empty = vec![];
+        reset();
+        let allocation = allocation_counter::measure(|| {
+            engine.apply(Epoch(1), &moved, &empty).unwrap();
+        });
+        let ops = snapshot();
+        let work = engine.last_work();
+        eprintln!("orders={n} {from}->{to} {ops:?} work={work} allocation={allocation:?}");
+        assert_w1_scale(engine.output().iter().map(|(row, _)| row));
+        let mut delta = Bag::new();
+        accumulate(&mut delta, engine.output());
+        assert_eq!(delta, Bag::from([(old, -1), (new, 1)]));
+        assert!(engine.apply(Epoch(2), &empty, &empty).unwrap().is_empty());
+        (ops.copied_bytes, work)
+    };
+    let cases = [
+        ("North", "South"),
+        ("A", "Longer region"),
+        ("Longer region", "A"),
+        ("Longer region", "Z"),
+    ]
+    .map(|(from, to)| {
+        let one = measure(1, from, to);
+        let many = measure(16, from, to);
+        // Each extra order joins twice. The two group keys are already owned.
+        let joined_pair = 10 * size_of::<Value>() + from.len() + to.len();
+        assert!(
+            many.0 <= one.0 + 15 * joined_pair,
+            "{} > {} + 15 * {joined_pair}",
+            many.0,
+            one.0
+        );
+        many
+    });
+    let (_, short_first_work) = cases[2];
+    let (_, long_first_work) = cases[3];
+    assert_eq!(
+        short_first_work - long_first_work,
+        16 * 12 * (32 * usize::BITS as usize)
+    );
+
+    let from = "North";
+    let to = "South";
+    let limits = Limits {
+        input_rows: 32,
+        state_rows: 512,
+        output_rows: 32,
+        bytes: 16_000_000,
+        work: 150_000_000,
+    };
+    let mut engine = JoinCountEngine::new(&plan, limits).unwrap();
+    let prior = customer(&customers, 1, from);
+    let seed = (1..=16).map(|id| (order(&orders, id, 1, 125), 1)).collect();
+    engine
+        .apply(Epoch(0), &vec![(prior.clone(), 1)], &seed)
+        .unwrap();
+    let before = engine.output().to_vec();
+    let moved = vec![(prior, -1), (customer(&customers, 1, to), 1)];
+    let expected = cases[0].1;
+    assert!(matches!(
+        engine.apply_bounded_work(Epoch(1), &moved, &vec![], expected - 1),
+        Err(crate::Error::WorkLimit)
+    ));
+    assert_eq!(engine.epoch(), Epoch(1));
+    assert_eq!(engine.output(), before);
+    let old = expected_row(plan.schema(), from, 16, 2_000);
+    let new = expected_row(plan.schema(), to, 16, 2_000);
+    assert_eq!(
+        engine.apply(Epoch(1), &moved, &vec![]).unwrap(),
+        &[(old, -1), (new, 1)]
+    );
+}
+
 fn same_source_count_join_plan(schema: &Schema) -> Plan {
     let source = Plan::source(RelationId(1), schema.clone());
     let count = Plan::count(
