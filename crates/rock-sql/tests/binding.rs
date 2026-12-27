@@ -147,6 +147,107 @@ fn nested_position_calls_within_existing_parser_limits_remain_unsupported() {
 }
 
 #[test]
+fn invalid_sql_precedes_constant_evaluation() {
+    use rock_algebra::PlanError::{IncompatibleUnion, WrongExpressionType};
+    let overflow = "(9223372036854775807+1)";
+    let check = |sql: &str, expected| {
+        assert_eq!(
+            bind(sql, "orders", RelationId(7), schema()),
+            Err(expected),
+            "{sql}"
+        );
+    };
+    for target in [
+        format!("COUNT({overflow}+TRUE)"),
+        format!("{overflow}+TRUE AS x"),
+    ] {
+        check(
+            &format!("SELECT {target} FROM orders"),
+            BindError::InvalidPlan(WrongExpressionType),
+        );
+    }
+    for sql in [
+        format!("SELECT {overflow} AS x,missing FROM orders"),
+        format!("SELECT COUNT({overflow}), SUM(missing) FROM orders"),
+        format!("SELECT missing FROM orders WHERE {overflow}>amount"),
+    ] {
+        check(&sql, BindError::UnknownField("missing".into()));
+    }
+    check(
+        &format!("SELECT {overflow} AS x FROM orders UNION ALL SELECT region FROM orders"),
+        BindError::InvalidPlan(IncompatibleUnion),
+    );
+    check(
+        &format!("SELECT COUNT({overflow}), AVG(amount+1) FROM orders"),
+        BindError::Unsupported,
+    );
+}
+
+#[test]
+fn constant_overflow_is_visible_before_any_rows_are_read() {
+    assert_eq!(
+        bind(
+            "SELECT amount FROM orders WHERE 9223372036854775807 + 1",
+            "orders",
+            RelationId(7),
+            schema(),
+        ),
+        Err(BindError::InvalidPlan(
+            rock_algebra::PlanError::WrongExpressionType
+        ))
+    );
+    for sql in [
+        "SELECT COUNT(9223372036854775807 + 1), SUM(amount) FROM orders WHERE amount > 0",
+        "SELECT COUNT(-9223372036854775808 + (-1)) FROM orders",
+        "SELECT amount + (9223372036854775807 + 1) FROM orders",
+        "SELECT (9223372036854775807 + 1) + (-1) FROM orders",
+        "SELECT COUNT(*) FROM orders WHERE (9223372036854775806 + 1) + 1 > amount",
+        "SELECT SUM(9223372036854775807 + 1) FROM orders WHERE FALSE",
+        "SELECT AVG(9223372036854775807 + 1) FROM orders",
+        "SELECT COUNT(amount = (9223372036854775807 + 1)) FROM orders",
+        "SELECT amount FROM orders UNION ALL SELECT 9223372036854775807 + 1 FROM orders",
+        "SELECT COUNT(*) FROM (SELECT 9223372036854775807+1 AS x FROM orders UNION ALL SELECT amount FROM orders) d",
+    ] {
+        assert_eq!(
+            bind(sql, "orders", RelationId(7), schema()),
+            Err(BindError::ConstantOverflow),
+            "{sql}"
+        );
+    }
+    let input = schema();
+    let safe = bind(
+        "SELECT COUNT(9223372036854775807 + 0), SUM(amount) FROM orders WHERE amount > 0",
+        "orders",
+        RelationId(7),
+        input.clone(),
+    )
+    .unwrap();
+    let empty = Row::new(safe.schema(), vec![Value::BigInt(0), Value::Null]).unwrap();
+    assert_eq!(
+        evaluate(&safe, &BTreeMap::from([(RelationId(7), vec![])])),
+        Ok(BTreeMap::from([(empty, 1)]))
+    );
+    let plan = bind(
+        "SELECT (amount + 9223372036854775807) + 1 FROM orders WHERE 0 > amount",
+        "orders",
+        RelationId(7),
+        input.clone(),
+    )
+    .unwrap();
+    let rows = [-1, 0].map(|v| {
+        (
+            Row::new(&input, vec![Value::Text("A".into()), Value::BigInt(v)]).unwrap(),
+            1,
+        )
+    });
+    let expected = Row::new(plan.schema(), vec![Value::BigInt(i64::MAX)]).unwrap();
+    assert_eq!(
+        evaluate(&plan, &BTreeMap::from([(RelationId(7), Vec::from(rows))])),
+        Ok(BTreeMap::from([(expected, 1)]))
+    );
+}
+
+#[test]
 fn negative_integer_literals_keep_postgres_type_boundaries() {
     for sql in [
         "SELECT -1 FROM orders",
@@ -168,6 +269,7 @@ fn negative_integer_literals_keep_postgres_type_boundaries() {
         ("SELECT -2147483649 FROM orders", -2_147_483_649),
         ("SELECT -(9223372036854775808) FROM orders", i64::MIN),
         ("SELECT amount + (-5) FROM orders", -3),
+        ("SELECT 2147483648 + (-2147483648) + 1 FROM orders", 1),
     ] {
         let plan = bind(sql, "orders", RelationId(7), input.clone()).unwrap();
         let sources = BTreeMap::from([(
