@@ -1160,8 +1160,18 @@ fn check_constants(plan: &Plan, check_targets: bool) -> Result<(), BindError> {
         } => {
             constant_groups(groups, input)?;
             for slot in slots {
-                if let AggregateSlot::CountExpr { expr, .. } = slot {
-                    constant_bigint(expr, input)?;
+                match slot {
+                    AggregateSlot::Count { field, .. }
+                    | AggregateSlot::SumInteger { field, .. }
+                    | AggregateSlot::SumDecimal { field, .. }
+                    | AggregateSlot::AvgDecimal { field, .. }
+                    | AggregateSlot::AvgInteger { field, .. } => {
+                        constant_bigint(&Expr::Column(*field), input)?;
+                    }
+                    AggregateSlot::CountExpr { expr, .. } => {
+                        constant_bigint(expr, input)?;
+                    }
+                    AggregateSlot::CountStar { .. } => {}
                 }
             }
             input
@@ -1178,7 +1188,7 @@ fn check_constants(plan: &Plan, check_targets: bool) -> Result<(), BindError> {
 
 // PostgreSQL can fail on constant arithmetic even at Q(empty). Check both
 // operands for overflowing subtrees without reassociating additions across
-// columns or changing the plan. One walk per token-bounded expression.
+// columns or changing the plan.
 fn constant_bigint(expr: &Expr, input: &Plan) -> Result<Option<i64>, BindError> {
     match expr {
         Expr::Literal {
@@ -1214,16 +1224,8 @@ fn constant_column(id: FieldId, plan: &Plan) -> Result<Option<i64>, BindError> {
                 constant_bigint(&projection.expr, input)
             }),
         Node::Filter { input, .. } => constant_column(id, input),
-        Node::InnerJoin { left, right, .. } => {
-            if left.schema().fields().iter().any(|field| field.id == id) {
-                constant_column(id, left)
-            } else if right.schema().fields().iter().any(|field| field.id == id) {
-                constant_column(id, right)
-            } else {
-                Ok(None)
-            }
-        }
         Node::Source(_)
+        | Node::InnerJoin { .. }
         | Node::UnionAll { .. }
         | Node::Count { .. }
         | Node::SumBigInt { .. }

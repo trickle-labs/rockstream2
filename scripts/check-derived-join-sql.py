@@ -102,7 +102,7 @@ def main():
     # Independent PostgreSQL discriminator for constant overflow through used
     # derived outputs. Keep unused and row-dependent cuts as explicit controls.
     ddl = 'CREATE TEMP TABLE lefts (id bigint, value bigint); CREATE TEMP TABLE rights (id bigint, value bigint);'
-    matched = 'INSERT INTO lefts VALUES (1,1); INSERT INTO rights VALUES (1,1);'
+    matched = 'INSERT INTO lefts VALUES (1,-1); INSERT INTO rights VALUES (1,-1);'
 
     def check_sql(label, sql, state=None, expected=()):
         result = subprocess.run(
@@ -119,34 +119,52 @@ def main():
         else:
             assert result.returncode == 0 and rows == list(expected), (label, result)
 
-    for cut, seed in (('empty', ''), ('matching', matched)):
-        derived = 'SELECT 9223372036854775807+1 AS x FROM lefts l JOIN rights r ON l.id=r.id'
-        for name, query in (
-            ('count', f'SELECT COUNT(d.x) FROM ({derived}) d'),
-            ('predicate', f'SELECT COUNT(*) FROM ({derived}) d WHERE d.x>0'),
-            ('group', f'SELECT COUNT(*) FROM ({derived}) d GROUP BY d.x'),
-            ('false-filter', f'SELECT COUNT(d.x) FROM ({derived}) d WHERE false'),
-        ):
-            check_sql(f'{cut} {name}', ddl + seed + query + ';', state='22003')
-        outer_add = ('SELECT COUNT(d.x+1) FROM (SELECT 9223372036854775807 AS x '
-                     'FROM lefts l JOIN rights r ON l.id=r.id) d')
-        check_sql(f'{cut} outer-add', ddl + seed + outer_add + ';', state='22003')
-        constant_child = ('SELECT COUNT(d.x) FROM (SELECT l.value+(9223372036854775807+1) AS x '
-                          'FROM lefts l JOIN rights r ON l.id=r.id) d')
-        check_sql(f'{cut} constant-child', ddl + seed + constant_child + ';', state='22003')
-
-    unused = ('SELECT COUNT(*) FROM (SELECT 9223372036854775807+1 AS unused '
-              'FROM lefts l JOIN rights r ON l.id=r.id) d')
-    check_sql('unused target at empty and matching cuts', ddl + unused + ';' + matched + unused + ';',
-              expected=('0', '1'))
-    row_order = ('SELECT COUNT(d.x) FROM (SELECT (l.value+9223372036854775807)+1 AS x '
-                 'FROM lefts l JOIN rights r ON l.id=r.id) d')
-    check_sql('row-dependent order at empty cut', ddl + row_order + ';', expected=('0',))
-    check_sql('row-dependent order at matching cut', ddl + matched + row_order + ';', state='22003')
-    ambiguous = ('SELECT COUNT(d.x) FROM (SELECT 9223372036854775807+1 AS x, value AS duplicate '
-                 'FROM lefts l JOIN rights r ON l.id=r.id) d')
-    check_sql('ambiguous-name precedence', ddl + ambiguous + ';', state='42702')
-    print('PostgreSQL resolved derived-join constant-use and non-use controls passed')
+    derived = 'SELECT 9223372036854775807+1 AS x FROM lefts l JOIN rights r ON l.id=r.id'
+    union_join = ('FROM (SELECT value FROM lefts UNION ALL SELECT value FROM rights) l '
+                  'JOIN rights r ON l.value=r.value')
+    cases = [
+        ('unused', f'SELECT COUNT(*) FROM ({derived}) d', 0, 1),
+        ('used', f'SELECT COUNT(d.x) FROM ({derived}) d', '22003', '22003'),
+        ('star-sum', f'SELECT COUNT(*), SUM(d.x) FROM ({derived}) d', '22003', '22003'),
+        ('avg', f'SELECT AVG(d.x), COUNT(*) FROM ({derived}) d', '22003', '22003'),
+        ('repeat', f'SELECT COUNT(d.x), COUNT(d.x) FROM ({derived}) d', '22003', '22003'),
+        ('group-only', f'SELECT COUNT(*) FROM ({derived}) d GROUP BY d.x', '22003', '22003'),
+        ('predicate', f'SELECT COUNT(*) FROM ({derived}) d WHERE d.x>0', '22003', '22003'),
+        ('outer-false', f'SELECT COUNT(d.x) FROM ({derived}) d WHERE false', '22003', '22003'),
+        ('inner-false', ('SELECT COUNT(d.x) FROM (SELECT 9223372036854775807+1 AS x '
+                         'FROM lefts l JOIN rights r ON l.id=r.id WHERE false) d WHERE false'), '22003', '22003'),
+        ('inner-false-alone', ('SELECT COUNT(d.x) FROM (SELECT 9223372036854775807+1 AS x '
+                               'FROM lefts l JOIN rights r ON l.id=r.id WHERE false) d'), '22003', '22003'),
+        ('outer-split', ('SELECT COUNT(d.x+1) FROM (SELECT 9223372036854775807 AS x '
+                         'FROM lefts l JOIN rights r ON l.id=r.id) d'), '22003', '22003'),
+        ('nested-predicate', ('SELECT COUNT(*) FROM (SELECT 9223372036854775807 AS x '
+                              'FROM lefts l JOIN rights r ON l.id=r.id) d WHERE d.x+1>0'), '22003', '22003'),
+        ('two-cols', ('SELECT COUNT(d.x+d.y) FROM (SELECT 9223372036854775807 AS x, 2147483648 AS y '
+                      'FROM lefts l JOIN rights r ON l.id=r.id) d'), '22003', '22003'),
+        ('unused-col', ('SELECT COUNT(d.y) FROM (SELECT 9223372036854775807+1 AS x, l.value AS y '
+                        'FROM lefts l JOIN rights r ON l.id=r.id) d'), 0, 1),
+        ('ambiguous', ('SELECT COUNT(d.x) FROM (SELECT 9223372036854775807+1 AS x, l.value AS x '
+                       'FROM lefts l JOIN rights r ON l.id=r.id) d'), '42702', '42702'),
+        ('safe', ('SELECT COUNT(d.x) FROM (SELECT 9223372036854775807+0 AS x '
+                  'FROM lefts l JOIN rights r ON l.id=r.id) d'), 0, 1),
+        ('constant-right', ('SELECT COUNT(d.x) FROM (SELECT l.value+(9223372036854775807+1) AS x '
+                            'FROM lefts l JOIN rights r ON l.id=r.id) d'), '22003', '22003'),
+        ('row-left', ('SELECT COUNT(d.x) FROM (SELECT (l.value+9223372036854775807)+1 AS x '
+                       'FROM lefts l JOIN rights r ON l.id=r.id) d'), 0, 1),
+        ('union-used', f'SELECT COUNT(d.x) FROM (SELECT 9223372036854775807+1 AS x {union_join}) d', '22003', '22003'),
+        ('union-unused', f'SELECT COUNT(*) FROM (SELECT 9223372036854775807+1 AS x {union_join}) d', 0, 2),
+        ('union-split', f'SELECT COUNT(d.x+1) FROM (SELECT 9223372036854775807 AS x {union_join}) d', '22003', '22003'),
+        ('inner-outer-alias', ('SELECT COUNT(d.x+1) FROM (SELECT l.value AS x, 9223372036854775807+1 AS v '
+                               'FROM lefts l JOIN rights r ON l.id=r.id) d'), 0, 1),
+    ]
+    cuts = (('empty', ''), ('matching', matched))
+    for index, (cut, seed) in enumerate(cuts):
+        for label, query, empty, full in cases:
+            wanted = (empty, full)[index]
+            check_sql(f'{cut} {label}', ddl + seed + query + ';',
+                      state=wanted if isinstance(wanted, str) else None,
+                      expected=() if isinstance(wanted, str) else (str(wanted),))
+    print('PostgreSQL resolved derived-join 22-case, 44-cut constant-use matrix passed')
 
 if __name__ == '__main__':
     main()

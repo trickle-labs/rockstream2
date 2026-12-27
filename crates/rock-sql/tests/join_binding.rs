@@ -1,5 +1,5 @@
 //! P1.4 binding-only join cases with independently specified complete bags.
-use rock_algebra::{EvaluationError, PlanError, ReferenceLimits, Sources, evaluate};
+use rock_algebra::{EvaluationError, Node, PlanError, ReferenceLimits, Sources, evaluate};
 use rock_core::{Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
 use rock_sql::{BindError, Relation, bind_join};
 use std::collections::BTreeMap;
@@ -490,10 +490,15 @@ fn resolved_derived_join_uses_check_constants_without_pruning_targets() {
     });
     let overflowing = [
         "SELECT COUNT(d.x) FROM (SELECT 9223372036854775807+1 AS x FROM lefts l JOIN rights r ON l.id=r.id) d",
+        "SELECT COUNT(*), SUM(d.x) FROM (SELECT 9223372036854775807+1 AS x FROM lefts l JOIN rights r ON l.id=r.id) d",
+        "SELECT AVG(d.x), COUNT(*) FROM (SELECT 9223372036854775807+1 AS x FROM lefts l JOIN rights r ON l.id=r.id) d",
+        "SELECT COUNT(d.x), COUNT(d.x) FROM (SELECT 9223372036854775807+1 AS x FROM lefts l JOIN rights r ON l.id=r.id) d",
         "SELECT COUNT(*) FROM (SELECT 9223372036854775807+1 AS x FROM lefts l JOIN rights r ON l.id=r.id) d WHERE d.x>0",
         "SELECT COUNT(d.x) FROM (SELECT 9223372036854775807+1 AS x FROM lefts l JOIN rights r ON l.id=r.id) d WHERE false",
         "SELECT COUNT(*) FROM (SELECT 9223372036854775807+1 AS x FROM lefts l JOIN rights r ON l.id=r.id) d GROUP BY d.x",
         "SELECT COUNT(d.x+1) FROM (SELECT 9223372036854775807 AS x FROM lefts l JOIN rights r ON l.id=r.id) d",
+        "SELECT COUNT(d.x) FROM (SELECT 9223372036854775807+1 AS x FROM (SELECT id FROM lefts UNION ALL SELECT id FROM rights) l JOIN rights r ON l.id=r.id) d",
+        "SELECT COUNT(d.x+1) FROM (SELECT 9223372036854775807 AS x FROM (SELECT id FROM lefts UNION ALL SELECT id FROM rights) l JOIN rights r ON l.id=r.id) d",
     ];
     for sql in overflowing {
         for binder in [bind_join, rock_sql::bind_relations] {
@@ -550,6 +555,20 @@ fn resolved_derived_join_uses_check_constants_without_pruning_targets() {
     );
     let row_dependent_order = "SELECT COUNT(d.x) FROM (SELECT (l.value+9223372036854775807)+1 AS x FROM lefts l JOIN rights r ON l.id=r.id) d";
     assert!(bind_join(row_dependent_order, &relations).is_ok());
+
+    let unused_overflow_before_safe_slot = "SELECT COUNT(d.safe), COUNT(*) FROM (SELECT 9223372036854775807+1 AS unused, l.value AS safe FROM lefts l JOIN rights r ON l.id=r.id) d";
+    let plan = bind_join(unused_overflow_before_safe_slot, &relations).unwrap();
+    assert!(matches!(
+        plan.node(),
+        Node::Project { input, .. }
+            if matches!(input.node(), Node::OrderedAggregates { slots, .. } if slots.len() == 2)
+    ));
+
+    let unused_overflow_after_union = "SELECT COUNT(*) FROM (SELECT 9223372036854775807+1 AS unused FROM (SELECT id FROM lefts UNION ALL SELECT id FROM rights) l JOIN rights r ON l.id=r.id) d";
+    assert!(bind_join(unused_overflow_after_union, &relations).is_ok());
+
+    let safe_union_field_next_to_unused_overflow = "SELECT COUNT(d.x+1) FROM (SELECT l.id AS x, 9223372036854775807+1 AS unused FROM (SELECT id FROM lefts UNION ALL SELECT id FROM rights) l JOIN rights r ON l.id=r.id) d";
+    assert!(bind_join(safe_union_field_next_to_unused_overflow, &relations).is_ok());
 }
 
 #[test]
