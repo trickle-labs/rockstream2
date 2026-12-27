@@ -974,7 +974,7 @@ fn decimal_ordering_with_sql_literals_stays_unsupported() {
 }
 
 #[test]
-fn negative_scale_decimal_casts_stay_unsupported_in_sql() {
+fn decimal_cast_modifiers_reject_negative_scales_and_long_suffixes() {
     use rock_core::decimal::DecimalType;
     let input = Schema::new(vec![Field {
         id: FieldId(1),
@@ -994,7 +994,22 @@ fn negative_scale_decimal_casts_stay_unsupported_in_sql() {
         positive.schema().fields()[0].data_type,
         LogicalType::Decimal(DecimalType::new(4, 1).unwrap())
     );
+    let postfix = bind(
+        r#"SELECT amount::DECIMAL(4,1) AS "2L" FROM items"#,
+        "items",
+        RelationId(1),
+        input.clone(),
+    )
+    .unwrap();
+    assert_eq!(postfix.schema().fields()[0].name, "2L");
+    assert_eq!(
+        postfix.schema().fields()[0].data_type,
+        positive.schema().fields()[0].data_type
+    );
     for sql in [
+        "SELECT CAST(amount AS NUMERIC(3L,2)) FROM items",
+        "SELECT amount::DECIMAL(3,2L) FROM items",
+        "SELECT COUNT(amount::numeric(3L,2)) FROM items",
         "SELECT CAST(amount AS NUMERIC(4, -1)) FROM items",
         "SELECT amount::NUMERIC(4, -1) FROM items",
     ] {

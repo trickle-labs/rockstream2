@@ -453,7 +453,11 @@ fn query_tokens(sql: &str) -> Result<Vec<TokenWithSpan>, BindError> {
     if tokens.len() > 128 {
         return Err(BindError::ResourceLimit);
     }
-    if tokens.iter().any(|token| token.token == Token::DoubleEq) {
+    // sqlparser drops the L suffix when parsing DECIMAL precision and scale.
+    if tokens
+        .iter()
+        .any(|token| matches!(token.token, Token::DoubleEq | Token::Number(_, true)))
+    {
         return Err(BindError::Unsupported);
     }
     Ok(tokens)
