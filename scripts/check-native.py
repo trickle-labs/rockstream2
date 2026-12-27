@@ -481,6 +481,104 @@ def retained_slot(run):
     print("healthy retained slot applied offline B and suppressed lost-feedback replay", latest)
 
 
+def schedule_handoff(run, child):
+    equal(line(child.stderr), "HIT handoff-after-final-scan")
+    seed = run.seed()
+    seed_expected = oracle(run.sql, seed)
+    x = run.change("UPDATE customers SET region='South' WHERE customer_id=1;")
+    x_expected = oracle(run.sql, x)
+    equal(confirmed(run.sql), seed)
+    print("continue", file=child.stdin, flush=True)
+
+    equal(line(child.stderr), "HIT handoff-after-stream-start")
+    equal(run.sql("SELECT active FROM pg_replication_slots WHERE slot_name='wfslot'"), "t")
+    y = run.change("UPDATE orders SET amount=25 WHERE order_id=102;")
+    y_expected = oracle(run.sql, y)
+    if not seed < x < y:
+        raise AssertionError(f"handoff commit order {seed}, {x}, {y}")
+    equal(confirmed(run.sql), seed)
+
+    def skipped_x(script):
+        return run.sql(f"""
+            BEGIN;
+            UPDATE customers SET region='North' WHERE customer_id=1;
+            {script};
+            ROLLBACK;
+        """)
+
+    if (seed_expected[0]["rows"] == x_expected[0]["rows"]
+            or x_expected[0]["rows"] == y_expected[0]["rows"]
+            or oracle(skipped_x, y)[0]["rows"] == y_expected[0]["rows"]):
+        raise AssertionError("handoff cuts or skipped-X control were not distinguishing")
+    print("continue", file=child.stdin, flush=True)
+    return seed, x, y, seed_expected, x_expected, y_expected
+
+
+def snapshot_handoff_recovery(run):
+    with run.process("init", fault="handoff-after", kill=True) as (ask, child):
+        seed, x, y, _, x_expected, y_expected = schedule_handoff(run, child)
+        equal(ask(), {"ready": seed})
+        equal(line(child.stderr), "HIT after")
+        equal(confirmed(run.sql), seed)
+
+    run.drain()
+    run.inspect(x_expected)
+    with run.process(fault="redeliver") as (ask, child):
+        equal(ask(), {"ready": x})
+        equal(line(child.stderr), f"HIT duplicate {x} {len(run.cuts) - 1}")
+        drain(run.sql, y)
+        check(ask, y_expected)
+        deleted = run.change("DELETE FROM orders WHERE order_id=101;")
+        drain(run.sql, deleted)
+        deleted_expected = oracle(run.sql, deleted)
+        check(ask, deleted_expected)
+        stats = ask("stats")
+        equal((stats["cut"], stats["floor"], stats["receipts"], stats["sequence"]),
+              (deleted, deleted, 1, len(run.cuts)))
+    run.inspect(deleted_expected)
+    print("snapshot-to-live S-X-Y, durable X, redelivery and distinguishing deletion passed",
+          seed, x, y, deleted)
+
+
+def snapshot_handoff_uninterrupted(run):
+    with run.process("init", fault="handoff") as (ask, child):
+        seed, x, y, seed_expected, x_expected, y_expected = schedule_handoff(run, child)
+        equal(ask(), {"ready": seed})
+        drain(run.sql, y)
+        check(ask, y_expected)
+        stats = ask("stats")
+        equal((stats["cut"], stats["floor"], stats["receipts"], stats["sequence"]),
+              (y, y, 1, len(run.cuts)))
+    run.inspect(y_expected)
+
+    with run.process() as (ask, _):
+        equal(ask(), {"ready": y})
+        reset = run.change("""
+            UPDATE customers SET region='North' WHERE customer_id=1;
+            UPDATE orders SET amount=20 WHERE order_id=102;
+        """)
+        drain(run.sql, reset)
+        reset_expected = oracle(run.sql, reset)
+        check(ask, reset_expected)
+        equal((reset_expected[0]["rows"], reset_expected[1]["rows"]),
+              (seed_expected[0]["rows"], seed_expected[1]["rows"]))
+        control_x = run.change("UPDATE customers SET region='South' WHERE customer_id=1;")
+        drain(run.sql, control_x)
+        control_x_expected = oracle(run.sql, control_x)
+        check(ask, control_x_expected)
+        equal((control_x_expected[0]["rows"], control_x_expected[1]["rows"]),
+              (x_expected[0]["rows"], x_expected[1]["rows"]))
+        control_y = run.change("UPDATE orders SET amount=25 WHERE order_id=102;")
+        drain(run.sql, control_y)
+        control_y_expected = oracle(run.sql, control_y)
+        check(ask, control_y_expected)
+        equal((control_y_expected[0]["rows"], control_y_expected[1]["rows"]),
+              (y_expected[0]["rows"], y_expected[1]["rows"]))
+    run.inspect(control_y_expected)
+    print("uninterrupted handoff and post-ready S-X-Y control passed", seed, x, y,
+          reset, control_x, control_y)
+
+
 def idle_invalidated_slot(run):
     run.sql("ALTER SYSTEM SET idle_replication_slot_timeout = '1s'")
     run.sql("SELECT pg_reload_conf()")
@@ -1047,12 +1145,26 @@ def scenario(binary, store, label, separate_admin=False, bounded=False):
             raise AssertionError("physical storage limit")
 
 
+def handoff_cases(binary, store):
+    with scenario(binary, store, "handoff recovery") as (run, _):
+        snapshot_handoff_recovery(run)
+    with scenario(binary, store, "handoff uninterrupted") as (run, _):
+        snapshot_handoff_uninterrupted(run)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
-    binary = parser.parse_args().binary.resolve(strict=True)
+    parser.add_argument("--handoff", action="store_true")
+    args = parser.parse_args()
+    binary = args.binary.resolve(strict=True)
     signal.signal(signal.SIGALRM, timeout)
+    if args.handoff:
+        with silo() as store:
+            handoff_cases(binary, store)
+        raise SystemExit(0)
     with silo() as store:
+        handoff_cases(binary, store)
         with scenario(binary, store, "dropped slot") as (run, _):
             dropped_slot(run)
         with scenario(binary, store, "replication permission", separate_admin=True) as (run, _):
