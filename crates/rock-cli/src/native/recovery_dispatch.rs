@@ -12,7 +12,7 @@ use slatedb_common::retry::NonRetryable;
 use std::{fmt::Debug, io, sync::Arc, time::Duration};
 
 // Match the Silo proxy's per-request and per-response ceilings.
-const BODY_BYTES: usize = 2 << 20;
+pub(super) const BODY_BYTES: usize = 2 << 20;
 
 pub(super) trait Charge: Debug + Send + Sync {
     fn charge(&self, put: Option<(&str, u64)>) -> bool;
@@ -571,7 +571,7 @@ mod memory {
         PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
         Result as StoreResult, path::Path,
     };
-    // Exercise PUT accounting without pretending to measure HTTP retries or pagination.
+    // Exercise PUT and inventory LIST accounting without pretending to measure HTTP retries or pagination.
     #[derive(Debug)]
     pub(super) struct Charged(pub Arc<dyn ObjectStore>, pub Arc<dyn Charge>);
     impl std::fmt::Display for Charged {
@@ -617,6 +617,13 @@ mod memory {
             self.0.delete_stream(paths)
         }
         fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StoreResult<ObjectMeta>> {
+            if prefix.is_none() && !self.1.charge(None) {
+                return Box::pin(futures_util::stream::once(async {
+                    Err(object_store::Error::NotSupported {
+                        source: "in-memory inventory refused".into(),
+                    })
+                }));
+            }
             self.0.list(prefix)
         }
         async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StoreResult<ListResult> {

@@ -36,6 +36,8 @@ pub(super) enum BatchKind {
     Drop,
 }
 
+mod inherited;
+
 const ONLINE_L0: usize = 4;
 const CHECKPOINT_LIFETIME: Duration = Duration::from_secs(2);
 
@@ -49,6 +51,14 @@ struct Inventory {
 }
 
 async fn inventory(store: &dyn ObjectStore, path: &str) -> Outcome<Inventory> {
+    inventory_with_snapshot(store, path, None).await
+}
+
+async fn inventory_with_snapshot(
+    store: &dyn ObjectStore,
+    path: &str,
+    mut snapshot: Option<&mut inherited::Snapshot>,
+) -> Outcome<Inventory> {
     let mut list = store.list(None);
     let mut total = Inventory::default();
     let prefix = format!("{path}/");
@@ -109,8 +119,11 @@ async fn inventory(store: &dyn ObjectStore, path: &str) -> Outcome<Inventory> {
             .bytes
             .checked_add(item.size)
             .ok_or("inventory overflow")?;
-        if total.cost.objects > 768 || total.cost.bytes > 48 * 1024 * 1024 {
+        if total.cost.objects > inherited::MAX_OBJECTS || total.cost.bytes > 48 * 1024 * 1024 {
             return Err("recovery reserve".into());
+        }
+        if let Some(record) = snapshot.as_deref_mut() {
+            record.record(item);
         }
     }
     Ok(total)
@@ -181,7 +194,7 @@ struct OnlineScheduler(Box<dyn CompactionScheduler>);
 pub(super) struct OnlineSupplier;
 
 #[cfg(test)]
-mod compaction_test;
+pub(super) mod compaction_test;
 
 impl CompactionSchedulerSupplier for OnlineSupplier {
     fn compaction_scheduler(
@@ -330,6 +343,7 @@ pub(super) struct Authority {
 }
 
 struct Prepared {
+    inherited: Option<inherited::Worker>,
     path: String,
     format: super::NativeFormat,
     store: Arc<dyn ObjectStore>,
@@ -362,10 +376,11 @@ async fn prepare(
         return Err("wrong automatic recovery profile".into());
     }
     if !fresh && format == super::NativeFormat::Ms147 {
-        evaluation
-            .as_deref_mut()
-            .ok_or("missing recovery meter")?
-            .protect_ms147_recovery()?;
+        let meter = evaluation.as_deref_mut().ok_or("missing recovery meter")?;
+        meter.protect_ms147_recovery()?;
+        if !drain {
+            meter.charge_read_work(inherited::CAPTURE_WORK)?;
+        }
     }
     let version = match format {
         super::NativeFormat::Ms147 => "ms147-v1",
@@ -404,7 +419,9 @@ async fn prepare(
         Some(b) => recovery_dispatch::store(port, bucket, Arc::new(b.clone()))?,
         None => super::super::silo_store(port, bucket, 1)?,
     };
-    let total = inventory(store.as_ref(), &path).await?;
+    let mut snapshot = inherited::Snapshot::for_open(format, fresh, drain);
+    let total = inventory_with_snapshot(store.as_ref(), &path, snapshot.as_mut()).await?;
+    let mut inherited = None;
     if fresh != (total.cost.objects == 0) {
         return Err("wrong store identity".into());
     }
@@ -453,12 +470,20 @@ async fn prepare(
             }
             if online {
                 let mut active = jobs.recent_compactions().filter(|job| job.active());
+                let first = active.next();
                 if manifest.compacted().len() > 1
                     || manifest.compacted().iter().any(|r| r.id != 0)
-                    || active.next().is_some_and(|job| !online_job(job.spec()))
+                    || first.is_some_and(|job| !online_job(job.spec()))
                     || active.next().is_some()
                 {
                     return Err("invalid online compaction".into());
+                }
+                if let (Some(record), Some(job)) = (snapshot.take(), first) {
+                    inherited = record.running(
+                        manifest.l0().len(),
+                        job.status(),
+                        job.worker().map(|w| w.last_heartbeat_ms),
+                    );
                 }
             }
             let (verified, verified_versions_left) = recovery_tail::verify_with_versions(
@@ -799,6 +824,7 @@ async fn prepare(
         activation_continuation
     };
     Ok(Prepared {
+        inherited,
         path,
         format,
         store,
@@ -1069,9 +1095,11 @@ impl Authority {
         init_work: Option<usize>,
         counters: &mut super::counters::Counters,
     ) -> Outcome<Self> {
+        let opened = tokio::time::Instant::now();
         precharge_initial_engine(counters, init_work.unwrap_or(0), init_work.is_some())?;
-        let evaluation = init_work.map(|_| counters);
+        let evaluation = init_work.map(|_| &mut *counters);
         let Prepared {
+            inherited,
             path,
             format,
             store,
@@ -1091,7 +1119,12 @@ impl Authority {
         if let Some(budget) = &budget {
             budget.reserve_builder()?;
         }
-        let db = writer_builder(path.clone(), writer, budget.as_ref())?
+        let mut builder = writer_builder(path.clone(), writer, budget.as_ref())?;
+        if let Some(worker) = inherited {
+            let clock = worker.wait(&path, store.as_ref(), counters, opened).await?;
+            builder = builder.with_system_clock(clock);
+        }
+        let db = builder
             .with_db_cache_disabled()
             .with_expected_epoch(expected)
             .build()
