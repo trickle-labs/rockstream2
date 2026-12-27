@@ -547,9 +547,11 @@ pub(super) fn run() -> Outcome<()> {
         ))
 }
 
+const STAGE_TIMEOUT: Duration = Duration::from_secs(12);
+
 async fn bounded<T>(stage: &'static str, op: impl Future<Output = Outcome<T>>) -> Outcome<T> {
     // Any timeout is terminal. Never infer that a canceled PUT failed.
-    tokio::time::timeout(Duration::from_secs(12), op)
+    tokio::time::timeout(STAGE_TIMEOUT, op)
         .await
         .map_err(|_| format!("{stage} deadline"))?
 }

@@ -125,7 +125,9 @@ including WAL-disabled replay, eight L0s and the single sorted run. The original
 128-head, 1 MiB and 8,192-version checks remain independent. No new head count
 guard applies. On canonical stores even the larger uncorrelated
 [first verification prices](#metered-subtotal-and-proof-limit) leave 886,433,719
-for stock and 886,429,827 for drain. The comparison does not assume compaction
+for stock before the [inventory charges](funding.md#inherited-running-at-full-l0)
+and 886,429,827 for drain. After capture and any heartbeat wait, stock has
+at least 869,656,503 before restore. The comparison does not assume compaction
 or admission of a malformed store. A malformed non-seed order set can reach
 hydration before the order count check. Runtime limits still apply.
 

@@ -23,7 +23,7 @@ use std::{
 const PATH: &str = "ms120-v1/online";
 
 #[derive(Default)]
-struct CountPuts {
+pub(in crate::native) struct CountPuts {
     inner: Arc<InMemory>,
     non_wal_puts: AtomicUsize,
     delay: std::sync::atomic::AtomicBool,
@@ -35,6 +35,24 @@ struct CountPuts {
 }
 
 impl CountPuts {
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    pub(in crate::native) fn track(inner: Arc<InMemory>) -> Self {
+        Self {
+            inner,
+            ..Default::default()
+        }
+    }
+
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    pub(in crate::native) fn arm(&self) {
+        self.delay.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    pub(in crate::native) fn delayed(&self) -> bool {
+        !self.delay.load(Ordering::SeqCst)
+    }
+
     fn charge(&self, path: &Path) {
         if !path.as_ref().split('/').any(|part| part == "wal") {
             self.non_wal_puts.fetch_add(1, Ordering::Relaxed);

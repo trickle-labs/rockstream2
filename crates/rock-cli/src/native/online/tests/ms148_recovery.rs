@@ -41,6 +41,7 @@ async fn open(engine: &mut Engine<'_>, fresh: bool) -> Outcome<Authority> {
 }
 
 pub(super) async fn reconcile() -> Outcome<()> {
+    inherited_worker().await?;
     for (pending, overlap) in [(false, false), (false, true), (true, false)] {
         let store = Arc::new(InMemory::new());
         MEMORY
@@ -566,15 +567,21 @@ async fn history(store: Arc<InMemory>, pending: bool, overlap: bool) -> Outcome<
     eprintln!(
         "pending={pending} overlap={overlap} first={first} drain={second} verified={verified} total={total}"
     );
-    assert_eq!(verified - second, fixed + selected);
+    // The initial and final stock invocations retain the inventory.
+    // The intervening drain verifies without a heartbeat wait.
+    let capture = 768 * 1024;
+    assert_eq!(verified - second, fixed + selected + capture);
     eprintln!(
         "selected={} drained_restore={} writable_restore={}",
         selected,
-        second - 2 * first - selected,
+        second - 2 * first - selected + capture,
         total - verified
     );
     // The two live images differ only by the one-byte-shorter Low owner (five work units).
-    assert_eq!(second - 2 * first - selected, total - verified + 5);
+    assert_eq!(
+        second - 2 * first - selected + capture,
+        total - verified + 5
+    );
     for work in [first, second - first, total - second] {
         assert!(work > RETRY && work + RETRY <= MS147_RECOVERY_WORK);
     }
@@ -863,4 +870,125 @@ async fn deliver(
     let ack = subscription::request(a, s, &format!("sub 0 1 {request} ack {cursor}")).await?;
     assert_eq!(ack["status"], "acked");
     Ok(frame)
+}
+
+// Fork at a real Running revision. A fresh worker cannot claim until the
+// strict heartbeat deadline, and the first merge GET then takes 5.2 s.
+async fn inherited_worker() -> Outcome<()> {
+    use db::compaction_test::CountPuts;
+    use std::time::Duration;
+    let store = Arc::new(InMemory::new());
+    let probe = Arc::new(CountPuts::track(store.clone()));
+    let (child, pin) = MEMORY
+        .scope(probe.clone(), async {
+            let rows = fixture_1024(992, 32).into_iter().map(ins).collect();
+            let (a, mut s, mut engine) = fresh(ApplicationQuery::Semi, rows).await?;
+            for i in 2..=8 {
+                if i == 8 {
+                    subscription::request(&a, &mut s, "grant 0 1 1").await?;
+                    subscription::request(&a, &mut s, "sub 0 0 1 register").await?;
+                    subscription::request(&a, &mut s, "protect 1").await?;
+                    probe.arm();
+                }
+                assert!(a.admit_ms147_ordinary_data()?);
+                subscription::barrier(&a).await?;
+                change(&a, &mut s, &mut engine, i, i + 1).await?;
+                a.flush().await?;
+                if i == 4 {
+                    bounded("first merge", async {
+                        while a.db.manifest().l0().len() >= 4 {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                        Ok(())
+                    })
+                    .await?;
+                }
+            }
+            let pin = subscription::request(&a, &mut s, "protected 1").await?;
+            assert_eq!(pin["status"], "protected");
+            bounded("observe running", async {
+                while !probe.delayed() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Ok(())
+            })
+            .await?;
+            let cut = Arc::new(store.fork());
+            tokio::time::pause();
+            bounded("close parent", a.close()).await?;
+            Ok::<_, Box<dyn std::error::Error>>((cut, pin))
+        })
+        .await?;
+    let admin = Admin::builder(MS147_PATH, child.clone()).build();
+    let prior = admin.read_manifest(None).await?.unwrap();
+    assert_eq!((prior.l0().len(), prior.compacted().len()), (4, 1));
+    let jobs = admin.read_compactions(None).await?.unwrap();
+    let running = jobs
+        .recent_compactions()
+        .find(|j| j.status() == slatedb::compactor::CompactionStatus::Running)
+        .unwrap();
+    assert!(running.worker().is_some());
+    // Cancellation before expiry and a same-path same-length replacement
+    // during the wait both leave the builder and owner untouched.
+    let stale = Arc::new(child.fork());
+    MEMORY
+        .scope(stale.clone(), async {
+            let before = stale.list(None).try_collect::<Vec<_>>().await?;
+            let mut under = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), open(&mut under, false))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(stale.list(None).try_collect::<Vec<_>>().await?, before);
+            let mut other = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+            let replace = async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let key = &before[0].location;
+                let bytes = stale.get(key).await?.bytes().await?;
+                stale.put(key, bytes.into()).await?;
+                stale.list(None).try_collect::<Vec<_>>().await
+            };
+            let (denied, after) = tokio::join!(open(&mut other, false), replace);
+            assert_eq!(
+                denied.err().unwrap().to_string(),
+                "changed recovery inventory"
+            );
+            assert_eq!(stale.list(None).try_collect::<Vec<_>>().await?, after?);
+            Ok::<_, Box<dyn std::error::Error>>(())
+        })
+        .await?;
+    let probe = Arc::new(CountPuts::track(child.clone()));
+    MEMORY
+        .scope(probe.clone(), async {
+            let mut engine = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+            let start = tokio::time::Instant::now();
+            let a = bounded("Authority::open", open(&mut engine, false)).await?;
+            let opened = start.elapsed();
+            let mut s = State::restore_overlap_ms146(&a.db, &mut engine, 5, FORMAT).await?;
+            sales(&s, 9);
+            let work = engine.counters.work_spent();
+            probe.arm();
+            let result = bounded(
+                "authority.activate",
+                activate(&a, &mut s, &mut engine, work),
+            )
+            .await;
+            eprintln!(
+                "inherited Running opened={opened:?}, activated={:?} result={result:?}",
+                start.elapsed()
+            );
+            result?;
+            assert!(start.elapsed() < Duration::from_secs(20) && probe.delayed());
+            assert_eq!(a.epoch, prior.writer_epoch() + 1);
+            assert_eq!(subscription::request(&a, &mut s, "protected 1").await?, pin);
+            assert!(a.admit_ms147_ordinary_data()?);
+            subscription::barrier(&a).await?;
+            change(&a, &mut s, &mut engine, 9, 10).await?;
+            assert_eq!(subscription::request(&a, &mut s, "protected 1").await?, pin);
+            finish(a, child).await
+        })
+        .await?;
+    tokio::time::resume();
+    Ok(())
 }

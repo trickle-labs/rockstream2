@@ -16,6 +16,104 @@ to recovery. Run `python3 -B -m unittest discover -s evidence/ms148` from
 the root. The [integer checks](test_recovery.py) are independent of Rust
 counters. They test the equations and conditional assumptions below.
 
+## Inherited Running at full L0
+
+[Stock open](../../crates/rock-cli/src/native/db.rs) and its
+[wait and identity check](../../crates/rock-cli/src/native/db/inherited.rs)
+charge the following additions to the historical tables on this page.
+The initial inventory still requires exactly F at the allocation check.
+For nonfresh MS-147 stock including inspection, prepay 768 × 1,024 =
+786,432 after that check and before listing. This covers a move of each
+already parsed ObjectMeta into preallocated storage, capacity checks and
+release. No extra payload copy or verifier pass. Drain, fresh and earlier
+formats have no new debit.
+
+Only after successful stock admission and verification, require a full L0
+(at least four) and the single active online job in Running with a worker.
+A missing worker is immediately reclaimable in SlateDB 0.18.1
+(`src/compactor.rs`, `reclaim_stale_workers`). A Scheduled job has no
+heartbeat wait. Use the current writer settings and the same DefaultSystemClock
+passed to the DB and embedded compactor. Check supervised time, then sleep
+only to heartbeat + 8,000 + 1 ms if still in the future. Check arithmetic
+and reject a delay outside the open stage. Small inter-worker UTC offsets
+affect the residual. A positive residual requires another 15,990,784 units
+before sleeping, with 425,588,092 still available for the single restore.
+After sleeping, compare one fresh whole inventory against the initial one,
+then recheck supervised time and strict expiry before the builder can claim
+an epoch. Only the existing 12 s open and 20 s overall startup deadlines apply.
+The wait must fit the residual open time. Recheck elapsed time after the
+LIST before entering the builder. This guards a late wake under cooperative
+timeouts. It cannot guarantee timely remote selection. With 8,001 ms spent
+waiting, even a 5,200 ms stall in the builder itself would miss the open
+deadline. The delayed GET regression stalls in the subsequent activation.
+A changed identity, duplicate, missing entry, refused page or uncertain clock
+stops before builder mutation. Earlier refusal and cleanup branches never wait.
+
+### Comparison and dispatch
+
+The added 16,777,216 total includes the first 786,432. On the 64-bit fixture,
+for n = 768, charge the following conservative comparison envelope.
+
+| Dimension | Work units |
+| --- | ---: |
+| Capture, control and release, 1,024n | 786,432 |
+| Binary insertion and lookup, 2 × 11 × 128n key bytes | 2,162,688 |
+| Worst descending insertion, 8 × n(n−1)/2 reference bytes | 2,356,224 |
+| Full identity equality including keys, four visits per retained byte up to 2 MiB | 8,388,608 |
+| Subtotal | 13,693,952 |
+| Remaining allowance including index storage, bitmap, time checks and first failing extra item | 3,083,264 |
+
+Only one sorted index of at most n references and n seen flags accompany
+the n retained entries. Binary search uses at most eleven comparisons per
+key. Equality compares path, size, modification time, ETag and version.
+Each retained identity can match at most once. An unknown or duplicate
+entry fails before full equality. A different length can reject immediately.
+[The transport](../../crates/rock-cli/src/native/recovery_dispatch.rs)
+charges each LIST page and attempt, including failures, from the existing
+post-admission control pool of 1,024 calls shared with GC. No new PUT grant,
+timer restart or control refresh. The comparison price leaves HTTP, XML
+and general provider costs among the remaining route obligations below.
+
+The first capture retains at most 2 MiB of key bytes plus ETag and version
+allocation capacities across all pages. An incomplete capture matters only
+on the positive wait branch. The pinned object_store 0.14.3 S3 LIST parser
+in `src/client/s3.rs` uses Path::parse (a fresh string from the stripped
+key), an optional ETag and no version. Validated MS-147 installation names
+use at most 63 bytes. The longest suffix is the compactions directory,
+20 digits and extension. The resulting 117-byte key fits the 128-byte
+comparison width. Even allowing 2,048 allocated tag bytes per entry gives
+768 × (128 + 2,048) = 1,671,168 bytes independent of pagination. As a
+check, a disposable instance of the [pinned Silo](../../probes/g0-2/silo_smoke.py)
+served 768 single PUT objects with a 63-byte installation and consecutive
+compactions names in one 236,840-byte ListObjectsV2 response, untruncated,
+with 117-byte keys and 34-byte quoted ETags (115,968 identity bytes).
+This is scoped fixture evidence. Variable provider metadata beyond the
+enforced cap or silent same-identity replacement is outside this argument.
+Exclusion and settled predecessor I/O are still required.
+
+### Effect on the work envelope
+
+With the wider stock P, common + P + full addition = 764,857,102 +
+563,523,425 + 16,777,216 = 1,345,157,743. The 1,789,226,154 construction
+allowance has 444,068,411 left. Both charges fit even this uncorrelated
+canonical envelope. Subtract 786,432 for stock without sleep or 16,777,216
+for stock with sleep from each historical maximum X below. For 64 heads
+this gives 360,101,329 or 344,110,545 respectively, and 384,405,077 or
+368,414,293 after the tighter calculation. Drain is unchanged. This
+comparison does not establish complete recovery funding.
+
+The [production-path regression](../../crates/rock-cli/src/native/online/tests/ms148_recovery.rs)
+captures a real Running mixed job on four L0s and one sorted run under
+the unchanged tracker. With a 5,200 ms GET after restore the earlier
+activation reached its deadline at 12,001 ms. A corrected run opened at
+7,966 ms and activated by 13,238 ms of virtual time. The test checks the
+owner, pin, next update and ordinary close, cancellation before expiry,
+and a same-size same-path replacement during the wait. The unit tests
+include exact and one-short work and control funding and full reverse-order
+inventory. Run `cargo test --locked --offline -p rock-cli --bin rockstream --features test-publication-gate`.
+The in-memory adapter models a single LIST page. It cannot qualify live I/O,
+process termination, controller custody or the aggregate service deadline.
+
 ## One command
 
 [Startup](../../crates/rock-cli/src/native/mod.rs) prepays the first five lines.
