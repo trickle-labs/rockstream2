@@ -33,7 +33,7 @@ class RecoveredResultTests(unittest.TestCase):
     def test_incomplete_or_extra_postgres_results_fail(self):
         for response in ("[[]]", "[[], [], []]", "[[], null]", "{}"):
             with self.assertRaises(AssertionError):
-                module.bench.expected_snapshot(lambda _: response, 2)
+                module.bench.expected_snapshot(Mock(return_value=response), 2)
 
     def test_inspect_requires_parent_snapshot_and_all_recovered_rows(self):
         run = module.Run(None, None, None, None)
