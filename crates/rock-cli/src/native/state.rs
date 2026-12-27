@@ -2402,6 +2402,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn final_order_delete_and_key_reuse_survive_cold_restore() -> Outcome<()> {
+        let store = Arc::new(InMemory::new());
+        let db = Db::open("final-delete-reuse", store.clone()).await?;
+        let (plan, schemas) = w1g_profile()?;
+        let mut engine = fresh(&plan, &schemas);
+        let mut state = State::new("a:1".into());
+        let seed = transaction(
+            1,
+            vec![
+                insert(Row::C(1, "North".into())),
+                insert(Row::C(2, "South".into())),
+                insert(Row::O(7, 1, 100)),
+            ],
+        );
+        db.write(state.apply(&mut engine, &seed)?)
+            .await?
+            .await_durable()
+            .await?;
+
+        let wrong_intermediate = transaction(
+            2,
+            vec![
+                update(Row::O(7, 1, 100), Row::O(7, 2, 200)),
+                Change {
+                    note: None,
+                    old: Some(Row::O(7, 2, 201)),
+                    new: None,
+                },
+            ],
+        );
+        let durable_head = db.get(b"0head").await?.ok_or("missing durable head")?;
+        let mut cold = fresh(&plan, &schemas);
+        let mut rejected = State::restore(&db, &mut cold).await?;
+        assert_eq!(
+            rejected
+                .apply(&mut cold, &wrong_intermediate)
+                .err()
+                .ok_or("wrong intermediate preimage accepted")?
+                .to_string(),
+            "wrong old image"
+        );
+        assert_eq!(
+            db.get(b"0head").await?.as_deref(),
+            Some(durable_head.as_ref())
+        );
+
+        let update_then_delete = transaction(
+            2,
+            vec![
+                update(Row::O(7, 1, 100), Row::O(7, 2, 200)),
+                Change {
+                    note: None,
+                    old: Some(Row::O(7, 2, 200)),
+                    new: None,
+                },
+            ],
+        );
+        let mut cold = fresh(&plan, &schemas);
+        let mut state = State::restore(&db, &mut cold).await?;
+        assert_eq!(state.read("orders")["rows"], json!([[7, 100, 100]]));
+        assert_eq!(state.read("sales")["rows"], json!([["North", 1, "100"]]));
+        db.write(state.apply(&mut cold, &update_then_delete)?)
+            .await?
+            .await_durable()
+            .await?;
+        assert_eq!(state.read("orders")["rows"], json!([]));
+        assert_eq!(state.read("sales")["rows"], json!([]));
+        db.close().await?;
+
+        let db = Db::open("final-delete-reuse", store.clone()).await?;
+        let mut cold = fresh(&plan, &schemas);
+        let mut state = State::restore(&db, &mut cold).await?;
+        assert_eq!(state.read("orders")["rows"], json!([]));
+        assert_eq!(state.read("sales")["rows"], json!([]));
+        let reuse = transaction(3, vec![insert(Row::O(7, 2, 300))]);
+        db.write(state.apply(&mut cold, &reuse)?)
+            .await?
+            .await_durable()
+            .await?;
+        db.close().await?;
+
+        let db = Db::open("final-delete-reuse", store).await?;
+        let state = State::restore(&db, &mut fresh(&plan, &schemas)).await?;
+        assert_eq!(state.read("orders")["rows"], json!([[7, 300, 300]]));
+        assert_eq!(state.read("sales")["rows"], json!([["South", 1, "300"]]));
+        db.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn overlap_freezes_only_r3_and_restores_filtered_state() -> Outcome<()> {
         let store = Arc::new(InMemory::new());
         let db = Db::open("overlap-test", store.clone()).await?;
