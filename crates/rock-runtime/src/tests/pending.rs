@@ -59,7 +59,7 @@ async fn replay_pending_publication() {
     }
 }
 
-async fn write_stage(db: &Db, key: &str, data: &[u8]) {
+pub(super) async fn write_stage(db: &Db, key: &str, data: &[u8]) {
     let mut batch = WriteBatch::new();
     batch.put(key, data);
     db.write(batch)
@@ -286,4 +286,94 @@ async fn replay(trace: &str) {
         assert_eq!(value.as_deref(), data, "{name}: {line}");
     }
     db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn reconcile_pending_delta_before_rejecting_oversized_cut() {
+    enum Pending {
+        Matching,
+        Different,
+        Damaged,
+    }
+    let (plan, schemas) = plans();
+    let (durable, limits) = runtime_limits();
+    for pending in [Pending::Matching, Pending::Different, Pending::Damaged] {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let open = |owner, output_rows| {
+            let mut profile = limits;
+            profile.engine.output_rows = output_rows;
+            DurableJoinCount::open(
+                store.clone(),
+                Path::from("metadata/root"),
+                scope(),
+                fence(owner),
+                durable,
+                profile,
+                schemas.clone(),
+                &plan,
+            )
+        };
+        let group = PublicationGroupId(scope().stream);
+        let mut runtime = open(1, 2).await.unwrap();
+        runtime
+            .register_generation(CLIENT, GENERATION)
+            .await
+            .unwrap();
+        let (mut input, _, _) = unrelated_populated_groups(fence(1), &schemas, 2);
+        let [c0, c1, o0, o1]: [_; 4] = input.changes.try_into().unwrap();
+        input.changes = vec![c0, o0];
+        let AcceptResult::Accepted(token) = runtime.accept(input.clone()).await.unwrap() else {
+            panic!("valid input rejected")
+        };
+        runtime.wait_for_publication(token).await.unwrap();
+
+        input.identity.sequence = Sequence(2);
+        input.changes = vec![c1, o1];
+        let receipt = runtime
+            .admission
+            .accept_with_receipt(input.clone())
+            .await
+            .unwrap();
+        assert_eq!(receipt.outcome, Outcome::Accepted { position: Epoch(1) });
+        if matches!(pending, Pending::Different) {
+            // Simulate a pending descriptor for a different delta at the same cut.
+            input.changes.clear();
+        }
+        runtime.apply_input(group, Epoch(1), &input).unwrap();
+        let staged = runtime.stage_snapshot(group, Epoch(2)).await.unwrap();
+        if matches!(pending, Pending::Damaged) {
+            write_stage(
+                &runtime.views[&group].db,
+                &staged.snapshot_key,
+                b"different",
+            )
+            .await;
+        }
+        drop(runtime);
+
+        let recovered = open(2, 1).await;
+        match pending {
+            Pending::Matching => {
+                let runtime = recovered.unwrap();
+                let status = runtime.status();
+                assert_eq!(status.published_upper, Epoch(1));
+                assert_eq!(
+                    status.quarantine.unwrap().code,
+                    QuarantineCode::ResourceLimit
+                );
+                assert_eq!(
+                    observed(&runtime.pin_cut(Epoch(1)).unwrap().read().await.unwrap()),
+                    BTreeMap::from([("unrelated-0".to_owned(), (1, "1.00".to_owned()))])
+                );
+                assert!(matches!(
+                    runtime.pin_cut(Epoch(2)),
+                    Err(RuntimeError::WrongToken)
+                ));
+            }
+            Pending::Different => assert!(
+                matches!(recovered, Err(RuntimeError::Metadata(e)) if matches!(*e, DurableError::Conflict))
+            ),
+            Pending::Damaged => assert!(matches!(recovered, Err(RuntimeError::Corrupt))),
+        }
+    }
 }

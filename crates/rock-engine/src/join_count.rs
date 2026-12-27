@@ -322,6 +322,10 @@ impl<'a> JoinCountEngine<'a> {
     pub fn output(&self) -> &[(Row, i64)] {
         self.count.output()
     }
+    /// Distinct rows in the complete result, independent of the last delta.
+    pub fn result_row_count(&self) -> usize {
+        self.count.result_row_count()
+    }
     pub fn current_results(&self) -> Result<Vec<(Row, i64)>, Error> {
         self.current_results_bounded(usize::MAX).0
     }

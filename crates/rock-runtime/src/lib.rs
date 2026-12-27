@@ -236,8 +236,18 @@ struct RuntimeGroup<'plan> {
     schema_digest: [u8; 32],
     plan_revision: u64,
     schema_revision: u64,
+    // A pinned read folds every prefix, including cuts selected by older writers.
+    oversized_prefix: bool,
     pending_accepted_at: Option<Instant>,
     last_accept_to_publish_micros: Option<u64>,
+}
+
+impl RuntimeGroup<'_> {
+    fn exceeds_result_rows(&self) -> bool {
+        self.views
+            .values()
+            .any(|view| view.engine.result_row_count() > view.engine_limits.output_rows)
+    }
 }
 
 struct PreparedView<'plan> {
@@ -599,6 +609,7 @@ impl<'plan> DurableJoinCount<'plan> {
                 schema_digest,
                 plan_revision,
                 schema_revision,
+                oversized_prefix: false,
                 pending_accepted_at: None,
                 last_accept_to_publish_micros: None,
             };
@@ -1796,6 +1807,25 @@ impl<'plan> DurableJoinCount<'plan> {
         Ok(())
     }
 
+    async fn can_read_group(
+        &self,
+        group_id: PublicationGroupId,
+        published: Epoch,
+    ) -> Result<bool, RuntimeError> {
+        let group = self.views.get(&group_id).ok_or(RuntimeError::Corrupt)?;
+        for view_id in group.views.keys().copied() {
+            let pin = self.pin_view_cut(group_id, view_id, published)?;
+            match pin.read().await {
+                Ok(_) => {}
+                // v11 retains every input. Verify oversized legacy prefixes by replay
+                // through the committed head, never the failing epoch.
+                Err(RuntimeError::ResourceLimit) => return Ok(false),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(true)
+    }
+
     async fn recover_group(
         &mut self,
         group_id: PublicationGroupId,
@@ -1821,27 +1851,22 @@ impl<'plan> DurableJoinCount<'plan> {
         } else {
             self.stage_and_publish(group_id, Epoch(0)).await?;
         }
-        if persisted_quarantine.is_some_and(|quarantine| {
+        let backfill = persisted_quarantine.is_some_and(|quarantine| {
             quarantine.replay_state == rock_meta::ReplayState::BackfillRequired
-        }) {
+        });
+        if let Some(quarantine) = persisted_quarantine {
             let published = self
                 .admission
                 .group_published_upper(group_id)
                 .ok_or(RuntimeError::Corrupt)?;
-            let group = self.views.get(&group_id).ok_or(RuntimeError::Corrupt)?;
-            for view_id in group.views.keys().copied() {
-                self.pin_view_cut(group_id, view_id, published)?
-                    .read()
-                    .await?;
-            }
-            let quarantine = persisted_quarantine.ok_or(RuntimeError::Corrupt)?;
-            return if quarantine.failed_epoch >= published
-                && quarantine.failed_epoch < self.admission.input_head()
+            if quarantine.failed_epoch < published
+                || quarantine.failed_epoch >= self.admission.input_head()
             {
-                Ok(())
-            } else {
-                Err(RuntimeError::Corrupt)
-            };
+                return Err(RuntimeError::Corrupt);
+            }
+            if backfill && self.can_read_group(group_id, published).await? {
+                return Ok(());
+            }
         }
 
         for accepted_input in accepted {
@@ -1868,6 +1893,9 @@ impl<'plan> DurableJoinCount<'plan> {
             if let Err(error) =
                 self.apply_input(group_id, accepted_input.position, &accepted_input.input)
             {
+                if accepted_input.position < published {
+                    return Err(RuntimeError::Engine(Box::new(error)));
+                }
                 let Some(code) = quarantine_code(&error) else {
                     return Err(RuntimeError::Engine(Box::new(error)));
                 };
@@ -1913,6 +1941,14 @@ impl<'plan> DurableJoinCount<'plan> {
                 .find(|publication| publication.upper == upper)
             {
                 self.verify_snapshot(group_id, publication).await?;
+                if group.exceeds_result_rows() {
+                    self.views
+                        .get_mut(&group_id)
+                        .ok_or(RuntimeError::Corrupt)?
+                        .oversized_prefix = true;
+                }
+            } else if upper <= published {
+                return Err(RuntimeError::Corrupt);
             } else {
                 match self.stage_and_publish(group_id, upper).await {
                     Ok(_) => {}
@@ -1925,6 +1961,19 @@ impl<'plan> DurableJoinCount<'plan> {
             .admission
             .group_published_upper(group_id)
             .unwrap_or(Epoch(0));
+        if backfill {
+            let group = self.views.get(&group_id).ok_or(RuntimeError::Corrupt)?;
+            if group
+                .views
+                .values()
+                .any(|view| view.engine.epoch() != published)
+            {
+                return Err(RuntimeError::Corrupt);
+            }
+            if !group.oversized_prefix {
+                return Err(RuntimeError::ResourceLimit);
+            }
+        }
         match self.admission.group_status(group_id) {
             Some(GroupStatus::Active)
                 if self.views[&group_id]
@@ -2127,22 +2176,17 @@ impl<'plan> DurableJoinCount<'plan> {
             publication.schema_digest,
             publication.snapshot_digest,
         );
-        match self.views[&group_id]
-            .db
-            .get(publication.snapshot_key.as_str())
-            .await?
-        {
-            Some(existing) if existing == bytes => {}
-            Some(_) => return Err(RuntimeError::Corrupt),
-            None => {
-                let batch = snapshot_write_batch(publication.snapshot_key.as_str(), bytes);
-                self.views[&group_id]
-                    .db
-                    .write(batch)
-                    .await?
-                    .await_durable()
-                    .await?;
-            }
+        let existing = group.db.get(publication.snapshot_key.as_str()).await?;
+        if existing.as_ref().is_some_and(|stored| stored != &bytes) {
+            return Err(RuntimeError::Corrupt);
+        }
+        // INV-06/07: reconcile pending bytes before quarantining an unreadable prefix.
+        if group.oversized_prefix || group.exceeds_result_rows() {
+            return Err(RuntimeError::ResourceLimit);
+        }
+        if existing.is_none() {
+            let batch = snapshot_write_batch(publication.snapshot_key.as_str(), bytes);
+            group.db.write(batch).await?.await_durable().await?;
         }
         #[cfg(test)]
         if group_id == self.default_group {
