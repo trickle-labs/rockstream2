@@ -41,6 +41,11 @@ before sleeping, with 425,588,092 still available for the single restore.
 After sleeping, compare one fresh whole inventory against the initial one,
 then recheck supervised time and strict expiry before the builder can claim
 an epoch. Only the existing 12 s open and 20 s overall startup deadlines apply.
+The wait must fit the residual open time. Recheck elapsed time after the
+LIST before entering the builder. This guards a late wake under cooperative
+timeouts. It cannot guarantee timely remote selection. With 8,001 ms spent
+waiting, even a 5,200 ms stall in the builder itself would miss the open
+deadline. The delayed GET regression stalls in the subsequent activation.
 A changed identity, duplicate, missing entry, refused page or uncertain clock
 stops before builder mutation. Earlier refusal and cleanup branches never wait.
 

@@ -1095,6 +1095,7 @@ impl Authority {
         init_work: Option<usize>,
         counters: &mut super::counters::Counters,
     ) -> Outcome<Self> {
+        let opened = tokio::time::Instant::now();
         precharge_initial_engine(counters, init_work.unwrap_or(0), init_work.is_some())?;
         let evaluation = init_work.map(|_| &mut *counters);
         let Prepared {
@@ -1120,7 +1121,7 @@ impl Authority {
         }
         let mut builder = writer_builder(path.clone(), writer, budget.as_ref())?;
         if let Some(worker) = inherited {
-            let clock = worker.wait(&path, store.as_ref(), counters).await?;
+            let clock = worker.wait(&path, store.as_ref(), counters, opened).await?;
             builder = builder.with_system_clock(clock);
         }
         let db = builder

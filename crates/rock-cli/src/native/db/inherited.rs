@@ -117,6 +117,7 @@ impl Worker {
         path: &str,
         store: &dyn ObjectStore,
         counters: &mut Counters,
+        opened: tokio::time::Instant,
     ) -> Outcome<Arc<DefaultSystemClock>> {
         let timeout = writer_settings(true, path)
             .compactor_options
@@ -138,7 +139,7 @@ impl Worker {
             self.snapshot
                 .remaining
                 .ok_or("inventory identity reserve")?;
-            if delay >= Duration::from_secs(12) {
+            if delay >= crate::native::STAGE_TIMEOUT.saturating_sub(opened.elapsed()) {
                 return Err("heartbeat outside open deadline".into());
             }
             fund_recheck(counters)?;
@@ -148,6 +149,11 @@ impl Worker {
             if !remaining()?.is_zero() {
                 return Err("heartbeat not expired".into());
             }
+        }
+        // Tokio can poll the inner future after a late wake. Avoid entering
+        // the writer builder if the open stage is already over.
+        if opened.elapsed() >= crate::native::STAGE_TIMEOUT {
+            return Err("Authority::open deadline".into());
         }
         Ok(clock)
     }
@@ -261,7 +267,7 @@ mod tests {
         captured
             .running(4, Running, Some(0))
             .unwrap()
-            .wait(PATH, &store, &mut counters)
+            .wait(PATH, &store, &mut counters, start)
             .await?;
         assert!(start.elapsed().is_zero());
         assert_eq!(counters.work_limit(), before);
@@ -271,13 +277,30 @@ mod tests {
                 snapshot()
                     .running(4, Running, Some(heartbeat))
                     .unwrap()
-                    .wait(PATH, &store, &mut counters)
+                    .wait(PATH, &store, &mut counters, start)
                     .await
                     .is_err()
             );
         }
         assert!(start.elapsed().is_zero());
         assert_eq!(counters.work_limit(), before);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn inherited_stage_includes_preparation_and_recheck() -> Outcome<()> {
+        let store = InMemory::new();
+        let opened = tokio::time::Instant::now();
+        tokio::time::advance(Duration::from_millis(11_999)).await;
+        for late in [false, true] {
+            let result = snapshot()
+                .running(4, Running, Some(0))
+                .unwrap()
+                .wait(PATH, &store, &mut metered()?, opened)
+                .await;
+            assert_eq!(result.is_err(), late);
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
         Ok(())
     }
 
@@ -317,7 +340,12 @@ mod tests {
                     let result = snapshot()
                         .running(4, Running, Some(now))
                         .unwrap()
-                        .wait(PATH, store.as_ref(), &mut metered()?)
+                        .wait(
+                            PATH,
+                            store.as_ref(),
+                            &mut metered()?,
+                            tokio::time::Instant::now(),
+                        )
                         .await;
                     assert_eq!(result.is_ok(), calls == 1023);
                     assert_eq!(budget.check().is_ok(), calls == 1023);
