@@ -590,7 +590,8 @@ async fn start(
     if keyed && (overlap != Some(5) || replacement.is_some()) {
         return Err("invalid keyed profile".into());
     }
-    let startup_work_budget = if format == NativeFormat::Ms147 && !fresh {
+    let recovering_ms147 = format == NativeFormat::Ms147 && !fresh;
+    let startup_work_budget = if recovering_ms147 {
         MS147_RECOVERY_WORK
     } else {
         aggregate_limits(format).work
@@ -761,10 +762,12 @@ async fn start(
     }
     if online {
         state.record_activation_work(engine.counters.work_spent())?;
-        engine.counters.finish_activation();
-        engine
-            .counters
-            .set_work_budget(aggregate_limits(format).work);
+        if !recovering_ms147 {
+            engine.counters.finish_activation();
+            engine
+                .counters
+                .set_work_budget(aggregate_limits(format).work);
+        }
     }
     let seed_rows = state.batch_rows();
     let seed_wal_rows = state.wal_rows();
@@ -823,7 +826,9 @@ async fn start(
         state = next;
         source = Some(fresh);
     }
-    engine.counters.finish_activation();
+    if !recovering_ms147 {
+        engine.counters.finish_activation();
+    }
     if Instant::now() >= deadline {
         return Err("activation deadline".into());
     }
@@ -1000,6 +1005,12 @@ async fn serve(
             json!({"ready":state.cut})
         };
         ready_write(io::stdout(), format!("{ready}\n").as_bytes(), deadline)?;
+        // Inspection and drain exit on their recovery budget. Only a ready
+        // writer can start separately funded service turns.
+        if state.ms147() {
+            engine.counters.finish_activation();
+            engine.counters.set_work_budget(MS147_AGGREGATE_LIMITS.work);
+        }
         thread::spawn(move || {
             let mut input = io::stdin().lock();
             let mut output = io::stdout().lock();

@@ -104,3 +104,45 @@ keeps the original sequence and version assertions. See [#773](https://github.co
 for replay of the pre-change objects and revision evidence. These task-local
 SlateDB tests exclude HTTP, CDC and live qualification. The [privateBuild
 model](../../models/g2/maintenance.qnt) abstracts verification and storage.
+
+## Command funding before mutation
+
+For nonfresh MS-147 only, [prepare](../../crates/rock-cli/src/native/db.rs)
+requires one active 2B allocation with exactly F already debited before the first
+inventory. [Counters](../../crates/rock-cli/src/native/counters.rs) removes
+210,773,846 from both available and initial balances. Reported work therefore
+still includes F once. The 22,610,918 cleanup prepayment inside F cannot fund
+verification. This leaves 1,449,957,144 for the rest of the metered operation.
+After read-only verification, require at least 425,588,092 for live restore and
+both kernels, plus 248,265,744 on drain for independent post-close verification.
+Both checks precede offline collection and the epoch claim. No verification
+credit returns on a lost reply. [Startup](../../crates/rock-cli/src/native/mod.rs)
+keeps that meter through READY or inspection. Drain retains it through final
+inventory. A new service turn has its own limits.
+
+The compatibility argument uses the [retention proof](#surviving-versions),
+including WAL-disabled replay, eight L0s and the single sorted run. The original
+128-head, 1 MiB and 8,192-version checks remain independent. No new head count
+guard applies. On canonical stores even the larger uncorrelated
+[first verification prices](#metered-subtotal-and-proof-limit) leave 886,433,719
+for stock and 886,429,827 for drain. The comparison does not assume compaction
+or admission of a malformed store. A malformed non-seed order set can reach
+hydration before the order count check. Runtime limits still apply.
+
+[The selector](../../crates/rock-cli/src/native/online/tests/ms148_recovery.rs)
+checks the last Low/709 opportunity after two interruptions. Both one below the
+observed construction cost and one below 2B must leave the full object inventory
+unchanged, including WAL, manifest and compaction revisions. The funded command
+then restores and advances the cut. The original exact and one-short hydration
+controls run on the same funded snapshot. A separate third interruption still
+exhausts both routes. Drain rejects a spent or short command before mutation.
+The cumulative counterexamples remain separate arithmetic over these independent
+commands. Use the [compatibility commands](#compatibility-repair) and
+`python3 -B -m unittest discover -s evidence/ms148`. The adapter exercises
+SlateDB in memory. It cannot verify HTTP dispatch, controller custody, actual
+process loss or a live source.
+
+This guard covers the listed debits only. The [completion gaps](#metered-subtotal-and-proof-limit)
+remain open, including the unpriced work after the last restore debit. Keeping
+the meter active does not account for a call that never charges it. No change
+to physical grants, storage format, publication or automatic launch authority.
