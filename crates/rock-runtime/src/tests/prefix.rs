@@ -83,6 +83,30 @@ fn first_row() -> BTreeMap<String, (i64, String)> {
 }
 
 #[tokio::test]
+async fn empty_delta_keeps_rows_and_advances_the_parent_after_reopen() {
+    let (plan, schemas) = plans();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut runtime = open(&store, 1, &plan, &schemas, 2).await.unwrap();
+    let [first, mut second, ..] = history(&schemas);
+    let mut empty = second.clone();
+    empty.changes.clear();
+    second.identity.sequence = Sequence(3);
+    for input in [first, empty, second] {
+        publish_healthy(&mut runtime, input).await;
+    }
+    drop(runtime);
+    let recovered = open(&store, 2, &plan, &schemas, 2).await.unwrap();
+    let mut expected = first_row();
+    for upper in [Epoch(2), Epoch(3)] {
+        if upper == Epoch(3) {
+            expected.insert("unrelated-1".to_owned(), (1, "1.01".to_owned()));
+        }
+        let pin = recovered.pin_cut(upper).unwrap();
+        assert_eq!(observed(&pin.read().await.unwrap()), expected);
+    }
+}
+
+#[tokio::test]
 async fn bounded_deltas_cannot_publish_an_unreadable_group_prefix() {
     let (plan, schemas) = plans();
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());

@@ -2938,6 +2938,8 @@ impl PinnedResult {
                     )?;
                     rows = snapshot.rows;
                 }
+                // The prior rows already passed this pin's limits.
+                ResultRecord::Delta(delta) if delta.rows.is_empty() => {}
                 ResultRecord::Delta(delta) => {
                     rows =
                         apply_result_delta(rows, delta.rows, self.max_rows, self.max_state_bytes)?;
