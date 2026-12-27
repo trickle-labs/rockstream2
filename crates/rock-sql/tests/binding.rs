@@ -147,6 +147,43 @@ fn nested_position_calls_within_existing_parser_limits_remain_unsupported() {
 }
 
 #[test]
+fn invalid_sql_precedes_constant_evaluation() {
+    use rock_algebra::PlanError::{IncompatibleUnion, WrongExpressionType};
+    let overflow = "(9223372036854775807+1)";
+    let check = |sql: &str, expected| {
+        assert_eq!(
+            bind(sql, "orders", RelationId(7), schema()),
+            Err(expected),
+            "{sql}"
+        );
+    };
+    for target in [
+        format!("COUNT({overflow}+TRUE)"),
+        format!("{overflow}+TRUE AS x"),
+    ] {
+        check(
+            &format!("SELECT {target} FROM orders"),
+            BindError::InvalidPlan(WrongExpressionType),
+        );
+    }
+    for sql in [
+        format!("SELECT {overflow} AS x,missing FROM orders"),
+        format!("SELECT COUNT({overflow}), SUM(missing) FROM orders"),
+        format!("SELECT missing FROM orders WHERE {overflow}>amount"),
+    ] {
+        check(&sql, BindError::UnknownField("missing".into()));
+    }
+    check(
+        &format!("SELECT {overflow} AS x FROM orders UNION ALL SELECT region FROM orders"),
+        BindError::InvalidPlan(IncompatibleUnion),
+    );
+    check(
+        &format!("SELECT COUNT({overflow}), AVG(amount+1) FROM orders"),
+        BindError::Unsupported,
+    );
+}
+
+#[test]
 fn constant_overflow_is_visible_before_any_rows_are_read() {
     assert_eq!(
         bind(
@@ -169,6 +206,7 @@ fn constant_overflow_is_visible_before_any_rows_are_read() {
         "SELECT AVG(9223372036854775807 + 1) FROM orders",
         "SELECT COUNT(amount = (9223372036854775807 + 1)) FROM orders",
         "SELECT amount FROM orders UNION ALL SELECT 9223372036854775807 + 1 FROM orders",
+        "SELECT COUNT(*) FROM (SELECT 9223372036854775807+1 AS x FROM orders UNION ALL SELECT amount FROM orders) d",
     ] {
         assert_eq!(
             bind(sql, "orders", RelationId(7), schema()),

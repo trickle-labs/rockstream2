@@ -275,10 +275,12 @@ pub fn bind_relations(sql: &str, relations: &[Relation<'_>]) -> Result<Plan, Bin
             return Err(BindError::Unsupported);
         }
     }
-    match body {
+    let plan = match body {
         SetExpr::Select(select) => bind_select(select_parts(*select)?, relations, true),
         set => bind_union(set, relations),
-    }
+    }?;
+    check_constants(&plan, true)?;
+    Ok(plan)
 }
 
 fn bind_union(body: SetExpr, relations: &[Relation<'_>]) -> Result<Plan, BindError> {
@@ -377,7 +379,7 @@ fn bind_select(
     };
     if let Some(predicate) = selection {
         let (expr, _) = expression(&predicate, plan.schema(), &qualifier)?;
-        plan = bind_filter(plan, expr)?;
+        plan = Plan::filter(plan, expr).map_err(BindError::InvalidPlan)?;
     }
     if has_function(&projection) || !groups.is_empty() {
         let aggregate = bind_aggregate(
@@ -410,7 +412,6 @@ fn bind_select(
         if result_type.is_none() {
             return Err(BindError::Unsupported);
         }
-        constant_bigint(&bound)?;
         expressions.push(Projection {
             id: FieldId(u64::try_from(index).map_err(|_| BindError::Unsupported)?),
             name,
@@ -1066,7 +1067,6 @@ fn aggregate_argument(
                 return Err(BindError::Unsupported);
             }
             if allow_expression || matches!(expr, Expr::Column(_)) {
-                constant_bigint(&expr)?;
                 Ok(Some(expr))
             } else {
                 Err(BindError::Unsupported)
@@ -1101,12 +1101,54 @@ fn unqualified_column_name(name: &Ident) -> Result<String, BindError> {
     Ok(folded)
 }
 
-fn bind_filter(input: Plan, predicate: Expr) -> Result<Plan, BindError> {
-    // Type errors in WHERE take precedence over constant evaluation.
-    let constants = constant_bigint(&predicate);
-    let plan = Plan::filter(input, predicate).map_err(BindError::InvalidPlan)?;
-    constants?;
-    Ok(plan)
+// Finish name, type and capability checks before reporting arithmetic errors.
+// Only the statement and UNION branch targets are unconditional here. A
+// derived join target can be unused (#803). Always check its input predicates.
+fn check_constants(plan: &Plan, check_targets: bool) -> Result<(), BindError> {
+    let input = match plan.node() {
+        Node::Source(_) => return Ok(()),
+        Node::InnerJoin { left, right, .. } | Node::UnionAll { left, right } => {
+            check_constants(left, true)?;
+            return check_constants(right, true);
+        }
+        Node::Project { input, expressions } => {
+            if check_targets {
+                for projection in expressions {
+                    constant_bigint(&projection.expr)?;
+                }
+            }
+            input
+        }
+        Node::Filter {
+            input,
+            predicate: expr,
+        }
+        | Node::Count {
+            input,
+            expr: Some(expr),
+            ..
+        }
+        | Node::SumBigInt { input, expr, .. }
+        | Node::AvgBigInt { input, expr, .. } => {
+            constant_bigint(expr)?;
+            input
+        }
+        Node::OrderedAggregates { input, slots, .. } => {
+            for slot in slots {
+                if let AggregateSlot::CountExpr { expr, .. } = slot {
+                    constant_bigint(expr)?;
+                }
+            }
+            input
+        }
+        Node::Count {
+            input, expr: None, ..
+        }
+        | Node::CountSumDecimal { input, .. }
+        | Node::SumDecimal { input, .. }
+        | Node::AvgDecimal { input, .. } => input,
+    };
+    check_constants(input, false)
 }
 
 // PostgreSQL can fail on constant arithmetic even at Q(empty). Check both
@@ -1482,15 +1524,18 @@ fn join_keys(
 pub fn bind_join(sql: &str, relations: &[Relation<'_>]) -> Result<Plan, BindError> {
     let parts = parse_select(sql)?;
     check_catalog(relations)?;
-    if let TableFactor::Derived { subquery, .. } = &parts.0[0].relation
+    let plan = if let TableFactor::Derived { subquery, .. } = &parts.0[0].relation
         && parts.0[0].joins.is_empty()
     {
         if !matches!(subquery.body.as_ref(), SetExpr::Select(_)) {
             return Err(BindError::Unsupported);
         }
-        return bind_select(parts, relations, true);
-    }
-    bind_join_parts(parts, relations, false)
+        bind_select(parts, relations, true)?
+    } else {
+        bind_join_parts(parts, relations, false)?
+    };
+    check_constants(&plan, true)?;
+    Ok(plan)
 }
 
 fn check_join_schema(schema: &Schema) -> Result<(), BindError> {
@@ -1593,7 +1638,7 @@ fn bind_join_parts(
     let mut plan = Plan::inner_join(left, right, keys).map_err(BindError::InvalidPlan)?;
     if let Some(predicate) = selection {
         let (expr, _) = join_expression(&predicate, &columns, plan.schema())?;
-        plan = bind_filter(plan, expr)?;
+        plan = Plan::filter(plan, expr).map_err(BindError::InvalidPlan)?;
     }
     if has_function(&projection) || !groups.is_empty() {
         let simple_distinct_join = source_ids[0] != source_ids[1] && !computed;
@@ -1616,14 +1661,13 @@ fn bind_join_parts(
         }
         return Ok(aggregate);
     }
-    project_join(plan, &projection, &columns, derived_projection)
+    project_join(plan, &projection, &columns)
 }
 
 fn project_join(
     plan: Plan,
     projection: &[SelectItem],
     columns: &[JoinColumn],
-    derived_projection: bool,
 ) -> Result<Plan, BindError> {
     let mut output = Vec::with_capacity(projection.len());
     for (index, item) in projection.iter().enumerate() {
@@ -1635,11 +1679,6 @@ fn project_join(
         let (expr, data_type) = join_expression(expr, columns, plan.schema())?;
         if data_type.is_none() {
             return Err(BindError::Unsupported);
-        }
-        // PostgreSQL can discard unused derived join targets. Their evaluation
-        // depends on the outer query and is tracked separately in #803.
-        if !derived_projection {
-            constant_bigint(&expr)?;
         }
         output.push(Projection {
             id: FieldId(index as u64),
@@ -1763,14 +1802,14 @@ fn bind_union_join(
     let mut joined = Plan::inner_join(left, right, keys).map_err(BindError::InvalidPlan)?;
     if let Some(predicate) = selection {
         let (expr, _) = join_expression(&predicate, &columns, joined.schema())?;
-        joined = bind_filter(joined, expr)?;
+        joined = Plan::filter(joined, expr).map_err(BindError::InvalidPlan)?;
     }
     if !has_function(&projection) {
         if !groups.is_empty() {
             return Err(BindError::Unsupported);
         }
         if derived_projection {
-            return project_join(joined, &projection, &columns, derived_projection);
+            return project_join(joined, &projection, &columns);
         }
         let Node::InnerJoin { left, .. } = joined.node() else {
             return Err(BindError::Unsupported);
@@ -1789,7 +1828,7 @@ fn bind_union_join(
         if !plain_branch(first) || !plain_branch(second) {
             return Err(BindError::Unsupported);
         }
-        let output = project_join(joined, &projection, &columns, derived_projection)?;
+        let output = project_join(joined, &projection, &columns)?;
         if !matches!(output.node(), Node::Project { expressions, .. } if expressions.iter().all(|p| matches!(p.expr, Expr::Column(_))))
         {
             return Err(BindError::Unsupported);

@@ -419,6 +419,40 @@ fn ungrouped_join_count_empty_returns_zero() {
             1
         )]))
     );
+}
+
+#[test]
+fn joined_constants_are_checked_after_binding_and_before_reading_rows() {
+    let s = schema(1);
+    let relations = [("lefts", 1), ("rights", 2)].map(|(name, id)| Relation {
+        name,
+        id: RelationId(id),
+        schema: &s,
+    });
+    let sources = Sources::from([(RelationId(1), vec![]), (RelationId(2), vec![])]);
+    for target in [
+        "(9223372036854775807+1)+TRUE AS x",
+        "COUNT((9223372036854775807+1)+TRUE)",
+    ] {
+        let sql = format!("SELECT {target} FROM lefts l JOIN rights r ON l.id=r.id");
+        assert_eq!(
+            bind_join(&sql, &relations),
+            Err(BindError::InvalidPlan(PlanError::WrongExpressionType)),
+            "{sql}"
+        );
+    }
+    for sql in [
+        "SELECT COUNT(*) FROM (SELECT l.value FROM lefts l JOIN rights r ON l.id=r.id WHERE 9223372036854775807+1>l.value) d",
+        "SELECT COUNT(*) FROM (SELECT l.value FROM lefts l JOIN rights r ON l.id=r.id) d WHERE 9223372036854775807+1>d.value",
+    ] {
+        for binder in [bind_join, rock_sql::bind_relations] {
+            assert_eq!(
+                binder(sql, &relations),
+                Err(BindError::ConstantOverflow),
+                "{sql}"
+            );
+        }
+    }
     for sql in [
         "SELECT COUNT(9223372036854775807 + 1) FROM lefts l JOIN rights r ON l.id=r.id",
         "SELECT l.value FROM lefts l JOIN rights r ON l.id=r.id WHERE r.value > (-9223372036854775808 + (-1))",
