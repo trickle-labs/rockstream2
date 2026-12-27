@@ -1,6 +1,6 @@
 use super::*;
 use async_trait::async_trait;
-use futures_util::stream::BoxStream;
+use futures_util::{StreamExt, stream::BoxStream};
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStoreExt,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as StoreResult,
@@ -29,6 +29,7 @@ pub(in crate::native) struct CountPuts {
     delay: std::sync::atomic::AtomicBool,
     inventory_lists: AtomicUsize,
     fail_list: AtomicUsize,
+    fail_after_prefix_list: AtomicUsize,
     directory_lists: AtomicUsize,
     deletes: Arc<AtomicUsize>,
     refuse_deletes: std::sync::atomic::AtomicBool,
@@ -119,12 +120,16 @@ impl ObjectStore for CountPuts {
         if prefix.is_none() {
             let list = self.inventory_lists.fetch_add(1, Ordering::Relaxed) + 1;
             if list == self.fail_list.load(Ordering::Relaxed) {
-                return Box::pin(futures_util::stream::once(async {
+                let error = futures_util::stream::once(async {
                     Err(object_store::Error::Generic {
                         store: "in-memory",
                         source: "inventory unavailable".into(),
                     })
-                }));
+                });
+                if list == self.fail_after_prefix_list.load(Ordering::Relaxed) {
+                    return Box::pin(self.inner.list(prefix).take(1).chain(error));
+                }
+                return Box::pin(error);
             }
         } else {
             self.directory_lists.fetch_add(1, Ordering::Relaxed);
@@ -304,7 +309,7 @@ async fn legacy_idle_monitor_rechecks_pressure_before_claiming_relief() -> Outco
 
 #[tokio::test]
 async fn legacy_idle_monitor_requires_inventory_before_and_after_pressure_gc() -> Outcome<()> {
-    for failed in [1, 2] {
+    for (failed, after_prefix) in [(1, false), (2, false), (2, true)] {
         let store = Arc::new(CountPuts::default());
         let writer = legacy_writer(store.clone()).await?;
         let mut monitor = Maintenance::default();
@@ -312,7 +317,13 @@ async fn legacy_idle_monitor_requires_inventory_before_and_after_pressure_gc() -
         let directories = store.directory_lists.load(Ordering::Relaxed);
         fill_objects(&writer, 256).await?;
         let lists = store.inventory_lists.load(Ordering::Relaxed);
-        store.fail_list.store(lists + failed, Ordering::Relaxed);
+        let failing_list = lists + failed;
+        store.fail_list.store(failing_list, Ordering::Relaxed);
+        if after_prefix {
+            store
+                .fail_after_prefix_list
+                .store(failing_list, Ordering::Relaxed);
+        }
         let error = writer.monitor(&mut monitor).await.unwrap_err();
         assert!(
             error.to_string().contains("inventory unavailable"),
