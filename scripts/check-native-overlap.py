@@ -221,9 +221,16 @@ def decimal_cancellation(run):
         base.drain(run.sql, resumed)
         assert_decimal_oracle(run, 9007199254740993, 9007199254740993)
         verify_decimal(run, ask, resumed, r3_frozen, orders_stale)
-    verify_decimal_inspection(run, resumed, r3_frozen, orders_stale)
+        reversed_values = run.change("""
+            UPDATE orders SET amount=-90071992547409.92 WHERE order_id=104;
+            INSERT INTO orders VALUES (105, 3, 90071992547409.93);
+        """)
+        base.drain(run.sql, reversed_values)
+        assert_decimal_oracle(run, 1, 9007199254740993)
+        verify_decimal(run, ask, reversed_values, r3_frozen, orders_stale)
+    verify_decimal_inspection(run, reversed_values, r3_frozen, orders_stale)
     print("one-cent decimal cancellation, independent freezes and cold continuation passed",
-          cut, large, balanced, failed, resumed)
+          cut, large, balanced, failed, resumed, reversed_values)
 
 
 def group_failure(run, amount):
