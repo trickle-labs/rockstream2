@@ -177,7 +177,8 @@ fn construct_after_seed<T>(
 
 #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
 fn hit(site: &str) -> Result<()> {
-    if env::var("ROCKSTREAM_NATIVE_FAULT").as_deref() == Ok(site) {
+    let fault = env::var("ROCKSTREAM_NATIVE_FAULT").unwrap_or_default();
+    if fault == site || (site == "after" && fault == "handoff-after") {
         eprintln!("HIT {site}");
         thread::sleep(Duration::from_secs(20));
         return Err("test gate timed out".into());
@@ -891,14 +892,27 @@ fn inspect(
     Ok(result)
 }
 
-fn snapshot_gate() -> Result<()> {
+fn snapshot_gate(phase: cdc::SnapshotPhase) -> Result<()> {
     #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
-    if env::var("ROCKSTREAM_NATIVE_FAULT").as_deref() == Ok("snapshot") {
-        eprintln!("HIT snapshot");
-        if command(&mut io::stdin().lock())? != "continue" {
-            return Err("snapshot gate".into());
+    {
+        use cdc::SnapshotPhase;
+
+        let fault = env::var("ROCKSTREAM_NATIVE_FAULT").unwrap_or_default();
+        let site = match (fault.as_str(), phase) {
+            ("snapshot", SnapshotPhase::CustomerScanComplete) => Some("snapshot"),
+            ("handoff-after", SnapshotPhase::SnapshotComplete) => Some("handoff-after-final-scan"),
+            ("handoff-after", SnapshotPhase::StreamStarted) => Some("handoff-after-stream-start"),
+            _ => None,
+        };
+        if let Some(site) = site {
+            eprintln!("HIT {site}");
+            if command(&mut io::stdin().lock())? != "continue" {
+                return Err("snapshot gate".into());
+            }
         }
     }
+    #[cfg(not(all(debug_assertions, feature = "test-publication-gate")))]
+    let _ = phase;
     Ok(())
 }
 

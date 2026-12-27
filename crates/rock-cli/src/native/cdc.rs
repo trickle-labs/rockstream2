@@ -894,18 +894,26 @@ pub(super) struct Source {
     pending: VecDeque<u64>,
     pub(super) peak_queued: usize,
 }
+pub(super) enum SnapshotPhase {
+    CustomerScanComplete,
+    SnapshotComplete,
+    StreamStarted,
+}
+
 impl Source {
     pub(super) fn incarnation(&self) -> &str {
         &self.identity
     }
 
-    pub(super) fn bootstrap(pause: impl FnOnce() -> Result<()>) -> Result<(Source, Tx, String)> {
+    pub(super) fn bootstrap(
+        pause: impl FnMut(SnapshotPhase) -> Result<()>,
+    ) -> Result<(Source, Tx, String)> {
         Self::snapshot(false, "wfslot", None, super::NativeFormat::Legacy, pause)
     }
 
     pub(super) fn bootstrap_native_for_format(
         format: super::NativeFormat,
-        pause: impl FnOnce() -> Result<()>,
+        pause: impl FnMut(SnapshotPhase) -> Result<()>,
     ) -> Result<(Source, Tx, String)> {
         Self::snapshot(true, "wfslot", None, format, pause)
     }
@@ -915,7 +923,7 @@ impl Source {
         slot_name: &str,
         prior: Option<&str>,
         format: super::NativeFormat,
-        pause: impl FnOnce() -> Result<()>,
+        mut pause: impl FnMut(SnapshotPhase) -> Result<()>,
     ) -> Result<(Source, Tx, String)> {
         let mut setup = Startup::connect(slot_name, native)?;
         let query = if let Some(prior) = prior {
@@ -985,7 +993,7 @@ impl Source {
             setup.sql.query(&customers_sql)?
         };
         append_snapshot_for_format(&mut tx, 0, customers, format)?;
-        pause()?;
+        pause(SnapshotPhase::CustomerScanComplete)?;
         let orders_sql = format!(
             "SELECT order_id, customer_id, amount::text
              FROM public.orders ORDER BY order_id LIMIT {order_limit}"
@@ -993,7 +1001,9 @@ impl Source {
         let orders = setup.sql.query(&orders_sql)?;
         append_snapshot_for_format(&mut tx, 1, orders, format)?;
         setup.sql.query("COMMIT")?;
+        pause(SnapshotPhase::SnapshotComplete)?;
         let src = setup.stream(id.clone(), base, base, version)?;
+        pause(SnapshotPhase::StreamStarted)?;
         Ok((src, tx, id))
     }
 
@@ -1002,7 +1012,7 @@ impl Source {
     pub(super) fn replacement_snapshot(
         prior: &str,
         slot_name: &str,
-        pause: impl FnOnce() -> Result<()>,
+        pause: impl FnMut(SnapshotPhase) -> Result<()>,
     ) -> Result<(Source, Tx, String)> {
         Self::snapshot(
             true,
