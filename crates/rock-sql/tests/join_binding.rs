@@ -517,6 +517,13 @@ fn resolved_derived_join_uses_check_constants_without_pruning_targets() {
             Err(BindError::AmbiguousField("value".into()))
         );
     }
+    let duplicate_output = "SELECT COUNT(d.x) FROM (SELECT 9223372036854775807+1 AS x, l.value AS x FROM lefts l JOIN rights r ON l.id=r.id) d";
+    for binder in [bind_join, rock_sql::bind_relations] {
+        assert_eq!(
+            binder(duplicate_output, &relations),
+            Err(BindError::AmbiguousField("x".into()))
+        );
+    }
 
     let row_dependent =
         "SELECT COUNT(d.x) FROM (SELECT l.value+1 AS x FROM lefts l JOIN rights r ON l.id=r.id) d";
