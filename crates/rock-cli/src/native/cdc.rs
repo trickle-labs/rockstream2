@@ -469,6 +469,24 @@ fn proven_loss(status: &str) -> Result<&'static str> {
     }
 }
 
+fn discard_request_slot(name: &str, base: Option<u64>) -> Result<()> {
+    require(fresh_slot(name), "invalid request slot")?;
+    let mut sql = Connection::connect(false)?;
+    match status(&mut sql, name)?.as_str() {
+        "missing" => return Ok(()),
+        "present" => (),
+        _ => return Err("request slot is not safe to discard".into()),
+    }
+    if let Some(base) = base {
+        let [confirmed] = sql.one(&format!(
+            "SELECT confirmed_flush_lsn FROM pg_replication_slots WHERE slot_name='{name}'"
+        ))?;
+        require(lsn(&confirmed)? == base, "request slot cut changed")?;
+    }
+    sql.query(&format!("SELECT pg_drop_replication_slot('{name}')"))?;
+    require(status(&mut sql, name)? == "missing", "request slot cleanup")
+}
+
 fn lag_bytes(lag: &str) -> Result<u64> {
     let bytes = lag.parse::<u64>().map_err(msg)?;
     require(bytes <= 32 * 1024 * 1024, "source retention limit")?;
@@ -947,68 +965,82 @@ impl Source {
         let [name, point, snapshot, plugin] = setup.repl.one(&format!(
             "CREATE_REPLICATION_SLOT {slot_name} LOGICAL pgoutput EXPORT_SNAPSHOT"
         ))?;
-        require(
-            name == slot_name
-                && plugin == "pgoutput"
-                && !snapshot.is_empty()
-                && snapshot.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'),
-            "snapshot identity",
-        )?;
-        let base = lsn(&point)?;
-        require(base > 0 && base >= setup.flush, "snapshot point")?;
-        let version = setup.mapping;
-        let mut id = format!("{}:{slot_name}:{base}", setup.origin);
-        if native {
-            id = format!("ms110:{version}:{id}");
-            binding(&id)?;
-        } else {
-            require(id.is_ascii() && id.len() <= 300, "source identity size")?;
+        // This successful CREATE reply, not the deterministic name, proves ownership.
+        let owned_slot = native && prior.is_some() && name == slot_name && plugin == "pgoutput";
+        let cleanup_base = lsn(&point).ok();
+        let result = (move || -> Result<(Source, Tx, String)> {
+            require(
+                name == slot_name
+                    && plugin == "pgoutput"
+                    && !snapshot.is_empty()
+                    && snapshot.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'),
+                "snapshot identity",
+            )?;
+            let base = lsn(&point)?;
+            require(base > 0 && base >= setup.flush, "snapshot point")?;
+            let version = setup.mapping;
+            let mut id = format!("{}:{slot_name}:{base}", setup.origin);
+            if native {
+                id = format!("ms110:{version}:{id}");
+                binding(&id)?;
+            } else {
+                require(id.is_ascii() && id.len() <= 300, "source identity size")?;
+            }
+            setup
+                .sql
+                .query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")?;
+            setup
+                .sql
+                .query(&format!("SET TRANSACTION SNAPSHOT '{snapshot}'"))?;
+            let ms147 = format == super::NativeFormat::Ms147;
+            let mut tx = Tx {
+                xid: 0,
+                lsn: SourceEnd(base),
+                bytes: 0,
+                changes: Vec::with_capacity(if ms147 { MS147_ROWS } else { ROWS }),
+            };
+            // Read one too many so a full source cannot silently become a prefix.
+            let customer_limit = (if ms147 { MS147_ROWS } else { ROWS }) + 1;
+            let order_limit = (if ms147 { MS147_ORDER_ROWS } else { ROWS }) + 1;
+            let customers_sql = format!(
+                "SELECT customer_id, CASE WHEN octet_length(region)<=32 THEN region END
+                 FROM public.customers ORDER BY customer_id LIMIT {customer_limit}"
+            );
+            let customers = if ms147 {
+                setup.sql.query_bounded(
+                    &customers_sql,
+                    MS147_ROWS,
+                    MS147_WIRE_BYTES,
+                    MS147_ROWS + 32,
+                )?
+            } else {
+                setup.sql.query(&customers_sql)?
+            };
+            append_snapshot_for_format(&mut tx, 0, customers, format)?;
+            pause(SnapshotPhase::CustomerScanComplete)?;
+            let orders_sql = format!(
+                "SELECT order_id, customer_id, amount::text
+                 FROM public.orders ORDER BY order_id LIMIT {order_limit}"
+            );
+            let orders = setup.sql.query(&orders_sql)?;
+            append_snapshot_for_format(&mut tx, 1, orders, format)?;
+            setup.sql.query("COMMIT")?;
+            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+            pause(SnapshotPhase::SnapshotComplete)?;
+            let src = setup.stream(id.clone(), base, base, version)?;
+            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+            pause(SnapshotPhase::StreamStarted)?;
+            Ok((src, tx, id))
+        })();
+        match result {
+            Err(error) if owned_slot => {
+                discard_request_slot(slot_name, cleanup_base).map_err(|cleanup| {
+                    format!("{error}; failed to clean unselected replacement slot: {cleanup}")
+                })?;
+                Err(error)
+            }
+            result => result,
         }
-        setup
-            .sql
-            .query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")?;
-        setup
-            .sql
-            .query(&format!("SET TRANSACTION SNAPSHOT '{snapshot}'"))?;
-        let ms147 = format == super::NativeFormat::Ms147;
-        let mut tx = Tx {
-            xid: 0,
-            lsn: SourceEnd(base),
-            bytes: 0,
-            changes: Vec::with_capacity(if ms147 { MS147_ROWS } else { ROWS }),
-        };
-        // Read one too many so a full source cannot silently become a prefix.
-        let customer_limit = (if ms147 { MS147_ROWS } else { ROWS }) + 1;
-        let order_limit = (if ms147 { MS147_ORDER_ROWS } else { ROWS }) + 1;
-        let customers_sql = format!(
-            "SELECT customer_id, CASE WHEN octet_length(region)<=32 THEN region END
-             FROM public.customers ORDER BY customer_id LIMIT {customer_limit}"
-        );
-        let customers = if ms147 {
-            setup.sql.query_bounded(
-                &customers_sql,
-                MS147_ROWS,
-                MS147_WIRE_BYTES,
-                MS147_ROWS + 32,
-            )?
-        } else {
-            setup.sql.query(&customers_sql)?
-        };
-        append_snapshot_for_format(&mut tx, 0, customers, format)?;
-        pause(SnapshotPhase::CustomerScanComplete)?;
-        let orders_sql = format!(
-            "SELECT order_id, customer_id, amount::text
-             FROM public.orders ORDER BY order_id LIMIT {order_limit}"
-        );
-        let orders = setup.sql.query(&orders_sql)?;
-        append_snapshot_for_format(&mut tx, 1, orders, format)?;
-        setup.sql.query("COMMIT")?;
-        #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
-        pause(SnapshotPhase::SnapshotComplete)?;
-        let src = setup.stream(id.clone(), base, base, version)?;
-        #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
-        pause(SnapshotPhase::StreamStarted)?;
-        Ok((src, tx, id))
     }
 
     // The caller owns exclusion, the exact-parent check, loss at the
