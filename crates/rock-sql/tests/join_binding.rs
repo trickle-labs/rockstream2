@@ -422,6 +422,65 @@ fn ungrouped_join_count_empty_returns_zero() {
 }
 
 #[test]
+fn joined_constants_are_checked_after_binding_and_before_reading_rows() {
+    let s = schema(1);
+    let relations = [("lefts", 1), ("rights", 2)].map(|(name, id)| Relation {
+        name,
+        id: RelationId(id),
+        schema: &s,
+    });
+    let sources = Sources::from([(RelationId(1), vec![]), (RelationId(2), vec![])]);
+    for target in [
+        "(9223372036854775807+1)+TRUE AS x",
+        "COUNT((9223372036854775807+1)+TRUE)",
+    ] {
+        let sql = format!("SELECT {target} FROM lefts l JOIN rights r ON l.id=r.id");
+        assert_eq!(
+            bind_join(&sql, &relations),
+            Err(BindError::InvalidPlan(PlanError::WrongExpressionType)),
+            "{sql}"
+        );
+    }
+    for sql in [
+        "SELECT COUNT(*) FROM (SELECT l.value FROM lefts l JOIN rights r ON l.id=r.id WHERE 9223372036854775807+1>l.value) d",
+        "SELECT COUNT(*) FROM (SELECT l.value FROM lefts l JOIN rights r ON l.id=r.id) d WHERE 9223372036854775807+1>d.value",
+    ] {
+        for binder in [bind_join, rock_sql::bind_relations] {
+            assert_eq!(
+                binder(sql, &relations),
+                Err(BindError::ConstantOverflow),
+                "{sql}"
+            );
+        }
+    }
+    for sql in [
+        "SELECT COUNT(9223372036854775807 + 1) FROM lefts l JOIN rights r ON l.id=r.id",
+        "SELECT l.value FROM lefts l JOIN rights r ON l.id=r.id WHERE r.value > (-9223372036854775808 + (-1))",
+        "SELECT 9223372036854775807 + 1 FROM lefts l JOIN rights r ON l.id=r.id",
+        "SELECT COUNT(*) FROM (SELECT id FROM lefts UNION ALL SELECT id FROM rights) u JOIN lefts l ON u.id=l.id WHERE l.value = (9223372036854775807 + 1)",
+    ] {
+        assert_eq!(
+            bind_join(sql, &relations),
+            Err(BindError::ConstantOverflow),
+            "{sql}"
+        );
+    }
+    for sql in [
+        "SELECT COUNT(9223372036854775807 + 0) FROM lefts l JOIN rights r ON l.id=r.id",
+        // A derived projection can be unused. Keep its existing evaluation rules (#803).
+        "SELECT COUNT(*) FROM (SELECT 9223372036854775807+1 AS unused FROM lefts l JOIN rights r ON l.id=r.id) d",
+    ] {
+        let plan = bind_join(sql, &relations).unwrap();
+        let zero = Row::new(plan.schema(), vec![Value::BigInt(0)]).unwrap();
+        assert_eq!(
+            evaluate(&plan, &sources, limits()),
+            Ok(BTreeMap::from([(zero, 1)])),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
 fn grouped_count_self_join_multiplies_weights_and_excludes_null_keys() {
     let s = schema(1);
     let relations = [Relation {
