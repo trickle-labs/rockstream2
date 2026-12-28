@@ -26,7 +26,7 @@ class AdminRetryEvidenceTests(unittest.TestCase):
                   patch.object(base, "stop", autospec=True) as stop):
                 with silo.Store(123, attestation).bucket(512, 16, predecessor=predecessor) as bucket:
                     init.assert_called_once_with(bucket, 123, attestation, request_limit=512,
-                                                 cleanup_reserve=16, predecessor=predecessor)
+                                                 cleanup_reserve=16, predecessor=predecessor, profile=None)
                 stop.assert_called_once_with(bucket)
 
     def test_terminal_requires_actual_open_deadline_and_duration(self):
