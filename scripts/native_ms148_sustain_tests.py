@@ -378,7 +378,10 @@ class TestSustain(unittest.TestCase):
             path = Path(directory) / 'trace'
             for label in ('ms140', 'ms148', 'ms148-extended', 'ms148-extended-extra'):
                 output = io.StringIO()
-                with redirect_stdout(output), patch.object(live.base, 'postgres', return_value=nullcontext((None, None))):
+                with (redirect_stdout(output),
+                      patch.object(live.base, 'tempfile', SimpleNamespace(
+                          TemporaryDirectory=lambda **_: nullcontext(directory))),
+                      patch.object(live.base, 'postgres', return_value=nullcontext((None, None)))):
                     with live.base.scenario(None, store, label):
                         pass
                 prefix = output.getvalue().encode()
