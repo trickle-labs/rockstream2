@@ -478,6 +478,11 @@ class Replay:
         self.total += debit
         result = self.take('ms148_verified')
         self.price_sample(result['fixture_product'], result['fixture_bytes'])
+        writes = 1 + int(bool(self.client))
+        key_bytes = len(f'ms147-v1/{self.run.bucket.name}/wal/{0:020}.sst'.encode())
+        require(result['fixture_product'] - row['fixture_product'] >= writes
+                and result['fixture_bytes'] - row['fixture_bytes'] >= writes * (768 + 3 * key_bytes),
+                'missing per-offer WAL cost')
         equal([result['cut'], result['sequence'], result['debit'], result['remaining']],
               [self.state['cut'], seq, debit, self.remaining])
         started = row['started_ns']

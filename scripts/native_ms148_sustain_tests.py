@@ -370,6 +370,12 @@ class TestSustain(unittest.TestCase):
         def rows():
             return list(map(json.loads, data.splitlines()))
 
+        for key in ('fixture_product', 'fixture_bytes'):
+            events = rows()
+            offer, verified = [e for e in events if e['event'] in ('ms148_offer', 'ms148_verified')][:2]
+            verified[key] = offer[key]
+            self.reject_rehashed(events, expected())
+
         for name, index, key, value in (
                 ('ms148_verified', 3, 'fixture_product', 0), ('ms148_offer', 11, 'fixture_bytes', 1 << 30),
                 ('slot_initial', 0, 'slot', 'foreign'), ('feedback', 1, 'slot', 'foreign'),
