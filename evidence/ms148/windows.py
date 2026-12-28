@@ -618,8 +618,10 @@ class Replay:
                 and 0 < d["us"] < 20_000_000, "lifecycle")
         self.times["lifecycle"].append(d["us"])
 
-    def refused(self, action):
+    def refused(self, action, *, monitor_failed=False):
         d = self.take("refused")
+        if self.resume and action == "data":
+            require(d["monitor_failed"] is monitor_failed, "refusal stage")
         error = d["error"]
         offered = self.cut + int(action != "ack")
         require(not self.supervised and self.refusal is None and d["action"] == action
@@ -697,14 +699,15 @@ class Replay:
         poll = None
         if self.at("monitor_failed"):
             failure = self.take("monitor_failed")
-            require(self.us-last >= 1_000_000 and failure["error"] == "storage pressure",
+            require(set(failure) == {"error", "stats"} and self.us-last >= 1_000_000
+                    and failure["error"] == "storage pressure",
                     "unexpected monitor failure")
-            d = self.refused("data")
+            d = self.refused("data", monitor_failed=True)
             require(d["error"] == failure["error"], "monitor refusal mismatch")
             self.refusal["stage"] = "monitor"
             return d
         if self.at("monitor"):
-            require("pass" not in self.take("monitor"), "unpaired poll")
+            require(set(self.take("monitor")) == {"size", "stats"}, "unpaired poll")
             poll = self.i
         else:
             require(self.us-last <= 1_000_000, "omitted due monitor")
@@ -868,10 +871,12 @@ def mutations(path, fixture, counts, due_poll=None):
                           ("duplicate_retry", "ack"), ("bad_request", "retried")])
         else:
             cases.append(("changed_offer", "complete"))
+            cases.append(("flip_stage", "refused"))
     if counts.get("duplicate"):
         cases.extend([("wal", "closed"), ("debit", "duplicate")])
     if counts.get("monitor_failed"):
-        cases.extend([("wrong_failure", "monitor_failed"), ("duplicate", "monitor_failed")])
+        cases.extend((action, "monitor_failed") for action in
+                     ("wrong_failure", "duplicate", "omit", "rename_poll"))
     cases.extend([("balance", "data"), ("key", "data"), ("stale", "complete"),
                   ("duplicate", "data"), ("work", "complete"), ("missing_head", "closed")])
     if counts.get("settled"):
@@ -919,6 +924,10 @@ def mutations(path, fixture, counts, due_poll=None):
                     d["wal"] += 1
                 if action == "wrong_failure":
                     d["error"] = "maintenance deadline"
+                if action == "rename_poll":
+                    r["event"] = "monitor"
+                if action == "flip_stage":
+                    d["monitor_failed"] = not d["monitor_failed"]
                 if action in ("refusal_cut", "wrong_offer"):
                     d["offered"] += 1
                 if action == "wrong_reason":

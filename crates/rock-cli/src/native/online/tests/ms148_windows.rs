@@ -163,6 +163,7 @@ struct Writer {
     e: Engine<'static>,
     maintenance: db::Maintenance,
     monitored: Instant,
+    monitor_failed: bool,
     turns: subscription::Turns,
 }
 
@@ -179,6 +180,7 @@ impl Writer {
             turns,
             maintenance: Default::default(),
             monitored: Instant::now(),
+            monitor_failed: false,
         })
     }
 }
@@ -506,6 +508,7 @@ impl Run {
         if w.monitored.elapsed() >= Duration::from_secs(1) && !w.turns.responding(Instant::now()) {
             if let Err(err) = bounded("maintenance", w.a.monitor(&mut w.maintenance)).await {
                 // Refresh can refuse the offer before its ordinary admission check.
+                w.monitor_failed = true;
                 self.log(
                     "monitor_failed",
                     json!({"error":err.to_string(),"stats":self.store.stats()}),
@@ -1062,6 +1065,7 @@ impl Run {
                         prior + 1,
                         &err.to_string(),
                         json!({
+                            "monitor_failed":w.monitor_failed,
                             "offered_us":offered.duration_since(self.start).as_micros()
                         }),
                     )
