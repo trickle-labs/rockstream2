@@ -772,6 +772,11 @@ fn sales(s: &State, amount: i64) {
 
 // The old customer-first prefix can overflow before the NULL witness.
 pub(super) async fn prefix(subscriber: bool) -> Outcome<()> {
+    if subscriber {
+        assert_eq!(recovery_tail::ms147_data_rows(), 161);
+        assert_eq!(recovery_tail::ms147_pending_rows(1024, None)?, 2217);
+        assert_eq!(recovery_tail::ms147_pending_rows(992, Some(1024))?, 1353);
+    }
     // Same 65 images, query, turn size and cap. Only the private traversal changes.
     let mut view =
         View::profile_application(Plan::Indexed, ApplicationQuery::NotIn, MS147_SOURCE_ROWS);
