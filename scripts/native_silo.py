@@ -1,4 +1,5 @@
 """Disposable MS-105 Silo endpoint. Observe real operations outside the worker."""
+import select
 import subprocess
 import sys
 import threading
@@ -220,10 +221,10 @@ class Proxy(ThreadingHTTPServer):
     request_queue_size = 128
 
     def __init__(self, bucket):
+        self.idle = []
         super().__init__(("127.0.0.1", 0), Handler)
         self.bucket = bucket
         self.slots = threading.BoundedSemaphore(32)
-        self.idle = []
 
     def server_close(self):
         super().server_close()
@@ -761,9 +762,18 @@ class Bucket:
             with self.lock:
                 if self.proxy.idle:
                     since, conn = self.proxy.idle.pop()
-            if conn is not None and time.monotonic() - since > 1:
-                conn.close()
-                conn = None
+            if conn is not None:
+                # No pipelining. Readability before the next request can mean
+                # EOF. A disconnect after checkout must still fail the attempt.
+                try:
+                    poll = select.poll()
+                    poll.register(conn.sock, select.POLLIN)
+                    discard = time.monotonic() - since > 1 or poll.poll(0)
+                except (OSError, ValueError):
+                    discard = True
+                if discard:
+                    conn.close()
+                    conn = None
             with self.lock:
                 sends["fresh" if conn is None else "reused"] += 1
         if conn is None:
@@ -780,12 +790,13 @@ class Bucket:
             if response.length:
                 raise AssertionError("incomplete Silo response")
             result = response.status, response.getheaders(), data
-            if sends is not None and response.isclosed() and not response.will_close and conn.sock is not None:
+            if (sends is not None and response.isclosed() and not response.will_close
+                    and conn.sock is not None and response.version == 11 and 200 <= response.status < 500):
                 lengths = response.headers.get_all("Content-Length", [])
                 persistent = not any(k.lower() == "connection" and "close" in v.lower()
                                      for k, v in [*headers.items(), *result[1]])
-                if persistent and response.version == 11 and response.status >= 200 and (
-                        (len(lengths) == 1 and not response.headers.get("Transfer-Encoding"))
+                if persistent and (
+                        (len(lengths) == 1 and lengths[0].isdigit() and not response.headers.get("Transfer-Encoding"))
                         or (not lengths and response.chunked)
                         or (not lengths and response.status in (204, 304))):
                     with self.lock:

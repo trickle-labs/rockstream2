@@ -1,4 +1,5 @@
 """Exercise the long proxy over loopback, including the two observed loss modes."""
+import select
 import threading
 import time
 import unittest
@@ -8,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
 from native_ms148_reduce import check_upstream
-from native_silo import Bucket
+from native_silo import Bucket, Proxy
 
 
 class Listener(BaseHTTPRequestHandler):
@@ -34,6 +35,8 @@ class Listener(BaseHTTPRequestHandler):
         self.send_header('Content-Length', '0')
         if path == 'close':
             self.send_header('Connection', 'close')
+        if path == 'eof':
+            self.close_connection = True
         self.end_headers()
 
     do_HEAD = do_GET = do_POST = reply
@@ -87,6 +90,9 @@ class Transport(unittest.TestCase):
         stats = b.stats()
         prior = check_upstream(stats, {})
         self.assertEqual(prior, dict(fresh=2, reused=3))
+        self.assertEqual(check_upstream(stats, prior), prior)
+        with self.assertRaises(AssertionError):
+            check_upstream(stats, dict(fresh=2, reused=1))
         self.assertEqual(self.send('close'), 200)
         self.assertEqual(self.send('200'), 200)
         self.assertEqual(b.upstream_sends, dict(fresh=4, reused=3))
@@ -129,6 +135,23 @@ class Transport(unittest.TestCase):
         self.close_proxy()
         self.assertEqual(self.bucket.operations['GET']['lost'], 1)
         self.assertEqual(self.bucket.transport_failure_total, 1)
+        self.assertEqual(len(self.server.calls), 2)
+
+    def test_failed_bind_preserves_error(self):
+        with patch.object(Proxy, 'server_bind', side_effect=OSError('unavailable')):
+            with self.assertRaisesRegex(OSError, 'unavailable'):
+                Proxy(self.bucket)
+
+    def test_idle_eof_before_dispatch(self):
+        self.send('eof')
+        b = self.bucket
+        _, conn = b.proxy.idle[-1]
+        poll = select.poll()
+        poll.register(conn.sock, select.POLLIN)
+        self.assertTrue(poll.poll(2000))
+        self.send('200')
+        self.assertIsNone(conn.sock)
+        self.assertEqual(b.upstream_sends, dict(fresh=2, reused=0))
         self.assertEqual(len(self.server.calls), 2)
 
     def test_incomplete_response_never_returns_to_listener(self):

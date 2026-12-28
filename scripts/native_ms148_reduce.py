@@ -136,7 +136,8 @@ def check_upstream(stats, previous):
     sends = stats.get('upstream_sends', {})
     require(set(sends) == {'fresh', 'reused'} and all(
         type(v) is int and v >= previous.get(k, 0) for k, v in sends.items())
-        and sends['fresh'] > 0 and sum(sends.values()) == stats['requests'], 'upstream send count')
+        and (sends == previous or sends['fresh'] > previous.get('fresh', 0))
+        and sum(sends.values()) == stats['requests'], 'upstream send count')
     ops, wire = stats['operations'], stats['wire_operations']
     require(stats['wire_handler_iterations'] == 0 and set(ops) == set(wire)
             and all(v['requests'] == v['success'] + v['failed'] == wire[k]['requests']
