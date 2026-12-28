@@ -388,7 +388,9 @@ finality or time continuity is uncertain. Under restored service use the
 existing verified open and eligible drain paths. Never remove objects by hand.
 Budget supervised service at 1,024 remaining versions, 384 objects or 80 MiB,
 and earlier for a pending Build. Settlement and timely intervention require
-supervision. An uninterrupted writer can refuse further work.
+supervision. An uninterrupted writer can refuse further work. See the [measured service
+intervals and exclusions](../../evidence/ms148/sustained.md). Keep the separate
+hold on Renew selected at or after expiry.
 
 The [admission ledger](../../crates/rock-cli/src/native/recovery_budget.rs)
 counts every outgoing HTTP attempt through close, including background

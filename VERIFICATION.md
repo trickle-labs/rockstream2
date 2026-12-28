@@ -134,8 +134,9 @@ identified a [committed prefix counterexample](evidence/ms148/prefix.md) after a
 The [repair](evidence/ms148/prefix.md#compatibility-repair) covers both private constructors.
 Run the gated selector for drain, writable recovery and subscriber continuation and the
 `ms147_` tests for pending, multiplicity and real overflow. The G2 `privateBuild`
-model checks order and interruption. Affected promotion remains on hold pending
-the separate resource and supervision proof.
+model checks order and interruption. Check the [MS-148 supervised histories](evidence/ms148/sustained.md)
+against the [resource contract](docs/planning/ms148.md#ms-148-resource-contract).
+Retain the independent late Renew counterexample and hold on affected promotion.
 
 ## 3. Production architecture for deterministic verification
 

@@ -2,7 +2,9 @@
 
 [Approved charter](../../docs/planning/ms148.md) · [MS-147 reference](../ms147/README.md) · [Resource derivation](../../docs/planning/ms147.md)
 
-**Recovery prerequisite blocked.** See the [committed NOT IN counterexample, correlated meter and containment](prefix.md). The earlier Phase A and reconciliation records below retain their original scope.
+**Current work.** See the [assisted lifetime results](sustained.md) and [revised contract](../../docs/planning/ms148.md#ms-148-resource-contract). Preserve the historical holds below as findings at their recorded revisions. The campaign supersedes those launch holds only in its reviewed scope. The late Renew hold continues.
+
+**Original recovery prerequisite blocked.** See the [committed NOT IN counterexample, correlated meter and containment](prefix.md). The earlier Phase A and reconciliation records below retain their original scope.
 
 **Maintenance after acceptance.** The [PI-01 incident and compatibility repair](prefix.md#compatibility-repair) concern private indexed Anti and NOT IN reconstruction. Historical MS-147 acceptance and measurements stand. Affected promotion, L3, L4, dependent L6 and Phase B remain on hold pending the complete funding and supervision proof.
 
