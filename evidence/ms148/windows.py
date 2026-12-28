@@ -16,7 +16,7 @@ SOURCE = "ms110:1:13:1:postgres:2:wfpub:3:4:5:wfslot:1"
 HEAD = b"0head"
 DOMAINS = {"manifest", "compactions", "sorted_run", "writer_epoch", "compactor_epoch",
            "sequence", "wal"}
-TELEMETRY_EVENTS = ("ready", "complete", "stop", "resumed", "settled", "released", "refused", "duplicate")
+TELEMETRY_EVENTS = ("ready", "complete", "stop", "resumed", "settled", "released", "refused", "duplicate", "retried")
 STATS_EVENTS = ("monitor", "stop", "released", "closed", "settled", "final")
 # On these abundant histories service may spend only above both fresh horizons.
 FRESH = {"manifest": 8_838, "compactions": 7_911, "sorted_run": 8_019,
@@ -141,7 +141,8 @@ class Replay:
         self.next = next(self.rows, None)
         self.n = n
         self.client = arm == "lifecycle"
-        self.supervised = mode != "uninterrupted"
+        self.resume = mode == "resume-limit"
+        self.supervised = mode != "uninterrupted" and not self.resume
         self.loss = {"replay1": 1, "replay3": 3, "replay-check": 2, "replay-check3": 3}.get(mode)
         self.short = mode in ("preflight", "replay-check", "replay-check3")
         require(not self.loss or (not self.client and (self.short or n == 1024)), "replay arm")
@@ -209,7 +210,8 @@ class Replay:
         require(("telemetry" in d) == (event in TELEMETRY_EVENTS), f"{event} telemetry")
         require(("stats" in d) == (event in STATS_EVENTS), f"{event} stats")
         if event in TELEMETRY_EVENTS:
-            self.telemetry(d["telemetry"], event)
+            published = event == "complete" or (event == "refused" and d["action"] == "ack")
+            self.telemetry(d["telemetry"], published)
         if event in STATS_EVENTS:
             stats = d["stats"]
             pairs = ("peak", "puts", "deletes", "failed")
@@ -273,7 +275,7 @@ class Replay:
                 "rows": delta if i == 1 else [], "member": "sales" if i == 1 else None, "last": i == 1})
         require(d == {"frames": frames, "generation": self.slot, "binding": self.binding}, "delivery frames")
 
-    def telemetry(self, t, event):
+    def telemetry(self, t, published):
         require((t["epoch"], t["remaining"]) == (self.epoch, self.left), "writer balance")
         require((t["startup_manifest"], t["startup_remaining"]) == self.startup, "startup sample")
         budget = t["budget"]
@@ -310,7 +312,7 @@ class Replay:
         require(data["rows"] == self.n and data["bytes"] == self.source_bytes and
                 data["receipt"] == receipt(self.cut),
                 "source receipt")
-        if event == "complete":
+        if published:
             delta = int(old[1] != new[1])
             require((data["wal_rows"], data["batch_rows"]) == (4+delta, 6+2*delta), "data rows")
 
@@ -437,7 +439,8 @@ class Replay:
         return d
 
     def settle(self, reason):
-        require(self.supervised and self.at("pause", reason), "missing or unauthorized pause")
+        require((self.supervised or (self.resume and reason == "reopen"))
+                and self.at("pause", reason), "missing or unauthorized pause")
         earliest = self.us
         objects, size = exposure(self.take("pause"))
         pause = self.us
@@ -508,10 +511,15 @@ class Replay:
 
     def service(self, reason, build):
         self.episode += 1
-        require(self.supervised and self.episode <= 24 and self.service_start is None, "episode")
+        retry = self.resume and self.episode == 1 and reason in ("data", "ack")
+        require((self.supervised or retry) and self.episode <= 24 and self.service_start is None,
+                "episode")
         stop = self.take("stop")
         self.service_start = self.us
-        require(stop["reason"] == reason and stop["offered"] == self.cut+1, "lost offer")
+        require(stop["reason"] == reason and stop["offered"] == self.cut+int(reason != "ack"), "lost offer")
+        if retry:
+            require(all(s <= p for s, p in zip(self.refusal["observation"]["size"],
+                                               stop["stats"]["peak"])), "first limit inventory")
         interrupted = reason == "interruption"
         closed = self.close(interrupted)
         verified = closed["verified"]
@@ -600,8 +608,21 @@ class Replay:
     def refused(self, action):
         d = self.take("refused")
         error = d["error"]
-        require(not self.supervised and d["action"] == action and
-                d.get("offered", self.cut+1) == self.cut+1, "unexpected refusal")
+        offered = self.cut + int(action != "ack")
+        require(not self.supervised and self.refusal is None and d["action"] == action
+                and d.get("offered", offered) == offered, "unexpected refusal")
+        if self.resume:
+            require(action in ("data", "ack") and d["offered"] == offered and d["wal"] == self.wal,
+                    "first limit WAL")
+            require(self.last_complete <= d["offered_us"] <= self.us, "first limit offer")
+            objects, size = exposure(d)
+            sample, budget = d["observation"], d["telemetry"]["budget"]
+            require(all(len(sample[k]) == len(budget[k]) == 2 and
+                        all(0 <= a <= b for a, b in zip(sample[k], budget[k]))
+                        for k in ("confirmed", "dispatched")) and len(sample["size"]) == 2,
+                    "first limit exposure")
+            if error == "storage pressure":
+                require(objects >= 1536 or size >= 160*MIB, "missing pressure")
         cause = error
         if action == "build":
             require(error == "build admission", "wrong build refusal")
@@ -622,6 +643,8 @@ class Replay:
                     cause = "pending storage pressure"
                 else:
                     cause = "pending identifier reserve"
+        elif action == "ack":
+            require(self.resume and self.client and error == "storage pressure", "wrong Ack refusal")
         else:
             require(d["offered"] == self.cut+1, "refusal cut")
             require((error == "MS-147 recovery version reserve" and self.left < 129)
@@ -629,15 +652,32 @@ class Replay:
                     or (error == "MS-147 sequence identifier reserve" and self.active["sequence"] < 129)
                     or error == "storage pressure", "wrong data refusal")
         self.refusal = {"action": action, "error": error, "cause": cause,
-                        "denied_pending": d["telemetry"]["budget"].get("pending_denial"), "offered": self.cut+1,
+                        "denied_pending": d["telemetry"]["budget"].get("pending_denial"), "offered": offered,
                         "left": self.left, "last_size": self.size, "debits": self.debits}
-        return True
+        if self.resume:
+            self.refusal.update(cut=self.cut, wal=self.wal, seq=self.seq, offered_us=d["offered_us"],
+                                observation=d["observation"], refused_us=self.us)
+        return d
+
+    def retry_ack(self, d):
+        self.service("ack", False)
+        require(self.take("cursor") == {"status": "Tail", "generation": self.slot,
+                "request": self.request, "last": self.cut-1}, "recovered cursor")
+        # No intervening client requests or new publication. Verify all three
+        # frames from the prior cut and the original binding independently.
+        self.delivery(False)
+        self.write("ack")
+        require(self.us-self.registered < 60_000_000, "expired retry")
+        retried = self.take("retried")
+        require((retried["client"], retried["request"]) ==
+                (self.slot, self.request) == (d["client"], d["request"]), "retry identity")
+        self.refusal.update(request=self.request, client=self.slot, retried_us=self.us)
 
     def update(self):
         # The fixture acknowledges immediately, never reaching lag-three grace.
         # The monitor clock is reset before its event is logged. The last log
         # therefore gives an upper bound on that reset, even across settlement.
-        last = self.last_monitor
+        last, earliest = self.last_monitor, self.us
         poll = None
         if self.at("monitor"):
             require("pass" not in self.take("monitor"), "unpaired poll")
@@ -650,12 +690,17 @@ class Replay:
         data_us = self.us
         if self.client:
             self.delivery(False)
-            self.write("ack")
-            require(self.us-self.registered < 60_000_000, "expired delivery")
-        d = self.take("complete")
+        retry_ack = self.resume and self.client and self.at("refused")
+        if retry_ack:
+            d = self.refused("ack")
+        else:
+            if self.client:
+                self.write("ack")
+                require(self.us-self.registered < 60_000_000, "expired delivery")
+            d = self.take("complete")
         self.results(d)
         require((d["generation"], d["request"], d["client"]) ==
-                (self.generation, self.request, self.slot), "result or delivery")
+                (self.generation, self.request+int(retry_ack), self.slot), "result or delivery")
         require(len(d["kernel"]) == 2 and all(0 < k <= 1_500_000_000 for k in d["kernel"]),
                 "kernel work")
         self.peak_kernel = max(self.peak_kernel, *d["kernel"])
@@ -670,6 +715,13 @@ class Replay:
             require(poll is not None, "omitted due monitor")
             if self.first_due_poll is None:
                 self.first_due_poll = poll
+        if retry_ack:
+            self.retry_ack(d)
+            # Include close, cold recovery, settlement and the second delivery.
+            elapsed = self.us-offer-blocked
+        elif self.resume and self.service_start is not None:
+            require(offer == self.refusal["offered_us"] and offer+blocked+2 >= earliest,
+                    "changed retry offer")
         for key, value in (("blocked", blocked), ("publish", publish), ("elapsed", elapsed),
                            ("end_to_end", self.us-offer)):
             self.times[key].append(value)
@@ -716,8 +768,15 @@ class Replay:
                 if self.lifecycle(phase):
                     break
                 phase += 1
-            if self.update():
+            if self.update() and not self.resume:
                 break
+            if self.resume and self.refusal and end is None:
+                # A pre-publication refusal retries the same outstanding offer
+                # as the first of 33. A refused Ack has already committed its cut.
+                end = self.cut+33
+                if self.refusal["action"] == "data":
+                    self.service("data", False)
+                    self.update()
             if self.cut == end:
                 break
             if end is None and self.debits >= (128 if self.short else 8192):
@@ -725,7 +784,12 @@ class Replay:
                 phase = 0
                 if self.window-1 == (self.loss or (1 if self.short else 3)):
                     end = self.cut+(1 if self.short and not self.loss else 33)
-        require((self.supervised and self.cut == end) or self.refusal, "unfinished arm")
+        if self.resume:
+            require(self.refusal and self.episode == 1 and self.cut == end and
+                    self.counts["complete"] == self.cut-1-self.counts["retried"],
+                    "missing first limit continuation")
+        else:
+            require((self.supervised and self.cut == end) or self.refusal, "unfinished arm")
         closed = self.close()
         result = "three windows" if self.supervised else "first limit"
         if self.loss:
@@ -762,7 +826,20 @@ def mutations(path, fixture, counts, due_poll=None):
     cases = [("omit", event) for event in ("seed", "ready", "data", "complete", "delivery", "ack", "client",
              "build", "activate", "cancel", "drop", "lifecycle", "pause", "settled", "stop",
              "released", "closed", "drain", "opened", "owner", "resumed", "crossing",
-             "refused", "duplicate", "final") if counts.get(event)]
+             "refused", "duplicate", "cursor", "retried", "final") if counts.get(event)]
+    if fixture[2] == "resume-limit":
+        cases.extend([("refusal_wal", "refused"), ("refusal_cut", "refused"),
+                      ("wrong_reason", "stop"), ("wrong_offer", "stop"),
+                      ("omit_last", "complete")])
+        if counts.get("retried"):
+            cases.extend([("no_pressure", "refused"), ("bad_request", "refused"),
+                          ("stale", "refused"), ("debit", "refused"), ("work", "refused"),
+                          ("bad_request", "cursor"), ("position", "cursor"),
+                          ("omit_retry", "delivery"), ("binding_retry", "delivery"),
+                          ("rows_retry", "delivery"), ("omit_retry", "ack"),
+                          ("duplicate_retry", "ack"), ("bad_request", "retried")])
+        else:
+            cases.append(("changed_offer", "complete"))
     if counts.get("duplicate"):
         cases.extend([("wal", "closed"), ("debit", "duplicate")])
     cases.extend([("balance", "data"), ("key", "data"), ("stale", "complete"),
@@ -787,7 +864,8 @@ def mutations(path, fixture, counts, due_poll=None):
     cases.extend(("missing_stats", event) for event in STATS_EVENTS if counts.get(event))
     cases.extend(("reserve_"+domain, "complete") for domain in FRESH)
     if counts.get("settled"):
-        cases.extend([("projection_wal", "complete"), ("projection_sequence", "complete")])
+        if fixture[2] != "resume-limit":  # No preemptive service in this mode.
+            cases.extend([("projection_wal", "complete"), ("projection_sequence", "complete")])
         for field in ("manifest_revision", "compactions_revision"):
             cases.extend([("missing_"+field, "settled"), ("wrong_"+field, "settled")])
 
@@ -795,14 +873,35 @@ def mutations(path, fixture, counts, due_poll=None):
         changed = False
         i = 0
         source = events(path)
+        completed = 0
         for r in source:
+            completed += int(r["event"] == "complete")
             if (r["event"] == target and not changed and
+                    (action != "omit_last" or completed == counts["complete"]) and
+                    (not (action.endswith("_retry") or action == "changed_offer") or r["episode"]) and
                     (action != "omit_due" or r["i"] == due_poll) and
                     (action != "wal" or r["data"]["files"])):
                 changed = True
                 d = r["data"]
-                if action in ("omit", "omit_due"):
+                if action in ("omit", "omit_due", "omit_retry", "omit_last"):
                     continue
+                if action == "refusal_wal":
+                    d["wal"] += 1
+                if action in ("refusal_cut", "wrong_offer"):
+                    d["offered"] += 1
+                if action == "wrong_reason":
+                    d["reason"] = "data" if d["reason"] == "ack" else "ack"
+                if action == "no_pressure":
+                    sample = d["observation"]
+                    sample["size"] = sample["effective"] = [1, 1]
+                    sample["confirmed"] = sample["dispatched"]
+                if action == "bad_request":
+                    d["request"] += 1
+                if action == "position":
+                    d["last"] += 1
+                if action == "changed_offer":
+                    d["offered_us"] += 1
+                    d["blocked_us"] -= 1
                 if action == "extra_puts":
                     d["stats"]["puts"][0] += 500_000
                 if action == "extra_get":
@@ -832,8 +931,8 @@ def mutations(path, fixture, counts, due_poll=None):
                     d["lineage"]["images"].pop()
                 if action == "restore":
                     d["restore_us"] = 12_000_001
-                if action in ("binding", "member", "last", "rows"):
-                    del d["frames"][1][action]
+                if action.removesuffix("_retry") in ("binding", "member", "last", "rows"):
+                    del d["frames"][1][action.removesuffix("_retry")]
                 if action == "work":
                     d["kernel"][0] = 1_500_000_001
                 if action == "missing_head":
@@ -857,9 +956,9 @@ def mutations(path, fixture, counts, due_poll=None):
                         del d["refs"]["highwaters"][field]
                     else:
                         d["refs"]["highwaters"][field] += 1
-                if action in ("duplicate", "reorder"):
+                if action in ("duplicate", "reorder", "duplicate_retry"):
                     i += 1
-                    yield dict(r if action == "duplicate" else next(source), i=i)
+                    yield dict(next(source) if action == "reorder" else r, i=i)
             if action == "late" and changed:
                 r["us"] += 13_000_000
             i += 1
@@ -888,7 +987,7 @@ def main():
     parser.add_argument("log", type=Path)
     parser.add_argument("rows", type=int, choices=(32, 256, 1024))
     parser.add_argument("arm", choices=("ordinary", "lifecycle"))
-    parser.add_argument("service", choices=("preflight", "uninterrupted", "supervised",
+    parser.add_argument("service", choices=("preflight", "uninterrupted", "resume-limit", "supervised",
                                             "replay1", "replay3", "replay-check", "replay-check3"))
     parser.add_argument("--sha256", help="require this exact raw log digest")
     parser.add_argument("--mutations", action="store_true")
