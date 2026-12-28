@@ -146,7 +146,9 @@ The [protocol](crates/rock-cli/src/native/state/delivery/protocol.rs) protects i
 acknowledgements and rejects stale access. The [bounded model](models/g2/README.md#ms-148-immutable-subscription-grants)
 and focused native results cover INV-02/04–07/09 at the changed grant boundary.
 The [cold live history](scripts/native_ms148_ack.py) exercises PI-01 on existing objects with
-PostgreSQL 18.7 and pinned Silo. Legacy renewal retains its recorded scope.
+PostgreSQL 18.7 and pinned Silo. The [maintainer accepted MS-148](https://github.com/trickle-labs/rockstream2/issues/773#issuecomment-8164068114) at
+`3ebef967e712fde12fdf1343b9470b2a70a74025` with [applicable main checks and qualification evidence](https://github.com/trickle-labs/rockstream2/issues/773#issuecomment-8164036776).
+Legacy renewal retains its recorded scope.
 
 ## 3. Production architecture for deterministic verification
 
