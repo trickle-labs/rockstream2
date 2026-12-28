@@ -46,10 +46,12 @@ async fn ms148_windows() -> Outcome<()> {
     let mode = std::env::var("MS148_SERVICE")?;
     let arm = std::env::var("MS148_ARM")?;
     assert!(matches!(arm.as_str(), "ordinary" | "lifecycle"));
-    assert!(matches!(
-        mode.as_str(),
-        "uninterrupted" | "supervised" | "preflight"
-    ));
+    match mode.as_str() {
+        "uninterrupted" | "supervised" | "preflight" => (),
+        "replay1" | "replay3" => assert!(arm == "ordinary" && n == 1024),
+        "replay-check" | "replay-check3" => assert_eq!(arm, "ordinary"),
+        _ => panic!("unsupported history"),
+    }
     assert!(matches!(n, 32 | 256 | 1024));
     let mut run = Run {
         n,
@@ -72,7 +74,16 @@ async fn ms148_windows() -> Outcome<()> {
     run.log("start", json!({"n":n,"mode":mode,"arm":arm}));
     let store = run.store.clone();
     let result = tokio::time::timeout(
-        Duration::from_secs(if mode == "preflight" { 120 } else { 5400 }),
+        Duration::from_secs(
+            if matches!(
+                mode.as_str(),
+                "preflight" | "replay-check" | "replay-check3"
+            ) {
+                120
+            } else {
+                5400
+            },
+        ),
         MEMORY.scope(store.clone(), run.history(arm == "lifecycle", &mode)),
     )
     .await?;
@@ -476,7 +487,12 @@ impl Run {
         Ok(())
     }
 
-    async fn update(&mut self, w: &mut Writer, offered: Instant) -> Outcome<()> {
+    async fn update(
+        &mut self,
+        w: &mut Writer,
+        offered: Instant,
+        loss_target: Option<usize>,
+    ) -> Outcome<()> {
         let start = Instant::now();
         if w.monitored.elapsed() >= Duration::from_secs(1) && !w.turns.responding(Instant::now()) {
             bounded("maintenance", w.a.monitor(&mut w.maintenance)).await?;
@@ -500,10 +516,19 @@ impl Run {
             w.a.commit_with_wal_rows(batch, BatchKind::Data, w.s.batch_rows(), w.s.wal_rows()),
         )
         .await?;
-        bounded("source checkpoint", checkpoint(&w.a.db)).await?;
+        // Keep the crossing WAL durable but uncheckpointed on the loss arm.
+        // Reconcile this prediction against the physical charge below.
+        let interrupt = loss_target.is_some_and(|limit| self.debits + w.s.wal_rows() >= limit);
+        if !interrupt {
+            bounded("source checkpoint", checkpoint(&w.a.db)).await?;
+        }
         let publish = start.elapsed();
         self.cut = next;
         self.write(&w.a, "data").await?;
+        assert_eq!(
+            interrupt,
+            loss_target.is_some_and(|limit| self.debits >= limit)
+        );
         let observed = self.check(&w.s);
         if self.client.registered.is_some() {
             self.deliver(w, false).await?;
@@ -572,7 +597,10 @@ impl Run {
         Ok(())
     }
 
-    async fn inspect_closed(&mut self) -> Outcome<(recovery_tail::Verified, usize)> {
+    async fn inspect_closed(
+        &mut self,
+        interrupted: bool,
+    ) -> Outcome<(recovery_tail::Verified, usize)> {
         // InMemory responds synchronously with no provider-side retries. After close
         // and drop the task-local store must have no surviving engine handles.
         assert_eq!(Arc::strong_count(&self.store), self.handles);
@@ -581,11 +609,9 @@ impl Run {
         let head = admin.read_manifest(None).await?.unwrap();
         let (v, left) =
             recovery_tail::verify_with_versions(store.clone(), MS147_PATH, &head, None).await?;
-        assert_eq!(
-            (v.seq, v.files),
-            (self.seq, 0),
-            "clean close must flush the complete WAL"
-        );
+        assert_eq!(v.seq, self.seq);
+        assert_eq!(v.files != 0, interrupted);
+        assert!(v.files <= 4);
         let reader = SstReader::new(MS147_PATH, store.clone(), None, None);
         let mut selected = BTreeSet::new();
         let mut heads = 0;
@@ -602,6 +628,31 @@ impl Run {
                 }
             }
         }
+        // The interruption is on ordinary data, beyond the last four-write
+        // checkpoint. No fence, owner or overlapping files are expected.
+        let mut suffix = Vec::new();
+        let wal = WalReader::new(MS147_PATH, store.clone());
+        for i in 1..=u64::try_from(v.files)? {
+            let id = head.replay_after_wal_id() + i;
+            let seq = head.last_l0_seq() + i;
+            let mut iter = wal.get(id).iterator().await?;
+            let mut keys = Vec::new();
+            while let Some(row) = iter.next().await? {
+                assert_eq!(row.seq, seq);
+                assert!(matches!(row.value, ValueDeletable::Value(_)));
+                assert!(keys.len() < 5 && selected.insert((seq, row.key.to_vec())));
+                keys.push(row.key.to_vec());
+            }
+            let expected: Vec<_> = self
+                .charged
+                .iter()
+                .filter(|(s, _)| *s == seq)
+                .map(|(_, key)| key.clone())
+                .collect();
+            assert!(!keys.is_empty() && keys == expected);
+            suffix.push((id, seq, keys));
+        }
+        assert_eq!(head.last_l0_seq() + u64::try_from(v.files)?, self.seq);
         assert!(selected.is_subset(&self.charged));
         assert_eq!(selected.len() + left, 8192);
         assert!(heads <= 128 && self.left <= left);
@@ -609,14 +660,31 @@ impl Run {
         self.log("closed",json!({"selected":self.charged.len(),"heads":heads,"verified":left,
             "survivors":self.charged,"handles":self.handles,"stats":self.store.stats(),
             "manifest":head.id(),"l0":head.l0().len(),"runs":head.compacted().len(),"replay_after":head.replay_after_wal_id(),
-            "files":v.files,"epoch":v.epoch,"tail":v.ready_tail,"continuation":format!("{:?}",v.continuation),
+            "files":v.files,"suffix":suffix,"epoch":v.epoch,"tail":v.ready_tail,"continuation":format!("{:?}",v.continuation),
             "inventory":self.store.inventory().await?}));
         Ok((v, left))
     }
 
-    async fn close(&mut self, w: Writer) -> Outcome<(recovery_tail::Verified, usize)> {
+    async fn close(
+        &mut self,
+        w: Writer,
+        interrupted: bool,
+    ) -> Outcome<(recovery_tail::Verified, usize)> {
         let start = Instant::now();
-        bounded("close", w.a.close()).await?;
+        if interrupted {
+            // Component loss model: exclude the writer and join workers without
+            // flushing their memtable. Only the object store reaches recovery.
+            w.a.check()?;
+            bounded("interrupt", async {
+                w.a.db
+                    .close_with_options(slatedb::config::CloseOptions { flush_type: None })
+                    .await?;
+                Ok(())
+            })
+            .await?;
+        } else {
+            bounded("close", w.a.close()).await?;
+        }
         self.log(
             "released",
             json!({
@@ -625,7 +693,31 @@ impl Run {
             }),
         );
         drop(w);
-        self.inspect_closed().await
+        self.inspect_closed(interrupted).await
+    }
+
+    async fn retry_cut(&mut self, w: &mut Writer) -> Outcome<()> {
+        let input = tx(
+            self.cut,
+            vec![upd(changing(self.cut - 1), changing(self.cut))],
+        );
+        assert!(w.a.admit_ms147_ordinary_data()?);
+        bounded("retry admission", subscription::barrier(&w.a)).await?;
+        let batch = w.s.apply_bound(&mut w.e, &input, SOURCE, 1)?;
+        assert!(batch.is_empty() && w.s.batch_rows() == 0 && w.s.wal_rows() == 0);
+        bounded(
+            "retry commit",
+            w.a.commit_with_wal_rows(batch, BatchKind::Data, 0, 0),
+        )
+        .await?;
+        assert_eq!(w.a.db.snapshot()?.seq(), self.seq);
+        assert_eq!(w.a.ms148_ledger().remaining(), self.left);
+        self.log(
+            "duplicate",
+            json!({"telemetry":w.a.ms148_telemetry(&w.s)?,
+            "results":self.check(&w.s),"lineage":self.lineage(&w.s)}),
+        );
+        Ok(())
     }
 
     async fn service(&mut self, w: Writer, reason: &str, build: bool) -> Outcome<Writer> {
@@ -634,7 +726,8 @@ impl Run {
         let started = Instant::now();
         self.log("stop",json!({"reason":reason,"offered":self.cut+1,
             "telemetry":w.a.ms148_telemetry(&w.s)?,"stats":self.store.stats(),"engine":w.e.counters.json()}));
-        let (v, left) = self.close(w).await?;
+        let interrupted = reason == "interruption";
+        let (v, mut left) = self.close(w, interrupted).await?;
         if recovery_budget::Budget::continuation_requires_drain(v.continuation, v.ready_tail) {
             let drain_start = Instant::now();
             let mut engine = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
@@ -653,8 +746,19 @@ impl Run {
                 "drain",
                 json!({"us":drain_start.elapsed().as_micros(),"work":engine.counters.work_spent()}),
             );
-            let (drained, after) = self.inspect_closed().await?;
-            assert_eq!((drained.epoch, after), (v.epoch + 1, left));
+            // A replay flush may coalesce older versions from this WAL suffix.
+            // Never attribute disappearance of earlier selected SST rows to it.
+            let boundary = v.seq.checked_sub(u64::try_from(v.files)?).unwrap();
+            let prefix: Vec<_> = self
+                .charged
+                .iter()
+                .filter(|(seq, _)| *seq <= boundary)
+                .cloned()
+                .collect();
+            let (drained, after) = self.inspect_closed(false).await?;
+            assert_eq!(drained.epoch, v.epoch + 1);
+            assert!(prefix.iter().all(|row| self.charged.contains(row)));
+            left = after;
         }
         self.failed_at_open = self.store.failed();
         let open_start = Instant::now();
@@ -692,6 +796,9 @@ impl Run {
                 "current"
             );
         }
+        if interrupted {
+            assert_eq!(self.check(&w.s), results);
+        }
         let ready = open_start.elapsed();
         assert!(ready < Duration::from_secs(20));
         self.log(
@@ -701,6 +808,9 @@ impl Run {
             "lineage":lineage,"results":results,"build":build,
             "telemetry":w.a.ms148_telemetry(&w.s)?}),
         );
+        if interrupted {
+            self.retry_cut(&mut w).await?;
+        }
         let exposure = self.exposure(&w)?;
         self.settle(&mut w, "reopen", exposure).await?;
         Ok(w)
@@ -772,7 +882,13 @@ impl Run {
             json!({"us":ready.as_micros(),"lineage":self.lineage(&w.s),
              "results":self.check(&w.s),"telemetry":w.a.ms148_telemetry(&w.s)?}),
         );
-        let preflight = mode == "preflight";
+        let preflight = matches!(mode, "preflight" | "replay-check" | "replay-check3");
+        let replay = match mode {
+            "replay1" => Some(1),
+            "replay3" | "replay-check3" => Some(3),
+            "replay-check" => Some(2), // reaches Low/896 with a nonempty suffix
+            _ => None,
+        };
         let supervised = mode != "uninterrupted";
         let offsets = if preflight {
             [0, 48, 96]
@@ -829,7 +945,11 @@ impl Run {
                 phase += 1;
             }
             let prior = self.cut;
-            if let Err(err) = self.update(&mut w, offered).await {
+            let interrupt = replay == Some(self.window);
+            if let Err(err) = self
+                .update(&mut w, offered, interrupt.then_some(target))
+                .await
+            {
                 self.log("refused",json!({"action":"data","offered":prior+1,"error":err.to_string(),"telemetry":w.a.ms148_telemetry(&w.s)?}));
                 if supervised
                     || self.cut != prior
@@ -857,7 +977,15 @@ impl Run {
                     return Err("unexpected uninterrupted crossing".into());
                 }
                 w = self
-                    .service(w, "crossing", client && !preflight && self.window < 3)
+                    .service(
+                        w,
+                        if interrupt {
+                            "interruption"
+                        } else {
+                            "crossing"
+                        },
+                        client && !preflight && self.window < 3,
+                    )
                     .await?;
                 let merge = w.a.db.manifest().last_compacted_l0_sst_view_id();
                 let deletes = self.store.stats()["sst_deletes"].as_u64().unwrap();
@@ -868,8 +996,8 @@ impl Run {
                     "crossing",
                     json!({"merge":merge.map(|id|id.to_string()),"sst_deletes":deletes}),
                 );
-                if self.window == 3 || preflight {
-                    end = Some(self.cut + if preflight { 1 } else { 33 });
+                if self.window == replay.unwrap_or(if preflight { 1 } else { 3 }) {
+                    end = Some(self.cut + if mode == "preflight" { 1 } else { 33 });
                 }
                 self.window += 1;
                 self.debits = 0;
@@ -877,12 +1005,14 @@ impl Run {
             }
         }
         self.check(&w.s);
-        self.close(w).await?;
+        self.close(w, false).await?;
         if supervised {
             assert_eq!(end, Some(self.cut));
         }
         Ok(if preflight {
             "preflight"
+        } else if replay.is_some() {
+            "cold replay"
         } else if supervised {
             "three windows"
         } else {

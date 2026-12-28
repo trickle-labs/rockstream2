@@ -5,9 +5,9 @@ offer, SQL bag, physical keys and debit, and checks the ordered observations.
 """
 import argparse
 import hashlib
-from collections import Counter, defaultdict
 import json
 import re
+from collections import Counter, defaultdict
 from pathlib import Path
 
 MIB = 1 << 20
@@ -16,6 +16,12 @@ SOURCE = "ms110:1:13:1:postgres:2:wfpub:3:4:5:wfslot:1"
 HEAD = b"0head"
 DOMAINS = {"manifest", "compactions", "sorted_run", "writer_epoch", "compactor_epoch",
            "sequence", "wal"}
+TELEMETRY_EVENTS = ("ready", "complete", "stop", "resumed", "settled", "released", "refused", "duplicate")
+STATS_EVENTS = ("monitor", "stop", "released", "closed", "settled", "final")
+# On these abundant histories service may spend only above both fresh horizons.
+FRESH = {"manifest": 8_838, "compactions": 7_911, "sorted_run": 8_019,
+         "wal": 305, "sequence": 257 * 1_185 + 29}
+WINDOWS_TEST = b"test native::online::tests::ms147::recovery::windows::ms148_windows "
 
 
 def require(ok, detail):
@@ -34,33 +40,37 @@ def invalid(number):
 
 
 def events(path, digest=None):
-    total = size = count = results = tests = 0
     with path.open("rb") as stream:
-        for line in iter(lambda: stream.readline(MIB + 1), b""):
-            if digest is not None:
-                digest.update(line)
-            total += len(line)
-            require(len(line) <= MIB and line.endswith(b"\n") and total <= 68*MIB,
-                    "oversize or truncated log")
-            if line.startswith(b"{"):
-                count += 1
-                size += len(line)
-                require(count <= 100_000 and size <= 64*MIB, "trace cap")
-                yield json.loads(line, object_pairs_hook=unique, parse_float=invalid,
-                                 parse_constant=invalid)
-            elif line.startswith(b"test result: "):
-                require(line.startswith(b"test result: ok. 1 passed; 0 failed;"), "test failed")
-                results += 1
-            elif line == (b"test native::online::tests::ms147::recovery::windows::ms148_windows "
-                          b"has been running for over 60 seconds\n"):
-                continue
-            elif line.startswith(b"test native::"):
-                require(line.rstrip().endswith(b"::windows::ms148_windows ... ok"), "wrong test")
-                tests += 1
-            elif line.strip():
-                require(line.strip().startswith((b"Compiling ", b"Finished ", b"Running ",
-                        b"Blocking ", b"running 1 test", b"DRAIN ")), "unexpected output")
-    require((tests, results) in ((0, 0), (1, 1)), "incomplete test summary")
+        yield from parse_log(iter(lambda: stream.readline(MIB + 1), b""), digest)
+
+
+def parse_log(lines, digest=None):
+    total = size = count = results = tests = 0
+    for line in lines:
+        if digest is not None:
+            digest.update(line)
+        total += len(line)
+        require(len(line) <= MIB and line.endswith(b"\n") and total <= 68*MIB,
+                "oversize or truncated log")
+        if line.startswith(b"{"):
+            count += 1
+            size += len(line)
+            require(not tests and count <= 100_000 and size <= 64*MIB, "trace cap or late event")
+            yield json.loads(line, object_pairs_hook=unique, parse_float=invalid,
+                             parse_constant=invalid)
+        elif line.startswith(b"test result: "):
+            require(tests == 1 and line.startswith(b"test result: ok. 1 passed; 0 failed;"),
+                    "test failed or missing")
+            results += 1
+        elif line == WINDOWS_TEST + b"has been running for over 60 seconds\n":
+            continue
+        elif line.startswith(b"test native::"):
+            require(line == WINDOWS_TEST + b"... ok\n", "wrong test")
+            tests += 1
+        elif line.strip():
+            require(line.strip().startswith((b"Compiling ", b"Finished ", b"Running ",
+                    b"Blocking ", b"running 1 test", b"DRAIN ")), "unexpected output")
+    require((tests, results) == (1, 1), "incomplete test summary")
 
 
 def order(cut):
@@ -114,7 +124,9 @@ class Replay:
         self.n = n
         self.client = arm == "lifecycle"
         self.supervised = mode != "uninterrupted"
-        self.short = mode == "preflight"
+        self.loss = {"replay1": 1, "replay3": 3, "replay-check": 2, "replay-check3": 3}.get(mode)
+        self.short = mode in ("preflight", "replay-check", "replay-check3")
+        require(not self.loss or (not self.client and (self.short or n == 1024)), "replay arm")
         self.sources = [b"C"+number(k) for k in (1, 2, *range(9, n+4))]
         self.sources += [b"O"+number(k) for k in range(101, 104)]
         rows = [{"C": [1, "North"]}, {"C": [2, "South"]}]
@@ -158,7 +170,11 @@ class Replay:
 
     def take(self, event):
         self.i += 1
-        require(self.at(event), f"expected {event} at {self.i}")
+        if not self.at(event):
+            found = self.next["event"] if self.next else "end of log"
+            if found == "final":
+                found = f"early final {self.next['data']['result']!r}"
+            raise ValueError(f"expected {event}, got {found}")
         r = self.next
         self.next = next(self.rows, None)
         require(set(r) == {"event", "data", "us", "i", "cut", "window", "episode",
@@ -169,13 +185,18 @@ class Replay:
         self.us = r["us"]
         self.counts[event] += 1
         d = r["data"]
-        if "telemetry" in d:
+        require(("telemetry" in d) == (event in TELEMETRY_EVENTS), f"{event} telemetry")
+        require(("stats" in d) == (event in STATS_EVENTS), f"{event} stats")
+        if event in TELEMETRY_EVENTS:
             self.telemetry(d["telemetry"], event)
-        if "stats" in d:
+        if event in STATS_EVENTS:
             stats = d["stats"]
-            vector = [*stats["peak"], *stats["puts"], *stats["deletes"],
+            pairs = ("peak", "puts", "deletes", "failed")
+            require(all(len(stats[k]) == 2 for k in pairs), "store counters")
+            vector = [*stats["peak"], *stats["puts"], *stats["deletes"], *stats["failed"],
                       stats["gets"], stats["lists"], stats["sst_deletes"]]
-            require(len(vector) == 9 and all(type(x) is int and x >= 0 for x in vector)
+            require(all(type(x) is int and x >= 0 for x in vector)
+                    and all(f <= p for f, p in zip(stats["failed"], stats["puts"]))
                     and stats["sst_deletes"] <= stats["deletes"][0]
                     and stats["peak"][0] < 2560 and stats["peak"][1] < 256*MIB, "store cap")
             if self.last_stats:
@@ -241,7 +262,9 @@ class Replay:
         require(set(raw) == set(active) == set(floor) == DOMAINS and
                 budget["terminal_wal"] is None, "identifier domains")
         for k in raw:
-            require(0 <= active[k] <= raw[k] - floor[k] and 0 <= floor[k] and
+            require(all(type(v[k]) is int for v in (raw, active, floor)) and
+                    0 <= active[k] and 0 <= floor[k] and
+                    raw[k] - active[k] >= max(floor[k], 2*FRESH.get(k, 0)) and
                     raw[k] <= self.last_ids.get(k, (1 << 32)-1 if k == "sorted_run" else MAX64),
                     f"{k} reserve")
             self.margin[k] = min(self.margin.get(k, MAX64), raw[k]-floor[k])
@@ -332,19 +355,31 @@ class Replay:
                 "manifest revision")
         return paths
 
-    def closed(self):
+    def closed(self, interrupted=False):
         d = self.take("closed")
-        self.inventory(d["inventory"], d["manifest"])
+        paths = self.inventory(d["inventory"], d["manifest"])
+        files = d["files"]
+        require(1 <= files <= 4 if interrupted else files == 0, "wrong interruption suffix")
+        suffix = []
+        for distance in reversed(range(files)):
+            wal, seq = self.wal-distance, self.seq-distance
+            keys = [list(k) for s, k in sorted(self.charged) if s == seq]
+            require(f"wal/{wal:020}.sst" in paths and len(keys) in (4, 5), "missing replay WAL")
+            suffix.append([wal, seq, keys])
+        require(d.get("suffix", []) == suffix, "replay WAL")
+
         chosen = [(seq, bytes(k)) for seq, k in d["survivors"]]
         self.max_versions = max(self.max_versions, len(chosen))
         self.max_heads = max(self.max_heads, d["heads"])
-        require((d["handles"], d["files"], d["epoch"], d["replay_after"]) ==
-                (3, 0, self.epoch, self.wal) and 0 <= d["l0"] <= 8 and d["runs"] in (0, 1),
+        require((d["handles"], d["epoch"], d["replay_after"]) ==
+                (3, self.epoch, self.wal-files) and 0 <= d["l0"] <= 8 and d["runs"] in (0, 1),
                 "custody or suffix")
         require(chosen == sorted(set(chosen)) and self.charged.issuperset(chosen)
                 and set(chosen).issuperset((seq, k) for k, seq in self.live.items())
                 and len(chosen) == d["selected"] == 8192-d["verified"]
-                and sum(k == HEAD for _, k in chosen) == d["heads"] <= 128, "survivors")
+                and sum(k == HEAD for _, k in chosen)-files == d["heads"] <= 128
+                and set(chosen).issuperset((s, bytes(k)) for _, s, keys in suffix for k in keys),
+                "survivors")
         self.startup = d["manifest"], d["verified"]
         self.failed_base = d["stats"]["failed"]
         self.puts_base = d["stats"]["puts"]
@@ -354,12 +389,12 @@ class Replay:
         self.retired = {k: seq for k, seq in self.retired.items() if (seq, k) in self.charged}
         return d
 
-    def close(self):
+    def close(self, interrupted=False):
         released = self.take("released")
         require(released["us"] <= 12_000_000, "close deadline")
         self.total_attempts += self.attempts
         self.attempts = self.successor_puts = 0
-        d = self.closed()
+        d = self.closed(interrupted)
         require(d["tail"] == self.tail, "continuation")
         return d
 
@@ -396,12 +431,27 @@ class Replay:
                 and head["checkpoints"] == r["protected"] == [], "settled debt")
         self.historical &= d["historical"]
         self.max_settled = [max(x, y) for x, y in zip(self.max_settled, self.size)]
+        # Reconstruct the selected revisions from the listing, independently
+        # of both metadata reports. Failed PUTs can consume IDs without selection.
+        manifest = max(int(p[9:29]) for p in paths if p.startswith("manifest/"))
+        jobs = max(int(p[12:32]) for p in paths if p.startswith("compactions/"))
+        runs = [run["id"] for run in head["compacted"]]
+        runs.extend(j["destination"] for j in gc["compactions"] if j["destination"] is not None)
+        require(r.get("highwaters") == {
+            "manifest_revision": manifest, "compactions_revision": jobs,
+            "writer_epoch": self.epoch, "compactor_epoch": self.stock, "wal_id": self.wal,
+            "sequence_row": self.seq, "sorted_run_id": max(runs, default=0)
+        } and gc["compactions_compactor_epoch"] <= head["compactor_epoch"] == self.stock
+            and jobs == inv["compactions_revision"], "settled highwaters")
+        excess = [MAX64-self.last_ids[k]-revision for k, revision in
+                  (("manifest", manifest), ("compactions", jobs))]
+        require(min(excess) >= 0 and sum(excess) <= d["stats"]["failed"][0]-self.failed_base[0],
+                "settled metadata debits")
         replay = head["replay_after_wal_id"]
         require(self.left <= r["verified_remaining"] <= 8192-len(self.live)
                 and head["writer_epoch"] == self.epoch and head["id"] == inv["manifest_revision"]
                 and inv["last_wal_id"] == self.wal and gc["compactions_revision"] == inv["compactions_revision"]
-                and 0 <= self.wal-replay == inv["verified_suffix_files"] <= 64
-                and r["highwaters"]["sequence_row"] == self.seq, "settled selection")
+                and 0 <= self.wal-replay == inv["verified_suffix_files"] <= 64, "settled selection")
         views = list(head["l0"])
         for run in head["compacted"]:
             views.extend(run["sst_views"])
@@ -429,7 +479,8 @@ class Replay:
         stop = self.take("stop")
         self.service_start = self.us
         require(stop["reason"] == reason and stop["offered"] == self.cut+1, "lost offer")
-        closed = self.close()
+        interrupted = reason == "interruption"
+        closed = self.close(interrupted)
         verified = closed["verified"]
         if closed["continuation"] == "High" or closed["tail"] == 896:
             self.seq += 1
@@ -439,7 +490,10 @@ class Replay:
                     "drain bounds")
             self.max_work = max(self.max_work, drain["work"])
             self.times["drain"].append(drain["us"])
-            require(self.closed()["verified"] == verified, "drain changed versions")
+            # Only the suffix can lose overwritten versions in the replay flush.
+            prefix = {(s, k) for s, k in self.charged if s <= self.seq-1-closed["files"]}
+            verified = self.closed()["verified"]
+            require(prefix <= self.charged, "drain lost selected versions")
         opened = self.take("opened")
         self.stock += 1
         self.epoch += 1
@@ -460,6 +514,13 @@ class Replay:
         self.returns.append({"reason": reason, "cut": self.cut, "stop_us": self.service_start,
                              "work": resumed["work"], "before": stop["telemetry"]["remaining"],
                              "after": self.left, "tail": self.tail})
+        if interrupted:
+            self.returns[-1].update(files=closed["files"], before_drain=closed["verified"],
+                                    first_read_us=self.us-self.service_start)
+            duplicate = self.take("duplicate")
+            self.results(duplicate, cold=True)
+            data = duplicate["telemetry"]["data"]
+            require(data["wal_rows"] == data["batch_rows"] == 0, "duplicate publication")
         self.times["open"].append(resumed["open_us"])
         self.max_work = max(self.max_work, resumed["work"])
         return self.settle("reopen")
@@ -573,7 +634,8 @@ class Replay:
         self.last_complete = self.us
 
     def crossing(self):
-        merge, unused = self.service("crossing", self.client and not self.short and self.window < 3)
+        reason = "interruption" if self.window == self.loss else "crossing"
+        merge, unused = self.service(reason, self.client and not self.short and self.window < 3)
         d = self.take("crossing")
         previous = self.crossings[-1] if self.crossings else {"sst_deletes": 0, "merge": None}
         require(merge and merge == d["merge"] != previous["merge"] and
@@ -596,7 +658,8 @@ class Replay:
         for _ in range(30_000):
             build = self.client and end is None and phase < 3 and self.debits >= offsets[phase]
             if self.supervised and (self.left <= 1024 or
-                    (build and self.left < 2*self.n+784+int(phase == 2))):
+                    (build and self.left < 2*self.n+784+int(phase == 2)) or
+                    self.active["wal"] < 8 or self.active["sequence"] < 135):
                 self.service("projection", build)
             if self.at("pause", "pressure"):
                 self.settle("pressure")
@@ -610,14 +673,20 @@ class Replay:
                 break
             if self.cut == end:
                 break
-            if self.debits >= (128 if self.short else 8192):
+            if end is None and self.debits >= (128 if self.short else 8192):
                 self.crossing()
                 phase = 0
-                if self.short or self.window == 4:
-                    end = self.cut+(1 if self.short else 33)
+                if self.window-1 == (self.loss or (1 if self.short else 3)):
+                    end = self.cut+(1 if self.short and not self.loss else 33)
         require((self.supervised and self.cut == end) or self.refusal, "unfinished arm")
         self.close()
-        result = "preflight" if self.short else "three windows" if self.supervised else "first limit"
+        result = "three windows" if self.supervised else "first limit"
+        if self.loss:
+            require(self.counts["duplicate"] == 1 and self.cut == self.crossings[-1]["cut"]+33,
+                    "missing continuation")
+            result = "cold replay"
+        if self.short:
+            result = "preflight"
         d = self.take("final")
         require(d["result"] == {"Ok": result} and self.next is None, "final result")
         downtime = sum(self.times.get("downtime", []))
@@ -645,7 +714,9 @@ def mutations(path, fixture, counts):
     cases = [("omit", event) for event in ("seed", "ready", "data", "complete", "delivery", "ack", "client",
              "build", "activate", "cancel", "drop", "lifecycle", "pause", "settled", "stop",
              "released", "closed", "drain", "opened", "owner", "resumed", "crossing",
-             "refused", "final") if counts.get(event)]
+             "refused", "duplicate", "final") if counts.get(event)]
+    if counts.get("duplicate"):
+        cases.extend([("wal", "closed"), ("debit", "duplicate")])
     cases.extend([("balance", "data"), ("key", "data"), ("stale", "complete"),
                   ("duplicate", "data"), ("work", "complete"), ("missing_head", "closed")])
     if counts.get("settled"):
@@ -655,16 +726,28 @@ def mutations(path, fixture, counts):
         cases.extend([("reorder", "ack"), ("binding", "delivery"), ("member", "delivery"),
                       ("last", "delivery"), ("rows", "delivery")])
 
+    cases.extend(("missing_telemetry", event) for event in TELEMETRY_EVENTS if counts.get(event))
+    cases.extend(("missing_stats", event) for event in STATS_EVENTS if counts.get(event))
+    cases.extend(("reserve_"+domain, "complete") for domain in FRESH)
+    if counts.get("settled"):
+        cases.extend([("projection_wal", "complete"), ("projection_sequence", "complete")])
+        for field in ("manifest_revision", "compactions_revision"):
+            cases.extend([("missing_"+field, "settled"), ("wrong_"+field, "settled")])
+
     def corrupt(action, target):
         changed = False
         i = 0
         source = events(path)
         for r in source:
-            if r["event"] == target and not changed:
+            if r["event"] == target and not changed and (action != "wal" or r["data"]["files"]):
                 changed = True
                 d = r["data"]
                 if action == "omit":
                     continue
+                if action == "wal":
+                    d["suffix"][0][2].pop()
+                if action == "debit":
+                    d["telemetry"]["data"]["wal_rows"] = 1
                 if action == "key":
                     d["keys"].pop()
                 if action == "stale":
@@ -687,6 +770,21 @@ def mutations(path, fixture, counts):
                     r["left"] += 1
                 if action == "debt":
                     d["eligible"] = ["unretired"]
+                if action in ("missing_telemetry", "missing_stats"):
+                    del d[action.removeprefix("missing_")]
+                if action.startswith("reserve_"):
+                    domain = action.removeprefix("reserve_")
+                    b = d["telemetry"]["budget"]
+                    b["spendable"][domain] = b["remaining"][domain] - 2*FRESH[domain] + 1
+                if action.startswith("projection_"):
+                    domain = action.removeprefix("projection_")
+                    d["telemetry"]["budget"]["spendable"][domain] = 7 if domain == "wal" else 134
+                if action.endswith("_revision"):
+                    change, field = action.split("_", 1)
+                    if change == "missing":
+                        del d["refs"]["highwaters"][field]
+                    else:
+                        d["refs"]["highwaters"][field] += 1
                 if action in ("duplicate", "reorder"):
                     i += 1
                     yield dict(r if action == "duplicate" else next(source), i=i)
@@ -699,7 +797,16 @@ def mutations(path, fixture, counts):
         except ValueError:
             continue
         raise ValueError(f"undetected {action} {event}")
-    return [f"{action}_{event}" for action, event in cases]
+    with path.open("rb") as stream:
+        lines = iter(lambda: stream.readline(MIB + 1), b"")
+        try:
+            for _ in parse_log(line for line in lines if not line.startswith(b"test ")):
+                pass
+        except ValueError as error:
+            require(str(error) == "incomplete test summary", "unexpected summary control failure")
+        else:
+            raise ValueError("undetected missing test summaries")
+    return [f"{action}_{event}" for action, event in cases] + ["missing_summaries"]
 
 
 def main():
@@ -707,13 +814,22 @@ def main():
     parser.add_argument("log", type=Path)
     parser.add_argument("rows", type=int, choices=(32, 256, 1024))
     parser.add_argument("arm", choices=("ordinary", "lifecycle"))
-    parser.add_argument("service", choices=("preflight", "uninterrupted", "supervised"))
+    parser.add_argument("service", choices=("preflight", "uninterrupted", "supervised",
+                                            "replay1", "replay3", "replay-check", "replay-check3"))
     parser.add_argument("--sha256", help="require this exact raw log digest")
     parser.add_argument("--mutations", action="store_true")
     args = parser.parse_args()
     fixture = args.rows, args.arm, args.service
     digest = hashlib.sha256()
-    result = Replay(events(args.log, digest), *fixture).run()
+    replay = Replay(events(args.log, digest), *fixture)
+    try:
+        result = replay.run()
+    except (ValueError, KeyError, IndexError, TypeError) as error:
+        # Preserve the stopping point for diagnosis. Partial runs never emit
+        # an accepted result, even when some crossings were already present.
+        raise ValueError(f"{error} near event {replay.i}, cut {replay.cut}, "
+                         f"window {replay.window}, crossings {len(replay.crossings)}, "
+                         f"complete events {replay.counts['complete']}") from error
     result["sha256"] = digest.hexdigest()
     require(args.sha256 is None or args.sha256 == result["sha256"], "raw digest mismatch")
     if args.mutations:

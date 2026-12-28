@@ -1396,6 +1396,8 @@ impl Budget {
 
     #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
     pub(super) fn ms148_ledger(&self) -> Outcome<serde_json::Value> {
+        // A no-flush shutdown can log a worker error without returning it.
+        self.check()?;
         let ledger = self.ledger.lock().map_err(|_| "storage accounting")?;
         let ids = ledger.ids.ok_or("missing identifier admission")?;
         Ok(serde_json::json!({
