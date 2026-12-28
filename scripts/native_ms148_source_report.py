@@ -93,20 +93,26 @@ def check_legacy(case, rows):
                 'resume oracle feedback observed inspect-stale inspection dropped resume rejected loss '
                 'inspect-stale inspection request resnapshot gate resnapshot rejected oracle oracle seeded '
                 'feedback ready feedback observed caught_up manual_stop inspect-stale inspection').split()
+    # Only a worker start denotes exclusive drain. Routine transport samples share the name.
     same([r['mode'] if r['event'] == 'start' else r['event'] for r in rows
-          if r['event'] == 'start' or r['event'] in timeline], timeline, 'legacy schedule')
+          if r['event'] == 'start' or (r['event'] != 'drain' and r['event'] in timeline)], timeline, 'legacy schedule')
     same([r['fault'] for r in all_rows('start')],
          ['manual', None, None, None] if fixed else [None] * 10 + ['snapshot', None, None], 'legacy selectors')
     states = [r['expected'] for r in all_rows('oracle')]
     cuts = [s['cut'] for s in states]
     same(cuts, sorted(set(cuts)), 'legacy order')
     same([s['lineage']['mapping'] for s in states], [1] if fixed else [1, 1] + [2] * 5, 'legacy mapping')
-    for r, state in zip(all_rows('feedback'), states, strict=True):
+    def paired(name, expected):
+        samples = all_rows(name)
+        same(len(samples), len(expected), name)
+        return zip(samples, expected)
+
+    for r, state in paired('feedback', states):
         feedback(r, state['source'].split(':')[-2], state['cut'])
-    for r, state in zip(all_rows('observed'), (states if fixed else states[:5] + states[6:]), strict=True):
+    for r, state in paired('observed', states if fixed else states[:5] + states[6:]):
         same(r['cut'], state['cut'], 'legacy observation')
         same(r['results'], {k: state[k] for k in ('sales', 'orders', 'r2', 'r3', 'r4', 'r5')}, 'legacy reads')
-    for row, index in zip(all_rows('inspection'), [0] if fixed else [2, 3, 4, 4, 6], strict=True):
+    for row, index in paired('inspection', [0] if fixed else [2, 3, 4, 4, 6]):
         actual = dict(row['actual'])
         require(actual.pop('epoch') > 0 and isinstance(actual.pop('access'), dict), 'legacy inspection')
         same(actual, states[index], 'legacy cold state')

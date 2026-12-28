@@ -107,6 +107,26 @@ class SourceTests(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 check_rows(rows)
 
+    def test_drain_worker_is_distinct_from_transport(self):
+        state = dict.fromkeys(('sales', 'orders', 'r2', 'r3', 'r4', 'r5'), [])
+        selected = dict(state, cut=10, lineage=dict(mapping=1), source='a:wfslot:b')
+        rows = [dict(event='start', mode='init', fault='manual'),
+                dict(event='oracle', expected=selected),
+                dict(event='feedback', cut=10, active=True, slot='wfslot', confirmed=10, positions=[10]*3),
+                dict(event='observed', cut=10, results=state),
+                dict(event='start', mode='resume', fault=None),
+                dict(event='rejected', reason='online source mapping'),
+                dict(event='drain', attempts={}),
+                dict(event='start', mode='drain', fault=None),
+                dict(event='start', mode='inspect-stale', fault=None),
+                dict(event='inspection', actual=dict(selected, epoch=1, access={})),
+                dict(event='schema_refusal', stage='live-and-resume', status=dict(status='pending'),
+                     rejected=11, committed=10)]
+        self.assertEqual(check_legacy('fixed', rows), {'cuts': [10]})
+        del rows[7]
+        with self.assertRaises(AssertionError):
+            check_legacy('fixed', rows)
+
     def test_forged_controls(self):
         fixed = [dict(event='schema_refusal', stage='live-and-resume', rejected=11, committed=10)]
         nullable = [dict(event='inspection', actual=dict(lineage=dict(mapping=2, gap=True)))] * 4
