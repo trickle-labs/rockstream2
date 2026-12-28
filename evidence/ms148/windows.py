@@ -24,6 +24,24 @@ FRESH = {"manifest": 8_838, "compactions": 7_911, "sorted_run": 8_019,
 WINDOWS_TEST = b"test native::online::tests::ms147::recovery::windows::ms148_windows "
 
 
+# This fixture has no ownerless fences or manifest gaps. An exclusive
+# drain replaces 896 by 709 before reopening. In each row the prior verified
+# tail fixes (new tail, active writer, successor writer, active compactor,
+# successor compactor). Opening consumes one epoch in each active grant.
+# Low rounds fund 3 writer epochs and 1 compactor epoch per round.
+EPOCH_GRANTS = {
+    None: (1080, 143, 123, 53, 47),
+    1080: (896, 107, 105, 37, 37),
+    709: (392, 20, 81, 6, 27),
+    392: (328, 17, 63, 5, 21),
+    328: (264, 14, 48, 4, 16),
+    264: (200, 11, 36, 3, 12),
+    200: (136, 8, 27, 2, 9),
+    136: (72, 26, 105, 8, 35),
+    72: (392, 23, 81, 7, 27),
+}
+
+
 def require(ok, detail):
     if not ok:
         raise ValueError(detail)
@@ -135,6 +153,7 @@ class Replay:
         self.images = rows
         self.binding = None
         self.startup = (0, 8192)
+        self.parent_tail = self.first_due_poll = None
         self.failed_base = self.puts_base = [0, 0]
         self.source_bytes = sum(9+len(json.dumps(r, separators=(",", ":"))) for r in rows)
         self.i = self.us = self.seq = self.debits = self.episode = self.sequence_spent = 0
@@ -183,6 +202,8 @@ class Replay:
             require(type(r[k]) is int and r[k] == getattr(self, k), f"{event} {self.i} {k}")
         require(self.us <= r["us"] <= (120 if self.short else 5400)*1_000_000, "clock")
         self.us = r["us"]
+        if event in ("ready", "resumed", "monitor"):
+            self.last_monitor = self.us
         self.counts[event] += 1
         d = r["data"]
         require(("telemetry" in d) == (event in TELEMETRY_EVENTS), f"{event} telemetry")
@@ -281,6 +302,9 @@ class Replay:
         self.last_ids = raw
         self.active = active
         self.tail = budget["ready_tail"]
+        require((self.tail, active["writer_epoch"], floor["writer_epoch"],
+                 active["compactor_epoch"], floor["compactor_epoch"]) ==
+                EPOCH_GRANTS.get(self.parent_tail), "writer epoch grants")
         data = t["data"]
         old, new = order(self.cut-1), order(self.cut)
         require(data["rows"] == self.n and data["bytes"] == self.source_bytes and
@@ -355,9 +379,23 @@ class Replay:
                 "manifest revision")
         return paths
 
-    def closed(self, interrupted=False):
+    def metadata(self, paths, stats):
+        # Failed PUTs can consume revision IDs without selecting new objects.
+        manifest = max(int(p[9:29]) for p in paths if p.startswith("manifest/"))
+        jobs = max(int(p[12:32]) for p in paths if p.startswith("compactions/"))
+        excess = [MAX64-self.last_ids[k]-revision for k, revision in
+                  (("manifest", manifest), ("compactions", jobs))]
+        require(min(excess) >= 0 and sum(excess) <= stats["failed"][0]-self.failed_base[0],
+                "metadata debits")
+        return manifest, jobs
+
+    def closed(self, interrupted=False, released=None):
         d = self.take("closed")
         paths = self.inventory(d["inventory"], d["manifest"])
+        if released is not None:  # A subsequent drain has its own write budget.
+            require(released["stats"] == d["stats"], "store changed after release")
+            self.metadata(paths, d["stats"])
+        self.parent_tail = d["tail"]
         files = d["files"]
         require(1 <= files <= 4 if interrupted else files == 0, "wrong interruption suffix")
         suffix = []
@@ -394,14 +432,15 @@ class Replay:
         require(released["us"] <= 12_000_000, "close deadline")
         self.total_attempts += self.attempts
         self.attempts = self.successor_puts = 0
-        d = self.closed(interrupted)
+        d = self.closed(interrupted, released)
         require(d["tail"] == self.tail, "continuation")
         return d
 
     def settle(self, reason):
         require(self.supervised and self.at("pause", reason), "missing or unauthorized pause")
-        start = self.us
+        earliest = self.us
         objects, size = exposure(self.take("pause"))
+        pause = self.us
         if reason == "pressure":
             require(objects >= 384 or size >= 80*MIB, "pressure trigger")
         elif reason == "prebuild":
@@ -414,7 +453,8 @@ class Replay:
             require(d["pass"] == polls <= 6 and self.us-since >= 1_000_000, "monitor cadence")
         d = self.take("settled")
         require(polls >= 3 and d["reason"] == reason and
-                polls*1_000_000 <= d["us"] <= self.us-start+1,
+                polls*1_000_000 <= d["us"] <= 12_000_000 and
+                d["us"] <= self.us-earliest+1 and self.us-pause <= 12_000_000,
                 "settlement")
         self.times[reason].append(d["us"])
         r = d["refs"]
@@ -431,10 +471,7 @@ class Replay:
                 and head["checkpoints"] == r["protected"] == [], "settled debt")
         self.historical &= d["historical"]
         self.max_settled = [max(x, y) for x, y in zip(self.max_settled, self.size)]
-        # Reconstruct the selected revisions from the listing, independently
-        # of both metadata reports. Failed PUTs can consume IDs without selection.
-        manifest = max(int(p[9:29]) for p in paths if p.startswith("manifest/"))
-        jobs = max(int(p[12:32]) for p in paths if p.startswith("compactions/"))
+        manifest, jobs = self.metadata(paths, d["stats"])
         runs = [run["id"] for run in head["compacted"]]
         runs.extend(j["destination"] for j in gc["compactions"] if j["destination"] is not None)
         require(r.get("highwaters") == {
@@ -443,10 +480,6 @@ class Replay:
             "sequence_row": self.seq, "sorted_run_id": max(runs, default=0)
         } and gc["compactions_compactor_epoch"] <= head["compactor_epoch"] == self.stock
             and jobs == inv["compactions_revision"], "settled highwaters")
-        excess = [MAX64-self.last_ids[k]-revision for k, revision in
-                  (("manifest", manifest), ("compactions", jobs))]
-        require(min(excess) >= 0 and sum(excess) <= d["stats"]["failed"][0]-self.failed_base[0],
-                "settled metadata debits")
         replay = head["replay_after_wal_id"]
         require(self.left <= r["verified_remaining"] <= 8192-len(self.live)
                 and head["writer_epoch"] == self.epoch and head["id"] == inv["manifest_revision"]
@@ -601,8 +634,16 @@ class Replay:
         return True
 
     def update(self):
+        # The fixture acknowledges immediately, never reaching lag-three grace.
+        # The monitor clock is reset before its event is logged. The last log
+        # therefore gives an upper bound on that reset, even across settlement.
+        last = self.last_monitor
+        poll = None
         if self.at("monitor"):
             require("pass" not in self.take("monitor"), "unpaired poll")
+            poll = self.i
+        else:
+            require(self.us-last <= 1_000_000, "omitted due monitor")
         if self.at("refused"):
             return self.refused("data")
         self.write("data")
@@ -623,6 +664,12 @@ class Replay:
         require(self.last_complete <= offer and 0 <= blocked and 0 < publish <= elapsed and
                 offer+blocked+publish <= data_us+2 and offer+blocked+elapsed <= self.us+2,
                 "update timestamps")
+        # The independently truncated offer and blocked durations give a
+        # lower bound on update entry. Do not infer a due poll from commit time.
+        if offer+blocked-last > 1_000_000:
+            require(poll is not None, "omitted due monitor")
+            if self.first_due_poll is None:
+                self.first_due_poll = poll
         for key, value in (("blocked", blocked), ("publish", publish), ("elapsed", elapsed),
                            ("end_to_end", self.us-offer)):
             self.times[key].append(value)
@@ -679,7 +726,7 @@ class Replay:
                 if self.window-1 == (self.loss or (1 if self.short else 3)):
                     end = self.cut+(1 if self.short and not self.loss else 33)
         require((self.supervised and self.cut == end) or self.refusal, "unfinished arm")
-        self.close()
+        closed = self.close()
         result = "three windows" if self.supervised else "first limit"
         if self.loss:
             require(self.counts["duplicate"] == 1 and self.cut == self.crossings[-1]["cut"]+33,
@@ -689,6 +736,7 @@ class Replay:
             result = "preflight"
         d = self.take("final")
         require(d["result"] == {"Ok": result} and self.next is None, "final result")
+        require(d["stats"] == closed["stats"], "store changed after final close")
         downtime = sum(self.times.get("downtime", []))
         peak = d["stats"]["peak"]
         return {"ordinary_debits": self.ordinary_debits, "returns": self.returns,
@@ -709,7 +757,7 @@ class Replay:
                 "times_us": {k: summary(v) for k, v in self.times.items()}}
 
 
-def mutations(path, fixture, counts):
+def mutations(path, fixture, counts, due_poll=None):
     # Re-number omissions so the semantic checks must detect them without an index gap.
     cases = [("omit", event) for event in ("seed", "ready", "data", "complete", "delivery", "ack", "client",
              "build", "activate", "cancel", "drop", "lifecycle", "pause", "settled", "stop",
@@ -726,6 +774,15 @@ def mutations(path, fixture, counts):
         cases.extend([("reorder", "ack"), ("binding", "delivery"), ("member", "delivery"),
                       ("last", "delivery"), ("rows", "delivery")])
 
+    cases.extend([("extra_puts", "final"), ("extra_get", "closed"),
+                  ("debit_manifest", "released"), ("debit_compactions", "released"),
+                  ("writer_epoch", "ready"), ("compactor_epoch", "complete")])
+    if counts.get("resumed"):
+        cases.append(("writer_epoch", "resumed"))
+    if counts.get("settled"):
+        cases.append(("late", "settled"))
+    if due_poll is not None:
+        cases.append(("omit_due", "monitor"))
     cases.extend(("missing_telemetry", event) for event in TELEMETRY_EVENTS if counts.get(event))
     cases.extend(("missing_stats", event) for event in STATS_EVENTS if counts.get(event))
     cases.extend(("reserve_"+domain, "complete") for domain in FRESH)
@@ -739,11 +796,26 @@ def mutations(path, fixture, counts):
         i = 0
         source = events(path)
         for r in source:
-            if r["event"] == target and not changed and (action != "wal" or r["data"]["files"]):
+            if (r["event"] == target and not changed and
+                    (action != "omit_due" or r["i"] == due_poll) and
+                    (action != "wal" or r["data"]["files"])):
                 changed = True
                 d = r["data"]
-                if action == "omit":
+                if action in ("omit", "omit_due"):
                     continue
+                if action == "extra_puts":
+                    d["stats"]["puts"][0] += 500_000
+                if action == "extra_get":
+                    d["stats"]["gets"] += 1
+                if action.startswith("debit_"):
+                    for k in ("remaining", "spendable"):
+                        d["telemetry"]["budget"][k][action.removeprefix("debit_")] -= 1
+                if action.endswith("_epoch"):
+                    b = d["telemetry"]["budget"]
+                    b["spendable"][action] = b["remaining"][action]
+                    b["successor"][action] = 0
+                if action == "late":
+                    d["us"] += 13_000_000
                 if action == "wal":
                     d["suffix"][0][2].pop()
                 if action == "debit":
@@ -788,6 +860,8 @@ def mutations(path, fixture, counts):
                 if action in ("duplicate", "reorder"):
                     i += 1
                     yield dict(r if action == "duplicate" else next(source), i=i)
+            if action == "late" and changed:
+                r["us"] += 13_000_000
             i += 1
             yield dict(r, i=i)
 
@@ -833,7 +907,8 @@ def main():
     result["sha256"] = digest.hexdigest()
     require(args.sha256 is None or args.sha256 == result["sha256"], "raw digest mismatch")
     if args.mutations:
-        result["rejected_mutations"] = mutations(args.log, fixture, result["counts"])
+        result["rejected_mutations"] = mutations(args.log, fixture, result["counts"],
+                                                 replay.first_due_poll)
     print(json.dumps({"n": args.rows, "arm": args.arm, "mode": args.service, **result}, sort_keys=True))
 
 
