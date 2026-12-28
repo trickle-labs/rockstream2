@@ -349,6 +349,128 @@ fn generated_sql_bound_projected_join_count_histories_match_each_cut() {
         .unwrap();
     assert_eq!(first.into_inner().unwrap(), retained_generated_history());
 }
+
+#[test]
+fn bigint_boundary_filter_duplicate_retraction_and_reversal_match_each_cut() {
+    let (customer_schema, order_schema) = schemas();
+    let relations = [
+        Relation {
+            name: "customers",
+            id: RelationId(1),
+            schema: &customer_schema,
+        },
+        Relation {
+            name: "orders",
+            id: RelationId(2),
+            schema: &order_schema,
+        },
+    ];
+    let threshold = i64::MAX - 2;
+    let sql = format!(
+        "SELECT c.region, COUNT(*) AS n FROM customers c JOIN orders o ON c.customer_id = o.customer_id WHERE o.score > {threshold} GROUP BY c.region"
+    );
+    let plan = bind_join(&sql, &relations).unwrap();
+    let wrong_threshold = bind_join(
+        &sql.replace(&threshold.to_string(), &(threshold - 1).to_string()),
+        &relations,
+    )
+    .unwrap();
+    let output = |count| {
+        Row::new(
+            plan.schema(),
+            vec![Value::Text("North".into()), Value::BigInt(count)],
+        )
+        .unwrap()
+    };
+    let expected = |count: Option<i64>| {
+        count
+            .map(|count| BTreeMap::from([(output(count), 1)]))
+            .unwrap_or_default()
+    };
+    let customer = customer(&customer_schema, "North");
+    let excluded = order(&order_schema, true, Some(threshold));
+    let included = order(&order_schema, true, Some(threshold + 1));
+    let mut engine = JoinCountEngine::new(&plan, limits()).unwrap();
+    let mut observed = BTreeMap::new();
+    let mut customers = BTreeMap::new();
+    let mut orders = BTreeMap::new();
+    let verify = |cut,
+                  count,
+                  observed: &BTreeMap<Row, i64>,
+                  customers: &BTreeMap<Row, i64>,
+                  orders: &BTreeMap<Row, i64>| {
+        assert_eq!(observed, &expected(count), "raw expectation at cut {cut}");
+        let sources = Sources::from([
+            (
+                RelationId(1),
+                customers
+                    .iter()
+                    .map(|(row, weight)| (row.clone(), *weight))
+                    .collect(),
+            ),
+            (
+                RelationId(2),
+                orders
+                    .iter()
+                    .map(|(row, weight)| (row.clone(), *weight))
+                    .collect(),
+            ),
+        ]);
+        let reference = evaluate(
+            &plan,
+            &sources,
+            ReferenceLimits {
+                work: 10_000_000,
+                rows: 1_000,
+                bytes: 10_000_000,
+            },
+        )
+        .unwrap();
+        assert_eq!(observed, &reference, "independent reference at cut {cut}");
+        if cut == 3 {
+            assert_eq!(
+                evaluate(
+                    &wrong_threshold,
+                    &sources,
+                    ReferenceLimits {
+                        work: 10_000_000,
+                        rows: 1_000,
+                        bytes: 10_000_000,
+                    },
+                )
+                .unwrap(),
+                expected(Some(1)),
+                "one-lower threshold must distinguish the boundary cut"
+            );
+        }
+    };
+    verify(0, None, &observed, &customers, &orders);
+    let steps = [
+        (
+            vec![(customer.clone(), 1)],
+            vec![(included.clone(), 2)],
+            Some(2),
+        ),
+        (vec![], vec![(included.clone(), -1)], Some(1)),
+        (
+            vec![],
+            vec![(included.clone(), -1), (excluded.clone(), 1)],
+            None,
+        ),
+        (vec![], vec![(excluded, -1), (included.clone(), 1)], Some(1)),
+        (vec![(customer, -1)], vec![(included, -1)], None),
+    ];
+    for (cut, (left, right, count)) in steps.iter().enumerate() {
+        apply_delta(&mut customers, left);
+        apply_delta(&mut orders, right);
+        apply_delta(
+            &mut observed,
+            engine.apply(Epoch(cut as u64), left, right).unwrap(),
+        );
+        verify(cut + 1, *count, &observed, &customers, &orders);
+    }
+}
+
 #[test]
 fn original_sql_filtered_count_expression_runs_complete_epochs_and_retries() {
     let (c, o) = schemas();
