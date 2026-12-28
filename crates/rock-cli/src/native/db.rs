@@ -61,6 +61,7 @@ async fn inventory_with_snapshot(
 ) -> Outcome<Inventory> {
     let mut list = store.list(None);
     let mut total = Inventory::default();
+    let limit = recovery_tail::inventory_limit(path);
     let prefix = format!("{path}/");
     while let Some(item) = list.try_next().await? {
         let name = item
@@ -119,7 +120,7 @@ async fn inventory_with_snapshot(
             .bytes
             .checked_add(item.size)
             .ok_or("inventory overflow")?;
-        if total.cost.objects > inherited::MAX_OBJECTS || total.cost.bytes > 48 * 1024 * 1024 {
+        if total.cost.objects > limit.objects || total.cost.bytes > limit.bytes {
             return Err("recovery reserve".into());
         }
         if let Some(record) = snapshot.as_deref_mut() {
@@ -180,6 +181,10 @@ pub(super) fn writer_settings(ms110: bool, path: &str) -> Settings {
             c.worker_heartbeat_timeout = Duration::from_secs(8);
             if let Some(w) = &mut c.worker {
                 w.heartbeat_interval = Duration::from_secs(5);
+                if path.starts_with("ms147-v1/") {
+                    // Only new jobs are planned here. SlateDB resumes persisted ranges verbatim.
+                    w.max_subcompactions = 1;
+                }
             }
         }
     }
@@ -334,6 +339,10 @@ pub(super) struct Authority {
     path: String,
     format: super::NativeFormat,
     budget: Option<Budget>,
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    startup_versions: Option<(u64, usize)>,
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    startup_compacted: Vec<String>,
     version_ledger: Option<std::sync::Mutex<recovery_tail::ProfileVersionLedger>>,
     through: u64,
     continuation: recovery_tail::Continuation,
@@ -349,6 +358,10 @@ struct Prepared {
     store: Arc<dyn ObjectStore>,
     writer: Arc<dyn ObjectStore>,
     budget: Option<Budget>,
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    startup_manifest: u64,
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    startup_compacted: Vec<String>,
     versions_left: Option<usize>,
     expected: u64,
     through: u64,
@@ -444,6 +457,8 @@ async fn prepare(
         (format == super::NativeFormat::Ms147).then_some(recovery_tail::ONLINE_VERSIONS);
     let remaining = u64::MAX;
     let mut id_highwater = IdHighwater::new(0, 0, 0, 0, 0, 0, 0);
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    let mut startup_compacted = Vec::new();
     let expected = if fresh {
         0
     } else {
@@ -501,6 +516,15 @@ async fn prepare(
                     .ok_or("missing recovery meter")?
                     .check_ms147_continuation(drain)?;
                 versions_left = Some(verified_versions_left);
+                #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+                {
+                    startup_compacted = manifest
+                        .compacted()
+                        .iter()
+                        .flat_map(|run| run.sst_views())
+                        .map(|v| v.sst.id.value().to_string())
+                        .collect();
+                }
             }
             files = verified.files;
             continuation = verified.continuation;
@@ -630,7 +654,7 @@ async fn prepare(
         epoch
     };
     let budget = if let Some(control) = budget {
-        let available = Budget::credits(total.cost, remaining);
+        let available = control.credits(total.cost, remaining);
         let required = Budget::minimum(files, drain, false).ok_or("invalid recovery suffix")?;
         let terminal = terminal_recovery(
             std::env::var("ROCKSTREAM_NATIVE_TERMINAL"),
@@ -830,6 +854,10 @@ async fn prepare(
         store,
         writer,
         budget,
+        #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+        startup_manifest: total.manifest,
+        #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+        startup_compacted,
         versions_left,
         expected,
         through: last_wal,
@@ -1105,6 +1133,10 @@ impl Authority {
             store,
             writer,
             budget,
+            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+            startup_manifest,
+            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+            startup_compacted,
             versions_left,
             expected,
             through,
@@ -1136,6 +1168,10 @@ impl Authority {
             path,
             format,
             budget,
+            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+            startup_versions: versions_left.map(|n| (startup_manifest, n)),
+            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+            startup_compacted,
             version_ledger,
             through,
             continuation,
@@ -1522,6 +1558,33 @@ impl Authority {
     }
 
     #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    pub(super) fn ms148_telemetry(&self, state: &State) -> Outcome<Value> {
+        let remaining = self
+            .version_ledger
+            .as_ref()
+            .ok_or("missing version ledger")?
+            .lock()
+            .map_err(|_| "version ledger")?
+            .remaining();
+        let budget = self
+            .budget
+            .as_ref()
+            .ok_or("missing budget")?
+            .ms148_ledger()?;
+        let manifest = self.db.manifest();
+        let l0: Vec<_> = manifest.l0().iter().map(|v| v.sst.id.value()).collect();
+        let (startup_manifest, startup_remaining) =
+            self.startup_versions.ok_or("missing startup versions")?;
+        Ok(json!({
+            "startup_compacted": self.startup_compacted,
+            "startup_manifest": startup_manifest, "startup_remaining": startup_remaining,
+            "epoch": self.epoch, "remaining": remaining, "budget": budget,
+            "data": state.ms148_receipt(), "l0": l0, "last_compacted": manifest
+                .last_compacted_l0_sst_view_id().map(|id| id.to_string()),
+        }))
+    }
+
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
     pub async fn references(&self) -> Outcome<Value> {
         for attempt in 0..8u8 {
             match self.references_once().await {
@@ -1574,7 +1637,9 @@ impl Authority {
         if head.id() != total.manifest || jobs.id() != total.compactions {
             return Err("changing reference sample".into());
         }
-        let verified = recovery_tail::verify(self.store.clone(), &self.path, &head).await?;
+        let (verified, verified_remaining) =
+            recovery_tail::verify_with_versions(self.store.clone(), &self.path, &head, None)
+                .await?;
         let sequence_highwater = verified.seq;
         let recovery_continuation = match verified.continuation {
             recovery_tail::Continuation::Normal => "Normal",
@@ -1622,6 +1687,7 @@ impl Authority {
         self.check()?;
         Ok(json!({
             "head":head,
+            "verified_remaining":verified_remaining,
             "protected":protected,
             "highwaters":{
                 "manifest_revision":head.id(),
@@ -1742,6 +1808,10 @@ impl Authority {
             path: path.into(),
             format,
             budget: Some(budget),
+            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+            startup_versions: None,
+            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+            startup_compacted: Vec::new(),
             version_ledger: Some(std::sync::Mutex::new(versions)),
             through: 0,
             continuation: recovery_tail::Continuation::Normal,
@@ -2081,6 +2151,47 @@ mod tests {
                 format!("{path}/wal/{:020}.sst", mark + 1)
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn ms148_only_ms147_limits_new_jobs_to_one_subcompaction() {
+        for (path, ranges) in [("ms146-v1/test", 4), ("ms147-v1/test", 1)] {
+            let options = writer_settings(true, path).compactor_options.unwrap();
+            assert_eq!(options.max_concurrent_compactions, 1);
+            assert_eq!(options.worker.unwrap().max_subcompactions, ranges);
+        }
+    }
+
+    #[tokio::test]
+    async fn ms148_inventory_limits_are_profile_specific() -> Outcome<()> {
+        use object_store::{ObjectStoreExt, path::Path};
+
+        let body = bytes::Bytes::from(vec![0; 1 << 20]);
+        for (path, objects, bytes) in [
+            ("ms146-v1/test", 768, 48 << 20),
+            ("ms147-v1/test", 2_559, (256 << 20) - 1),
+        ] {
+            let store = InMemory::new();
+            let key = |id| Path::from(format!("{path}/wal/{id:020}.sst"));
+            let mut left = bytes;
+            for id in 1..=objects {
+                let n = body.len().min(left);
+                store.put(&key(id), body.slice(..n).into()).await?;
+                left -= n;
+            }
+            let cost = inventory(&store, path).await?.cost;
+            assert_eq!((cost.objects, cost.bytes), (objects, u64::try_from(bytes)?));
+            store.put(&key(objects), vec![0].into()).await?;
+            assert!(
+                matches!(inventory(&store, path).await, Err(e) if e.to_string() == "recovery reserve")
+            );
+            store.put(&key(objects), vec![].into()).await?;
+            store.put(&key(objects + 1), vec![].into()).await?;
+            assert!(
+                matches!(inventory(&store, path).await, Err(e) if e.to_string() == "recovery reserve")
+            );
+        }
         Ok(())
     }
 

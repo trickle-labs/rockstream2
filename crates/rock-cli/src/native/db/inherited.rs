@@ -1,22 +1,21 @@
 //! INV-01/07. Under supervisor exclusion a full L0 can still be owned by a
 //! dead worker. Let its heartbeat expire before claiming a writer epoch.
 use super::{ONLINE_L0, ObjectStore, Outcome, writer_settings};
-use crate::native::{
-    NativeFormat, counters::Counters, recovery_dispatch::BODY_BYTES, subscription,
-};
+use crate::native::{NativeFormat, counters::Counters, recovery_budget::MS147_STOP, subscription};
 use futures_util::TryStreamExt;
 use object_store::ObjectMeta;
 use slatedb::compactor::CompactionStatus;
 use slatedb_common::clock::{DefaultSystemClock, SystemClock};
 use std::{sync::Arc, time::Duration};
 
-pub(super) const MAX_OBJECTS: usize = 768;
+const MAX_OBJECTS: usize = MS147_STOP.objects;
 pub(super) const CAPTURE_WORK: usize = MAX_OBJECTS * 1024;
-const RECHECK_WORK: usize = 16_777_216 - CAPTURE_WORK;
+const RECHECK_WORK: usize = (64 << 20) - CAPTURE_WORK;
+const IDENTITY_BYTES: usize = 4 << 20;
 
 // Retain the initial LIST only on stock MS147 recovery. Keys have already
 // passed inventory's path checks. Limit variable-length identity data to
-// one transport response, including when the provider paginates the LIST.
+// one aggregate allowance across all pages.
 pub(super) struct Snapshot {
     entries: Vec<ObjectMeta>,
     remaining: Option<usize>,
@@ -26,7 +25,7 @@ impl Snapshot {
     pub(super) fn for_open(format: NativeFormat, fresh: bool, drain: bool) -> Option<Self> {
         (format == NativeFormat::Ms147 && !fresh && !drain).then(|| Self {
             entries: Vec::with_capacity(MAX_OBJECTS),
-            remaining: Some(BODY_BYTES),
+            remaining: Some(IDENTITY_BYTES),
         })
     }
 
@@ -104,7 +103,7 @@ pub(super) struct Worker {
 
 // The identity comparison is additional to verification. The physical
 // control ledger separately charges every LIST page and transport attempt.
-// See evidence/ms148/funding.md for the 768-object computation.
+// See docs/planning/ms148.md for the 2,560-object computation.
 fn fund_recheck(counters: &mut Counters) -> Outcome<()> {
     counters.charge_read_work(RECHECK_WORK)?;
     counters.check_ms147_continuation(false)?;
@@ -175,7 +174,8 @@ mod tests {
         c.begin_work();
         c.charge_work(339_269_010)?;
         c.protect_ms147_recovery()?;
-        c.charge_read_work(786_432)?;
+        assert_eq!(CAPTURE_WORK, 2_560 * 1024);
+        c.charge_read_work(CAPTURE_WORK)?;
         Ok(c)
     }
 
@@ -184,7 +184,7 @@ mod tests {
         let restore = 425_588_092;
         for short in [0, 1] {
             let mut counters = metered()?;
-            counters.charge_work(1_449_957_144 - 16_777_216 - restore + short)?;
+            counters.charge_work(1_449_957_144 - (64 << 20) - restore + short)?;
             assert_eq!(fund_recheck(&mut counters).is_ok(), short == 0);
             assert_eq!(counters.work_limit(), restore - short);
             assert_eq!(counters.charge_work(restore).is_ok(), short == 0);
@@ -248,11 +248,19 @@ mod tests {
         let mut observed = snapshot();
         observed.record(meta.clone());
         observed.recheck(&store).await?;
-        let mut observed = snapshot();
-        let mut huge = meta;
-        huge.version = Some(String::with_capacity(BODY_BYTES));
-        observed.record(huge);
-        assert!(observed.remaining.is_none() && observed.entries.is_empty());
+        for extra in [0, 1] {
+            let mut observed = snapshot();
+            for id in 1..=4 {
+                let mut entry = meta.clone();
+                entry.location = Path::from(format!("{PATH}/wal/{id:020}.sst"));
+                let key = entry.location.as_ref().len();
+                entry.e_tag = Some(String::with_capacity((1 << 20) - key));
+                entry.version = Some(String::with_capacity(if id == 4 { extra } else { 0 }));
+                observed.record(entry);
+            }
+            assert_eq!(observed.remaining, (extra == 0).then_some(0));
+            assert_eq!(observed.entries.len(), 4 - extra);
+        }
         Ok(())
     }
 
@@ -307,18 +315,26 @@ mod tests {
     #[tokio::test]
     async fn inherited_full_inventory_in_reverse_order() -> Outcome<()> {
         let store = InMemory::new();
-        let name = "a".repeat(63);
+        let path = format!("ms147-v1/{}", "a".repeat(63));
+        let key = |id| Path::from(format!("{path}/compactions/{id:020}.compactions"));
         let mut observed = snapshot();
-        for id in (1..=768).rev() {
-            let key = Path::from(format!("ms147-v1/{name}/compactions/{id:020}.compactions"));
+        for id in (1..=2_559).rev() {
+            let key = key(id);
             assert_eq!(key.as_ref().len(), 117);
             store.put(&key, vec![1u8].into()).await?;
             let entry = store.head(&key).await?;
             observed.record(entry);
         }
-        assert_eq!(observed.entries.len(), 768);
+        assert_eq!(observed.entries.len(), 2_559);
         assert!(observed.remaining.is_some());
-        observed.recheck(&store).await
+        observed.recheck(&store).await?;
+        store.put(&key(2_560), vec![1u8].into()).await?;
+        let mut captured = snapshot();
+        let result =
+            super::super::inventory_with_snapshot(&store, &path, Some(&mut captured)).await;
+        assert!(matches!(result, Err(e) if e.to_string() == "recovery reserve"));
+        assert_eq!(captured.entries.len(), 2_559);
+        Ok(())
     }
 
     #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
@@ -330,7 +346,7 @@ mod tests {
         };
         MEMORY
             .scope(Arc::new(InMemory::new()), async {
-                for calls in [1023, 1024] {
+                for calls in [4095, 4096] {
                     let budget = Budget::new(PATH);
                     for _ in 0..calls {
                         assert!(budget.charge(None));
@@ -347,8 +363,8 @@ mod tests {
                             tokio::time::Instant::now(),
                         )
                         .await;
-                    assert_eq!(result.is_ok(), calls == 1023);
-                    assert_eq!(budget.check().is_ok(), calls == 1023);
+                    assert_eq!(result.is_ok(), calls == 4095);
+                    assert_eq!(budget.check().is_ok(), calls == 4095);
                     assert!(!budget.charge(None));
                 }
                 Ok(())

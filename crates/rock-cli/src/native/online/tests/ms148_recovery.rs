@@ -9,6 +9,9 @@ use futures_util::TryStreamExt;
 use object_store::{ObjectStore, ObjectStoreExt};
 use slatedb::{VersionedManifest, admin::Admin};
 
+#[path = "seven.rs"]
+mod seven;
+
 const FORMAT: NativeFormat = NativeFormat::Ms147;
 const QUERY: Option<ApplicationQuery> = Some(ApplicationQuery::Semi);
 const RETRY: usize = 210_773_846;
@@ -60,7 +63,9 @@ pub(super) async fn reconcile() -> Outcome<()> {
         .await?;
     for end in [LowEnd::Complete, LowEnd::Interrupted, LowEnd::Short] {
         let store = Arc::new(InMemory::new());
-        MEMORY.scope(store.clone(), low_retry(store, end)).await?;
+        MEMORY
+            .scope(store.clone(), Box::pin(low_retry(store, end)))
+            .await?;
     }
     Ok(())
 }
@@ -267,8 +272,8 @@ async fn updates(
     let seq = a.db.snapshot()?.seq();
     let versions = a.ms148_ledger().remaining();
     assert!(a.admit_ms147_ordinary_data()?);
-    let error = subscription::barrier(a).await.unwrap_err();
-    assert_eq!(error.to_string(), "MS-147 WAL identifier reserve");
+    // The next WAL now comes from headroom above the protected successor.
+    subscription::barrier(a).await?;
     assert_eq!(a.db.snapshot()?.seq(), seq);
     assert_eq!(a.ms148_ledger().remaining(), versions);
     a.check()
@@ -288,7 +293,7 @@ async fn fresh(
         crate::native::application_query(&engine.schemas)?,
         Some(query)
     );
-    let a = open(&mut engine, true).await?;
+    let a = bounded("Authority::open", open(&mut engine, true)).await?;
     let mut s = State::new_overlap(SOURCE.into(), 5);
     s.init_application(query);
     s.init_delivery("test")?;
@@ -297,11 +302,14 @@ async fn fresh(
     let batch = s.apply(&mut engine, &seed)?;
     s.record_activation_work(engine.counters.work_spent())?;
     engine.counters.finish_activation();
-    a.commit_with_wal_rows(batch, BatchKind::Owner, s.batch_rows(), s.wal_rows())
-        .await?;
-    a.activate().await?;
+    bounded(
+        "authority.commit",
+        a.commit_with_wal_rows(batch, BatchKind::Owner, s.batch_rows(), s.wal_rows()),
+    )
+    .await?;
+    bounded("authority.activate", a.activate()).await?;
     s.set_owner_sequence(a.db.snapshot()?.seq());
-    a.startup_collect().await?;
+    bounded("startup collection", a.startup_collect()).await?;
     Ok((a, s, engine))
 }
 
@@ -645,7 +653,7 @@ async fn history(store: Arc<InMemory>, pending: bool, overlap: bool) -> Outcome<
     );
     // The initial and final stock invocations retain the inventory.
     // The intervening drain verifies without a heartbeat wait.
-    let capture = 768 * 1024;
+    let capture = 2560 * 1024;
     assert_eq!(verified - second, fixed + selected + capture);
     eprintln!(
         "selected={} drained_restore={} writable_restore={}",
@@ -686,7 +694,7 @@ async fn history(store: Arc<InMemory>, pending: bool, overlap: bool) -> Outcome<
     recover(&a, &mut s).await?;
     eprintln!("objects={objects} recovered={}", s.status());
     if s.pending() {
-        assert!(pending && objects <= 26);
+        assert!(pending && objects <= 134);
         assert!(a.admit_pending(&s).await? && a.admit_ms147_pending_extension(1, 1024)?);
     } else {
         if pending {
@@ -723,10 +731,14 @@ async fn activate(
     s.check_delivery_time()?;
     // Store only the last command's work, as a real new process would.
     s.record_activation_work(work)?;
-    a.commit(WriteBatch::new(), BatchKind::Owner, 0).await?;
-    a.activate().await?;
+    bounded(
+        "authority.commit",
+        a.commit(WriteBatch::new(), BatchKind::Owner, 0),
+    )
+    .await?;
+    bounded("authority.activate", a.activate()).await?;
     s.set_owner_sequence(a.db.snapshot()?.seq());
-    a.startup_collect().await?;
+    bounded("startup collection", a.startup_collect()).await?;
     assert_eq!(
         engine.counters.work_limit(),
         MS147_RECOVERY_WORK - RETRY - work
@@ -1073,3 +1085,6 @@ async fn inherited_worker() -> Outcome<()> {
     tokio::time::resume();
     Ok(())
 }
+
+#[path = "ms148_windows.rs"]
+mod windows;

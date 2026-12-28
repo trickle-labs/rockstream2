@@ -1,5 +1,14 @@
 # MS-148 recovery work by route
 
+The following is the historical calculation. For the supervised campaign use
+the [revised accounting](../../docs/planning/ms148.md#funding-and-enforcement).
+[Physical admission](../../crates/rock-cli/src/native/recovery_budget.rs)
+checks the proposed grant on a copy before replenishment. It protects
+installed and pending successor floors, and consumes actual attempts under
+the ledger lock. [Boundary tests](../../crates/rock-cli/src/native/online/tests/ms148.rs)
+exercise version and sequence headroom separately. The new budgets do not
+change the measurements below.
+
 **Completion remains unproved.** The [pre-mutation checks](prefix.md#command-funding-before-mutation)
 protect the command allocation, retry floor and listed continuation debits.
 There is no complete work price for all storage, validation and disposition

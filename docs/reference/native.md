@@ -378,6 +378,18 @@ the continuation changes in the same durable owner flush as the verified drain.
 [Replacement](../design/consistency-and-storage.md#explicit-source-replacement-ms-110-proposal)
 remains disabled.
 
+**MS-147 installations under MS-148.** Use the [revised allocations and
+recovery procedure](../planning/ms148.md#ms-148-resource-contract) for
+`ms147-v1/`. The earlier numerical grants below describe the older profiles.
+An operator must establish exclusive control, exclude all prior senders and
+confirm completion or suppression of their mutations before each new command.
+A stopped process and a clean listing cannot establish this. Pause while
+finality or time continuity is uncertain. Under restored service use the
+existing verified open and eligible drain paths. Never remove objects by hand.
+Budget supervised service at 1,024 remaining versions, 384 objects or 80 MiB,
+and earlier for a pending Build. Settlement and timely intervention require
+supervision. An uninterrupted writer can refuse further work.
+
 The [admission ledger](../../crates/rock-cli/src/native/recovery_budget.rs)
 counts every outgoing HTTP attempt through close, including background
 tasks. It holds ambiguous PUTs until excluded recovery. Reconciliation uses

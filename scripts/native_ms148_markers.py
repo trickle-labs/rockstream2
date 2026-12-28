@@ -7,7 +7,8 @@ from pathlib import Path
 def check(gated, ordinary, release, *, ledger=False):
     names = [b'ms148-source-' + i for i in (b'handoff', b'step', b'crash', b'cut', b'sent')]
     if ledger:
-        names.append(b'verified_remaining')
+        names.extend([b'verified_remaining', b'startup_compacted', b'activation_charged',
+                      b'pending_denial', b'startup_remaining'])
     for path, enabled in ((gated, True), (ordinary, False), (release, False)):
         with path.open('rb') as stream, mmap(stream.fileno(), 0, access=ACCESS_READ) as data:
             for marker in names:
