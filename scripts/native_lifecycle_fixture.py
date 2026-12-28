@@ -239,8 +239,9 @@ def cleanup(fixture_id, container_name, network_name):
 
 @contextmanager
 def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case, *, predecessor=False,
-            expected_daemon=None, sustained=False):
-    if sustained and (case != "ms140" or count != 5 or predecessor):
+            expected_daemon=None, profile=None):
+    if case in ("ms148", "ms148-extended") or (profile is not None and (
+            profile not in ("ms148", "ms148-extended") or case != "ms140" or count != 5 or predecessor)):
         raise ValueError("invalid MS-148 profile")
     if (not re.fullmatch(r"[0-9a-f]{40}", revision or "")
             or not re.fullmatch(r"[0-9a-f]{64}", tree_sha256 or "")
@@ -321,7 +322,7 @@ def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case, *, 
                     raise RuntimeError("Silo health request cap")
                 replacement.record("health", setup_requests=attempt)
                 stage = "scenario"
-                label = "ms148" if sustained else case
+                label = profile or case
                 with base.scenario(binary, store, label, bounded=True) as (raw, _):
                     run = replacement.Run(raw, count, case)
                     if case == "ms140":

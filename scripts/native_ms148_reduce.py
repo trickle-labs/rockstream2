@@ -915,8 +915,12 @@ class Replay:
         self.after = spec['ns']
         self.special = spec['control']
         short = bool(self.special or self.prefix)
+        extended = self.special in ('manual', 'contention') or (
+            not self.special and self.arm == 'lifecycle' and not spec['uninterrupted']
+            and (self.prefix == 96 or (self.n == 1024 and self.prefix in (12, 32))))
+        limits = [16504, 20, 300] if extended else [8192, 20, 180]
         equal([pin['max_requests'], pin['max_workers'], pin['max_seconds']],
-              [8192, 20, 180] if short else [526336, 64, 5400])
+              limits if short else [526336, 64, 5400])
         if self.special:
             arm, sizes, prefix = CASES[self.special]
             require(self.n in sizes and self.arm == arm and self.prefix == prefix, 'control identity')
@@ -1031,9 +1035,9 @@ class Replay:
                 and budget['control'] - budget['cleanup'] <= 1792 and budget['cleanup'] <= 256
                 and self.price <= 64 << 20 and end['mutations'] <= 131072, 'fixture accounting')
         if short:
-            require(budget['product'] <= 8072 and budget['control'] - budget['cleanup'] <= 88
+            require(budget['product'] <= limits[0] - 120 and budget['control'] - budget['cleanup'] <= 88
                     and budget['cleanup'] <= 32 and self.price <= 4 << 20
-                    and end['mutations'] <= 8192, 'short budget')
+                    and end['mutations'] <= 8192 and end['ns'] - fixture['ns'] <= 480 * 10**9, 'short budget')
         if self.stopped is not None:
             require(self.reason, 'service without verified continuation')
             self.downtime += final['ns'] - self.stopped

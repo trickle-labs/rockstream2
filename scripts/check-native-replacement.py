@@ -227,7 +227,7 @@ class Run(base.Run):
         self.request = None
         self.reason = "missing"
         self.started = time.monotonic()
-        self.max_seconds = 90 * 60 if self.bucket.sustained else 180
+        self.max_seconds = self.bucket.max_seconds
         self.deadline = self.started + self.max_seconds
         self.workers = 0
         self.previous = run.bucket.stats()
@@ -236,9 +236,7 @@ class Run(base.Run):
         self.sql = self.bounded_sql
         self.last_drain_reconciled = False
         self.low_sentinel_drained = False
-        self.max_workers = 21 if self.case == "settle" else 20
-        if self.bucket.sustained:
-            self.max_workers = 64
+        self.max_workers = 21 if self.case == "settle" else self.bucket.max_workers
         self.bucket.set_deadline(self.deadline)
 
     def bounded_sql(self, script):

@@ -282,12 +282,14 @@ def simulated_trace(arm='ordinary', directory=None, control=None):
         record('ms140_clock', origin_ms=1_797_852_235_296, uncertainty_ms=100)
         record('ms140_store_open', inventory={})
         record('ms140_commit_clock', enabled=True)
+        extended = control in ('manual', 'contention')
         record('fixture_pin', source_revision='a' * 40, source_tree_sha256='b' * 64,
                binary_sha256='c' * 64, postgresql_version='180007', case='ms140',
                silo=dict(container_id='container', fixture_id='fixture', image_reference=live.proof.SILO_IMAGE,
                          network_name='net', network_id='network', network_peers=['container']),
                postgresql_settings_sha256=reducer.PG_SETTINGS, silo_image=live.proof.SILO_IMAGE,
-               starting_inventory={}, max_requests=8192, max_workers=20, max_seconds=180, bucket='b')
+               starting_inventory={}, max_requests=16504 if extended else 8192,
+               max_workers=20, max_seconds=300 if extended else 180, bucket='b')
         record('ms148_start', **vars(args), query=live.Q4_SQL, namespace='ms147-v1',
                bucket='b', interrupt=None, daemon=DEFAULT_DAEMON)
         with history.worker:
@@ -309,14 +311,44 @@ def simulated_trace(arm='ordinary', directory=None, control=None):
 
 
 class TestSustain(unittest.TestCase):
+    def test_fixture_profile(self):
+        for size in (32, 1024):
+            args = SimpleNamespace(arm='lifecycle', size=size, prefix=None,
+                                   uninterrupted=False, control=None, interrupt=None)
+            self.assertEqual(live.fixture_profile(args), 'ms148')
+            args.prefix = 32
+            self.assertEqual(live.fixture_profile(args), 'ms148-extended' if size == 1024 else None)
+            args.prefix = 96
+            self.assertEqual(live.fixture_profile(args), 'ms148-extended')
+            args.uninterrupted = True
+            self.assertIsNone(live.fixture_profile(args))
+            args.arm = 'ordinary'
+            args.uninterrupted = False
+            self.assertIsNone(live.fixture_profile(args))
+            args.arm, args.prefix, args.control = 'lifecycle', 12, 'manual'
+            self.assertEqual(live.fixture_profile(args), 'ms148-extended')
+            args.arm, args.prefix, args.control = 'delivery', 96, 'contention'
+            self.assertEqual(live.fixture_profile(args), 'ms148-extended')
+            args.prefix, args.control, args.interrupt = None, None, 'absolute'
+            self.assertEqual(live.fixture_profile(args), 'ms148-extended')
+            args.interrupt = 'lag3'
+            self.assertIsNone(live.fixture_profile(args))
+
     def test_default_and_explicit_budget(self):
         with patch.object(Bucket, 'control_request', return_value=(200,)), patch.object(Bucket, 'start'):
-            old, new = Bucket(1), Bucket(1, sustained=True)
+            old, new = Bucket(1), Bucket(1, profile='ms148')
+            extended = Bucket(1, profile='ms148-extended')
+            for name in ('ms148', 'ms148-extended'):
+                with self.assertRaises(ValueError):
+                    Bucket(1, profile=name, predecessor=old)
+                with self.assertRaises(ValueError):
+                    Bucket(1, profile=name, request_limit=9000)
             with self.assertRaises(ValueError):
-                Bucket(1, sustained=True, predecessor=old)
-            with self.assertRaises(ValueError):
-                Bucket(1, sustained=True, request_limit=9000)
+                Bucket(1, profile='unknown')
+        self.assertEqual([(b.max_seconds, b.max_workers) for b in (old, extended, new)],
+                         [(180, 20), (300, 20), (5400, 64)])
         for bucket, limits in ((old, (8072, 120, 32, 8192, 4 << 20)),
+                               (extended, (16384, 120, 32, 8192, 4 << 20)),
                                (new, (524288, 2048, 256, 131072, 64 << 20))):
             meter = bucket.request_budget
             self.assertEqual((meter.product_limit, meter.control_limit, meter.cleanup_reserve,
@@ -509,6 +541,9 @@ class TestSustain(unittest.TestCase):
         pins = expected('delivery', 'contention')
         rows = list(map(json.loads, data.splitlines()))
         self.assertEqual(reducer.Replay(rows).reduce(pins)['cutoff'], 'fixture headroom')
+        for wrong in (dict(max_requests=8192), dict(max_seconds=180), dict(max_workers=64)):
+            with patch.dict(next(e for e in rows if e['event'] == 'fixture_pin'), wrong):
+                self.reject_rehashed(rows, pins)
         for case in ('before registration', 'after start', 'wrong cutoff', 'missing limit'):
             with self.subTest(case):
                 events = deepcopy(rows)

@@ -183,14 +183,14 @@ class Store:
 
     @contextmanager
     def bucket(self, request_limit=REQUEST_LIMIT, cleanup_reserve=CLEANUP_RESERVE, *,
-               predecessor=None, sustained=False):
+               predecessor=None, profile=None):
         b = Bucket(
             self.port,
             self.attestation,
             request_limit=request_limit,
             cleanup_reserve=cleanup_reserve,
             predecessor=predecessor,
-            sustained=sustained,
+            profile=profile,
         )
         try:
             yield b
@@ -378,7 +378,8 @@ class Bucket:
     marker = None
     stop_observer = None
     trace_mutations = False
-    sustained = False
+    max_seconds = 180
+    max_workers = 20
     mutation_limit = REQUEST_LIMIT
     mutation_byte_limit = 4 << 20
     prior_count = prior_bytes = 0
@@ -391,21 +392,27 @@ class Bucket:
         cleanup_reserve=CLEANUP_RESERVE,
         *,
         predecessor=None,
-        sustained=False,
+        profile=None,
     ):
         self.upstream = port
         self.attestation = attestation
         self.name = "native-" + uuid4().hex
         self.base = f"http://127.0.0.1:{port}/{self.name}"
         self.deadline = None
-        if sustained:
-            if (predecessor is not None or request_limit != REQUEST_LIMIT
+        if profile is not None:
+            if (profile not in ("ms148", "ms148-extended")
+                    or predecessor is not None or request_limit != REQUEST_LIMIT
                     or cleanup_reserve != CLEANUP_RESERVE):
                 raise ValueError("MS-148 requires one fresh bucket")
-            self.sustained = True
+        if profile == "ms148":
+            self.max_seconds = 5400
+            self.max_workers = 64
             self.request_budget = RequestBudget(524_288 + 2048, 2048, 256)
             self.mutation_limit = 131_072
             self.mutation_byte_limit = 64 << 20
+        elif profile == "ms148-extended":
+            self.max_seconds = 300
+            self.request_budget = RequestBudget(16_384 + 120, 120, 32)
         elif predecessor is None:
             self.request_budget = RequestBudget(
                 request_limit=request_limit, cleanup_reserve=cleanup_reserve)

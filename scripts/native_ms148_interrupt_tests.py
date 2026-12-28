@@ -341,8 +341,9 @@ def simulated(case='seed', directory=None):
                silo=dict(container_id='container', fixture_id='fixture', image_reference=live.proof.SILO_IMAGE,
                          network_name='net', network_id='network', network_peers=['container']),
                postgresql_version='180007', postgresql_settings_sha256=reducer.PG_SETTINGS,
-               silo_image=live.proof.SILO_IMAGE, starting_inventory={}, max_requests=8192,
-               max_workers=20, max_seconds=180, bucket='b')
+               silo_image=live.proof.SILO_IMAGE, starting_inventory={},
+               max_requests=16504 if case == 'absolute' else 8192,
+               max_workers=20, max_seconds=300 if case == 'absolute' else 180, bucket='b')
         record('ms148_start', **vars(args), daemon=pins.expected_daemon, query=live.Q4_SQL, namespace='ms147-v1', bucket='b')
         with h.worker:
             try:
@@ -833,6 +834,9 @@ class TestInterrupt(unittest.TestCase):
             data, _ = simulated('absolute', root)
         rows = list(map(json.loads, data.splitlines()))
         self.assertEqual(check(rows, 'absolute', 32)['registrations'], 2)
+        for wrong in (dict(max_requests=8192), dict(max_seconds=5400)):
+            with patch.dict(next(e for e in rows if e['event'] == 'fixture_pin'), wrong), self.assertRaises(AssertionError):
+                check(rows, 'absolute', 32)
         for mutant in ('early', 'late renewal', 'ordinary expiry', 'age', 'late registration'):
             rows = list(map(json.loads, data.splitlines()))
             expiry = next(row for row in rows if row['event'] == 'ms148_d_expired')

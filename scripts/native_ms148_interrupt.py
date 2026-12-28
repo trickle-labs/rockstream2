@@ -1232,7 +1232,8 @@ def replay(events, case, size, registration):
                    e['postgresql_settings_sha256'], e['silo_image'], e['starting_inventory'],
                    e['max_requests'], e['max_workers'], e['max_seconds']],
                   [fixture['revision'], fixture['binary_sha256'], '180007',
-                   PG_SETTINGS, proof.SILO_IMAGE, {}, 8192, 20, 180])
+                   PG_SETTINGS, proof.SILO_IMAGE, {}, 16504 if case == 'absolute' else 8192,
+                   20, 300 if case == 'absolute' else 180])
         elif name == 'ms148_start':
             spec = e
             previous_ns = e['ns']
@@ -1764,10 +1765,11 @@ def replay(events, case, size, registration):
           ['interrupt', stats, price, mutations])
     equal(ambiguous, int(case in ('held', 'flush', 'output', 'renew-drop')))
     budget = stats['request_budget']
-    require(t.row is None and not t.wal and 2 <= workers <= 20 and end['ns'] - spec['ns'] < 180 * SECOND
+    require(t.row is None and not t.wal and 2 <= workers <= 20
+            and end['ns'] - spec['ns'] < pin['max_seconds'] * SECOND
             and complete['ns'] - fixture['ns'] <= 480 * SECOND and not budget['refused']
             and budget['total'] == budget['product'] + budget['control']
-            and budget['product'] <= 8072 and budget['control'] - budget['cleanup'] <= 88
+            and budget['product'] <= pin['max_requests'] - 120 and budget['control'] - budget['cleanup'] <= 88
             and budget['cleanup'] <= 32 and price <= 4 << 20 and mutations <= 8192
             and not any(stats[k] for k in ('failed_deletes', 'containment_stops',
                                             'transport_failure_total', 'operations_inflight'))

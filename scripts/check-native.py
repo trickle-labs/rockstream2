@@ -1133,12 +1133,13 @@ def scenario(binary, store, label, separate_admin=False, bounded=False):
     print("scenario", label)
     if label == "live":
         bucket_ctx = store.bucket(request_limit=16384, cleanup_reserve=64)
-    elif label == "ms148":
-        bucket_ctx = store.bucket(sustained=True)
+    elif label in ("ms148", "ms148-extended"):
+        bucket_ctx = store.bucket(profile=label)
     else:
         bucket_ctx = store.bucket()
     with (bucket_ctx as bucket, tempfile.TemporaryDirectory(dir="/private/tmp") as name,
-          postgres(Path(name), separate_admin, bounded, timestamps=label in ("ms140", "ms148")) as (sql, restart)):
+          postgres(Path(name), separate_admin, bounded,
+                   timestamps=label in ("ms140", "ms148", "ms148-extended")) as (sql, restart)):
         yield Run(binary, Path(name), sql, bucket), restart
         peak = bucket.stats()
         print("inventory", label, peak)

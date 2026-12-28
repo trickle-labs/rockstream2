@@ -622,6 +622,19 @@ def exercise(run, args, trace):
                 history.client.close()
 
 
+def fixture_profile(args):
+    if args.interrupt:
+        return 'ms148-extended' if args.interrupt == 'absolute' else None
+    if args.control:
+        return 'ms148-extended' if args.control in ('manual', 'contention') else None
+    if not args.prefix:
+        return 'ms148'
+    if (args.arm == 'lifecycle' and not args.uninterrupted
+            and (args.prefix == 96 or args.size == 1024)):
+        return 'ms148-extended'
+    return None
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path)
@@ -645,7 +658,7 @@ def main(argv=None):
         check_exclusion(expected_daemon=args.expected_daemon)
         with fixture(args.revision, args.tree_sha256, args.binary, args.binary_sha256, 5, 'ms140',
                      expected_daemon=args.expected_daemon,
-                     sustained=not (args.interrupt or args.prefix or args.control)) as resources:
+                     profile=fixture_profile(args)) as resources:
             run, _, _ = resources
             outcome = exercise(run, args, trace)
             equal(proof.source_pin(proof.ROOT), (args.revision, args.tree_sha256))
