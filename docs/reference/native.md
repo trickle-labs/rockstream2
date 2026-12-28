@@ -359,6 +359,28 @@ generations cannot acknowledge the replacement. Independent `protect` pins
 keep their own retirement rules. Supported stores are opened in place and old
 renewable handles have no active grant after upgrade.
 
+## MS-149 regional Sales dashboard
+
+[MS-149](../planning/implementation-plan.md#ms-149--dogfood-rockstream-with-a-regional-sales-dashboard)
+is an authorized local dogfood example tracked in [#858](https://github.com/trickle-labs/rockstream2/issues/858).
+Build the debug binary with the publication test gate, then launch the disposable
+PostgreSQL 18.7 / pinned Silo demonstration:
+
+```sh
+cargo build --package rock-cli --locked --offline --features test-publication-gate
+python3 -Bu scripts/native_ms149_dashboard.py target/debug/rockstream
+```
+
+The driver prepares only its fresh source fixture, then prints the committed
+SQLite Sales bag and source position through seed, four transactions, a client
+reopen, and supervised writer replacement. PostgreSQL expectations and the Q4
+`EXISTS` companion check stay in the external fixture. Normal exit verifies
+subscription-slot retirement and removes the disposable Silo and PostgreSQL
+resources. If the driver reports uncertain fixture custody or a failed cleanup,
+preserve its redacted output and follow the fixture reconciliation instructions;
+do not reuse or manually clear that fixture. This example is not a deployment
+or production qualification.
+
 ## Experimental MS-140 sales retention
 
 This earlier sales-only experiment is historical; the application profile above supersedes its scope.

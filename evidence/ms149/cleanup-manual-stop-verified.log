@@ -1,0 +1,9 @@
+MS-149 manual-stop timeout fixture — post-reconciliation verification
+
+The custody-checked cleanup helper completed with exit code 0 for fixture `62e699f582504944abe94719b7269f10`, container `ms120-silo-62e699f582504944abe94719b7269f10`, network `ms120-fixture-62e699f582504944abe94719b7269f10`, and `<private-key-directory: manual-stop-timeout>` recorded in `failure-manual-stop.log`. A subsequent read-only label/path check returned:
+
+```json
+{"container_label_matches_remaining": 0, "fixture_id": "62e699f582504944abe94719b7269f10", "network_label_matches_remaining": 0, "private_key_directory_remaining": false}
+```
+
+The check used `native_lifecycle_fixture.local_endpoint`, `lock_fixture`, and `ids`; it did not mutate Docker or filesystem state. The key-directory absence check targeted the exact private path from the cleanup helper run; its path is represented by the stable redacted identifier above.
