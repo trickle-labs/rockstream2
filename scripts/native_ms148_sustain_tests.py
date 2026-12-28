@@ -4,7 +4,7 @@ import io
 import json
 import tempfile
 import unittest
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stdout
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -370,6 +370,27 @@ class TestSustain(unittest.TestCase):
                              (5, 8) if seq in (32, 33) else (4, 6))
         with self.assertRaises(AssertionError):
             live.data_rows(model(2), model(2))
+
+    def test_scenario_framing(self):
+        bucket = SimpleNamespace(stats=lambda: dict(peak_count=0, peak_bytes=0))
+        store = SimpleNamespace(bucket=lambda **_: nullcontext(bucket))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'trace'
+            for label in ('ms140', 'ms148', 'ms148-extended', 'ms148-extended-extra'):
+                output = io.StringIO()
+                with redirect_stdout(output), patch.object(live.base, 'postgres', return_value=nullcontext((None, None))):
+                    with live.base.scenario(None, store, label):
+                        pass
+                prefix = output.getvalue().encode()
+                end = dict(event='ms148_complete', ns=1, prior_digest=hashlib.sha256(prefix).hexdigest())
+                wire = prefix + json.dumps(end).encode() + b'\n'
+                path.write_bytes(wire)
+                rows = reducer.records(path, hashlib.sha256(wire).hexdigest())
+                if label.endswith('-extra'):
+                    with self.assertRaises(AssertionError):
+                        list(rows)
+                else:
+                    self.assertEqual(list(rows), [end])
 
     def test_manual_and_rotation(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -767,6 +788,11 @@ class TestSustain(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 list(reducer.records(path, hashlib.sha256(data[:-1]).hexdigest()))
             events = [json.loads(line) for line in data.splitlines()]
+            delayed = deepcopy(events)
+            drop = next(i for i, row in enumerate(delayed) if row['event'] == 'dropped')
+            for row in delayed[drop:]:
+                row['ns'] += 180 * 10**9
+            self.reject_rehashed(delayed, expected())
             for name in ('feedback', 'ms148_observed', 'ms148_verified', 'ms148_excluded',
                          'cleanup_verified', 'ms148_complete'):
                 pos = next(i for i, e in enumerate(events) if e['event'] == name)

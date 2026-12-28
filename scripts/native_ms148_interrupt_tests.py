@@ -29,7 +29,7 @@ def check(events, case, size):
     return faults.replay(events, case, size, registration(case))
 
 
-def simulated(case='seed', directory=None):
+def simulated(case='seed', directory=None, *, setup_seconds=0):
     """Drive a real History through a synthetic seed, lag or SQLite lost-Ack fork."""
     run = SimpleNamespace(ms147=True, slot='wfslot', case='ms140', sql=lambda _: live.time.time_ns(), epoch=1 if case == 'seed' else 0,
                           ms140_credentials=['fixture'], states={}, client=0, remaining=8153,
@@ -344,6 +344,7 @@ def simulated(case='seed', directory=None):
                silo_image=live.proof.SILO_IMAGE, starting_inventory={},
                max_requests=16504 if case == 'absolute' else 8192,
                max_workers=20, max_seconds=300 if case == 'absolute' else 180, bucket='b')
+        advance(setup_seconds)
         record('ms148_start', **vars(args), daemon=pins.expected_daemon, query=live.Q4_SQL, namespace='ms147-v1', bucket='b')
         with h.worker:
             try:
@@ -834,6 +835,10 @@ class TestInterrupt(unittest.TestCase):
             data, _ = simulated('absolute', root)
         rows = list(map(json.loads, data.splitlines()))
         self.assertEqual(check(rows, 'absolute', 32)['registrations'], 2)
+        with tempfile.TemporaryDirectory() as root:
+            late, _ = simulated('absolute', root, setup_seconds=190)
+        with self.assertRaisesRegex(AssertionError, 'fixture accounting'):
+            check(list(map(json.loads, late.splitlines())), 'absolute', 32)
         for wrong in (dict(max_requests=8192), dict(max_seconds=5400)):
             with patch.dict(next(e for e in rows if e['event'] == 'fixture_pin'), wrong), self.assertRaises(AssertionError):
                 check(rows, 'absolute', 32)

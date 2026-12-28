@@ -34,7 +34,8 @@ def records(path, expected, *, interrupt=False):
             require(not complete and line.endswith(b'\n') and total <= 1 << 30, 'trace framing')
             if not line.startswith(b'{'):
                 require(line.startswith((b'scenario ms148\n', b'scenario ms140\n', b'exit ',
-                                         b'inventory ms148 ', b'inventory ms140 ')),
+                                         b'inventory ms148 ', b'inventory ms140 ',
+                                         b'scenario ms148-extended\n', b'inventory ms148-extended ')),
                         'unexpected trace output')
                 digest.update(line)
                 continue
@@ -900,7 +901,8 @@ class Replay:
 
     def reduce(self, expected):
         fixture = self.take('fixture_start')
-        check_clock(self.take('ms140_clock'))
+        clock = self.take('ms140_clock')
+        check_clock(clock)
         equal(self.take('ms140_store_open')['inventory'], {})
         equal(self.take('ms140_commit_clock')['enabled'], True)
         pin = self.take('fixture_pin')
@@ -1018,6 +1020,7 @@ class Replay:
         self.close()
         dropped = self.take('dropped')
         equal([dropped['slot'], dropped['cut']], ['wfslot', self.state['cut']])
+        require(dropped['ns'] - clock['ns'] < pin['max_seconds'] * 10**9, 'scenario deadline')
         stats = self.close(final=True)
         teardown = self.take('silo_teardown')
         stop = self.take('silo_stop')

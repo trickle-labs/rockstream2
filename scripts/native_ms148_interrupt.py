@@ -1221,6 +1221,7 @@ def replay(events, case, size, registration):
             fixture = e
         elif name == 'ms140_clock':
             check_clock(e)
+            scenario_ns = e['ns']
         elif name == 'ms140_store_open':
             equal(e['inventory'], {})
         elif name == 'ms140_commit_clock':
@@ -1766,7 +1767,7 @@ def replay(events, case, size, registration):
     equal(ambiguous, int(case in ('held', 'flush', 'output', 'renew-drop')))
     budget = stats['request_budget']
     require(t.row is None and not t.wal and 2 <= workers <= 20
-            and end['ns'] - spec['ns'] < pin['max_seconds'] * SECOND
+            and end['ns'] - scenario_ns < pin['max_seconds'] * SECOND
             and complete['ns'] - fixture['ns'] <= 480 * SECOND and not budget['refused']
             and budget['total'] == budget['product'] + budget['control']
             and budget['product'] <= pin['max_requests'] - 120 and budget['control'] - budget['cleanup'] <= 88
