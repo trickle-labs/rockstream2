@@ -87,6 +87,14 @@ def historical(inventory):
     return len(inventory) < 18 and sum(inventory.values()) < 13 * (1 << 18)
 
 
+def early_candidate(stats, listing):
+    # Limit the extra reference read to a single, already pruned candidate.
+    return (historical(listing) and stats.get('wal') == 1
+            and stats['objects'] == len(listing) and stats['bytes'] == sum(listing.values())
+            and all(sum(f'/{directory}/' in key for key in listing) == 1
+                    for directory in ('manifest', 'compactions')))
+
+
 class History:
     def __init__(self, run, args, directory, writer, trace):
         self.run, self.args, self.writer, self.trace = run, args, writer, trace
@@ -107,7 +115,7 @@ class History:
         self.offset = 0
 
     def record(self, event, **fields):
-        if event in ('offer', 'verified') and not getattr(self.args, 'interrupt', None):
+        if event in ('offer', 'verified', 'collection') and not getattr(self.args, 'interrupt', None):
             bucket = self.run.bucket
             fields['fixture_product'] = bucket.request_budget.stats()['product']
             fields['fixture_bytes'] = bucket.mutation_bytes
@@ -302,17 +310,28 @@ class History:
         equal(first['cut'], self.state['cut'])
         self.record('flush', reason=reason, started_ns=start, before=before, result=first,
                     trigger=trigger)
+        probed = False
         for attempt in range(9):
             time.sleep(0.5)
             stats = self.ask('collect')
             equal(stats['cut'], self.state['cut'])
             listing = bucket.inventory()
-            self.record('collection', attempt=attempt, result=stats, inventory=listing)
-            if attempt >= 5 and historical(listing):
+            probe = attempt < 5 and not probed and early_candidate(stats, listing)
+            self.record('collection', attempt=attempt, result=stats, inventory=listing, probe=probe)
+            if not probe and attempt < 8 and (attempt < 5 or not historical(listing)):
+                continue
+            refs = self.ask('references')
+            proof.check_id_highwater_sample(refs)
+            required = proof.reference_keys(self.run, refs) | active_metadata(self.run, refs)
+            if not probe:
                 break
-        refs = self.ask('references')
-        proof.check_id_highwater_sample(refs)
-        required = proof.reference_keys(self.run, refs) | active_metadata(self.run, refs)
+            probed = True
+            # Early exit requires zero surplus, even inside the GC grace period.
+            if (listing.keys() == required and not refs['protected']
+                    and not refs['head']['checkpoints'] and not refs['inventory']['verified_suffix_files']
+                    and stats['replay_after'] == refs['head']['replay_after_wal_id']
+                    and all(job['status'] == 'Completed' for job in refs['gc']['compactions'])):
+                break
         # The inventory can already reflect a concurrent PUT. Only confirmations
         # observed before the LIST are eligible to offset dispatches after it.
         confirmed_before = self.sample_storage()['confirmed']
@@ -343,6 +362,7 @@ class History:
         count, size = self.exposure([len(current), sum(current.values())], confirmed_before,
                                     self.storage['dispatched'])
         require(count <= 64 and size <= 8 << 20, 'settled exposure ceiling')
+        require(now() - start <= 12 * SECOND, 'late settlement exposure')
         self.check_delivery()
         return refs, current
 

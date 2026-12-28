@@ -164,7 +164,8 @@ def simulated_trace(arm='ordinary', directory=None, control=None):
                 change(stale, None)
             run.l0 = []
         if cmd in ('maintain', 'collect'):
-            return dict(cut=run.state['cut'])
+            return dict(cut=run.state['cut'], wal=1, replay_after=run.wal,
+                        objects=len(inventory), bytes=sum(inventory.values()))
         if cmd == 'references':
             return deepcopy(refs)
         if cmd == 'grant 0 1 1':
@@ -254,7 +255,7 @@ def simulated_trace(arm='ordinary', directory=None, control=None):
     run.slot_status = lambda: dict(active=False, confirmed=run.state['cut'])
     run.feedback = lambda cut: record('feedback', slot='wfslot', cut=cut, confirmed=cut, active=True,
                                       lag=1, positions=[cut] * 3)
-    refs = dict(head=dict(id=1, l0=[], compacted=[], segments=[], external_dbs=[],
+    refs = dict(head=dict(id=1, l0=[], compacted=[], segments=[], external_dbs=[], checkpoints=[],
                           writer_epoch=1, compactor_epoch=1, last_l0_seq=1, replay_after_wal_id=1),
                 protected=[], inventory=dict(manifest_revision=1, compactions_revision=1,
                                               last_wal_id=1, verified_suffix_files=0),
@@ -469,6 +470,50 @@ class TestSustain(unittest.TestCase):
                 self.assertLessEqual(wal[index]['ended_ns'], reply)
                 wal[index].update(started_ns=reply+1, ended_ns=reply+2)
                 self.reject_rehashed(events, expected('lifecycle'))
+
+    def test_early_settlement(self):
+        data, _ = simulated_trace()
+        rows = list(map(json.loads, data.splitlines()))
+        self.assertEqual([r['attempt'] for r in rows if r['event'] == 'ms148_collection'], [0, 0])
+        self.assertEqual(reducer.Replay(rows).reduce(expected())['outcome'], 'prefix')
+        for case in ('probe', 'fixture_product', 'fixture_bytes', 'active', 'checkpoint',
+                     'unused', 'floor', 'late'):
+            with self.subTest(case=case):
+                events = deepcopy(rows)
+                i = next(i for i, e in enumerate(events) if e['event'] == 'ms148_collection')
+                poll, settled = events[i:i + 2]
+                refs = settled['refs']
+                if case in ('probe', 'fixture_product', 'fixture_bytes'):
+                    del poll[case]
+                elif case == 'active':
+                    refs['gc']['compactions'].append(dict(status='Running', destination=0))
+                elif case == 'checkpoint':
+                    refs['head']['checkpoints'].append(dict(id='checkpoint'))
+                elif case == 'unused':
+                    # This is a real object, but the manifest no longer selects it.
+                    refs['head']['compacted'] = []
+                    key = next(k for k in settled['protected'] if '/compacted/' in k)
+                    settled['protected'].remove(key)
+                    settled['unused'] = [key]
+                elif case == 'floor':
+                    poll['result']['replay_after'] -= 1
+                else:
+                    for e in events[i + 2:]:
+                        e['ns'] += 13 * live.SECOND
+                self.reject_rehashed(events, expected())
+
+    def test_collection_fallback(self):
+        with patch.object(live, 'early_candidate', return_value=False):
+            data, _ = simulated_trace()
+        rows = list(map(json.loads, data.splitlines()))
+        polls = [e for e in rows if e['event'] == 'ms148_collection']
+        self.assertEqual(len(polls), 12)
+        for poll in polls:
+            for key in ('probe', 'fixture_product', 'fixture_bytes'):
+                poll.pop(key)
+        self.assertEqual(reducer.Replay(rows).reduce(expected())['outcome'], 'prefix')
+        rows.remove(polls[5])
+        self.reject_rehashed(rows, expected())
 
     def test_recorded_inventory(self):
         data, _ = simulated_trace()

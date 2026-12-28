@@ -567,12 +567,17 @@ class Replay:
     def settle(self, reason):
         flush = self.take('ms148_flush')
         equal([flush['reason'], flush['result']['cut']], [reason, self.state['cut']])
-        attempts = 0
+        attempts = probes = 0
         while self.at('ms148_collection'):
             poll = self.take('ms148_collection')
             equal([poll['attempt'], poll['result']['cut']], [attempts, self.state['cut']])
+            if reason not in ('interruption', 'restoration') and 'probe' in poll:
+                self.price_sample(poll.get('fixture_product'), poll.get('fixture_bytes'))
+            if poll.get('probe'):
+                require(attempts < 5 and not probes, 'extra reference probe')
+                probes += 1
             attempts += 1
-        require(6 <= attempts <= 9, 'collection count')
+        require(1 <= attempts <= 9, 'collection count')
         event = self.take('ms148_settled')
         equal(event['reason'], reason)
         refs, inventory = event['refs'], event['inventory']
@@ -593,6 +598,14 @@ class Replay:
                         'eligible compaction debt')
         count, size = len(inventory), sum(inventory.values())
         equal(event['historical'], count < 18 and size < 13 * (1 << 18))
+        if attempts < 6:
+            require(poll.get('probe') is True and event['historical'] and not event['unused']
+                    and refs['protected'] == [] and refs['head'].get('checkpoints') == []
+                    and refs['inventory']['verified_suffix_files'] == 0
+                    and all(job['status'] == 'Completed' for job in refs['gc']['compactions']),
+                    'unproven early settlement')
+            equal([poll['result'][k] for k in ('wal', 'replay_after', 'objects', 'bytes')],
+                  [1, refs['head']['replay_after_wal_id'], count, size])
         require(count <= 64 and size <= 8 << 20 and required <= inventory.keys()
                 and 0 < event['elapsed_ns'] <= 12 * 10**9, 'unsettled storage')
         self.settled.append([reason, count, size, event['historical']])
@@ -642,6 +655,7 @@ class Replay:
         self.verified = refs['verified_remaining']
         require(self.remaining <= self.verified <= self.max_remaining(), 'selected version debt')
         self.observe('settled')
+        require(self.last_ns - flush['started_ns'] <= 12 * 10**9, 'late settlement exposure')
         if self.workers:
             after = self.resources[-1]['budget']
             require(all(a <= b for a, b in zip(lower, after['confirmed'])), 'late confirmation')
