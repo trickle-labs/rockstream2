@@ -354,6 +354,10 @@ def active_result(cut, rows):
     return {"cut": cut, "definition": 1, "status": "active", "rows": rows}
 
 
+def encoded_line_bytes(value):
+    return len(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()) + 1
+
+
 def pinned_snapshot(run, cut):
     sales, orders = base.oracle(run.sql, cut)
     values = [sales, orders]
@@ -363,10 +367,13 @@ def pinned_snapshot(run, cut):
     return sales, orders, size
 
 
-def ask_pipe(child, stdout, command=None):
+def ask_pipe(child, stdout, command=None, expected_bytes=None):
     if command:
         print(command, file=child.stdin, flush=True)
-    return json.loads(inspection_line(stdout))
+    line = inspection_line(stdout)
+    if expected_bytes is not None and len(line.encode()) != expected_bytes:
+        raise AssertionError("released reply byte size differed from the SQL prediction")
+    return json.loads(line)
 
 
 def advance_source(run, receiver):
@@ -415,11 +422,7 @@ def blocked_reply(run):
                 sales, orders, snapshot_bytes = pinned_snapshot(run, cut)
                 if not 0 < snapshot_bytes <= 2 * 1024 * 1024:
                     raise AssertionError(f"positive escaped snapshot outside limit: {snapshot_bytes}")
-                reply_bytes = len(json.dumps(sales, sort_keys=True, separators=(",", ":")).encode()) + 1
-                prior_replies = capacity // reply_bytes
-                target_replies = prior_replies + 1
-                if prior_replies * reply_bytes >= capacity:
-                    raise AssertionError("blocked reply would have no prior response margin")
+                reply_bytes = encoded_line_bytes(sales)
 
                 base.equal(ask("sales"), sales)
                 base.equal(ask("begin"), {"ok": True})
@@ -428,9 +431,11 @@ def blocked_reply(run):
                 prompt_rss = []
                 for cycle in range(3):
                     cycle_sales = base.oracle(run.sql, run.cuts[-1])[0]
+                    cycle_reply_bytes = encoded_line_bytes(cycle_sales)
+                    cycle_target_replies = capacity // cycle_reply_bytes + 1
                     base.equal(ask("begin"), {"ok": True})
                     pinned_at = time.monotonic()
-                    for _ in range(target_replies):
+                    for _ in range(cycle_target_replies):
                         base.equal(ask("sales"), cycle_sales)
                     cuts = advance_source(run, receiver)
                     if time.monotonic() - pinned_at < 2:
@@ -448,11 +453,20 @@ def blocked_reply(run):
                 blocked_rss = []
                 held_rss = []
                 released_rss = []
+                blocked_reply_bytes = []
+                blocked_prior_replies = []
                 for cycle in range(3):
                     cycle_sales = base.oracle(run.sql, run.cuts[-1])[0]
+                    cycle_reply_bytes = encoded_line_bytes(cycle_sales)
+                    cycle_prior_replies = capacity // cycle_reply_bytes
+                    cycle_target_replies = cycle_prior_replies + 1
+                    if cycle_prior_replies * cycle_reply_bytes >= capacity:
+                        raise AssertionError("blocked reply would have no prior response margin")
+                    blocked_reply_bytes.append(cycle_reply_bytes)
+                    blocked_prior_replies.append(cycle_prior_replies)
                     base.equal(ask_pipe(child, stdout, "begin"), {"ok": True})
                     pinned_at = time.monotonic()
-                    for _ in range(target_replies):
+                    for _ in range(cycle_target_replies):
                         print("sales", file=child.stdin, flush=True)
                     wait_pipe_full(pipe_fd, capacity, child)
                     blocked_rss.append(resident_kib(child.pid))
@@ -462,8 +476,8 @@ def blocked_reply(run):
                     if time.monotonic() - pinned_at < 2:
                         raise AssertionError("source progress did not continue beyond pin expiry")
                     held_rss.append(resident_kib(child.pid))
-                    for _ in range(target_replies):
-                        base.equal(ask_pipe(child, stdout), cycle_sales)
+                    for _ in range(cycle_target_replies):
+                        base.equal(ask_pipe(child, stdout, expected_bytes=cycle_reply_bytes), cycle_sales)
                     released_rss.append(resident_kib(child.pid))
                     base.equal(ask_pipe(child, stdout, "sales"), {"error": "expired"})
                     base.equal(ask_pipe(child, stdout, "end"), {"error": "expired"})
@@ -472,7 +486,9 @@ def blocked_reply(run):
                           "released_rss_kib", released_rss[-1])
 
                 base.equal(ask_pipe(child, stdout, "begin"), {"ok": True})
-                for _ in range(target_replies):
+                final_sales = base.oracle(run.sql, run.cuts[-1])[0]
+                final_target_replies = capacity // encoded_line_bytes(final_sales) + 1
+                for _ in range(final_target_replies):
                     print("sales", file=child.stdin, flush=True)
                 wait_pipe_full(pipe_fd, capacity, child)
                 stdout.close()
@@ -496,8 +512,9 @@ def blocked_reply(run):
         run.inspect(base.oracle(run.sql, disconnected_cut))
         print("blocked-reply process evidence", {"pipe_capacity_bytes": capacity,
               "pinned_snapshot_encoded_bytes": snapshot_bytes,
-              "reply_encoded_bytes": reply_bytes,
-              "prior_responses_before_blocked_write": prior_replies,
+              "initial_reply_encoded_bytes": reply_bytes,
+              "blocked_reply_encoded_bytes": blocked_reply_bytes,
+              "prior_responses_before_blocked_write": blocked_prior_replies,
               "prompt_rss_kib": prompt_rss,
               "blocked_rss_kib": blocked_rss, "expired_but_blocked_rss_kib": held_rss,
               "released_rss_kib": released_rss,
