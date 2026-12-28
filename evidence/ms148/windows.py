@@ -17,7 +17,7 @@ HEAD = b"0head"
 DOMAINS = {"manifest", "compactions", "sorted_run", "writer_epoch", "compactor_epoch",
            "sequence", "wal"}
 TELEMETRY_EVENTS = ("ready", "complete", "stop", "resumed", "settled", "released", "refused", "duplicate", "retried")
-STATS_EVENTS = ("monitor", "stop", "released", "closed", "settled", "final")
+STATS_EVENTS = ("monitor", "monitor_failed", "stop", "released", "closed", "settled", "final")
 # On these abundant histories service may spend only above both fresh horizons.
 FRESH = {"manifest": 8_838, "compactions": 7_911, "sorted_run": 8_019,
          "wal": 305, "sequence": 257 * 1_185 + 29}
@@ -695,6 +695,14 @@ class Replay:
         # therefore gives an upper bound on that reset, even across settlement.
         last, earliest = self.last_monitor, self.us
         poll = None
+        if self.at("monitor_failed"):
+            failure = self.take("monitor_failed")
+            require(self.us-last >= 1_000_000 and failure["error"] == "storage pressure",
+                    "unexpected monitor failure")
+            d = self.refused("data")
+            require(d["error"] == failure["error"], "monitor refusal mismatch")
+            self.refusal["stage"] = "monitor"
+            return d
         if self.at("monitor"):
             require("pass" not in self.take("monitor"), "unpaired poll")
             poll = self.i
@@ -862,6 +870,8 @@ def mutations(path, fixture, counts, due_poll=None):
             cases.append(("changed_offer", "complete"))
     if counts.get("duplicate"):
         cases.extend([("wal", "closed"), ("debit", "duplicate")])
+    if counts.get("monitor_failed"):
+        cases.extend([("wrong_failure", "monitor_failed"), ("duplicate", "monitor_failed")])
     cases.extend([("balance", "data"), ("key", "data"), ("stale", "complete"),
                   ("duplicate", "data"), ("work", "complete"), ("missing_head", "closed")])
     if counts.get("settled"):
@@ -907,6 +917,8 @@ def mutations(path, fixture, counts, due_poll=None):
                     continue
                 if action == "refusal_wal":
                     d["wal"] += 1
+                if action == "wrong_failure":
+                    d["error"] = "maintenance deadline"
                 if action in ("refusal_cut", "wrong_offer"):
                     d["offered"] += 1
                 if action == "wrong_reason":

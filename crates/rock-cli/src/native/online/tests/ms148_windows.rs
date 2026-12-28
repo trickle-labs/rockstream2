@@ -504,7 +504,14 @@ impl Run {
     ) -> Outcome<Update> {
         let start = Instant::now();
         if w.monitored.elapsed() >= Duration::from_secs(1) && !w.turns.responding(Instant::now()) {
-            bounded("maintenance", w.a.monitor(&mut w.maintenance)).await?;
+            if let Err(err) = bounded("maintenance", w.a.monitor(&mut w.maintenance)).await {
+                // Refresh can refuse the offer before its ordinary admission check.
+                self.log(
+                    "monitor_failed",
+                    json!({"error":err.to_string(),"stats":self.store.stats()}),
+                );
+                return Err(err);
+            }
             w.monitored = Instant::now();
             self.log(
                 "monitor",
