@@ -223,6 +223,12 @@ class Proxy(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), Handler)
         self.bucket = bucket
         self.slots = threading.BoundedSemaphore(32)
+        self.idle = []
+
+    def server_close(self):
+        super().server_close()
+        while self.idle:
+            self.idle.pop()[1].close()
 
     def process_request(self, sock, address):
         self.slots.acquire()
@@ -375,6 +381,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class Bucket:
+    upstream_sends = None
     marker = None
     stop_observer = None
     trace_mutations = False
@@ -405,6 +412,7 @@ class Bucket:
                     or cleanup_reserve != CLEANUP_RESERVE):
                 raise ValueError("MS-148 requires one fresh bucket")
         if profile == "ms148":
+            self.upstream_sends = dict(fresh=0, reused=0)
             self.max_seconds = 5400
             self.max_workers = 64
             self.request_budget = RequestBudget(1_048_576 + 2048, 2048, 256)
@@ -488,6 +496,10 @@ class Bucket:
         expect(observed, self.inventory_snapshot(), "Silo LIST vs successful mutations")
         if self.error:
             raise self.error
+        if self.upstream_sends is not None:
+            expect(sum(self.upstream_sends.values()), self.counts["requests"], "upstream send count")
+            expect(sum(v["lost"] for v in self.operations.values()), 0, "lost upstream response")
+            expect(sum(v["incomplete"] for v in self.wire_operations.values()), 0, "incomplete proxy reply")
 
     def drain(self):
         """Only after worker death. Close the old listener before permitting takeover."""
@@ -740,6 +752,57 @@ class Bucket:
             self.transport_failure_events.append(event)
             del self.transport_failure_events[:-64]
 
+    def upstream_request(self, method, path, headers, body):
+        # Long histories only. One exclusive socket per handler, no pipelining
+        # or transparent retry. A failed send can already have taken effect.
+        sends = self.upstream_sends
+        conn = None
+        if sends is not None:
+            with self.lock:
+                if self.proxy.idle:
+                    since, conn = self.proxy.idle.pop()
+            if conn is not None and time.monotonic() - since > 1:
+                conn.close()
+                conn = None
+            with self.lock:
+                sends["fresh" if conn is None else "reused"] += 1
+        if conn is None:
+            conn = HTTPConnection("127.0.0.1", self.upstream, timeout=10)
+        response = None
+        try:
+            conn.request(method, path, body, headers)
+            response = conn.getresponse()
+            if self.trace_mutations:
+                self.mutation_context.upstream_status = response.status
+            data = response.read(2**21 + 1)
+            if len(data) > 2**21:
+                raise AssertionError("oversized Silo response")
+            if response.length:
+                raise AssertionError("incomplete Silo response")
+            result = response.status, response.getheaders(), data
+            if sends is not None and response.isclosed() and not response.will_close and conn.sock is not None:
+                lengths = response.headers.get_all("Content-Length", [])
+                persistent = not any(k.lower() == "connection" and "close" in v.lower()
+                                     for k, v in [*headers.items(), *result[1]])
+                if persistent and response.version == 11 and response.status >= 200 and (
+                        (len(lengths) == 1 and not response.headers.get("Transfer-Encoding"))
+                        or (not lengths and response.chunked)
+                        or (not lengths and response.status in (204, 304))):
+                    with self.lock:
+                        if len(self.proxy.idle) < 32:
+                            self.proxy.idle.append((time.monotonic(), conn))
+                            conn = None
+            return result
+        except Exception as error:
+            if sends is not None:
+                self.transport_failure("upstream_" + type(error).__name__, method, path)
+            raise
+        finally:
+            if response is not None:
+                response.close()
+            if conn is not None:
+                conn.close()
+
     def _exchange(self, method, path, headers, body):
         url = urlsplit(path)
         bucket, _, key = unquote(url.path).lstrip("/").partition("/")
@@ -820,18 +883,8 @@ class Bucket:
                 upstream_started = True
                 if self.trace_mutations:
                     self.mutation_context.submitted = True
-                with closing(HTTPConnection("127.0.0.1", self.upstream, timeout=10)) as conn:
-                    conn.request(method, path, body, headers)
-                    response = conn.getresponse()
-                    if self.trace_mutations:
-                        self.mutation_context.upstream_status = response.status
-                    data = response.read(2**21 + 1)
-                    if len(data) > 2**21:
-                        raise AssertionError("oversized Silo response")
-                    if response.length:
-                        raise AssertionError("incomplete Silo response")
-                    status, response_headers = response.status, response.getheaders()
-                    known_outcome = status < 500
+                status, response_headers, data = self.upstream_request(method, path, headers, body)
+                known_outcome = status < 500
             if self.trace_mutations:
                 self.mutation_context.upstream_status = status
             if 200 <= status < 300:
@@ -899,5 +952,7 @@ class Bucket:
                           wire_operations=deepcopy(self.wire_operations), wire_handler_iterations=self.wire_handler_iterations,
                           compactions_capture_incomplete=self.compactions_capture_incomplete,
                           operations_inflight=self.operations_inflight)
+            if self.upstream_sends is not None:
+                result["upstream_sends"] = self.upstream_sends.copy()
         result["request_budget"] = self.request_budget.stats()
         return result

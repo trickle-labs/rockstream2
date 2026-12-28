@@ -681,6 +681,8 @@ def main(argv=None):
             equal(hashlib.sha256(args.binary.read_bytes()).hexdigest(), args.binary_sha256)
             run.check_budget()
         stats = run.bucket.stats()
+        if long:
+            require(stats['upstream_sends']['reused'] > 0, 'no upstream reuse')
         require(not run.bucket.mutation_truncated and not stats['request_budget']['refused'],
                 'incomplete history trace')
         if not args.interrupt:

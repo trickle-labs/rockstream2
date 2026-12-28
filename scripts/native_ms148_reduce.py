@@ -132,6 +132,19 @@ def check_registration(expected, fixture, pin, spec):
            fixture['network_name'], [silo['container_id']]])
 
 
+def check_upstream(stats, previous):
+    sends = stats.get('upstream_sends', {})
+    require(set(sends) == {'fresh', 'reused'} and all(
+        type(v) is int and v >= previous.get(k, 0) for k, v in sends.items())
+        and sends['fresh'] > 0 and sum(sends.values()) == stats['requests'], 'upstream send count')
+    ops, wire = stats['operations'], stats['wire_operations']
+    require(stats['wire_handler_iterations'] == 0 and set(ops) == set(wire)
+            and all(v['requests'] == v['success'] + v['failed'] == wire[k]['requests']
+                    and v['lost'] == wire[k]['incomplete'] == 0 for k, v in ops.items()),
+            'incomplete upstream exchange')
+    return sends
+
+
 class Replay:
     def __init__(self, events):
         self.events = iter(events)
@@ -155,6 +168,7 @@ class Replay:
         self.workers = self.prefix_services = self.special_observations = 0
         self.startup = self.awaiting = None
         self.previous = {}
+        self.upstream = None
         self.after = self.last_ns = 0
         self.registered_ns = None
         self.startup_compacted = self.last_compacted = []
@@ -782,6 +796,10 @@ class Replay:
         require(not self.wal and not self.checkpoints, 'missing WAL or settlement inventory')
         equal(self.inventory, row['inventory'])
         stats = row['stats']
+        if self.upstream is not None:
+            self.upstream = check_upstream(stats, self.upstream)
+        else:
+            require('upstream_sends' not in stats, 'unexpected transport')
         budget = stats['request_budget']
         counters = ('product', 'control', 'cleanup', 'total')
         require(all(type(budget[k]) is int and budget[k] >= self.previous.get(k, 0) for k in counters)
@@ -920,6 +938,9 @@ class Replay:
         self.after = spec['ns']
         self.special = spec['control']
         short = bool(self.special or self.prefix)
+        # The first registered long histories predate listener-local reuse.
+        if not short and expected.revision != '555f42de7e12014fc7c4dae24d838355e70f758a':
+            self.upstream = {}
         extended = self.special in ('manual', 'contention') or (
             not self.special and self.arm == 'lifecycle' and not spec['uninterrupted']
             and (self.prefix == 96 or (self.n == 1024 and self.prefix in (12, 32))))
@@ -1025,6 +1046,8 @@ class Replay:
         equal([dropped['slot'], dropped['cut']], ['wfslot', self.state['cut']])
         require(dropped['ns'] - clock['ns'] < pin['max_seconds'] * 10**9, 'scenario deadline')
         stats = self.close(final=True)
+        if self.upstream is not None:
+            require(self.upstream['reused'] > 0, 'no upstream reuse')
         teardown = self.take('silo_teardown')
         stop = self.take('silo_stop')
         network = self.take('silo_network_teardown')

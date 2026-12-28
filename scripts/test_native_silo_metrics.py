@@ -130,6 +130,9 @@ class Metrics(unittest.TestCase):
             status = 500
             length = 0
 
+            def close(self):
+                pass
+
             def read(self, _):
                 return b"ambiguous"
 
