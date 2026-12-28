@@ -571,9 +571,18 @@ mod memory {
         PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
         Result as StoreResult, path::Path,
     };
-    // Exercise PUT and inventory LIST accounting without pretending to measure HTTP retries or pagination.
+    // One call per operation or deletion. Live runs measure HTTP retries, framing and pagination.
     #[derive(Debug)]
     pub(super) struct Charged(pub Arc<dyn ObjectStore>, pub Arc<dyn Charge>);
+    fn check_call(charge: &dyn Charge) -> StoreResult<()> {
+        charge
+            .charge(None)
+            .then_some(())
+            .ok_or_else(|| object_store::Error::NotSupported {
+                source: "in-memory dispatch refused".into(),
+            })
+    }
+
     impl std::fmt::Display for Charged {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str("charged in-memory store")
@@ -589,7 +598,7 @@ mod memory {
         ) -> StoreResult<PutResult> {
             let len = u64::try_from(payload.content_length()).unwrap();
 
-            if !self.1.charge(Some((path.as_ref(), len))) {
+            if payload.content_length() > BODY_BYTES || !self.1.charge(Some((path.as_ref(), len))) {
                 return Err(object_store::Error::NotSupported {
                     source: "in-memory dispatch refused".into(),
                 });
@@ -608,16 +617,23 @@ mod memory {
             panic!("unexpected multipart {path} {opts:?}");
         }
         async fn get_opts(&self, path: &Path, opts: GetOptions) -> StoreResult<GetResult> {
-            self.0.get_opts(path, opts).await
+            check_call(self.1.as_ref())?;
+            let result = self.0.get_opts(path, opts).await?;
+            assert!(result.range.end - result.range.start <= BODY_BYTES as u64);
+            Ok(result)
         }
         fn delete_stream(
             &self,
             paths: BoxStream<'static, StoreResult<Path>>,
         ) -> BoxStream<'static, StoreResult<Path>> {
-            self.0.delete_stream(paths)
+            use futures_util::TryStreamExt;
+            let charge = self.1.clone();
+            self.0.delete_stream(Box::pin(paths.and_then(move |path| {
+                std::future::ready(check_call(charge.as_ref()).map(|()| path))
+            })))
         }
         fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StoreResult<ObjectMeta>> {
-            if prefix.is_none() && !self.1.charge(None) {
+            if !self.1.charge(None) {
                 return Box::pin(futures_util::stream::once(async {
                     Err(object_store::Error::NotSupported {
                         source: "in-memory inventory refused".into(),
@@ -627,6 +643,7 @@ mod memory {
             self.0.list(prefix)
         }
         async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StoreResult<ListResult> {
+            check_call(self.1.as_ref())?;
             self.0.list_with_delimiter(prefix).await
         }
         async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> StoreResult<()> {

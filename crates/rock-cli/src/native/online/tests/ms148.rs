@@ -407,7 +407,7 @@ async fn tick_then_sealed_view_blocks_rebuild_until_subscriber_retires() -> Outc
     close_full_l0(&a).await
 }
 
-async fn snapshot_ends(a: &Authority, s: &mut State) -> Outcome<Vec<String>> {
+pub(super) async fn snapshot_ends(a: &Authority, s: &mut State) -> Outcome<Vec<String>> {
     let mut ends = Vec::new();
     for i in 0..3 {
         subscription::request(a, s, &format!("grant {i} 1 1")).await?;

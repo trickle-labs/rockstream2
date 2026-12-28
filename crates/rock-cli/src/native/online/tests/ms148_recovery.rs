@@ -291,7 +291,7 @@ async fn fresh(
         crate::native::application_query(&engine.schemas)?,
         Some(query)
     );
-    let a = open(&mut engine, true).await?;
+    let a = bounded("Authority::open", open(&mut engine, true)).await?;
     let mut s = State::new_overlap(SOURCE.into(), 5);
     s.init_application(query);
     s.init_delivery("test")?;
@@ -300,11 +300,14 @@ async fn fresh(
     let batch = s.apply(&mut engine, &seed)?;
     s.record_activation_work(engine.counters.work_spent())?;
     engine.counters.finish_activation();
-    a.commit_with_wal_rows(batch, BatchKind::Owner, s.batch_rows(), s.wal_rows())
-        .await?;
-    a.activate().await?;
+    bounded(
+        "authority.commit",
+        a.commit_with_wal_rows(batch, BatchKind::Owner, s.batch_rows(), s.wal_rows()),
+    )
+    .await?;
+    bounded("authority.activate", a.activate()).await?;
     s.set_owner_sequence(a.db.snapshot()?.seq());
-    a.startup_collect().await?;
+    bounded("startup collection", a.startup_collect()).await?;
     Ok((a, s, engine))
 }
 
@@ -726,10 +729,14 @@ async fn activate(
     s.check_delivery_time()?;
     // Store only the last command's work, as a real new process would.
     s.record_activation_work(work)?;
-    a.commit(WriteBatch::new(), BatchKind::Owner, 0).await?;
-    a.activate().await?;
+    bounded(
+        "authority.commit",
+        a.commit(WriteBatch::new(), BatchKind::Owner, 0),
+    )
+    .await?;
+    bounded("authority.activate", a.activate()).await?;
     s.set_owner_sequence(a.db.snapshot()?.seq());
-    a.startup_collect().await?;
+    bounded("startup collection", a.startup_collect()).await?;
     assert_eq!(
         engine.counters.work_limit(),
         MS147_RECOVERY_WORK - RETRY - work

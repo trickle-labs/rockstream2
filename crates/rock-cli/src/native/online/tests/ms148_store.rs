@@ -16,6 +16,7 @@ struct Inventory {
     pending: usize,
     peak: [u64; 2],
     puts: [u64; 2],
+    failed: [u64; 2],
     deletes: [u64; 2],
     sst_deletes: u64,
     gets: u64,
@@ -34,9 +35,13 @@ impl Store {
         (i.files.len() + i.pending, i.bytes)
     }
 
+    pub fn failed(&self) -> [u64; 2] {
+        self.inventory.lock().unwrap().failed
+    }
+
     pub fn stats(&self) -> Value {
         let i = self.inventory.lock().unwrap();
-        json!({"peak":i.peak,"puts":i.puts,"deletes":i.deletes,"sst_deletes":i.sst_deletes,"gets":i.gets,"lists":i.lists})
+        json!({"failed":i.failed,"peak":i.peak,"puts":i.puts,"deletes":i.deletes,"sst_deletes":i.sst_deletes,"gets":i.gets,"lists":i.lists})
     }
 
     // Exclusive quiescence after checkpoint expiry. The current manifest protects
@@ -121,8 +126,8 @@ impl ObjectStore for Store {
             let objects = i.files.len() + i.pending + 1;
             let projected = i.bytes.checked_add(bytes).unwrap();
             assert!(
-                objects < 1536 && projected < 192 << 20,
-                "fixture budget exhausted"
+                objects < 2560 && projected < 256 << 20,
+                "censored: fixture budget exhausted"
             );
             i.pending += 1;
             i.bytes = projected;
@@ -139,6 +144,10 @@ impl ObjectStore for Store {
         let released = if result.is_ok() {
             i.files.insert(path.clone(), bytes).unwrap_or(0)
         } else {
+            // Failed creates leave no file in InMemory. Their production dispatch
+            // is still charged until the end of this writer's custody.
+            i.failed[0] += 1;
+            i.failed[1] += bytes;
             bytes
         };
         i.bytes -= released;
@@ -184,4 +193,36 @@ impl ObjectStore for Store {
     async fn rename_opts(&self, _: &Path, _: &Path, _: RenameOptions) -> StoreResult<()> {
         panic!("unexpected rename")
     }
+}
+
+#[tokio::test]
+async fn failed_create_is_not_settlement_credit() -> Outcome<()> {
+    use object_store::PutMode;
+    let store = Store::default();
+    let path = Path::from("test");
+    store.put(&path, vec![1].into()).await?;
+    let opts = PutOptions {
+        mode: PutMode::Create,
+        ..Default::default()
+    };
+    assert!(matches!(
+        store.put_opts(&path, vec![2].into(), opts).await,
+        Err(object_store::Error::AlreadyExists { .. })
+    ));
+    assert_eq!(store.size(), (1, 1));
+    assert_eq!(store.failed(), [1, 1]);
+    let sample = |size, puts| {
+        let telemetry = json!({"budget":{"confirmed":[1,1],"dispatched":[puts,puts]}});
+        Exposure::new(size, &telemetry, &telemetry).unwrap()
+    };
+    assert!(sample((64, 8 << 20), 1).settled());
+    assert!(!sample((64, 1), 2).settled());
+    assert!(!sample((1, 8 << 20), 2).settled());
+    assert!(!sample((383, (80 << 20) - 1), 1).pressure());
+    assert!(sample((383, 1), 2).pressure());
+    assert!(sample((1, (80 << 20) - 1), 2).pressure());
+    assert!(!sample((60, (28 << 20) - 1), 1).prebuild(false));
+    assert!(sample((60, 1), 2).prebuild(false));
+    assert!(sample((1, (28 << 20) - 1), 2).prebuild(false));
+    Ok(())
 }

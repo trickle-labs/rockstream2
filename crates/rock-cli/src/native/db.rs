@@ -339,6 +339,8 @@ pub(super) struct Authority {
     path: String,
     format: super::NativeFormat,
     budget: Option<Budget>,
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    startup_versions: Option<(u64, usize)>,
     version_ledger: Option<std::sync::Mutex<recovery_tail::ProfileVersionLedger>>,
     through: u64,
     continuation: recovery_tail::Continuation,
@@ -354,6 +356,8 @@ struct Prepared {
     store: Arc<dyn ObjectStore>,
     writer: Arc<dyn ObjectStore>,
     budget: Option<Budget>,
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    startup_manifest: u64,
     versions_left: Option<usize>,
     expected: u64,
     through: u64,
@@ -835,6 +839,8 @@ async fn prepare(
         store,
         writer,
         budget,
+        #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+        startup_manifest: total.manifest,
         versions_left,
         expected,
         through: last_wal,
@@ -1110,6 +1116,8 @@ impl Authority {
             store,
             writer,
             budget,
+            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+            startup_manifest,
             versions_left,
             expected,
             through,
@@ -1141,6 +1149,8 @@ impl Authority {
             path,
             format,
             budget,
+            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+            startup_versions: versions_left.map(|n| (startup_manifest, n)),
             version_ledger,
             through,
             continuation,
@@ -1542,7 +1552,10 @@ impl Authority {
             .ms148_ledger()?;
         let manifest = self.db.manifest();
         let l0: Vec<_> = manifest.l0().iter().map(|v| v.sst.id.value()).collect();
+        let (startup_manifest, startup_remaining) =
+            self.startup_versions.ok_or("missing startup versions")?;
         Ok(json!({
+            "startup_manifest": startup_manifest, "startup_remaining": startup_remaining,
             "epoch": self.epoch, "remaining": remaining, "budget": budget,
             "data": state.ms148_receipt(), "l0": l0, "last_compacted": manifest
                 .last_compacted_l0_sst_view_id().map(|id| id.to_string()),
@@ -1773,6 +1786,8 @@ impl Authority {
             path: path.into(),
             format,
             budget: Some(budget),
+            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+            startup_versions: None,
             version_ledger: Some(std::sync::Mutex::new(versions)),
             through: 0,
             continuation: recovery_tail::Continuation::Normal,

@@ -8,6 +8,9 @@ use std::{collections::BTreeSet, time::Instant};
 mod meter;
 use meter::Store;
 
+#[path = "ms148_acks.rs"]
+mod acks;
+
 #[tokio::test]
 #[ignore = "MS-148 preregistered component history"]
 async fn ms148_windows() -> Outcome<()> {
@@ -54,6 +57,7 @@ async fn ms148_windows() -> Outcome<()> {
         start: Instant::now(),
         seq: 0,
         handles: 0,
+        failed_at_open: [0, 0],
         charged: BTreeSet::new(),
         left: 8192,
         cut: 1,
@@ -86,6 +90,7 @@ struct Run {
     start: Instant,
     seq: u64,
     handles: usize,
+    failed_at_open: [u64; 2],
     charged: BTreeSet<(u64, Vec<u8>)>,
     left: usize,
     cut: u64,
@@ -96,6 +101,47 @@ struct Run {
     debits: usize,
     events: usize,
     trace_bytes: usize,
+}
+
+// Sample confirmed before inventory and dispatched afterwards, just like the
+// grant. Count concurrent PUTs conservatively even when they became visible.
+#[derive(serde::Serialize)]
+struct Exposure {
+    size: [u64; 2],
+    confirmed: [u64; 2],
+    dispatched: [u64; 2],
+    effective: [u64; 2],
+}
+
+impl Exposure {
+    fn new(size: (usize, u64), before: &Value, after: &Value) -> Outcome<Self> {
+        let confirmed: [u64; 2] = serde_json::from_value(before["budget"]["confirmed"].clone())?;
+        let dispatched: [u64; 2] = serde_json::from_value(after["budget"]["dispatched"].clone())?;
+        let size = [u64::try_from(size.0)?, size.1];
+        let effective = std::array::from_fn(|i| {
+            size[i]
+                .checked_add(dispatched[i].checked_sub(confirmed[i]).unwrap())
+                .unwrap()
+        });
+        Ok(Self {
+            size,
+            confirmed,
+            dispatched,
+            effective,
+        })
+    }
+
+    fn pressure(&self) -> bool {
+        self.effective[0] >= 384 || self.effective[1] >= 80 << 20
+    }
+
+    fn prebuild(&self, preflight: bool) -> bool {
+        self.effective[0] > if preflight { 18 } else { 60 } || self.effective[1] >= 28 << 20
+    }
+
+    fn settled(&self) -> bool {
+        self.effective[0] <= 64 && self.effective[1] <= 8 << 20
+    }
 }
 
 struct Writer {
@@ -164,6 +210,7 @@ struct Client {
     request: u64,
     registered: Option<Instant>,
     token: String,
+    binding: String,
 }
 
 impl Run {
@@ -180,7 +227,40 @@ impl Run {
         eprintln!("{line}");
     }
 
-    fn check(&self, s: &State) {
+    fn exposure(&self, w: &Writer) -> Outcome<Exposure> {
+        let before = w.a.ms148_telemetry(&w.s)?;
+        Exposure::new(self.store.size(), &before, &w.a.ms148_telemetry(&w.s)?)
+    }
+
+    fn images(&self) -> impl Iterator<Item = Row> {
+        let n = i64::try_from(self.n).unwrap();
+        [Row::C(1, "North".into()), Row::C(2, "South".into())]
+            .into_iter()
+            .chain((9..9 + n - 5).map(|id| Row::C(id, format!("R{id:031}"))))
+            .chain(orders(self.cut).map(|(id, c, x)| Row::O(id, c, x)))
+    }
+
+    fn lineage(&self, s: &State) -> Value {
+        let cut = self.cut;
+        let receipt = if cut == 1 {
+            json!([1, 0, []])
+        } else {
+            json!([cut, cut, [upd(changing(cut - 1), changing(cut))]])
+        };
+        let lineage = s.lineage();
+        assert_eq!(
+            lineage,
+            json!({
+                "source":SOURCE,"mapping":1,"sequence":cut,"cut":cut,"floor":cut,
+                "receipt":receipt,"images":self.images().collect::<Vec<_>>(),
+                "gap":null,"gaps":[],"orders_source":SOURCE,"r3_source":SOURCE,
+            })
+        );
+        lineage
+    }
+
+    fn check(&self, s: &State) -> Value {
+        let mut observed = json!({});
         assert_eq!(s.cut, SourceEnd(self.cut));
         assert_eq!(s.source_rows(), self.n);
         let sales = sales_rows(self.cut);
@@ -200,6 +280,7 @@ impl Run {
             assert_eq!(result["status"], "active");
             assert_eq!(result["cut"], self.cut);
             assert_eq!(result["rows"], rows, "{query}");
+            observed[query] = result;
         }
         let view = s.read("view");
         if self.generation == 0 {
@@ -209,6 +290,8 @@ impl Run {
             assert_eq!(view["cut"], self.cut);
             assert_eq!(view["rows"], json!([[["North"], 1], [["South"], 1]]));
         }
+        observed["view"] = view;
+        observed
     }
 
     // Count physical keys at the committed sequence, independently of State::wal_rows.
@@ -329,6 +412,11 @@ impl Run {
             "invalid identity"
         );
         self.client.token = frame["token"].as_str().unwrap().to_owned();
+        let binding = frame["binding"].as_str().unwrap();
+        let tag = binding.strip_prefix("v1.sales.").unwrap();
+        assert!(tag.len() == 64 && tag.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(binding, self.client.binding);
+        self.client.binding = binding.to_owned();
         self.deliver(w, true).await?;
         self.log(
             "client",
@@ -351,12 +439,16 @@ impl Run {
             .into_iter()
             .filter_map(|((r, n, x), weight)| (weight != 0).then_some((r, n, x, weight)))
             .collect();
+        let mut frames = Vec::with_capacity(3);
         for (ordinal, kind) in ["begin", "rows", "end"].into_iter().enumerate() {
             let cmd = format!(
                 "sub 0 {} 0 pull {}",
                 self.client.generation, self.client.token
             );
-            let frame = w.turns.handle(&w.a, &mut w.s, &cmd).await?;
+            let mut frame = w.turns.handle(&w.a, &mut w.s, &cmd).await?;
+            assert_eq!(frame["binding"], self.client.binding);
+            assert_eq!(frame["member"], json!((ordinal == 1).then_some("sales")));
+            assert_eq!(frame["last"], ordinal == 1);
             assert_eq!(frame["kind"], kind, "cut {}", self.cut);
             assert_eq!(frame["ordinal"], ordinal);
             assert_eq!(frame["snapshot"], snapshot);
@@ -372,7 +464,14 @@ impl Run {
                 }
             );
             self.client.token = frame["token"].as_str().unwrap().to_owned();
+            frame.as_object_mut().unwrap().remove("token");
+            frames.push(frame);
         }
+        self.log(
+            "delivery",
+            json!({"generation":self.client.generation,
+            "binding":self.client.binding,"frames":frames}),
+        );
         assert_eq!(self.request(w, "ack").await?["status"], "acked");
         Ok(())
     }
@@ -405,7 +504,7 @@ impl Run {
         let publish = start.elapsed();
         self.cut = next;
         self.write(&w.a, "data").await?;
-        self.check(&w.s);
+        let observed = self.check(&w.s);
         if self.client.registered.is_some() {
             self.deliver(w, false).await?;
         }
@@ -414,7 +513,7 @@ impl Run {
             json!({
                 "offered_us":offered.duration_since(self.start).as_micros(),
             "blocked_us":start.duration_since(offered).as_micros(),
-            "generation":self.generation, "sales":sales_rows(self.cut),
+            "generation":self.generation, "results":observed,
             "publish_us":publish.as_micros(),"elapsed_us":start.elapsed().as_micros(),
                 "kernel":[w.e.sales.last_work(),w.e.filtered.as_ref().unwrap().last_work()],
                 "client":self.client.generation,"request":self.client.request,
@@ -529,7 +628,7 @@ impl Run {
         self.inspect_closed().await
     }
 
-    async fn service(&mut self, w: Writer, reason: &str) -> Outcome<Writer> {
+    async fn service(&mut self, w: Writer, reason: &str, build: bool) -> Outcome<Writer> {
         self.episodes += 1;
         assert!(self.episodes <= 24);
         let started = Instant::now();
@@ -557,6 +656,7 @@ impl Run {
             let (drained, after) = self.inspect_closed().await?;
             assert_eq!((drained.epoch, after), (v.epoch + 1, left));
         }
+        self.failed_at_open = self.store.failed();
         let open_start = Instant::now();
         let mut e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
         let a = bounded("open", open(&mut e, false)).await?;
@@ -567,15 +667,21 @@ impl Run {
         );
         assert_eq!(a.ms148_ledger().remaining(), left);
         self.left = left;
-        let mut s = State::restore_overlap_ms146(&a.db, &mut e, 5, FORMAT).await?;
-        self.check(&s);
+        let restore_start = Instant::now();
+        let mut s = bounded(
+            "State::restore",
+            State::restore_overlap_ms146(&a.db, &mut e, 5, FORMAT),
+        )
+        .await?;
+        let restore_us = restore_start.elapsed().as_micros();
+        let lineage = self.lineage(&s);
+        let results = self.check(&s);
         let work = e.counters.work_spent();
-        bounded("activation", activate(&a, &mut s, &mut e, work)).await?;
+        activate(&a, &mut s, &mut e, work).await?;
         recover(&a, &mut s).await?;
         self.write(&a, "owner").await?;
         let mut w = Writer::ready(a, s, e).await?;
-        assert!(open_start.elapsed() < Duration::from_secs(20));
-        assert!(w.a.admit_ms147_ordinary_data()? && w.a.admit_ms147_build(self.n)?);
+        assert!(w.a.admit_ms147_ordinary_data()? && (!build || w.a.admit_ms147_build(self.n)?));
         if self.client.registered.is_some() {
             let cmd = format!(
                 "sub 0 {} 0 pull {}",
@@ -586,19 +692,23 @@ impl Run {
                 "current"
             );
         }
+        let ready = open_start.elapsed();
+        assert!(ready < Duration::from_secs(20));
         self.log(
             "resumed",
             json!({"work":work,"retry":RETRY,"work_cap":MS147_RECOVERY_WORK,
-            "open_us":open_start.elapsed().as_micros(),"us":started.elapsed().as_micros(),
+            "open_us":ready.as_micros(),"restore_us":restore_us,"us":started.elapsed().as_micros(),
+            "lineage":lineage,"results":results,"build":build,
             "telemetry":w.a.ms148_telemetry(&w.s)?}),
         );
-        self.settle(&mut w, "reopen").await?;
+        let exposure = self.exposure(&w)?;
+        self.settle(&mut w, "reopen", exposure).await?;
         Ok(w)
     }
 
-    async fn settle(&mut self, w: &mut Writer, reason: &str) -> Outcome<()> {
+    async fn settle(&mut self, w: &mut Writer, reason: &str, observed: Exposure) -> Outcome<()> {
         let start = Instant::now();
-        self.log("pause", json!({"reason":reason,"size":self.store.size()}));
+        self.log("pause", json!({"reason":reason,"observation":observed}));
         // Quiesce through checkpoint expiry, then run ordinary monitoring at its one-second cadence.
         for pass in 1..=6 {
             tokio::time::sleep(Duration::from_millis(1020)).await;
@@ -612,34 +722,56 @@ impl Run {
                 break;
             }
         }
+        let before = w.a.ms148_telemetry(&w.s)?;
         let refs = w.a.references().await?;
-        let (objects, bytes) = self.store.size();
+        let size = self.store.size();
         let files = self.store.inventory().await?;
         let eligible = self.store.eligible(&refs).await?;
+        let after = w.a.ms148_telemetry(&w.s)?;
+        for field in ["dispatched", "confirmed"] {
+            assert_eq!(
+                before["budget"][field], after["budget"][field],
+                "unstable inventory"
+            );
+        }
+        let observation = Exposure::new(size, &before, &after)?;
+        let failed = self.store.failed();
+        for (i, total) in failed.into_iter().enumerate() {
+            assert_eq!(
+                observation.dispatched[i] - observation.confirmed[i],
+                total.checked_sub(self.failed_at_open[i]).unwrap(),
+                "unreconciled PUT exposure"
+            );
+        }
+        let [objects, bytes] = observation.effective;
         self.log(
             "settled",
-            json!({"reason":reason,"us":start.elapsed().as_micros(),"size":[objects,bytes],"historical":objects<18 && bytes<13<<18,
+            json!({"reason":reason,"us":start.elapsed().as_micros(),"observation":observation,"historical":objects<18 && bytes<13<<18,
+            "telemetry":after,"failed_at_open":self.failed_at_open,
            "files":files,"eligible":eligible,"stats":self.store.stats(),"refs":refs}),
         );
-        assert!(eligible.is_empty() && objects <= 64 && bytes <= 8 << 20);
+        assert!(eligible.is_empty() && observation.settled());
         assert!(u64::try_from(self.left)? <= refs["verified_remaining"].as_u64().unwrap());
         Ok(())
     }
 
     async fn history(&mut self, client: bool, mode: &str) -> Outcome<&'static str> {
         self.handles = Arc::strong_count(&self.store);
-        let rows = [Row::C(1, "North".into()), Row::C(2, "South".into())]
-            .into_iter()
-            .chain((9..9 + i64::try_from(self.n - 5)?).map(|id| Row::C(id, format!("R{id:031}"))))
-            .chain(orders(1).map(|(id, c, x)| Row::O(id, c, x)))
-            .map(ins)
-            .collect();
-        let (a, s, e) =
-            tokio::time::timeout(Duration::from_secs(20), fresh(ApplicationQuery::Semi, rows))
-                .await??;
-        self.write(&a, "seed").await?;
-        self.check(&s);
-        let mut w = Writer::ready(a, s, e).await?;
+        let rows = self.images().map(ins).collect();
+        let started = Instant::now();
+        let mut w = tokio::time::timeout(Duration::from_secs(20), async {
+            let (a, s, e) = fresh(ApplicationQuery::Semi, rows).await?;
+            self.write(&a, "seed").await?;
+            Writer::ready(a, s, e).await
+        })
+        .await??;
+        let ready = started.elapsed();
+        assert!(ready < Duration::from_secs(20));
+        self.log(
+            "ready",
+            json!({"us":ready.as_micros(),"lineage":self.lineage(&w.s),
+             "results":self.check(&w.s),"telemetry":w.a.ms148_telemetry(&w.s)?}),
+        );
         let preflight = mode == "preflight";
         let supervised = mode != "uninterrupted";
         let offsets = if preflight {
@@ -665,11 +797,13 @@ impl Run {
                     || ids["wal"].as_u64().unwrap() < 8
                     || ids["sequence"].as_u64().unwrap() < 135)
             {
-                w = self.service(w, "projection").await?;
+                w = self.service(w, "projection", build).await?;
             }
-            let (objects, bytes) = self.store.size();
-            if supervised && (objects >= 384 || bytes >= 80 << 20) {
-                self.settle(&mut w, "pressure").await?;
+            if supervised {
+                let observation = self.exposure(&w)?;
+                if observation.pressure() {
+                    self.settle(&mut w, "pressure", observation).await?;
+                }
             }
             if client
                 && self.client.registered.is_none_or(|at| {
@@ -679,8 +813,11 @@ impl Run {
                 self.register(&mut w).await?;
             }
             if build {
-                if supervised && self.store.size().0 > if preflight { 18 } else { 60 } {
-                    self.settle(&mut w, "prebuild").await?;
+                if supervised {
+                    let observation = self.exposure(&w)?;
+                    if observation.prebuild(preflight) {
+                        self.settle(&mut w, "prebuild", observation).await?;
+                    }
                 }
                 if let Err(err) = self.block(&mut w, phase).await {
                     self.log("refused",json!({"action":"build","error":err.to_string(),"telemetry":w.a.ms148_telemetry(&w.s)?}));
@@ -719,7 +856,9 @@ impl Run {
                 if !supervised {
                     return Err("unexpected uninterrupted crossing".into());
                 }
-                w = self.service(w, "crossing").await?;
+                w = self
+                    .service(w, "crossing", client && !preflight && self.window < 3)
+                    .await?;
                 let merge = w.a.db.manifest().last_compacted_l0_sst_view_id();
                 let deletes = self.store.stats()["sst_deletes"].as_u64().unwrap();
                 assert!(merge.is_some() && merge != previous_merge && deletes > previous_deletes);

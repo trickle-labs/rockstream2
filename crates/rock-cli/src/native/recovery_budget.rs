@@ -1398,6 +1398,8 @@ impl Budget {
         let ids = ledger.ids.ok_or("missing identifier admission")?;
         Ok(serde_json::json!({
             "remaining": ids.remaining, "spendable": ids.spendable, "successor": ids.successor,
+            "dispatched": [ledger.dispatched.objects, ledger.dispatched.bytes],
+            "confirmed": [ledger.confirmed.objects, ledger.confirmed.bytes],
             "attempts": ledger.attempts, "successor_puts": ledger.successor_puts,
             "work": [ledger.work.calls, ledger.work.puts.objects, ledger.work.puts.bytes],
             "control": [ledger.control.calls, ledger.control.puts.objects, ledger.control.puts.bytes],
