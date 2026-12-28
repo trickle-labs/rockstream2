@@ -960,6 +960,15 @@ def physical_evidence(case, run, sst, frontier, close, verified_ns, death, fourt
         head = refs['head']
         require(proof.reference_keys(run, refs) <= frontier['inventory'].keys(),
                 'missing referenced manifest or SST')
+        # The fourth L0 and its replacement both require a new immutable manifest.
+        selected_at = end if case == 'selected' else writes[puts[0]]['ended_ns']
+        key = str(Path(manifest).with_name(f"{head['id']:020}.manifest"))
+        require(head['id'] > prior['head']['id'] and any(
+            m['method'] == 'PUT' and m['keys'] == [key] and m['status'] == 200
+            and m['outcome'] == 'response' and m['delivery'] == 'delivered'
+            and selected_at <= m['started_ns'] <= m['ended_ns'] <= frontier['ns']
+            and m['request_bytes'] == frontier['inventory'][key]
+            for m in close['mutations']), 'missing frontier publication')
         equal(frontier['output'], output)
         if case == 'selected':
             runs = head['compacted']

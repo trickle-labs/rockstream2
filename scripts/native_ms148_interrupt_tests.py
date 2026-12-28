@@ -502,6 +502,10 @@ class TestInterrupt(unittest.TestCase):
                                      status=200, started_ns=33, ended_ns=35)
             split = 1 if flush else 3
             close = dict(mutations=writes[:split] + [previous_manifest] + writes[split:], inventory=inventory)
+            if not flush:
+                published = dict(method='PUT', keys=[manifest], request_bytes=400, status=200,
+                                 outcome='response', delivery='delivered', started_ns=65, ended_ns=67)
+                close['mutations'].append(published)
 
             def verify():
                 faults.physical_evidence(case, run, sst, frontier, close, 40, 90, 85)
@@ -520,6 +524,13 @@ class TestInterrupt(unittest.TestCase):
             with patch.dict(prior, protected=[prior['head']]), self.assertRaises(AssertionError):
                 verify()
             if not flush:
+                with patch.dict(refs['head'], id=1), patch.dict(
+                        frontier['inventory'], {previous_manifest['keys'][0]:400}), self.assertRaises(AssertionError):
+                    verify()
+                for mutation in (dict(started_ns=41), dict(ended_ns=71), dict(status=412),
+                                 dict(delivery='unobserved'), dict(request_bytes=399)):
+                    with self.subTest(manifest=mutation), patch.dict(published, mutation), self.assertRaises(AssertionError):
+                        verify()
                 # A prior L0 and the new flush are both in the four-input set.
                 # Swapping their identities must still invalidate the barrier.
                 with patch.dict(prior['head'], l0=views[1:4]), patch.dict(
