@@ -53,7 +53,8 @@ def records(path, expected, *, interrupt=False):
                     'fixture_start', 'fixture_pin', 'oracle', 'feedback', 'dropped', 'cleanup_verified',
                     'ms140_fault_applied', 'ms140_fault_control', 'ms140_store_close', 'drain_result', 'drain_inventory',
                     'ms140_client_bags', 'slot_initial', 'start', 'ms140_store_open',
-                    'ms140_commit_clock', 'child_high_water', 'silo_teardown', 'silo_stop', 'silo_network_teardown')):
+                    'ms140_clock', 'ms140_commit_clock', 'child_high_water', 'silo_teardown',
+                    'silo_stop', 'silo_network_teardown')):
                 yield row
     require(complete and digest.hexdigest() == expected, 'incomplete trace or digest mismatch')
 
@@ -92,6 +93,21 @@ def results(state, value, q4, generation, size, *, bag=None):
     equal(data['rows'], size)
     require(0 < data['bytes'] <= 65536, 'live source bound')
     return data
+
+
+def check_clock(row):
+    equal(row['uncertainty_ms'], 100)
+    require(type(row['origin_ms']) is int and row['origin_ms'] > 0, 'invalid fixture clock origin')
+
+
+def check_age(started_ns, prior_ns, row):
+    # Registration, the age sample and the enclosing records use time.monotonic_ns().
+    # Its origin can differ from the fixture's CLOCK_MONOTONIC on Darwin.
+    age = row['age_ns']
+    require(type(started_ns) is int and type(age) is int and age >= 0, 'invalid lease clock')
+    sampled = started_ns + age
+    require(prior_ns <= sampled <= row['ns'] and row['ns'] - sampled < 100_000_000
+            and row['ns'] - started_ns < 60 * 10**9, 'expired or discontinuous client clock')
 
 
 def check_registration(expected, fixture, pin, spec):
@@ -136,6 +152,7 @@ class Replay:
         self.startup = self.awaiting = None
         self.previous = {}
         self.after = self.last_ns = 0
+        self.registered_ns = None
         self.startup_compacted = self.last_compacted = []
         self.inventory, self.checkpoints = {}, deque()
         self.rss = self.cpu = self.downtime = self.last_mutation = self.last_started = 0
@@ -334,12 +351,16 @@ class Replay:
             self.cold.append(value['elapsed_ns'])
             self.current()
 
-    def current(self):
+    def current(self, *, snapshot=False):
         if self.client:
+            prior = self.last_ns
             row = self.take('ms148_current')
             equal([row['sequence'], row['generation'], row['request']],
                   [self.state['sequence'], self.client, self.request])
-            require(0 <= row['age_ns'] < 60 * 10**9, 'expired client')
+            if snapshot:
+                # The producer records its registration start after the first Ack.
+                return prior, row
+            check_age(self.registered_ns, prior, row)
 
     def control(self, operation, result):
         prior = self.last_ns
@@ -356,18 +377,28 @@ class Replay:
               [boundary(self.state), snapshot, 0, False, len(self.bag)])
         self.control('ack', 'acked')
         self.observe('register' if snapshot else 'ack', 3 if snapshot else 1)
-        self.current()
+        return self.current(snapshot=snapshot)
 
     def register(self):
         require(self.arm != 'ordinary', 'unexpected client')
         if self.client:
+            require(5 * 10**9 <= self.last_ns - self.registered_ns < 55 * 10**9,
+                    'lease rotation outside the supervised interval')
             self.control('cancel', 'cancelled')
         else:
             self.written('grant')
         self.client += 1
-        equal(self.control('register', 'registered')['generation'], self.client)
-        self.delivery(True)
+        lower = self.last_ns
+        registration = len(self.wal)
+        response = self.control('register', 'registered')
+        equal(response['generation'], self.client)
+        prior, snapshot = self.delivery(True)
         row = self.take('ms148_registered')
+        started = row['started_ns']
+        require(type(started) is int and lower <= started <= response['ns'], 'invalid registration time')
+        self.wal[registration] = (started, response['ns'])
+        check_age(started, prior, snapshot)
+        self.registered_ns = started
         equal([row['generation'], row['stale_denied'], row['sequence']],
               [self.client, self.client - 1, self.state['sequence']])
 
@@ -832,6 +863,7 @@ class Replay:
 
     def reduce(self, expected):
         fixture = self.take('fixture_start')
+        check_clock(self.take('ms140_clock'))
         equal(self.take('ms140_store_open')['inventory'], {})
         equal(self.take('ms140_commit_clock')['enabled'], True)
         pin = self.take('fixture_pin')

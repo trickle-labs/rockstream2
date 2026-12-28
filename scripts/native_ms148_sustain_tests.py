@@ -140,7 +140,7 @@ def simulated_trace(arm='ordinary', directory=None, control=None):
         if seq > 1:
             wal()
         if control == 'manual' and seq == 4:
-            history.registered -= 31 * live.SECOND
+            run.advance = 31 * live.SECOND
         run.seq = seq
         run.state = model(seq)
         run.remaining -= 39 if seq == 1 else 4
@@ -264,11 +264,20 @@ def simulated_trace(arm='ordinary', directory=None, control=None):
                 recovery=dict(continuation='Normal', ready_tail=0), verified_remaining=8150 if control == 'timeout' else 8140)
     bucket.inventory = bucket.inventory_snapshot = inventory.copy
     history = live.History(run, args, directory, None, trace)
+    # Advance every observation together for the synthetic lease rotation.
+    run.advance = 0
+    monotonic = live.now
+
+    def clock():
+        return monotonic() + run.advance
+
     with redirect_stdout(trace), patch.object(live.time, 'sleep'), patch.object(
+            live, 'now', clock), patch.object(live.time, 'monotonic_ns', clock), patch.object(
             live, 'snapshot', return_value={('North',): 1, ('South',): 1}):
         record('fixture_start', fixture_id='fixture', revision='a' * 40, binary_sha256='c' * 64,
                image=live.proof.SILO_IMAGE, case='ms140', count=5,
                daemon_id=DEFAULT_DAEMON.split()[0], network_name='net')
+        record('ms140_clock', origin_ms=1_797_852_235_296, uncertainty_ms=100)
         record('ms140_store_open', inventory={})
         record('ms140_commit_clock', enabled=True)
         record('fixture_pin', source_revision='a' * 40, source_tree_sha256='b' * 64,
@@ -407,6 +416,43 @@ class TestSustain(unittest.TestCase):
         close = next(e for e in events if e['event'] == 'ms140_store_close')
         close['stats']['request_budget'].update(product=0, total=1)
         self.reject_rehashed(events, expected())
+
+    def test_continuous_lease_clock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data, _ = simulated_trace('lifecycle', directory)
+        rows = list(map(json.loads, data.splitlines()))
+        self.reject_rehashed([e for e in rows if e['event'] != 'ms140_clock'], expected('lifecycle'))
+        self.reject_rehashed(rows[:2] + rows[1:], expected('lifecycle'))
+        for key, value in (('origin_ms', 0), ('origin_ms', True), ('uncertainty_ms', 101)):
+            with self.subTest(field=key):
+                events = deepcopy(rows)
+                next(e for e in events if e['event'] == 'ms140_clock')[key] = value
+                self.reject_rehashed(events, expected('lifecycle'))
+        # Even consistent ages cannot put registration after its own WAL.
+        events = deepcopy(rows)
+        first = next(e for e in events if e['event'] == 'ms148_registered')
+        close = next(e for e in events if e['event'] == 'ms140_store_close')
+        registration = [m for m in close['mutations']
+                        if m['method'] == 'PUT' and '/wal/' in m['keys'][0]][2]
+        delay = registration['ended_ns'] + 1 - first['started_ns']
+        first['started_ns'] += delay
+        for row in events:
+            if row['event'] == 'ms148_current':
+                row['age_ns'] -= delay
+        self.reject_rehashed(events, expected('lifecycle'))
+        for kind in ('start', 'snapshot', 'restart', 'future'):
+            with self.subTest(kind=kind):
+                events = deepcopy(rows)
+                if kind == 'start':
+                    next(e for e in events if e['event'] == 'ms148_registered')['started_ns'] = 0
+                else:
+                    if kind == 'snapshot':
+                        current = next(e for e in events if e['event'] == 'ms148_current')
+                    else:
+                        resume = next(i for i, e in enumerate(events) if e.get('kind') == 'resume')
+                        current = next(e for e in events[resume:] if e['event'] == 'ms148_current')
+                    current['age_ns'] = current['age_ns'] + live.SECOND if kind == 'future' else 0
+                self.reject_rehashed(events, expected('lifecycle'))
 
     def test_late_wal(self):
         with tempfile.TemporaryDirectory() as directory:
