@@ -1255,10 +1255,21 @@ impl Authority {
             .admits_pending_extension(tail_len, snapshot_rows)
     }
 
+    pub(super) fn check_ms147_sequence(&self, rows: usize) -> Outcome<()> {
+        if self.format == super::NativeFormat::Ms147 {
+            self.budget
+                .as_ref()
+                .ok_or("missing MS-147 budget")?
+                .check_sequence_rows(rows)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn admit_ms147_ordinary_data(&self) -> Outcome<bool> {
         let Some(ledger) = &self.version_ledger else {
             return Ok(true);
         };
+        self.check_ms147_sequence(recovery_tail::ms147_data_rows())?;
         Ok(ledger
             .lock()
             .map_err(|_| "version ledger")?
@@ -1269,6 +1280,7 @@ impl Authority {
         let Some(ledger) = &self.version_ledger else {
             return Ok(true);
         };
+        self.check_ms147_sequence(1)?;
         Ok(ledger
             .lock()
             .map_err(|_| "version ledger")?
@@ -1445,7 +1457,7 @@ impl Authority {
     }
 
     pub async fn admit(&self) -> Outcome<()> {
-        self.admit_inner(false).await.map(|_| ())
+        self.admit_inner(None).await.map(|_| ())
     }
 
     pub fn terminal_wal(&self) -> Outcome<()> {
@@ -1455,11 +1467,25 @@ impl Authority {
             .terminal_wal()
     }
 
-    pub async fn admit_pending(&self) -> Outcome<bool> {
-        self.admit_inner(true).await
+    pub async fn admit_pending(&self, state: &State) -> Outcome<bool> {
+        let rows = if self.format == super::NativeFormat::Ms147 {
+            let snapshot = if state.pending() {
+                Some(
+                    state
+                        .pending_snapshot_count()
+                        .ok_or("missing build snapshot")?,
+                )
+            } else {
+                None
+            };
+            recovery_tail::ms147_pending_rows(state.source_rows(), snapshot)?
+        } else {
+            0
+        };
+        self.admit_inner(Some(rows)).await
     }
 
-    async fn admit_inner(&self, pending: bool) -> Outcome<bool> {
+    async fn admit_inner(&self, pending_rows: Option<usize>) -> Outcome<bool> {
         #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
         if std::env::var("ROCKSTREAM_NATIVE_FAULT").as_deref() == Ok("initial-admission") {
             return Err("initial WAL admission test refusal".into());
@@ -1484,8 +1510,8 @@ impl Authority {
             if last - replay >= 64 || last.checked_add(133).is_none() {
                 return Err("replay reserve".into());
             }
-            if pending {
-                let funded = b.refresh_pending(start, total.cost, last + 1, last - replay)?;
+            if let Some(rows) = pending_rows {
+                let funded = b.refresh_pending(start, total.cost, last + 1, last - replay, rows)?;
                 self.check()?;
                 return Ok(funded);
             }

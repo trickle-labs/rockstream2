@@ -809,6 +809,26 @@ impl IdLedger {
         })
     }
 
+    // INV-07. Only unused headroom above both horizons can fund the pending grant.
+    fn fund_pending_rows(&mut self, rows: usize, max: usize) -> Outcome<bool> {
+        let rows = u64::try_from(rows)?;
+        let floor = IdDemand::fresh(max)?
+            .mul(2)?
+            .sequence_rows
+            .max(self.successor.map_or(0, |s| s.sequence));
+        if self
+            .remaining
+            .sequence
+            .checked_sub(floor)
+            .is_none_or(|free| free < rows)
+        {
+            return Ok(false);
+        }
+        // Never add credit across renewals. Actual rows are debited once at commit.
+        self.spendable.sequence = self.spendable.sequence.max(rows);
+        Ok(true)
+    }
+
     fn reserve_successor(&mut self, demand: IdDemand) -> Option<()> {
         let successor = IdSpend {
             manifest: demand.manifest_revisions,
@@ -1250,6 +1270,13 @@ impl Budget {
         ids.take(IdCounter::WriterEpoch, 1)
             .and_then(|()| ids.take(IdCounter::CompactorEpoch, 1))
             .ok_or_else(|| "identifier reserve".into())
+    }
+
+    pub(super) fn check_sequence_rows(&self, rows: usize) -> Outcome<()> {
+        let ledger = self.ledger.lock().map_err(|_| "storage accounting")?;
+        let mut ids = ledger.ids.ok_or("missing identifier admission")?;
+        ids.take(IdCounter::SequenceRows, u64::try_from(rows)?)
+            .ok_or_else(|| "MS-147 sequence identifier reserve".into())
     }
 
     pub(super) fn reserve_sequence_rows(&self, rows: usize) -> Outcome<()> {
@@ -2222,8 +2249,8 @@ impl Budget {
                 .add(RECOVERY)
                 .and_then(|c| c.add(RECOVERY))
                 .ok_or("stock reserve")?;
+            use super::recovery_tail::MS147_ACKS as ACKS;
             use super::recovery_tail::{MS147_MAX_BATCH_ROWS, MS147_MAX_ORDINARY_DATA_VERSIONS};
-            const ACKS: usize = 3 * 2;
             const VERSIONS: usize =
                 super::state::MS147_SOURCE_ROWS + 1 + ACKS + MS147_MAX_ORDINARY_DATA_VERSIONS;
             // Low stage adds one more sequence row for the owner.
@@ -2302,8 +2329,9 @@ impl Budget {
         inventory: Cost,
         next: u64,
         replay: u64,
+        rows: usize,
     ) -> Outcome<bool> {
-        self.refresh_inner(before, inventory, Some(next), Some(replay))
+        self.refresh_inner(before, inventory, Some(next), Some((replay, rows)))
     }
 
     fn refresh_inner(
@@ -2311,7 +2339,7 @@ impl Budget {
         before: Cost,
         inventory: Cost,
         next: Option<u64>,
-        replay: Option<u64>,
+        pending: Option<(u64, usize)>,
     ) -> Outcome<bool> {
         let mut ledger = self.ledger.lock().map_err(|_| "storage accounting")?;
         let effective = ledger
@@ -2365,7 +2393,7 @@ impl Budget {
             return Err("storage pressure".into());
         }
         let online = super::online_prefix(&ledger.prefix);
-        if online && effective.pressure() && replay.is_none() {
+        if online && effective.pressure() && pending.is_none() {
             return Err("storage pressure".into());
         }
         if next.is_some() && ledger.prefix.starts_with("ms147-v1/") {
@@ -2374,13 +2402,16 @@ impl Budget {
             ids.take(IdCounter::WalId, 1)
                 .ok_or("MS-147 WAL identifier reserve")?;
         }
-        if let Some(replay) = replay {
+        if let Some((replay, rows)) = pending {
             if !online {
                 return Err("wrong budget profile".into());
             }
             let id = next.ok_or("missing pending slot")?;
             let max_batch_rows = super::recovery_tail::prefix_max_batch_rows(&ledger.prefix);
-            if !pending_fits(effective, replay, ledger.ids, max_batch_rows)? {
+            let mut ids = ledger.ids.ok_or("missing online identifiers")?;
+            if (rows != 0 && !ids.fund_pending_rows(rows, max_batch_rows)?)
+                || !pending_fits(effective, replay, Some(ids), max_batch_rows)?
+            {
                 // Cancellation only. No budget replenishment.
                 ledger.append = Append::Batch {
                     id,
@@ -2390,6 +2421,7 @@ impl Budget {
                 ledger.startup_complete = true;
                 return Ok(false);
             }
+            ledger.ids = Some(ids);
             ledger.work = Pool::new(BUILD_WORK.objects, BUILD_WORK.bytes);
             ledger.control = Pool::new(ONLINE_GC.objects, ONLINE_GC.bytes);
             ledger.append = Append::Batch {
@@ -2405,7 +2437,7 @@ impl Budget {
         }
         ledger.ordinary_spent = 0;
         ledger.startup_complete = true;
-        Ok(replay.is_some())
+        Ok(pending.is_some())
     }
 }
 
@@ -3156,6 +3188,55 @@ mod tests {
     }
 
     #[test]
+    fn ms148_pending_sequence_protects_both_successors_and_debits_once() -> Outcome<()> {
+        use super::super::recovery_tail::{MS147_MAX_BATCH_ROWS as MAX, ms147_pending_rows};
+        let fresh = IdDemand::fresh(MAX)?.mul(2)?.sequence_rows;
+        for (current, snapshot, demand) in [
+            (888, None, 1913),
+            (889, None, 1915),
+            (1024, None, 2185),
+            (992, Some(1024), 1289),
+        ] {
+            let rows = ms147_pending_rows(current, snapshot)?;
+            assert_eq!(rows, demand);
+            for installed in [0, fresh + 1] {
+                let floor = fresh.max(installed);
+                let mut ids = IdLedger::admitted(
+                    IdHighwater::new(0, 0, 0, 0, 0, 0, 0),
+                    IdDemand::low_stage(MAX, 3, 0)?,
+                )?;
+                ids.successor = Some(IdSpend {
+                    sequence: installed,
+                    ..IdSpend::default()
+                });
+                ids.spendable.sequence = 1186;
+                ids.remaining.sequence = floor + rows as u64 - 1;
+                assert!(!ids.fund_pending_rows(rows, MAX)?);
+                assert_eq!(ids.spendable.sequence, 1186);
+                ids.remaining.sequence += 1;
+                for _ in 0..2 {
+                    assert!(ids.fund_pending_rows(rows, MAX)?);
+                    assert!(pending_fits(Cost::default(), 56, Some(ids), MAX)?);
+                    assert_eq!(ids.spendable.sequence, rows as u64);
+                    assert_eq!(ids.remaining.sequence, floor + rows as u64);
+                }
+                let terminal = snapshot.unwrap_or(current) as u64 + 1;
+                for debit in [
+                    if snapshot.is_some() { 129 } else { terminal },
+                    terminal,
+                    6,
+                    129,
+                ] {
+                    ids.take(IdCounter::SequenceRows, debit).unwrap();
+                }
+                assert_eq!(ids.remaining.sequence, floor);
+                assert!(ids.take(IdCounter::SequenceRows, 1).is_none());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn ms148_pending_cancellation_cannot_spend_the_next_wal_twice() -> Outcome<()> {
         use super::super::recovery_tail::{Continuation::Low, MS147_MAX_BATCH_ROWS};
         // Low/1264 has 111 WAL IDs, of which 108 must survive for Low/1080.
@@ -3183,7 +3264,7 @@ mod tests {
             assert!(writer.charge(Some((&wal(1), 0))));
             writer.reserve_sequence_rows(1)?;
             assert!(writer.charge(Some((&wal(2), 216))));
-            assert!(!writer.refresh_pending(empty, empty, last + 3, 2)?);
+            assert!(!writer.refresh_pending(empty, empty, last + 3, 2, 1289)?);
             writer.reserve_sequence_rows(1025)?;
             assert!(writer.charge(Some((&wal(3), 84_736))));
             let next = writer.refresh(empty, empty, Some(last + 4));
@@ -7446,7 +7527,7 @@ mod online_tests {
             .clone()
             .activate_fresh(Cost::default(), 0, u64::MAX, 0)?;
         let zero = Cost::default();
-        assert!(b.refresh_pending(zero, zero, 57, 56)?);
+        assert!(b.refresh_pending(zero, zero, 57, 56, 0)?);
         assert!(b.charge(Some((
             "ms120-v1/test/wal/00000000000000000057.sst",
             MIB / 2
@@ -7607,14 +7688,14 @@ mod online_tests {
             objects: 26,
             bytes: 13 * MIB / 4 - 1,
         };
-        assert!(b.refresh_pending(Cost::default(), inventory, 57, 56)?);
+        assert!(b.refresh_pending(Cost::default(), inventory, 57, 56, 0)?);
         b.reserve_sequence_rows(1)?;
         assert!(b.charge(Some((
             "ms120-v1/test/wal/00000000000000000057.sst",
             MIB / 2
         ))));
         // Ambiguous WAL is still charged. Refuse extension, keep a terminal slot.
-        assert!(!b.refresh_pending(Cost::default(), inventory, 58, 57)?);
+        assert!(!b.refresh_pending(Cost::default(), inventory, 58, 57, 0)?);
         b.reserve_sequence_rows(1)?;
         assert!(b.charge(Some((
             "ms120-v1/test/wal/00000000000000000058.sst",
@@ -7687,7 +7768,7 @@ mod online_tests {
             }
             control.confirmed(20);
             let (total, _) = carry(&writer, prior)?;
-            assert!(!writer.refresh_pending(writer.before_list()?, total, 6, 0)?);
+            assert!(!writer.refresh_pending(writer.before_list()?, total, 6, 0, 0)?);
             writer.reserve_sequence_rows(1)?;
             assert!(writer.charge(Some((
                 "ms120-v1/online/wal/00000000000000000006.sst",
@@ -7732,7 +7813,7 @@ mod online_tests {
         writer.reserve_sequence_rows(4)?;
         let seed = stock_puts(&writer, &control, 1)?;
         assert_eq!(writer.ready_tail()?, 1080);
-        assert!(writer.refresh_pending(writer.before_list()?, seed, 3, 0)?);
+        assert!(writer.refresh_pending(writer.before_list()?, seed, 3, 0, 0)?);
         writer.reserve_sequence_rows(1)?;
         pending_puts(&writer, &control, 3)?;
         {
@@ -7819,7 +7900,7 @@ mod online_tests {
             (current.objects, ids.wal.0, ids.writer_epoch.0),
             (118, 7, 4)
         );
-        assert!(!resumed.refresh_pending(resumed.before_list()?, current, 8, 0)?);
+        assert!(!resumed.refresh_pending(resumed.before_list()?, current, 8, 0, 0)?);
         resumed.reserve_sequence_rows(1)?;
         assert!(resumed.charge(Some((
             "ms120-v1/online/wal/00000000000000000008.sst",
