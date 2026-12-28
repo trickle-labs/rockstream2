@@ -61,6 +61,7 @@ async fn inventory_with_snapshot(
 ) -> Outcome<Inventory> {
     let mut list = store.list(None);
     let mut total = Inventory::default();
+    let limit = recovery_tail::inventory_limit(path);
     let prefix = format!("{path}/");
     while let Some(item) = list.try_next().await? {
         let name = item
@@ -119,7 +120,7 @@ async fn inventory_with_snapshot(
             .bytes
             .checked_add(item.size)
             .ok_or("inventory overflow")?;
-        if total.cost.objects > inherited::MAX_OBJECTS || total.cost.bytes > 48 * 1024 * 1024 {
+        if total.cost.objects > limit.objects || total.cost.bytes > limit.bytes {
             return Err("recovery reserve".into());
         }
         if let Some(record) = snapshot.as_deref_mut() {
@@ -180,6 +181,10 @@ pub(super) fn writer_settings(ms110: bool, path: &str) -> Settings {
             c.worker_heartbeat_timeout = Duration::from_secs(8);
             if let Some(w) = &mut c.worker {
                 w.heartbeat_interval = Duration::from_secs(5);
+                if path.starts_with("ms147-v1/") {
+                    // Only new jobs are planned here. SlateDB resumes persisted ranges verbatim.
+                    w.max_subcompactions = 1;
+                }
             }
         }
     }
@@ -630,7 +635,7 @@ async fn prepare(
         epoch
     };
     let budget = if let Some(control) = budget {
-        let available = Budget::credits(total.cost, remaining);
+        let available = control.credits(total.cost, remaining);
         let required = Budget::minimum(files, drain, false).ok_or("invalid recovery suffix")?;
         let terminal = terminal_recovery(
             std::env::var("ROCKSTREAM_NATIVE_TERMINAL"),
@@ -2081,6 +2086,47 @@ mod tests {
                 format!("{path}/wal/{:020}.sst", mark + 1)
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn ms148_only_ms147_limits_new_jobs_to_one_subcompaction() {
+        for (path, ranges) in [("ms146-v1/test", 4), ("ms147-v1/test", 1)] {
+            let options = writer_settings(true, path).compactor_options.unwrap();
+            assert_eq!(options.max_concurrent_compactions, 1);
+            assert_eq!(options.worker.unwrap().max_subcompactions, ranges);
+        }
+    }
+
+    #[tokio::test]
+    async fn ms148_inventory_limits_are_profile_specific() -> Outcome<()> {
+        use object_store::{ObjectStoreExt, path::Path};
+
+        let body = bytes::Bytes::from(vec![0; 1 << 20]);
+        for (path, objects, bytes) in [
+            ("ms146-v1/test", 768, 48 << 20),
+            ("ms147-v1/test", 2_559, (256 << 20) - 1),
+        ] {
+            let store = InMemory::new();
+            let key = |id| Path::from(format!("{path}/wal/{id:020}.sst"));
+            let mut left = bytes;
+            for id in 1..=objects {
+                let n = body.len().min(left);
+                store.put(&key(id), body.slice(..n).into()).await?;
+                left -= n;
+            }
+            let cost = inventory(&store, path).await?.cost;
+            assert_eq!((cost.objects, cost.bytes), (objects, u64::try_from(bytes)?));
+            store.put(&key(objects), vec![0].into()).await?;
+            assert!(
+                matches!(inventory(&store, path).await, Err(e) if e.to_string() == "recovery reserve")
+            );
+            store.put(&key(objects), vec![].into()).await?;
+            store.put(&key(objects + 1), vec![].into()).await?;
+            assert!(
+                matches!(inventory(&store, path).await, Err(e) if e.to_string() == "recovery reserve")
+            );
+        }
         Ok(())
     }
 

@@ -69,11 +69,68 @@ const STOP: Cost = Cost {
     bytes: 48 * MIB,
 };
 
-// INV-07. Strictly below pressure leaves the ordinary work, six recoveries and two cleanup attempts.
-const HEADROOM: Cost = Cost {
-    objects: ORDINARY.objects + 6 * RECOVERY.objects + CLEANUP_RESERVE.objects,
-    bytes: ORDINARY.bytes + 6 * RECOVERY.bytes + CLEANUP_RESERVE.bytes,
+pub(super) const MS147_STOP: Cost = Cost {
+    objects: 2560,
+    bytes: 256 * MIB,
 };
+
+#[derive(Debug)]
+struct Limits {
+    stop: Cost,
+    pressure: Cost,
+    recovery: Cost,
+    ordinary: Cost,
+    open: Cost,
+    build: Cost,
+    drain: Cost,
+    gc: Cost,
+    calls: usize,
+}
+
+const LEGACY: Limits = Limits {
+    stop: STOP,
+    pressure: PRESSURE,
+    recovery: RECOVERY,
+    ordinary: ORDINARY,
+    open: OPEN_WORK,
+    build: BUILD_WORK,
+    drain: DRAIN_WORK,
+    gc: ONLINE_GC,
+    calls: 1024,
+};
+
+// INV-07. The ordinary and recovery object counts define persisted tail stages.
+const MS147_WORK: Cost = Cost {
+    objects: RECOVERY_WORK_PUTS,
+    bytes: 6 * MIB,
+};
+const MS147: Limits = Limits {
+    stop: MS147_STOP,
+    pressure: Cost {
+        objects: 1536,
+        bytes: 160 * MIB,
+    },
+    recovery: Cost {
+        bytes: 8 * MIB,
+        ..RECOVERY
+    },
+    ordinary: Cost {
+        bytes: 8 * MIB,
+        ..ORDINARY
+    },
+    open: MS147_WORK,
+    build: MS147_WORK,
+    drain: Cost {
+        objects: 12,
+        bytes: DRAIN.bytes,
+    },
+    gc: Cost {
+        objects: 4,
+        bytes: MIB,
+    },
+    calls: 4096,
+};
+
 const LOW_MANIFEST_ONLY_GAPS: u64 = 2;
 const LOW_REBASE_TAIL: u64 = (3 * RECOVERY.objects) as u64;
 const LOW_STOCK_ADMISSION_TAIL: u64 = STOCK_PUTS
@@ -96,16 +153,52 @@ const NORMAL_OPEN_TAIL: u64 = LOW_REOPEN_TAIL - ORDINARY.objects as u64;
 const NORMAL_66_TAIL: u64 = STOCK_PUTS + HIGH_DRAIN_ENTRY_TAIL;
 const NORMAL_64_TAIL: u64 = STOCK_PUTS + NORMAL_66_TAIL + ORDINARY.objects as u64;
 pub(super) const NORMAL_64_READY_TAIL: u64 = NORMAL_64_TAIL - RECOVERY.objects as u64;
-const HIGH_DRAIN_RESERVE: Cost = Cost {
-    objects: DRAIN.objects + 5 * RECOVERY.objects + ORDINARY.objects + CLEANUP_RESERVE.objects,
-    bytes: DRAIN.bytes + 5 * RECOVERY.bytes + ORDINARY.bytes + CLEANUP_RESERVE.bytes,
+impl Limits {
+    const fn headroom(&self) -> Cost {
+        Cost {
+            objects: self.ordinary.objects + 6 * self.recovery.objects + CLEANUP_RESERVE.objects,
+            bytes: self.ordinary.bytes + 6 * self.recovery.bytes + CLEANUP_RESERVE.bytes,
+        }
+    }
+
+    const fn high_drain(&self) -> Cost {
+        Cost {
+            objects: DRAIN.objects
+                + 5 * self.recovery.objects
+                + self.ordinary.objects
+                + CLEANUP_RESERVE.objects,
+            bytes: DRAIN.bytes
+                + 5 * self.recovery.bytes
+                + self.ordinary.bytes
+                + CLEANUP_RESERVE.bytes,
+        }
+    }
+
+    fn pool(&self, puts: Cost) -> Pool {
+        Pool {
+            calls: self.calls,
+            puts,
+        }
+    }
+}
+
+const _: () = {
+    assert!(STOCK_PUTS as usize == RECOVERY.objects);
+    assert!(ORDINARY_WORK_PUTS + CONTROL_PUTS + 1 == ORDINARY.objects);
+    assert!(PRESSURE.objects + LEGACY.headroom().objects <= STOP.objects);
+    assert!(PRESSURE.bytes + LEGACY.headroom().bytes <= STOP.bytes);
+    assert!(
+        MS147.pressure.objects + ORDINARY.objects + MS147.headroom().objects + 3 * RECOVERY.objects
+            <= MS147_STOP.objects
+    );
+    assert!(
+        MS147.pressure.bytes
+            + MS147.ordinary.bytes
+            + MS147.headroom().bytes
+            + 3 * MS147.recovery.bytes
+            <= MS147_STOP.bytes
+    );
 };
-const _: () = assert!(
-    PRESSURE.objects + HEADROOM.objects <= STOP.objects
-        && PRESSURE.bytes + HEADROOM.bytes <= STOP.bytes
-        && STOCK_PUTS as usize == RECOVERY.objects
-        && ORDINARY_WORK_PUTS + CONTROL_PUTS + 1 == ORDINARY.objects
-);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Cost {
@@ -809,6 +902,39 @@ impl IdLedger {
         })
     }
 
+    // INV-07. A stage allowance and surplus overlap. Neither is an additive credit.
+    fn fund_service(&mut self, fresh: IdDemand) {
+        let next = self.successor.unwrap_or_default();
+        let fund = |active: &mut u64, left: u64, floor: u64| {
+            *active = (*active).max(left.saturating_sub(floor));
+        };
+        fund(
+            &mut self.spendable.manifest,
+            self.remaining.manifest,
+            fresh.manifest_revisions.max(next.manifest),
+        );
+        fund(
+            &mut self.spendable.compactions,
+            self.remaining.compactions,
+            fresh.compactions_revisions.max(next.compactions),
+        );
+        fund(
+            &mut self.spendable.sorted_run,
+            self.remaining.sorted_run,
+            fresh.sorted_run_ids.max(next.sorted_run),
+        );
+        fund(
+            &mut self.spendable.wal,
+            self.remaining.wal,
+            fresh.wal_ids.max(next.wal),
+        );
+        fund(
+            &mut self.spendable.sequence,
+            self.remaining.sequence,
+            fresh.sequence_rows.max(next.sequence),
+        );
+    }
+
     // INV-07. Only unused headroom above both horizons can fund the pending grant.
     fn fund_pending_rows(&mut self, rows: usize, max: usize) -> Outcome<bool> {
         let rows = u64::try_from(rows)?;
@@ -928,15 +1054,19 @@ impl Cost {
         })
     }
 
-    fn fits(self, reserve: Cost, remaining: u64) -> bool {
+    fn fits(self, reserve: Cost, remaining: u64, stop: Cost) -> bool {
         u64::try_from(reserve.objects).is_ok_and(|n| n <= remaining)
             && self
                 .add(reserve)
-                .is_some_and(|bound| bound.objects < STOP.objects && bound.bytes < STOP.bytes)
+                .is_some_and(|bound| bound.objects < stop.objects && bound.bytes < stop.bytes)
+    }
+
+    fn below(self, limit: Cost) -> bool {
+        self.objects < limit.objects && self.bytes < limit.bytes
     }
 
     pub fn pressure(self) -> bool {
-        self.objects >= PRESSURE.objects || self.bytes >= PRESSURE.bytes
+        !self.below(PRESSURE)
     }
 }
 
@@ -947,13 +1077,6 @@ struct Pool {
 }
 
 impl Pool {
-    fn new(objects: usize, bytes: u64) -> Self {
-        Self {
-            calls: 1024,
-            puts: Cost { objects, bytes },
-        }
-    }
-
     fn take(&mut self, cost: Cost) -> Option<()> {
         self.calls = self.calls.checked_sub(1)?;
         self.puts = self.puts.sub(cost)?;
@@ -1140,6 +1263,7 @@ impl Ledger {
 
 #[derive(Debug, Clone)]
 pub(super) struct Budget {
+    limits: &'static Limits,
     ledger: Arc<Mutex<Ledger>>,
     control: bool,
 }
@@ -1288,11 +1412,17 @@ impl Budget {
     }
 
     pub fn new(path: &str) -> Self {
+        let limits = if path.starts_with("ms147-v1/") {
+            &MS147
+        } else {
+            &LEGACY
+        };
         Self {
+            limits,
             ledger: Arc::new(Mutex::new(Ledger {
                 prefix: format!("{path}/"),
-                work: Pool::new(0, 0),
-                control: Pool::new(0, 0),
+                work: limits.pool(Cost::default()),
+                control: limits.pool(Cost::default()),
                 append: Append::Closed,
                 terminal_wal: None,
                 attempts: 0,
@@ -1327,29 +1457,23 @@ impl Budget {
         Ok(())
     }
 
-    pub fn credits(inventory: Cost, remaining: u64) -> usize {
-        let Some(mut reserve) = ORDINARY.add(CLEANUP_RESERVE) else {
-            return 0;
-        };
-        for count in 0..6 {
-            let Some(next) = reserve.add(RECOVERY) else {
-                return count;
-            };
-            if !inventory.fits(next, remaining) {
-                return count;
-            }
-            reserve = next;
-        }
-        6
+    pub fn credits(&self, inventory: Cost, remaining: u64) -> usize {
+        self.recovery_credits(inventory, remaining, false)
     }
 
-    fn terminal_credits(inventory: Cost, remaining: u64) -> usize {
+    fn recovery_credits(&self, inventory: Cost, remaining: u64, terminal: bool) -> usize {
         let mut reserve = CLEANUP_RESERVE;
+        if !terminal {
+            let Some(ordinary) = reserve.add(self.limits.ordinary) else {
+                return 0;
+            };
+            reserve = ordinary;
+        }
         for count in 0..6 {
-            let Some(next) = reserve.add(RECOVERY) else {
+            let Some(next) = reserve.add(self.limits.recovery) else {
                 return count;
             };
-            if !inventory.fits(next, remaining) {
+            if !inventory.fits(next, remaining, self.limits.stop) {
                 return count;
             }
             reserve = next;
@@ -1463,6 +1587,7 @@ impl Budget {
     }
 
     fn low_successor_tail(
+        &self,
         inventory: Cost,
         remaining: u64,
         files: usize,
@@ -1473,7 +1598,7 @@ impl Budget {
         }
         let planned = Self::minimum(files, false, false)?.checked_sub(1)?;
         let update_id = remaining.checked_sub(1)?;
-        let grants = Self::credits(inventory, update_id);
+        let grants = self.credits(inventory, update_id);
         if grants < planned {
             return None;
         }
@@ -1607,13 +1732,13 @@ impl Budget {
         let Some(peak) = inventory.add(CLEANUP) else {
             return Err("recovery reserve".into());
         };
-        if peak.objects >= STOP.objects || peak.bytes >= STOP.bytes {
+        if peak.objects >= self.limits.stop.objects || peak.bytes >= self.limits.stop.bytes {
             return Err("recovery reserve".into());
         }
         let mut ledger = self.preflight()?;
         ledger.phase = Phase::Cleanup;
         ledger.cleanup_manifest_allowed = manifest_prune;
-        ledger.control = Pool::new(CLEANUP.objects, CLEANUP.bytes);
+        ledger.control = self.limits.pool(CLEANUP);
         Ok(())
     }
 
@@ -1888,7 +2013,8 @@ impl Budget {
         } else {
             Self::minimum(files, maintenance, terminal).ok_or("invalid recovery suffix")?
         };
-        let current = if maintenance { DRAIN } else { RECOVERY };
+        let limits = self.limits;
+        let current = if maintenance { DRAIN } else { limits.recovery };
         let low = continuation == super::recovery_tail::Continuation::Low && !terminal;
         let low_stock = low && !maintenance;
         let carried_tail = !maintenance && !terminal && successor_floor.is_some();
@@ -1902,16 +2028,18 @@ impl Budget {
             .checked_sub(u64::try_from(current.objects)?)
             .ok_or("successor reserve")?;
         let available = if terminal && maintenance {
-            Self::terminal_credits(after_current, remaining_after_current).saturating_add(1)
+            self.recovery_credits(after_current, remaining_after_current, true)
+                .saturating_add(1)
         } else if terminal {
-            Self::credits(inventory, remaining)
+            self.credits(inventory, remaining)
         } else {
-            Self::credits(after_current, remaining_after_current).saturating_add(1)
+            self.credits(after_current, remaining_after_current)
+                .saturating_add(1)
         };
         let successor_tail = if carried_tail {
             successor_floor
         } else if low_stock {
-            Self::low_successor_tail(inventory, remaining, files, terminal)
+            self.low_successor_tail(inventory, remaining, files, terminal)
         } else {
             Self::successor_tail_stage(
                 files,
@@ -2107,11 +2235,13 @@ impl Budget {
         // in the live ledger so a retry cannot spend the same slot twice.
         let future_attempts = required.checked_sub(1).ok_or("recovery reserve")?;
         let ready_recovery = future_attempts;
-        let attempts = RECOVERY
+        let attempts = limits
+            .recovery
             .objects
             .checked_mul(future_attempts)
             .ok_or("recovery reserve")?;
-        let bytes = RECOVERY
+        let bytes = limits
+            .recovery
             .bytes
             .checked_mul(u64::try_from(future_attempts)?)
             .ok_or("recovery reserve")?;
@@ -2125,19 +2255,19 @@ impl Budget {
             bytes: current
                 .bytes
                 .checked_add(bytes)
-                .and_then(|n| n.checked_add(ORDINARY.bytes))
+                .and_then(|n| n.checked_add(limits.ordinary.bytes))
                 .and_then(|n| n.checked_add(CLEANUP_RESERVE.bytes))
                 .ok_or("recovery reserve")?,
         };
         if !maintenance && !terminal && continuation != super::recovery_tail::Continuation::High {
             let downstream = match files {
                 63..=64 => Some(Cost {
-                    objects: HIGH_DRAIN_RESERVE.objects + 2 * RECOVERY.objects,
-                    bytes: HIGH_DRAIN_RESERVE.bytes + 2 * RECOVERY.bytes,
+                    objects: limits.high_drain().objects + 2 * limits.recovery.objects,
+                    bytes: limits.high_drain().bytes + 2 * limits.recovery.bytes,
                 }),
                 65..=66 => Some(Cost {
-                    objects: HIGH_DRAIN_RESERVE.objects + RECOVERY.objects,
-                    bytes: HIGH_DRAIN_RESERVE.bytes + RECOVERY.bytes,
+                    objects: limits.high_drain().objects + limits.recovery.objects,
+                    bytes: limits.high_drain().bytes + limits.recovery.bytes,
                 }),
                 _ => None,
             };
@@ -2146,12 +2276,12 @@ impl Budget {
                 reserve.bytes = reserve.bytes.max(downstream.bytes);
             }
         }
-        let admitted = available >= required && inventory.fits(reserve, remaining);
+        let admitted = available >= required && inventory.fits(reserve, remaining, limits.stop);
         let recovery_only = terminal
             && (if maintenance {
                 available
             } else {
-                Self::terminal_credits(inventory, remaining)
+                self.recovery_credits(inventory, remaining, true)
             }) >= required
             && inventory.fits(
                 Cost {
@@ -2167,6 +2297,7 @@ impl Budget {
                         .ok_or("recovery reserve")?,
                 },
                 remaining,
+                limits.stop,
             );
         if !admitted && !recovery_only {
             return Err("recovery reserve".into());
@@ -2197,19 +2328,29 @@ impl Budget {
             ledger.startup_complete = false;
             ledger.work = if super::online_prefix(&ledger.prefix) {
                 // Budget each partial startup even before the head is readable.
-                let cost = if maintenance { DRAIN_WORK } else { OPEN_WORK };
-                Pool::new(cost.objects, cost.bytes)
+                let cost = if maintenance {
+                    limits.drain
+                } else {
+                    limits.open
+                };
+                limits.pool(cost)
             } else {
-                Pool::new(RECOVERY_WORK_PUTS, 3 * MIB)
+                limits.pool(Cost {
+                    objects: RECOVERY_WORK_PUTS,
+                    bytes: 3 * MIB,
+                })
             };
             ledger.control = if super::online_prefix(&ledger.prefix) {
                 if maintenance {
-                    Pool::new(0, 0)
+                    limits.pool(Cost::default())
                 } else {
-                    Pool::new(ONLINE_GC.objects, ONLINE_GC.bytes)
+                    limits.pool(limits.gc)
                 }
             } else {
-                Pool::new(CONTROL_PUTS, MIB / 2)
+                limits.pool(Cost {
+                    objects: CONTROL_PUTS,
+                    bytes: MIB / 2,
+                })
             };
         }
         Ok(Self {
@@ -2233,11 +2374,15 @@ impl Budget {
             if files > 66 {
                 // First High owes six grants even where the older standalone guard checks five.
                 let reserve = match gap {
-                    0 => HIGH_DRAIN_RESERVE,
-                    1 => HIGH_DRAIN_RESERVE.sub(RECOVERY).ok_or("High reserve")?,
+                    0 => self.limits.high_drain(),
+                    1 => self
+                        .limits
+                        .high_drain()
+                        .sub(self.limits.recovery)
+                        .ok_or("High reserve")?,
                     _ => return Err("explicit recovery required".into()),
                 };
-                if !inventory.fits(reserve, u64::MAX) {
+                if !inventory.fits(reserve, u64::MAX, self.limits.stop) {
                     return Err("explicit recovery required".into());
                 }
             }
@@ -2245,9 +2390,11 @@ impl Budget {
         } else {
             // An ownerless stock fence and a complete stock round, including cancellation,
             // six possible Snapshot/Tail acknowledgements and the first data WAL.
-            let reserve = HEADROOM
-                .add(RECOVERY)
-                .and_then(|c| c.add(RECOVERY))
+            let reserve = self
+                .limits
+                .headroom()
+                .add(self.limits.recovery)
+                .and_then(|c| c.add(self.limits.recovery))
                 .ok_or("stock reserve")?;
             use super::recovery_tail::MS147_ACKS as ACKS;
             use super::recovery_tail::{MS147_MAX_BATCH_ROWS, MS147_MAX_ORDINARY_DATA_VERSIONS};
@@ -2255,7 +2402,10 @@ impl Budget {
                 super::state::MS147_SOURCE_ROWS + 1 + ACKS + MS147_MAX_ORDINARY_DATA_VERSIONS;
             // Low stage adds one more sequence row for the owner.
             const _: () = assert!(VERSIONS <= MS147_MAX_BATCH_ROWS);
-            if files > 62 || versions_left < VERSIONS || !inventory.fits(reserve, u64::MAX) {
+            if files > 62
+                || versions_left < VERSIONS
+                || !inventory.fits(reserve, u64::MAX, self.limits.stop)
+            {
                 return Err("explicit recovery required".into());
             }
             let stock = IdDemand::low_stage(MS147_MAX_BATCH_ROWS, 1, 0)?;
@@ -2342,6 +2492,7 @@ impl Budget {
         pending: Option<(u64, usize)>,
     ) -> Outcome<bool> {
         let mut ledger = self.ledger.lock().map_err(|_| "storage accounting")?;
+        let limits = self.limits;
         let effective = ledger
             .dispatched
             .sub(before)
@@ -2358,23 +2509,26 @@ impl Budget {
             .ready_tail
             .checked_add(ledger.ordinary_ids)
             .ok_or("successor reserve")?;
-        let future = Self::credits(effective, remaining);
+        let future = self.credits(effective, remaining);
         let required = ledger.ready_recovery;
         let reserve = Cost {
             objects: ORDINARY
                 .objects
                 .checked_add(
-                    RECOVERY
+                    limits
+                        .recovery
                         .objects
                         .checked_mul(future)
                         .ok_or("successor reserve")?,
                 )
                 .and_then(|n| n.checked_add(CLEANUP_RESERVE.objects))
                 .ok_or("successor reserve")?,
-            bytes: ORDINARY
+            bytes: limits
+                .ordinary
                 .bytes
                 .checked_add(
-                    RECOVERY
+                    limits
+                        .recovery
                         .bytes
                         .checked_mul(u64::try_from(future)?)
                         .ok_or("successor reserve")?,
@@ -2388,13 +2542,18 @@ impl Budget {
             || remaining < ledger.ready_tail
             || remaining < writable_ids
             || remaining < u64::try_from(reserve.objects)?
-            || !effective.fits(reserve, u64::MAX)
+            || !effective.fits(reserve, u64::MAX, limits.stop)
         {
             return Err("storage pressure".into());
         }
         let online = super::online_prefix(&ledger.prefix);
-        if online && effective.pressure() && pending.is_none() {
+        if online && !effective.below(limits.pressure) && pending.is_none() {
             return Err("storage pressure".into());
+        }
+        let max_batch_rows = super::recovery_tail::prefix_max_batch_rows(&ledger.prefix);
+        if ledger.prefix.starts_with("ms147-v1/") {
+            let ids = ledger.ids.as_mut().ok_or("missing online identifiers")?;
+            ids.fund_service(IdDemand::fresh(max_batch_rows)?.mul(2)?);
         }
         if next.is_some() && ledger.prefix.starts_with("ms147-v1/") {
             // Only the serialized owner can append. Probe both ID limits here and debit at dispatch.
@@ -2407,7 +2566,6 @@ impl Budget {
                 return Err("wrong budget profile".into());
             }
             let id = next.ok_or("missing pending slot")?;
-            let max_batch_rows = super::recovery_tail::prefix_max_batch_rows(&ledger.prefix);
             let mut ids = ledger.ids.ok_or("missing online identifiers")?;
             if (rows != 0 && !ids.fund_pending_rows(rows, max_batch_rows)?)
                 || !pending_fits(effective, replay, Some(ids), max_batch_rows)?
@@ -2422,16 +2580,22 @@ impl Budget {
                 return Ok(false);
             }
             ledger.ids = Some(ids);
-            ledger.work = Pool::new(BUILD_WORK.objects, BUILD_WORK.bytes);
-            ledger.control = Pool::new(ONLINE_GC.objects, ONLINE_GC.bytes);
+            ledger.work = limits.pool(limits.build);
+            ledger.control = limits.pool(limits.gc);
             ledger.append = Append::Batch {
                 id,
                 max_bytes: MIB / 2,
             };
             ledger.terminal_wal = Some(id.checked_add(1).ok_or("terminal WAL overflow")?);
         } else {
-            ledger.work = Pool::new(ORDINARY_WORK_PUTS, 3 * MIB);
-            ledger.control = Pool::new(CONTROL_PUTS, MIB);
+            ledger.work = limits.pool(Cost {
+                objects: ORDINARY_WORK_PUTS,
+                bytes: limits.ordinary.bytes - 2 * MIB,
+            });
+            ledger.control = limits.pool(Cost {
+                objects: CONTROL_PUTS,
+                bytes: MIB,
+            });
             ledger.append = next.map_or(Append::Closed, |id| Append::Batch { id, max_bytes: MIB });
             ledger.terminal_wal = None;
         }
@@ -2441,52 +2605,59 @@ impl Budget {
     }
 }
 
-// INV-07. Bound every prefix without deletion credit. A pending grant
-// includes both WAL slots. A stock open adds 25 work + 4 GC + 2 WAL,
-// a maintenance drain has no WAL. Include an interrupted terminal, two
-// interrupted opens, six maintenance attempts (including the Low
-// sentinel), cleanup and stock admission (7 grants). A successful drain
-// clears the suffix. Through 56 + pending + terminal + two failed opens
-// the next stock activation never enters the 63–64 higher reserve.
+// INV-07. Count interrupted opens, all six drains, terminal and cleanup
+// before dispatch, without assuming deletion or a successful checkpoint.
 fn pending_fits(
     effective: Cost,
     replay: u64,
     ids: Option<IdLedger>,
     max_batch_rows: usize,
 ) -> Outcome<bool> {
-    const OPEN: Cost = Cost {
-        objects: OPEN_WORK.objects + ONLINE_GC.objects + 2,
-        bytes: OPEN_WORK.bytes + ONLINE_GC.bytes + ONLINE_WAL,
+    let ms147 = max_batch_rows == super::recovery_tail::MS147_MAX_BATCH_ROWS;
+    let limits = if ms147 { &MS147 } else { &LEGACY };
+    let open = Cost {
+        objects: limits.open.objects + limits.gc.objects + 2,
+        bytes: limits.open.bytes + limits.gc.bytes + ONLINE_WAL,
     };
-    const GROWTH: Cost = Cost {
-        objects: BUILD_WORK.objects
-            + ONLINE_GC.objects
+    let growth = Cost {
+        objects: limits.build.objects
+            + limits.gc.objects
             + 2
-            + 3 * OPEN.objects
-            + 6 * DRAIN_WORK.objects
+            + 3 * open.objects
+            + 6 * limits.drain.objects
             + CLEANUP_RESERVE.objects
             + 1,
-        bytes: BUILD_WORK.bytes
-            + ONLINE_GC.bytes
+        bytes: limits.build.bytes
+            + limits.gc.bytes
             + 2 * ONLINE_WAL
-            + 3 * OPEN.bytes
-            + 6 * DRAIN_WORK.bytes
+            + 3 * open.bytes
+            + 6 * limits.drain.bytes
             + CLEANUP_RESERVE.bytes
             + ONLINE_WAL,
     };
-    let projected = effective.add(GROWTH).ok_or("pending storage overflow")?;
-    let stock = HEADROOM.add(RECOVERY).ok_or("stock reserve")?;
-    // The final LIST can also include every concurrent startup PUT.
+    let projected = effective.add(growth).ok_or("pending storage overflow")?;
+    let stock = limits
+        .headroom()
+        .add(limits.recovery)
+        .ok_or("stock reserve")?;
     let terminal = projected
         .add(Cost {
-            objects: 2 * OPEN.objects,
-            bytes: 2 * OPEN.bytes,
+            objects: 2 * open.objects,
+            bytes: 2 * open.bytes,
         })
         .ok_or("terminal reserve")?;
-    if replay > 56
-        || !projected.fits(stock, u64::MAX)
-        || terminal.pressure()
-        || !terminal.fits(HEADROOM, u64::MAX)
+    // Six changed Acks, one checkpoint and LIST overlap before ordinary data.
+    let turns = if ms147 { 8 } else { 0 };
+    let service = terminal
+        .add(Cost {
+            objects: turns * limits.ordinary.objects,
+            bytes: u64::try_from(turns)? * limits.ordinary.bytes,
+        })
+        .ok_or("service reserve")?;
+    if replay > if ms147 { 51 } else { 56 }
+        || !projected.fits(stock, u64::MAX, limits.stop)
+        || !service.below(limits.pressure)
+        || !terminal.fits(limits.headroom(), u64::MAX, limits.stop)
     {
         return Ok(false);
     }
@@ -2499,14 +2670,23 @@ fn pending_fits(
         return Ok(false);
     }
     for (counter, amount) in [
-        (IdCounter::WalId, 2),
+        (IdCounter::WalId, if ms147 { 9 } else { 2 }),
         (
             IdCounter::SequenceRows,
             u64::try_from(max)?.checked_add(1).ok_or("row reserve")?,
         ),
-        (IdCounter::ManifestRevision, 32 + 119),
-        (IdCounter::CompactionsRevision, 23 + 111),
-        (IdCounter::SortedRunId, 23 + 111),
+        (
+            IdCounter::ManifestRevision,
+            if ms147 { 58 + 8 * 119 } else { 32 + 119 },
+        ),
+        (
+            IdCounter::CompactionsRevision,
+            if ms147 { 54 + 8 * 111 } else { 23 + 111 },
+        ),
+        (
+            IdCounter::SortedRunId,
+            if ms147 { 54 + 8 * 111 } else { 23 + 111 },
+        ),
     ] {
         if ids.take(counter, amount).is_none() {
             return Ok(false);
@@ -3165,13 +3345,44 @@ mod tests {
             IdDemand::fresh(1_185)?,
         )?;
         let stock = Cost {
-            objects: 127,
-            bytes: 10_485_759,
+            objects: 1919,
+            bytes: 183 * MIB - 1,
         };
         budget.check_automatic(stock, 62, false, 0, 1_160)?;
         assert!(budget.check_automatic(stock, 62, false, 0, 1_159).is_err());
         assert!(budget.check_automatic(stock, 63, false, 0, 1_160).is_err());
-        for (files, gap, objects, bytes) in [(67, 0, 257, 19_398_655), (68, 1, 321, 23_592_959)] {
+        assert!(
+            budget
+                .check_automatic(
+                    Cost {
+                        objects: 1920,
+                        ..stock
+                    },
+                    62,
+                    false,
+                    0,
+                    1160
+                )
+                .is_err()
+        );
+        assert!(
+            budget
+                .check_automatic(
+                    Cost {
+                        bytes: 183 * MIB,
+                        ..stock
+                    },
+                    62,
+                    false,
+                    0,
+                    1160
+                )
+                .is_err()
+        );
+        for (files, gap, objects, bytes) in [
+            (67, 0, 2049, 407 * MIB / 2 - 1),
+            (68, 1, 2113, 423 * MIB / 2 - 1),
+        ] {
             let check = |objects, bytes| {
                 budget.check_automatic(Cost { objects, bytes }, files, true, gap, 0)
             };
@@ -3184,6 +3395,107 @@ mod tests {
                 .check_automatic(Cost::default(), 67, true, 2, 0)
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn ms148_pending_service_preserves_all_ordinary_grants() -> Outcome<()> {
+        use super::super::recovery_tail::MS147_MAX_BATCH_ROWS as MAX;
+        let prior = IdDemand::fresh(MAX)?.mul(2)?;
+        let mut ids = IdLedger::admitted(
+            IdHighwater::new(0, 0, 0, 0, 0, 0, 0),
+            IdDemand::low_for_tail(MAX, 200)?,
+        )?;
+        let effective = Cost {
+            objects: 134,
+            bytes: 28 * MIB - 1,
+        };
+        let fits = |cost, replay, ids| pending_fits(cost, replay, Some(ids), MAX);
+        // Low/200 with three remaining WALs used to admit Build, Cancel and just one Ack.
+        ids.take(IdCounter::WalId, 6).unwrap();
+        assert_eq!(ids.spendable.wal, 3);
+        ids.remaining.manifest = prior.manifest_revisions + 1010;
+        ids.remaining.compactions = prior.compactions_revisions + 942;
+        ids.remaining.sorted_run = prior.sorted_run_ids + 942;
+        ids.remaining.wal = 613;
+        ids.fund_service(prior);
+        assert!(!fits(effective, 51, ids)?);
+        ids.remaining.wal = 619;
+        ids.fund_service(prior);
+        let active = ids.spendable;
+        ids.fund_service(prior);
+        assert_eq!(ids.spendable, active);
+        assert!(fits(effective, 51, ids)?);
+        assert!(!fits(effective, 52, ids)?);
+        assert!(!fits(
+            Cost {
+                objects: 135,
+                ..effective
+            },
+            51,
+            ids
+        )?);
+        assert!(!fits(
+            Cost {
+                bytes: 28 * MIB,
+                ..effective
+            },
+            51,
+            ids
+        )?);
+        for (axis, n) in [
+            (IdCounter::WalId, 9),
+            (IdCounter::ManifestRevision, 1010),
+            (IdCounter::CompactionsRevision, 942),
+            (IdCounter::SortedRunId, 942),
+        ] {
+            let mut short = ids;
+            short.take(axis, 1).unwrap();
+            assert!(!fits(effective, 51, short)?);
+            let mut exact = ids;
+            exact.take(axis, n).unwrap();
+            exact.fund_service(prior);
+            assert!(exact.take(axis, 1).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ms148_fresh_service_uses_surplus_once() -> Outcome<()> {
+        let control = Budget::new("ms147-v1/test");
+        let zero = Cost::default();
+        let demand = IdDemand::fresh(1185)?;
+        assert_eq!(demand.wal_ids, 305);
+        let last = u64::MAX - 128 - 610 - 306;
+        control.attach_ids(IdHighwater::new(0, 0, 0, 0, 0, last, 0), demand)?;
+        let b = control.activate_fresh(zero, last, u64::MAX, 0)?;
+        let key = |n: u64| format!("ms147-v1/test/wal/{:020}.sst", last + n);
+        assert!(b.charge(Some((&key(1), 0))));
+        assert!(b.charge(Some((&key(2), 128))));
+        // Each confirmed object remains visible. Neither refresh nor an extra LIST refunds IDs.
+        b.confirmed(0);
+        b.confirmed(128);
+        for n in 3..=306 {
+            let inventory = Cost {
+                objects: n - 1,
+                bytes: (n as u64 - 2) * 128,
+            };
+            b.refresh(b.before_list()?, inventory, Some(last + n as u64))?;
+            assert!(b.charge(Some((&key(n as u64), 128))));
+            b.confirmed(128);
+        }
+        let visible = Cost {
+            objects: 306,
+            bytes: 305 * 128,
+        };
+        b.refresh(b.before_list()?, visible, None)?;
+        assert_eq!(
+            b.refresh(b.before_list()?, visible, Some(last + 307))
+                .unwrap_err()
+                .to_string(),
+            "MS-147 WAL identifier reserve"
+        );
+        assert_eq!(b.ledger.lock().unwrap().ids.unwrap().remaining.wal, 610);
         Ok(())
     }
 
@@ -3216,7 +3528,8 @@ mod tests {
                 ids.remaining.sequence += 1;
                 for _ in 0..2 {
                     assert!(ids.fund_pending_rows(rows, MAX)?);
-                    assert!(pending_fits(Cost::default(), 56, Some(ids), MAX)?);
+                    ids.fund_service(IdDemand::fresh(MAX)?.mul(2)?);
+                    assert!(pending_fits(Cost::default(), 51, Some(ids), MAX)?);
                     assert_eq!(ids.spendable.sequence, rows as u64);
                     assert_eq!(ids.remaining.sequence, floor + rows as u64);
                 }
@@ -4296,7 +4609,7 @@ mod tests {
             objects: 575,
             bytes: 0,
         };
-        assert_eq!(Budget::credits(inventory, u64::MAX), 1);
+        assert_eq!(Budget::new(PATH).credits(inventory, u64::MAX), 1);
         for terminal in [false, true] {
             assert!(
                 Budget::new(PATH)
@@ -4314,10 +4627,10 @@ mod tests {
                 objects: 767 - (128 + 64 * k),
                 bytes: 48 * MIB - 6 * MIB - 4 * u64::try_from(k).unwrap() * MIB - 1,
             };
-            assert_eq!(Budget::credits(exact, ids), k);
-            assert_eq!(Budget::credits(exact, ids - 1), k - 1);
+            assert_eq!(Budget::new(PATH).credits(exact, ids), k);
+            assert_eq!(Budget::new(PATH).credits(exact, ids - 1), k - 1);
             assert_eq!(
-                Budget::credits(
+                Budget::new(PATH).credits(
                     Cost {
                         objects: exact.objects + 1,
                         ..exact
@@ -4327,7 +4640,7 @@ mod tests {
                 k - 1
             );
             assert_eq!(
-                Budget::credits(
+                Budget::new(PATH).credits(
                     Cost {
                         bytes: exact.bytes + 1,
                         ..exact
@@ -4337,9 +4650,9 @@ mod tests {
                 k - 1
             );
         }
-        assert_eq!(Budget::credits(Cost::default(), u64::MAX), 6);
+        assert_eq!(Budget::new(PATH).credits(Cost::default(), u64::MAX), 6);
         assert_eq!(
-            Budget::credits(
+            Budget::new(PATH).credits(
                 Cost {
                     objects: usize::MAX,
                     bytes: 0
@@ -4349,7 +4662,7 @@ mod tests {
             0
         );
         assert_eq!(
-            Budget::credits(
+            Budget::new(PATH).credits(
                 Cost {
                     objects: 0,
                     bytes: u64::MAX
@@ -4882,7 +5195,7 @@ mod tests {
             let cumulative = retained.add(future).unwrap();
             assert_eq!(cumulative.objects, cumulative_objects);
             assert_eq!(cumulative.bytes, cumulative_bytes);
-            assert!(starting_inventory.fits(cumulative, u64::MAX));
+            assert!(starting_inventory.fits(cumulative, u64::MAX, STOP));
         }
         let high_to_low = Cost {
             objects: DRAIN.objects
@@ -4898,7 +5211,7 @@ mod tests {
         let cumulative = retained.add(high_to_low).unwrap();
         assert_eq!(cumulative.objects, 504);
         assert_eq!(cumulative.bytes, 28 * MIB);
-        assert!(starting_inventory.fits(cumulative, u64::MAX));
+        assert!(starting_inventory.fits(cumulative, u64::MAX, STOP));
 
         let mut remaining = HIGH_DRAIN_ENTRY_TAIL;
         // Cleanup is a separate refusal-only invocation. The admitted High
@@ -5250,12 +5563,12 @@ mod tests {
         let activate = |remaining| Budget::new(PATH).activate_fresh(empty, 64, remaining, 0);
         assert!(activate(1_262).is_err());
         let writer = activate(1_264).unwrap();
-        let credits = Budget::credits(empty, 1_264);
+        let credits = Budget::new(PATH).credits(empty, 1_264);
         assert!(writer.charge(Some((META, 1))));
         writer.confirmed(1);
         let before = writer.before_list().unwrap();
         assert!(writer.refresh(before, empty, None).is_ok());
-        assert!(Budget::credits(empty, 1_263) <= credits);
+        assert!(Budget::new(PATH).credits(empty, 1_263) <= credits);
     }
 
     #[test]
@@ -5413,7 +5726,7 @@ mod tests {
                 .refresh(first.before_list().unwrap(), first_ready, Some(67))
                 .is_ok()
         );
-        assert_eq!(Budget::credits(first_ready, 512), 6);
+        assert_eq!(Budget::new(PATH).credits(first_ready, 512), 6);
 
         let control = Budget::new(PATH);
         let second = control
@@ -5439,7 +5752,7 @@ mod tests {
                 .refresh(second.before_list().unwrap(), second_ready, Some(69))
                 .is_ok()
         );
-        assert_eq!(Budget::credits(second_ready, 448), 5);
+        assert_eq!(Budget::new(PATH).credits(second_ready, 448), 5);
     }
 
     #[test]
@@ -5466,6 +5779,7 @@ mod tests {
         assert!(writer.refresh(before, initial, Some(67)).is_ok());
 
         let control = Budget {
+            limits: writer.limits,
             ledger: writer.ledger.clone(),
             control: true,
         };
@@ -5701,7 +6015,7 @@ mod tests {
                 assert_eq!(spent.objects, 62 + appended);
                 let after = inventory.add(spent).unwrap();
                 let ids = 10_000 - u64::try_from(spent.objects).unwrap();
-                assert_eq!(Budget::credits(after, ids), 6);
+                assert_eq!(Budget::new(PATH).credits(after, ids), 6);
                 for files in [start + appended, start / 2] {
                     let retry = |terminal| {
                         Budget::new(PATH).activate(
@@ -5726,7 +6040,7 @@ mod tests {
             objects: 567,
             bytes: 0,
         };
-        assert_eq!(Budget::credits(high, u64::MAX), 1);
+        assert_eq!(Budget::new(PATH).credits(high, u64::MAX), 1);
         assert!(
             Budget::new(PATH)
                 .activate(high, 0, false, u64::MAX, 0, true)
@@ -5805,7 +6119,7 @@ mod tests {
             bytes: MIB / 2 + 119,
         };
         let remaining = 512 - 121;
-        assert!(Budget::credits(inventory, remaining) >= 1);
+        assert!(Budget::new(PATH).credits(inventory, remaining) >= 1);
         assert!(
             writer
                 .refresh(writer.before_list().unwrap(), inventory, None)
@@ -5834,19 +6148,19 @@ mod tests {
     fn post_low_drain_current_inclusive_tail_is_exact() {
         use super::super::recovery_tail::Continuation::Low;
         assert_eq!(
-            Budget::low_successor_tail(Cost::default(), 513, 0, false),
+            Budget::new(PATH).low_successor_tail(Cost::default(), 513, 0, false),
             Some(512)
         );
         assert_eq!(
-            Budget::low_successor_tail(Cost::default(), 512, 0, false),
+            Budget::new(PATH).low_successor_tail(Cost::default(), 512, 0, false),
             None
         );
         assert_eq!(
-            Budget::low_successor_tail(Cost::default(), 256, 0, false),
+            Budget::new(PATH).low_successor_tail(Cost::default(), 256, 0, false),
             None
         );
         assert_eq!(
-            Budget::low_successor_tail(Cost::default(), 257, 0, false),
+            Budget::new(PATH).low_successor_tail(Cost::default(), 257, 0, false),
             None
         );
         assert!(
@@ -6561,8 +6875,8 @@ mod tests {
         writer
             .refresh(writer.before_list().unwrap(), after, Some(68))
             .unwrap();
-        assert_eq!(Budget::credits(after, 511), 5);
-        assert_eq!(Budget::credits(after, 512), 6);
+        assert_eq!(Budget::new(PATH).credits(after, 511), 5);
+        assert_eq!(Budget::new(PATH).credits(after, 512), 6);
         assert!(
             Budget::new(PATH)
                 .activate_stage(after, 68, false, 511, 1, false, Low)

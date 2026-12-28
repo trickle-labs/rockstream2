@@ -175,18 +175,18 @@ const BUILD: Control = Control::Build(1, 0, SourceEnd(1));
 
 #[tokio::test]
 async fn exact_build_wrong_epoch_proof_and_drop_boundaries() -> Outcome<()> {
-    for (left, controls) in [(2_693, 0), (2_694, 0), (2_694, 1)] {
+    for (left, controls) in [(2_828, 0), (2_829, 0), (2_829, 1)] {
         let (a, store, mut s, _) = seed(PATH, false).await?;
         leave(&a, left)?;
         assert!(matches!(s.decide(BUILD, a.epoch), Decision::Start));
         assert!(!s.awaiting_retirement(subscription::now()?));
-        assert_eq!(a.admit_ms147_build(1024)?, left == 2_694);
-        if left == 2_693 {
+        assert_eq!(a.admit_ms147_build(1024)?, left == 2_829);
+        if left == 2_828 {
             refused(&a, &mut s, BUILD).await?;
             assert!(a.admit_pending(&s).await?);
         } else {
             assert_eq!(command(&a, &mut s, BUILD).await?["status"], "pending");
-            assert_eq!(a.ms148_ledger().remaining(), 1_669);
+            assert_eq!(a.ms148_ledger().remaining(), 1_804);
             let activate = Control::Activate(1, SourceEnd(1));
             assert!(s.run_step(a.epoch + 1, true)?);
             refused(&a, &mut s, activate).await?;
@@ -195,7 +195,7 @@ async fn exact_build_wrong_epoch_proof_and_drop_boundaries() -> Outcome<()> {
                 "verified"
             );
             assert_eq!(command(&a, &mut s, activate).await?["status"], "active");
-            assert_eq!(a.ms148_ledger().remaining(), 644);
+            assert_eq!(a.ms148_ledger().remaining(), 779);
             leave(&a, controls)?;
             let drop = Control::Drop(2, 1, SourceEnd(1));
             assert!(matches!(s.decide(drop, a.epoch), Decision::Finish));
@@ -247,7 +247,7 @@ async fn direct_offer_refuses_before_commit_one_short() -> Outcome<()> {
 
 #[tokio::test]
 async fn pending_recovery_guard_requires_full_extension_or_cancels() -> Outcome<()> {
-    for (tail, exact) in [(0, 1_669), (4, 1_153)] {
+    for (tail, exact) in [(0, 1_804), (4, 1_288)] {
         for short in [false, true] {
             let (a, store, mut s, mut engine) = seed(PATH, false).await?;
             assert_eq!(command(&a, &mut s, BUILD).await?["status"], "pending");
@@ -277,12 +277,13 @@ async fn pending_recovery_guard_requires_full_extension_or_cancels() -> Outcome<
                 if tail == 4 {
                     update(&a, &mut s, &mut engine, tail).await?;
                     check_wal(&store, 1_028, 0, 1_024).await?;
-                    assert_eq!(a.ms148_ledger().remaining(), 125);
+                    assert_eq!(a.ms148_ledger().remaining(), 260);
+                    assert!(a.admit_ms147_ordinary_data()?);
                     assert_eq!(s.cut, SourceEnd(6));
                 } else {
                     command(&a, &mut s, Control::Cancel(1)).await?;
                     check_wal(&store, 1_025, 0, 1_024).await?;
-                    assert_eq!(a.ms148_ledger().remaining(), 644);
+                    assert_eq!(a.ms148_ledger().remaining(), 779);
                 }
             }
             assert_eq!(s.status()["status"], "cancelled");
@@ -322,7 +323,7 @@ async fn startup_expiry_rechecks_ordinary_admission_after_reserved_cancellation(
         crate::native::expire_before_ready(&a, &mut s).await?;
         assert!(s.pending());
         if pressure {
-            for id in 0..256 {
+            for id in 0..1536 {
                 let key = Path::from(format!("{PATH}/compacted/{id:026}.sst"));
                 store.put(&key, vec![0].into()).await?;
             }
@@ -344,7 +345,7 @@ async fn startup_expiry_rechecks_ordinary_admission_after_reserved_cancellation(
 #[tokio::test]
 async fn physical_inventory_can_refuse_a_funded_build() -> Outcome<()> {
     use object_store::{ObjectStoreExt, path::Path};
-    for objects in [26, 27] {
+    for objects in [26, 27, 31, 134, 135] {
         let (a, store, mut s, _) = seed(PATH, false).await?;
         // Unreferenced placeholders affect inventory only, never the selected manifest.
         let initial = a.stats(&s).await?["objects"].as_u64().unwrap();
@@ -356,7 +357,7 @@ async fn physical_inventory_can_refuse_a_funded_build() -> Outcome<()> {
         assert!(matches!(s.decide(BUILD, a.epoch), Decision::Start));
         assert!(!s.awaiting_retirement(subscription::now()?));
         assert!(a.admit_ms147_build(1_024)?);
-        if objects == 27 {
+        if objects == 135 {
             refused(&a, &mut s, BUILD).await?;
             assert!(!a.admit_pending(&s).await?);
         } else {
@@ -406,21 +407,85 @@ async fn tick_then_sealed_view_blocks_rebuild_until_subscriber_retires() -> Outc
     close_full_l0(&a).await
 }
 
+async fn snapshot_ends(a: &Authority, s: &mut State) -> Outcome<Vec<String>> {
+    let mut ends = Vec::new();
+    for i in 0..3 {
+        subscription::request(a, s, &format!("grant {i} 1 1")).await?;
+        let reply = subscription::request(a, s, &format!("sub {i} 0 1 register")).await?;
+        ends.push(super::delivery::pull_end(
+            s,
+            i,
+            reply["token"].as_str().ok_or("snapshot")?,
+        )?);
+    }
+    Ok(ends)
+}
+
+#[tokio::test]
+async fn lag_three_funds_three_snapshot_acks_three_tail_acks_and_next_data() -> Outcome<()> {
+    let (a, store, mut s, mut engine) = seed_with_compaction(PATH, false, true).await?;
+    let ends = snapshot_ends(&a, &mut s).await?;
+    let mut turns = subscription::Turns::default();
+    leave(&a, 2_829)?;
+    assert_eq!(command(&a, &mut s, BUILD).await?["status"], "pending");
+    let revision = s.delivery_revision();
+    for (i, end) in ends.iter().enumerate() {
+        let ack = format!("sub {i} 1 2 ack {end}");
+        assert_eq!(turns.handle(&a, &mut s, &ack).await?["status"], "pending");
+    }
+    assert_eq!(s.delivery_revision(), revision);
+    for n in 0..3 {
+        assert!(turns.before_input(&a, &mut s).await?);
+        assert!(a.admit_pending(&s).await?);
+        assert!(a.admit_ms147_pending_extension(n, 1_024)?);
+        update(&a, &mut s, &mut engine, n).await?;
+    }
+    assert_eq!(s.pending_tail_len(), Some(3));
+    assert_eq!(a.ms148_ledger().remaining(), 1_804 - 3 * 4);
+    assert!(!turns.before_input(&a, &mut s).await?);
+    assert_eq!(s.status()["reason"], "capacity");
+    assert_eq!(s.delivery_revision(), revision + 3);
+    assert_eq!(a.ms148_ledger().remaining(), 764);
+    for (i, end) in ends.iter().enumerate() {
+        let ack = format!("sub {i} 1 2 ack {end}");
+        assert_eq!(turns.handle(&a, &mut s, &ack).await?["status"], "acked");
+    }
+    assert_eq!(s.delivery_revision(), revision + 3);
+    assert_eq!(a.ms148_ledger().remaining(), 764);
+    for (i, snapshot) in ends.iter().enumerate() {
+        assert!(s.lag_three(i, subscription::now()?)?);
+        let end = super::delivery::pull_end(&mut s, i, snapshot)?;
+        let ack = format!("sub {i} 1 3 ack {end}");
+        assert_eq!(turns.handle(&a, &mut s, &ack).await?["status"], "acked");
+        assert!(!s.lag_three(i, subscription::now()?)?);
+    }
+    assert_eq!(s.delivery_revision(), revision + 6);
+    assert_eq!(a.ms148_ledger().remaining(), 761);
+    assert!(turns.before_input(&a, &mut s).await?);
+    assert!(a.admit_ms147_ordinary_data()?);
+    subscription::barrier(&a).await?;
+    update(&a, &mut s, &mut engine, 3).await?;
+    checkpoint(&a.db).await?;
+    assert_eq!(s.cut, SourceEnd(5));
+    let expected: Vec<_> = (0..3)
+        .map(|i| json!([format!("R{i:031}"), 1, "2"]))
+        .collect();
+    assert_eq!(s.read("sales")["rows"], json!(expected));
+    assert_eq!(a.ms148_ledger().remaining(), 757);
+    for i in 0..3 {
+        assert!(s.lag_three(i, subscription::now()?)?);
+    }
+    bounded("close", a.close()).await?;
+    recovery_tail::verify(store, PATH, &a.db.manifest()).await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn cold_ack_precedes_input_even_when_queued_hint_was_lost() -> Outcome<()> {
     use std::time::{Duration, Instant};
     for crash_lag in [2, 3] {
         let (a, store, mut s, mut engine) = seed_with_compaction(PATH, false, true).await?;
-        let mut ends = Vec::new();
-        for i in 0..3 {
-            subscription::request(&a, &mut s, &format!("grant {i} 1 1")).await?;
-            let reply = subscription::request(&a, &mut s, &format!("sub {i} 0 1 register")).await?;
-            ends.push(super::delivery::pull_end(
-                &mut s,
-                i,
-                reply["token"].as_str().ok_or("snapshot")?,
-            )?);
-        }
+        let ends = snapshot_ends(&a, &mut s).await?;
         let first = format!("sub 0 1 2 ack {}", ends[0]);
         let lost = format!("sub 1 1 2 ack {}", ends[1]);
         assert_eq!(

@@ -3,6 +3,7 @@
 use super::{
     Outcome, Row, State,
     counters::Counters,
+    recovery_budget::{Cost, MS147_STOP},
     state::{MAX_OVERLAP_HEAD, MAX_ROWS, MAX_TX_CHANGES, amount},
 };
 use futures_util::TryStreamExt;
@@ -16,8 +17,12 @@ use std::{
 
 const ORDINARY: usize = 64;
 const MAX_IN_FLIGHT: usize = ORDINARY + 4;
-const MAX_OBJECTS: usize = 768;
-const MAX_BYTES: u64 = 48 << 20;
+const VERIFY_BYTES: u64 = 48 << 20;
+const LEGACY_INVENTORY: Cost = Cost {
+    objects: 768,
+    bytes: 48 << 20,
+};
+
 const MAX_WAL_BYTES: u64 = 1 << 20;
 // Three external indexed maps, the head, catalog and owner.
 pub(super) const MAX_BATCH_ROWS: usize = 3 * MAX_ROWS + 3;
@@ -49,6 +54,18 @@ pub(super) fn ms147_pending_rows(current: usize, snapshot: Option<usize>) -> Out
         .checked_add(terminal)
         .and_then(|n| n.checked_add(MS147_ACKS + data))
         .ok_or_else(|| "pending sequence reserve".into())
+}
+
+// Historical scans include the ceiling. MS-147 must stop strictly below it.
+pub(super) fn inventory_limit(path: &str) -> Cost {
+    if installation_suffix(path, "ms147-v1/") {
+        Cost {
+            objects: MS147_STOP.objects - 1,
+            bytes: MS147_STOP.bytes - 1,
+        }
+    } else {
+        LEGACY_INVENTORY
+    }
 }
 
 pub(super) fn prefix_max_batch_rows(prefix: &str) -> usize {
@@ -91,7 +108,7 @@ const MAX_BINDING_VALIDATE_WORK: usize = 256 * MAX_BINDING_COMPARE_STEPS * 48 + 
 
 // A drain may retain obsolete keys and multiple versions of each live key.
 // Bound their aggregate independently of the current image.
-const MAX_VERSIONS: usize = MAX_BATCH_ROWS * MAX_OBJECTS;
+const MAX_VERSIONS: usize = MAX_BATCH_ROWS * LEGACY_INVENTORY.objects;
 // A (key, sequence, flag) entry including its key and B-tree slack
 // fits 256 bytes. Reserve 2 MiB inside online recovery workspace.
 pub(super) const ONLINE_VERSIONS: usize = 8192;
@@ -1475,13 +1492,13 @@ pub(super) async fn verify_drain_with_work(
     mut work: Option<&mut Counters>,
 ) -> Outcome<()> {
     identity(path, manifest)?;
-    let mut remaining = MAX_BYTES;
+    let mut remaining = VERIFY_BYTES;
     let Selected { epoch, batch, .. } = selected(
         store,
         path,
         manifest,
         &mut remaining,
-        MAX_OBJECTS,
+        inventory_limit(path).objects,
         Some(expected),
         &mut work,
     )
@@ -1550,15 +1567,8 @@ impl ProfileVersionLedger {
         let b_puts = source_rows
             .checked_add(1)
             .ok_or("MS-147 build version overflow")?;
-        let tails = 4usize
-            .checked_mul(MS147_MAX_ORDINARY_DATA_VERSIONS)
-            .ok_or("MS-147 build version overflow")?;
-        let inline_cancel = source_rows
-            .checked_add(MS147_MAX_ORDINARY_DATA_VERSIONS)
-            .ok_or("MS-147 build version overflow")?;
         b_puts
-            .checked_add(tails)
-            .and_then(|n| n.checked_add(inline_cancel))
+            .checked_add(Self::pending_extension_versions(0, source_rows)?)
             .ok_or_else(|| "MS-147 build version overflow".into())
     }
 
@@ -1566,15 +1576,17 @@ impl ProfileVersionLedger {
         tail_len: usize,
         snapshot_rows: usize,
     ) -> Outcome<usize> {
-        let remaining_tails = 4usize.saturating_sub(tail_len);
+        let remaining_tails = 4usize.checked_sub(tail_len).ok_or("MS-147 pending tail")?;
         let tail_versions = remaining_tails
             .checked_mul(MS147_MAX_ORDINARY_DATA_VERSIONS)
             .ok_or("MS-147 pending version overflow")?;
         let inline_cancel = snapshot_rows
             .checked_add(MS147_MAX_ORDINARY_DATA_VERSIONS)
             .ok_or("MS-147 pending version overflow")?;
+        // INV-07: even an inline cancellation must leave six changed Acks and the first data grant.
         tail_versions
             .checked_add(inline_cancel)
+            .and_then(|n| n.checked_add(MS147_ACKS + MS147_MAX_ORDINARY_DATA_VERSIONS))
             .ok_or_else(|| "MS-147 pending version overflow".into())
     }
 
@@ -1652,7 +1664,7 @@ async fn verify_inner(
     let prefix = Path::from(format!("{path}/wal"));
     let mut list = store.list(Some(&prefix));
     let mut files = Vec::new();
-    let mut tables_left = MAX_OBJECTS;
+    let mut tables_left = inventory_limit(path).objects;
     let mut boundary_fence = false;
     while let Some(item) = list.try_next().await? {
         tables_left = tables_left.checked_sub(1).ok_or("recovery object count")?;
@@ -1690,7 +1702,7 @@ async fn verify_inner(
     }
     let writer = Epoch(manifest.writer_epoch());
     writer.0.checked_add(1).ok_or("writer epoch exhausted")?;
-    let mut remaining = MAX_BYTES;
+    let mut remaining = VERIFY_BYTES;
     let Selected {
         mut epoch,
         mut continuation,
@@ -1901,6 +1913,23 @@ pub(super) mod tests {
     };
 
     const PATH: &str = "ms110-v3/test";
+
+    #[tokio::test]
+    async fn ms148_selected_and_wal_share_one_fetch_allowance() -> Outcome<()> {
+        let store = InMemory::new();
+        let key = Path::from("ms147-v1/test/compacted/00000000000000000000000001.sst");
+        store.put(&key, vec![0; 2 << 20].into()).await?;
+        let mut left = VERIFY_BYTES;
+        for _ in 0..24 {
+            fetch(&store, &key, None, &mut left, &mut None).await?;
+        }
+        assert_eq!(left, 0);
+        let wal = Path::from("ms147-v1/test/wal/00000000000000000001.sst");
+        store.put(&wal, vec![0].into()).await?;
+        let result = fetch(&store, &wal, Some(1), &mut left, &mut None).await;
+        assert!(matches!(result, Err(e) if e.to_string() == "recovery bytes"));
+        Ok(())
+    }
 
     fn charge_ms147_selected_pass(counters: &mut Counters) -> Outcome<usize> {
         let format = super::super::NativeFormat::Ms147;

@@ -267,8 +267,8 @@ async fn updates(
     let seq = a.db.snapshot()?.seq();
     let versions = a.ms148_ledger().remaining();
     assert!(a.admit_ms147_ordinary_data()?);
-    let error = subscription::barrier(a).await.unwrap_err();
-    assert_eq!(error.to_string(), "MS-147 WAL identifier reserve");
+    // The next WAL now comes from headroom above the protected successor.
+    subscription::barrier(a).await?;
     assert_eq!(a.db.snapshot()?.seq(), seq);
     assert_eq!(a.ms148_ledger().remaining(), versions);
     a.check()
@@ -645,7 +645,7 @@ async fn history(store: Arc<InMemory>, pending: bool, overlap: bool) -> Outcome<
     );
     // The initial and final stock invocations retain the inventory.
     // The intervening drain verifies without a heartbeat wait.
-    let capture = 768 * 1024;
+    let capture = 2560 * 1024;
     assert_eq!(verified - second, fixed + selected + capture);
     eprintln!(
         "selected={} drained_restore={} writable_restore={}",
@@ -686,7 +686,7 @@ async fn history(store: Arc<InMemory>, pending: bool, overlap: bool) -> Outcome<
     recover(&a, &mut s).await?;
     eprintln!("objects={objects} recovered={}", s.status());
     if s.pending() {
-        assert!(pending && objects <= 26);
+        assert!(pending && objects <= 134);
         assert!(a.admit_pending(&s).await? && a.admit_ms147_pending_extension(1, 1024)?);
     } else {
         if pending {

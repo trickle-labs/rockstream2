@@ -1371,19 +1371,41 @@ async fn ms147_version_ledger_surviving_heads_and_budget_accounting() -> Outcome
 
     // 1. ProfileVersionLedger production admission formulas & boundaries.
     use recovery_tail::ProfileVersionLedger;
-    assert_eq!(ProfileVersionLedger::build_cycle_versions(1_024)?, 2_694);
-    assert_eq!(
-        ProfileVersionLedger::pending_extension_versions(0, 1_024)?,
-        4 * 129 + 1_153
-    );
-    assert_eq!(
-        ProfileVersionLedger::pending_extension_versions(4, 1_024)?,
-        1_153
-    );
+    // Preserve the historical debit boundaries and exercise the funded continuation separately.
+    for (charge, projected) in [
+        (2_694, ProfileVersionLedger::build_cycle_versions(1_024)?),
+        (
+            1_669,
+            ProfileVersionLedger::pending_extension_versions(0, 1_024)?,
+        ),
+        (
+            1_153,
+            ProfileVersionLedger::pending_extension_versions(4, 1_024)?,
+        ),
+    ] {
+        let mut exact = ProfileVersionLedger::from_verified(charge)?;
+        exact.reserve(charge)?;
+        assert_eq!(exact.remaining(), 0);
+        let mut short = ProfileVersionLedger::from_verified(charge - 1)?;
+        assert!(short.reserve(charge).is_err());
+        assert_eq!(short.remaining(), charge - 1);
+        let mut funded = ProfileVersionLedger::from_verified(projected)?;
+        funded.reserve(charge)?;
+        for _ in 0..6 {
+            assert!(funded.admits_control());
+            funded.reserve(1)?;
+        }
+        assert!(funded.admits_ordinary_data());
+        funded.reserve(129)?;
+        assert_eq!(funded.remaining(), 0);
+    }
+    assert!(ProfileVersionLedger::build_cycle_versions(usize::MAX).is_err());
+    assert!(ProfileVersionLedger::pending_extension_versions(4, usize::MAX - 129).is_err());
+    assert!(ProfileVersionLedger::pending_extension_versions(5, 1_024).is_err());
     assert!(ProfileVersionLedger::from_verified(8_193).is_err());
 
     let mut ledger = ProfileVersionLedger::from_verified(8_192)?;
-    // Seed 1,090 non-owner rows -> 7,102 left -> 2 cycles (2 * 2,694 = 5,388) admitted, 3rd refused.
+    // Recheck the original two-cycle history against the larger admission reserve.
     ledger.reserve(1_090)?;
     assert!(ledger.admits_build(1_024)?);
     ledger.reserve(2_694)?;
@@ -1400,8 +1422,20 @@ async fn ms147_version_ledger_surviving_heads_and_budget_accounting() -> Outcome
     assert!(!ProfileVersionLedger::from_verified(128)?.admits_ordinary_data());
     assert!(ProfileVersionLedger::from_verified(1)?.admits_control());
     assert!(!ProfileVersionLedger::from_verified(0)?.admits_control());
-    assert!(ProfileVersionLedger::from_verified(1_153)?.admits_pending_extension(4, 1_024)?);
-    assert!(!ProfileVersionLedger::from_verified(1_152)?.admits_pending_extension(4, 1_024)?);
+    for left in [2_693, 2_694, 2_828, 2_829] {
+        assert_eq!(
+            ProfileVersionLedger::from_verified(left)?.admits_build(1_024)?,
+            left == 2_829
+        );
+    }
+    for (tail, old, exact) in [(0, 1_669, 1_804), (4, 1_153, 1_288)] {
+        for left in [old - 1, old, exact - 1, exact] {
+            assert_eq!(
+                ProfileVersionLedger::from_verified(left)?.admits_pending_extension(tail, 1_024)?,
+                left == exact
+            );
+        }
+    }
 
     // 2. Prefix batch-row parameterization keeps Legacy/Ms146 at 771 and Ms147 at 1,185.
     assert_eq!(recovery_tail::prefix_max_batch_rows(MS147_PATH), 1_185);
