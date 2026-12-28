@@ -1,0 +1,589 @@
+"""Offline MS-148 driver, bounds and independently recomputed trace regressions."""
+import hashlib
+import io
+import json
+import tempfile
+import unittest
+from contextlib import contextmanager, redirect_stdout
+from copy import deepcopy
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import native_ms148_reduce as reducer
+import native_ms148_sustain as live
+from native_lifecycle_fixture import DEFAULT_DAEMON
+from native_silo import Bucket
+
+
+def model(seq):
+    """Two active regions with the period-32 move, values in PostgreSQL cents."""
+    key = 2 if seq % 32 == 0 else 1
+    amount = 200 if seq % 2 else 300
+    customers = [{'C': [1, 'North']}, {'C': [2, 'South']}]
+    customers.extend({'C': [i, f'West-CH-Region-Unmatched-{i:07d}']} for i in range(9, 36))
+    orders = [[101, key, amount], [102, 1, 2000], [103, 2, 700]]
+    images = customers + [{'O': row} for row in orders]
+    sales = [['North', 1 + (key == 1), str(2000 + amount * (key == 1))],
+             ['South', 1 + (key == 2), str(700 + amount * (key == 2))]]
+    counts = [[r, n] for r, n, _ in sales]
+    sums = [[r, a] for r, _, a in sales]
+    cut = 100 + seq * 50
+    prior = [101, 2 if (seq - 1) % 32 == 0 else 1, 500 - amount]
+    receipt = [cut, 0, []] if seq == 1 else [
+        cut, seq, [{'old': {'O': prior}, 'new': {'O': orders[0]}}]]
+    return dict(sequence=seq, cut=cut, source='source:wfslot:150',
+                lineage=dict(sequence=seq, cut=cut, source='source:wfslot:150', floor=cut,
+                             receipt=receipt, images=images),
+                orders=dict(rows=[[i, n, n] for i, _, n in orders]), sales=dict(rows=sales),
+                r2=dict(rows=counts), r3=dict(rows=sums), r4=dict(rows=counts), r5=dict(rows=sums))
+
+
+def app(run, command):
+    _, _, _, generation, request, op, *_ = command.split()
+    if int(generation) != run.client:
+        return {'error': 'invalid identity'}
+    if op == 'status':
+        return dict(status='Tail', generation=run.client, request=run.request, last=run.acked)
+    if op == 'pull':
+        if run.acked == run.seq:
+            return {'status': 'current'}
+        rows = [] if not run.acked else [r + [-1] for r in model(run.acked)['sales']['rows']]
+        rows += [r + [1] for r in run.state['sales']['rows']]
+        edits = {tuple(r[:3]): 0 for r in rows}
+        for row in rows:
+            edits[tuple(row[:3])] += row[3]
+        delta = [list(r) + [n] for r, n in sorted(edits.items()) if n]
+        index = run.ordinal
+        run.ordinal += 1
+        return dict(kind=('begin', 'rows', 'end')[index], ordinal=index, binding='fixture',
+                    token='ABe'[index] + f'{run.seq:064x}', last=index == 1,
+                    member='sales' if index == 1 else None, rows=delta if index == 1 else [],
+                    sequence=run.seq, xid=run.state['lineage']['receipt'][1],
+                    cut=run.state['cut'], snapshot=not run.acked)
+    run.request = int(request)
+    run.remaining -= 1
+    if op == 'register':
+        run.client += 1
+        run.acked = run.ordinal = 0
+        return dict(status='registered', generation=run.client, binding='fixture', token='start')
+    if op == 'cancel':
+        return dict(status='cancelled')
+    if op != 'ack' or run.ordinal != 3:
+        raise AssertionError(op)
+    run.acked = run.seq
+    run.ordinal = 0
+    return dict(status='acked')
+
+
+def expected(arm='ordinary', control=None):
+    return SimpleNamespace(revision='a' * 40, tree_sha256='b' * 64, binary_sha256='c' * 64,
+                           size=32, arm=arm, expected_daemon=DEFAULT_DAEMON, control=control,
+                           prefix=12 if control != 'timeout' else None, uninterrupted=False)
+
+
+def simulated_trace(arm='ordinary', directory=None, control=None):
+    """Twelve source offers through the actual driver, no live fixture."""
+    stats = dict(operations={}, live_count=0, live_bytes=0, peak_count=1, peak_bytes=8,
+                 request_budget=dict(total=1, product=0, control=1, cleanup=1, refused=0,
+                                     product_stopped=False, control_stopped=False),
+                 failed_deletes=0, containment_stops=0, transport_failure_total=0, operations_inflight=0)
+    run = SimpleNamespace(ms147=True, case='ms140', deadline=float('inf'), sql=lambda _: 1,
+                          last_drain_reconciled=True,
+                          check_postgres_disk=lambda: {}, epoch=0, remaining=0, client=0,
+                          ms140_credentials=['fixture'], pending=None, view=None)
+    bucket = SimpleNamespace(name='b', stats=lambda: stats, mutation_truncated=False,
+                             mutation_events=[], mutation_bytes=0, mutation_limit=8192,
+                             active=lambda: 0, pending_puts={}, unresolved_puts=set(),
+                             mutation_byte_limit=4 << 20)
+    bucket.request_budget = SimpleNamespace(product_limit=8072, control_limit=120, cleanup_reserve=32,
+                                            stats=lambda: dict(product=run.puts + run.deletes))
+    run.bucket = bucket
+    record = live.proof.record
+    args = SimpleNamespace(arm=arm, size=32, prefix=expected(arm, control).prefix,
+                           uninterrupted=False, control=control)
+    trace = live.Trace(io.StringIO())
+
+    inventory, mutations = {}, []
+    run.price = run.wal = run.puts = run.deletes = 0
+    prefix = 'ms147-v1/b/'
+
+    def change(key, size):
+        prior = inventory.get(key)
+        if size is None:
+            del inventory[key]
+            run.deletes += 1
+        else:
+            inventory[key] = size
+            run.puts += 1
+        event = dict(method='DELETE' if size is None else 'PUT', keys=[key], request_bytes=size or 0,
+                     status=204 if size is None else 200, outcome='response', delivery='delivered',
+                     started_ns=live.now(), ended_ns=live.now(), before={key: prior}, after={key: size})
+        mutations.append(event)
+        bucket.mutation_events.append(event)
+        stats['live_count'], stats['live_bytes'] = len(inventory), sum(inventory.values())
+        stats['peak_count'] = max(stats['peak_count'], stats['live_count'])
+        stats['peak_bytes'] = max(stats['peak_bytes'], stats['live_bytes'])
+        run.price += 768 + 3 * len(key)
+        bucket.mutation_bytes = run.price
+
+    def wal():
+        run.wal += 1
+        key = prefix + f'wal/{run.wal:020}.sst'
+        change(key, 100)
+        if run.wal % 128 == 0:
+            for stale in list(inventory):
+                if '/wal/' in stale and stale != key:
+                    change(stale, None)
+
+    def capture(seq):
+        if seq > 1:
+            wal()
+        if control == 'manual' and seq == 4:
+            history.registered -= 31 * live.SECOND
+        run.seq = seq
+        run.state = model(seq)
+        run.remaining -= 39 if seq == 1 else 4
+        record('oracle', expected=run.state)
+        return run.state
+
+    def ask(cmd=None):
+        if cmd is None:
+            return {'ready': 100 + max(1, run.seq) * 50}
+        if cmd == 'lineage':
+            return run.state['lineage']
+        if cmd == 'maintain':
+            if run.l0:
+                output = f'{run.epoch + 1000:026d}'
+                change(prefix + f'compacted/{output}.sst', 100)
+                refs['head']['compacted'] = [dict(id=0, sst_views=[dict(sst=dict(id=output))])]
+            refs['head']['replay_after_wal_id'] = run.wal
+            refs['inventory']['last_wal_id'] = refs['highwaters']['wal_id'] = run.wal
+            protected = live.proof.reference_keys(run, refs) | live.active_metadata(run, refs)
+            for stale in sorted(inventory.keys() - protected):
+                change(stale, None)
+            run.l0 = []
+        if cmd in ('maintain', 'collect'):
+            return dict(cut=run.state['cut'])
+        if cmd == 'references':
+            return deepcopy(refs)
+        if cmd == 'grant 0 1 1':
+            wal()
+            run.remaining -= 1
+            return dict(status='granted', revision=1)
+        if cmd.startswith('app '):
+            if cmd.split()[5] in ('register', 'ack', 'cancel'):
+                wal()
+            return app(run, cmd)
+        if cmd == 'status' or cmd.startswith('verify '):
+            return dict(status='verified', operation=run.pending, copied=32, retained=0)
+        if cmd.startswith(('build ', 'cancel ', 'activate ', 'drop ')):
+            op, num, *_ = cmd.split()
+            if op == 'activate' and not run.pending:
+                return dict(status='rejected')
+            wal()
+            run.remaining -= 1 if op == 'drop' else 33
+            run.pending = int(num) if op == 'build' else None
+            if op == 'activate':
+                run.view = int(num)
+            elif op == 'drop':
+                run.view = None
+            return dict(status=dict(build='pending', activate='active', cancel='cancelled',
+                                    drop='dropped')[op], operation=int(num), reason='operator')
+        if cmd != 'ledger':
+            raise AssertionError(cmd)
+        value = dict(run.state)
+        receipt = value.pop('lineage')['receipt']
+        view = dict(query=4, generation=run.view, plan='indexed', types=['text'], scale=2,
+                    sequence=run.seq, cut=run.state['cut'], rows=[[['North'], 1], [['South'], 1]])
+        ids = dict(wal=1500, sequence=20000, manifest=50, compactions=50, writer_epoch=1,
+                   compactor_epoch=1, sorted_run=10)
+        used = run.puts - run.baseline
+        budget = dict(terminal_wal=run.pending, spendable=ids, remaining=ids, successor=None,
+                      dispatched=[used, used*100], confirmed=[used, used*100], attempts=used,
+                      successor_puts=used, work=[10, 10, 10], control=[1, 1, 1],
+                      pending_denial=None, ready_tail=0)
+        return dict(value, data_admission='available', build_admission=True, queued=0,
+                    polls=dict(due=0, pending=0, grace=0),
+                    work=dict(activation_charged=400_000_000, charged=0, last_sales=1, last_filtered=None),
+                    peak_queued=0, source_restart_lag=0, view=view if run.view else {'error': 'absent'},
+                    ledger=dict(epoch=run.epoch, remaining=run.remaining,
+                                startup_remaining=run.startup, startup_manifest=2 * (run.epoch - 1),
+                                startup_compacted=run.selected, l0=run.l0, budget=budget,
+                                data=dict(rows=32, bytes=1200, receipt=receipt, wal_rows=4, batch_rows=6)))
+
+    def close():
+        stats['operations'] = dict(PUT=dict(requests=run.puts), DELETE=dict(requests=run.deletes))
+        stats['requests'] = sum(v['requests'] for v in stats['operations'].values())
+        stats['request_budget'].update(product=stats['requests'], total=stats['requests'] + 1)
+        record('ms140_store_close', truncated=False, inventory=inventory, mutations=mutations, stats=stats)
+        mutations.clear()
+
+    @contextmanager
+    def process(mode, **_options):
+        run.selected = [v['sst']['id'] for r in refs['head']['compacted'] for v in r['sst_views']]
+        run.baseline = run.puts
+        run.epoch += 1
+        revision = 2 * run.epoch - 1
+        refs['head'].update(id=revision, writer_epoch=run.epoch)
+        refs['inventory']['manifest_revision'] = revision
+        refs['highwaters'].update(manifest_revision=revision, writer_epoch=run.epoch)
+        record('start', worker=run.epoch, mode=mode, fault=_options.get('fault'))
+        wal()
+        for key in sorted((live.proof.reference_keys(run, refs) | live.active_metadata(run, refs))
+                          - inventory.keys()):
+            if '/wal/' not in key:
+                change(key, 100)
+        run.l0 = [f'{run.epoch:026d}']
+        change(prefix + f'compacted/{run.l0[0]}.sst', 100)
+        run.startup = run.remaining = 8192 if mode == 'init' else 8140
+        yield ask, None
+        # A metadata-only revision during close cannot justify version credit.
+        change(prefix + f'manifest/{revision+1:020}.manifest', 100)
+        record('child_high_water', cumulative_peak_rss_bytes=100, cumulative_child_cpu_seconds=1.0)
+        close()
+
+    def snapshot():
+        record('slot_initial', slot='wfslot', confirmed=150, active=True, positions=[150]*3)
+        return capture(1)
+
+    run.seq = 0
+    run.snapshot = snapshot
+    run.process = process
+    run.change = lambda *_a, **_kw: capture(run.seq + 1)
+    run.slot_status = lambda: dict(active=False, confirmed=run.state['cut'])
+    run.feedback = lambda cut: record('feedback', slot='wfslot', cut=cut, confirmed=cut, active=True,
+                                      lag=1, positions=[cut] * 3)
+    refs = dict(head=dict(id=1, l0=[], compacted=[], segments=[], external_dbs=[],
+                          writer_epoch=1, compactor_epoch=1, last_l0_seq=1, replay_after_wal_id=1),
+                protected=[], inventory=dict(manifest_revision=1, compactions_revision=1,
+                                              last_wal_id=1, verified_suffix_files=0),
+                gc=dict(compactions_compactor_epoch=1, compactions_revision=1, compactions=[]),
+                highwaters=dict(manifest_revision=1, compactions_revision=1, writer_epoch=1,
+                                compactor_epoch=1, sequence_row=1, wal_id=1, sorted_run_id=0),
+                recovery=dict(continuation='Normal', ready_tail=0), verified_remaining=8150 if control == 'timeout' else 8140)
+    bucket.inventory = bucket.inventory_snapshot = inventory.copy
+    history = live.History(run, args, directory, None, trace)
+    with redirect_stdout(trace), patch.object(live.time, 'sleep'), patch.object(
+            live, 'snapshot', return_value={('North',): 1, ('South',): 1}):
+        record('fixture_start', fixture_id='fixture', revision='a' * 40, binary_sha256='c' * 64,
+               image=live.proof.SILO_IMAGE, case='ms140', count=5,
+               daemon_id=DEFAULT_DAEMON.split()[0], network_name='net')
+        record('ms140_store_open', inventory={})
+        record('ms140_commit_clock', enabled=True)
+        record('fixture_pin', source_revision='a' * 40, source_tree_sha256='b' * 64,
+               binary_sha256='c' * 64, postgresql_version='180007', case='ms140',
+               silo=dict(container_id='container', fixture_id='fixture', image_reference=live.proof.SILO_IMAGE,
+                         network_name='net', network_id='network', network_peers=['container']),
+               postgresql_settings_sha256=reducer.PG_SETTINGS, silo_image=live.proof.SILO_IMAGE,
+               starting_inventory={}, max_requests=8192, max_workers=20, max_seconds=180, bucket='b')
+        record('ms148_start', **vars(args), query=live.Q4_SQL, namespace='ms147-v1',
+               bucket='b', interrupt=None, daemon=DEFAULT_DAEMON)
+        with history.worker:
+            outcome = history.exercise()
+            history.check_delivery()
+            if history.client:
+                history.client.close()
+            history.record('final', outcome=outcome, remaining=history.remaining)
+        record('dropped', slot='wfslot', cut=history.state['cut'])
+        close()
+        record('silo_teardown', container_id='container', removed=True)
+        record('silo_stop', container_id='container', returncode=0)
+        record('silo_network_teardown', network_id='network', removed=True)
+        record('cleanup_verified', fixture_id='fixture')
+        record('ms148_complete', stats=stats, outcome=outcome, mutations=run.puts + run.deletes,
+               mutation_bytes=run.price,
+               prior_digest=trace.digest.hexdigest())
+    return trace.stream.getvalue().encode(), trace.digest.hexdigest()
+
+
+class TestSustain(unittest.TestCase):
+    def test_default_and_explicit_budget(self):
+        with patch.object(Bucket, 'control_request', return_value=(200,)), patch.object(Bucket, 'start'):
+            old, new = Bucket(1), Bucket(1, sustained=True)
+            with self.assertRaises(ValueError):
+                Bucket(1, sustained=True, predecessor=old)
+            with self.assertRaises(ValueError):
+                Bucket(1, sustained=True, request_limit=9000)
+        for bucket, limits in ((old, (8072, 120, 32, 8192, 4 << 20)),
+                               (new, (524288, 2048, 256, 131072, 64 << 20))):
+            meter = bucket.request_budget
+            self.assertEqual((meter.product_limit, meter.control_limit, meter.cleanup_reserve,
+                              bucket.mutation_limit, bucket.mutation_byte_limit), limits)
+            meter.product = meter.product_limit - 1
+            meter.total = meter.product
+            self.assertTrue(meter.product_request())
+            self.assertFalse(meter.product_request())
+            for _ in range(meter.control_limit - meter.cleanup_reserve):
+                self.assertTrue(meter.control_request())
+            self.assertFalse(meter.control_request())
+            for _ in range(meter.cleanup_reserve):
+                self.assertTrue(meter.control_request(True))
+            self.assertFalse(meter.control_request(True))
+
+    def test_unique_keys_and_moves(self):
+        for seq in (2, 3, 31, 32, 33, 34):
+            self.assertEqual(live.data_rows(model(seq - 1), model(seq)),
+                             (5, 8) if seq in (32, 33) else (4, 6))
+        with self.assertRaises(AssertionError):
+            live.data_rows(model(2), model(2))
+
+    def test_manual_and_rotation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data, digest = simulated_trace('lifecycle', directory, 'manual')
+            path = Path(directory) / 'trace'
+            path.write_bytes(data)
+            result = reducer.Replay(reducer.records(path, digest)).reduce(expected('lifecycle', 'manual'))
+            self.assertEqual([result['control'], result['registrations']], ['manual', 2])
+            self.assertTrue((path.parent / 'generation-2' / 'application.sqlite3').exists())
+
+    def test_delivery_and_lifecycle(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data, digest = simulated_trace('lifecycle', directory)
+            path = Path(directory) / 'trace'
+            path.write_bytes(data)
+            result = reducer.Replay(reducer.records(path, digest)).reduce(expected('lifecycle'))
+            self.assertEqual([result['outcome'], result['registrations']], ['prefix', 1])
+            events = [json.loads(line) for line in data.splitlines()]
+            for name in ('ms140_fault_applied', 'ms140_fault_control', 'ms148_tick', 'ms148_lifecycle'):
+                pos = next(i for i, e in enumerate(events) if e['event'] == name)
+                with self.subTest(name=name), self.assertRaises(AssertionError):
+                    reducer.Replay(events[:pos] + events[pos+1:]).reduce(expected('lifecycle'))
+
+    def reject_rehashed(self, events, pins):
+        def encode(event):
+            return json.dumps(event).encode() + b'\n'
+
+        body = b''.join(map(encode, events[:-1]))
+        body += encode(dict(events[-1], prior_digest=hashlib.sha256(body).hexdigest()))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'trace'
+            path.write_bytes(body)
+            digest = hashlib.sha256(body).hexdigest()
+            list(reducer.records(path, digest))
+            with self.assertRaises(AssertionError):
+                reducer.Replay(reducer.records(path, digest)).reduce(pins)
+
+    def test_foreign_identity_and_controls(self):
+        data, _ = simulated_trace()
+
+        def rows():
+            return list(map(json.loads, data.splitlines()))
+
+        for name, index, key, value in (
+                ('ms148_verified', 3, 'fixture_product', 0), ('ms148_offer', 11, 'fixture_bytes', 1 << 30),
+                ('slot_initial', 0, 'slot', 'foreign'), ('feedback', 1, 'slot', 'foreign'),
+                ('dropped', 0, 'slot', 'foreign'), ('start', 0, 'fault', 'manual'),
+                ('start', 1, 'worker', 3), ('start', 1, 'mode', 'init'),
+                ('silo_teardown', 0, 'removed', False), ('silo_network_teardown', 0, 'network_id', 'other'),
+                ('ms148_excluded', 0, 'epoch', 0), ('ms148_verified', 6, 'continuation_ns', None)):
+            with self.subTest(event=name, field=key):
+                events = rows()
+                [e for e in events if e['event'] == name][index][key] = value
+                self.reject_rehashed(events, expected())
+        for key, value in (('expected_daemon', 'other Docker Desktop 29.10.1'),
+                           ('revision', 'd' * 40), ('tree_sha256', 'd' * 64), ('binary_sha256', 'd' * 64),
+                           ('arm', 'delivery'), ('size', 1024), ('prefix', 32), ('uninterrupted', True)):
+            with self.subTest(pin=key):
+                pins = expected()
+                setattr(pins, key, value)
+                self.reject_rehashed(rows(), pins)
+        events = rows()
+        for event in events:
+            if event.get('reason') == 'prefix' and event['offers'] == 6:
+                event['reason'] = 'projection'
+        self.reject_rehashed(events, expected())
+        events = rows()
+        begin = next(i for i, e in enumerate(events) if e['event'] == 'ms148_flush' and e['offers'] == 12)
+        end = next(i for i, e in enumerate(events) if e['event'] == 'ms148_final')
+        self.reject_rehashed(events[:begin] + events[end:], expected())
+        events = rows()
+        close = next(e for e in events if e['event'] == 'ms140_store_close')
+        close['stats']['request_budget'].update(product=0, total=1)
+        self.reject_rehashed(events, expected())
+
+    def test_late_wal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data, _ = simulated_trace('lifecycle', directory)
+        for index, response, ordinal in (
+                (0, 'feedback', 0), (1, 'ms148_written', 0), (2, 'ms140_fault_control', 0),
+                (3, 'ms140_fault_control', 1), (4, 'ms148_lifecycle', 0),
+                (5, 'ms148_lifecycle', 1), (6, 'feedback', 1), (7, 'ms140_fault_control', 2)):
+            with self.subTest(index=index):
+                events = list(map(json.loads, data.splitlines()))
+                close = next(e for e in events if e['event'] == 'ms140_store_close')
+                wal = [m for m in close['mutations'] if m['method'] == 'PUT' and '/wal/' in m['keys'][0]]
+                reply = [e for e in events if e['event'] == response][ordinal]['ns']
+                self.assertLessEqual(wal[index]['ended_ns'], reply)
+                wal[index].update(started_ns=reply+1, ended_ns=reply+2)
+                self.reject_rehashed(events, expected('lifecycle'))
+
+    def test_recorded_inventory(self):
+        data, _ = simulated_trace()
+        events = list(map(json.loads, data.splitlines()))
+        close = next(e for e in events if e['event'] == 'ms140_store_close')
+        close['inventory'] = {}
+        close['stats'].update(live_count=0, live_bytes=0)
+        self.reject_rehashed(events, expected())
+        events = list(map(json.loads, data.splitlines()))
+        settled = next(e for e in events if e['event'] == 'ms148_settled')
+        settled['mutation_count'] -= 1
+        self.reject_rehashed(events, expected())
+        events = list(map(json.loads, data.splitlines()))
+        close = next(e for e in events if e['event'] == 'ms140_store_close')
+        deleted = next(m for m in close['mutations'] if m['method'] == 'DELETE')
+        deleted['before'][deleted['keys'][0]] += 1
+        self.reject_rehashed(events, expected())
+
+    def test_metadata_conflict(self):
+        data, _ = simulated_trace()
+        for overlap in (True, False):
+            events = list(map(json.loads, data.splitlines()))
+            close = next(e for e in events if e['event'] == 'ms140_store_close')
+            mutations = close['mutations']
+            index = next(i for i, m in enumerate(mutations) if '/manifest/' in m['keys'][0])
+            winner = mutations[index]
+            key, = winner['keys']
+            conflict = dict(winner, status=412, started_ns=winner['started_ns'] - 2,
+                            ended_ns=winner['started_ns'] + (1 if overlap else -1), after={key: None})
+            mutations.insert(index, conflict)
+            for e in events:
+                if e['event'] in ('ms140_store_close', 'ms148_complete'):
+                    stats = e['stats']
+                    stats['requests'] += 1
+                    stats['operations']['PUT']['requests'] += 1
+                    stats['request_budget']['product'] += 1
+                    stats['request_budget']['total'] += 1
+                elif e['event'] == 'ms148_settled':
+                    e['mutation_count'] += 1
+            events[-1]['mutation_bytes'] += 768 + 3 * len(key)
+            events[-1]['mutations'] += 1
+            if overlap:
+                self.assertEqual(reducer.Replay(events).reduce(expected())['outcome'], 'prefix')
+            else:
+                self.reject_rehashed(events, expected())
+
+    def test_resource_evidence(self):
+        data, _ = simulated_trace()
+        for kind in ('rss', 'budget', 'work', 'polls'):
+            with self.subTest(kind=kind):
+                events = list(map(json.loads, data.splitlines()))
+                value = next(e['value'] for e in events if e.get('kind') == 'resume')
+                if kind == 'rss':
+                    high = next(e for e in events if e['event'] == 'child_high_water')
+                    high['cumulative_peak_rss_bytes'] = (384 << 20) + 1
+                elif kind == 'budget':
+                    value['ledger']['budget']['confirmed'][0] += 1
+                elif kind == 'work':
+                    value['work']['activation_charged'] = 1_789_226_155
+                else:
+                    value['polls']['due'] = -1
+                self.reject_rehashed(events, expected())
+
+    def test_accounting_and_time_mutations(self):
+        data, _ = simulated_trace()
+        for kind in ('admission', 'spendable', 'confirmation', 'manifest', 'last_wal', 'activation'):
+            with self.subTest(kind=kind):
+                events = list(map(json.loads, data.splitlines()))
+                settlement = next(e for e in events if e['event'] == 'ms148_settled')
+                resume = next(e['value'] for e in events if e.get('kind') == 'resume')
+                if kind == 'admission':
+                    resume['data_admission'] = 'version reserve'
+                elif kind == 'spendable':
+                    resume['ledger']['budget']['spendable']['wal'] = 0
+                elif kind == 'confirmation':
+                    settlement['confirmed_before'][0] += 1
+                elif kind == 'manifest':
+                    resume['ledger']['startup_manifest'] -= 1
+                elif kind == 'activation':
+                    resume['work']['activation_charged'] = 1
+                else:
+                    refs = settlement['refs']
+                    refs['inventory']['last_wal_id'] = refs['highwaters']['wal_id'] = 100
+                self.reject_rehashed(events, expected())
+        for name in ('ms148_verified', 'ms148_opened', 'ms148_settled', 'ms148_resumed'):
+            with self.subTest(latency=name):
+                events = list(map(json.loads, data.splitlines()))
+                next(e for e in events if e['event'] == name)['elapsed_ns'] = 1
+                self.reject_rehashed(events, expected())
+
+    def test_trace_cap_reserves_fixture_diagnostics(self):
+        trace = live.Trace(io.StringIO())
+        trace.used = live.TRACE_BYTES - (80 << 20)
+        with self.assertRaises(AssertionError):
+            trace.write('overflow')
+        with redirect_stdout(trace):
+            for kind in ('failure', 'ms140_pending_mutations', 'reconciliation_required', 'key_custody'):
+                live.proof.record(kind)
+        self.assertEqual(len(trace.stream.getvalue().splitlines()), 4)
+        self.assertLess(trace.used, live.TRACE_BYTES)
+
+    def test_resume_census(self):
+        data, _ = simulated_trace()
+        # Carry the forged balance through every subsequent counter. Even a matching
+        # startup pair cannot erase the selected catalog, head, images and indexes.
+        for credit, change_startup, change_manifest in ((1, False, False), (1, True, False), (52, True, True)):
+            with self.subTest(credit=credit, change_startup=change_startup):
+                events = list(map(json.loads, data.splitlines()))
+                start = next(i for i, e in enumerate(events) if e.get('kind') == 'resume')
+                for event in events[start:]:
+                    if 'remaining' in event:
+                        event['remaining'] += credit
+                    if event['event'] == 'ms148_observed':
+                        ledger = event['value']['ledger']
+                        ledger['remaining'] += credit
+                        ledger['startup_remaining'] += credit if change_startup else 0
+                        ledger['startup_manifest'] += int(change_manifest)
+                    if event['event'] == 'ms148_settled':
+                        event['refs']['verified_remaining'] += credit
+                self.reject_rehashed(events, expected())
+
+    def test_missing_timeout(self):
+        def skip(history):
+            history.open()
+            history.rotate()
+            history.settle('timeout')
+            return 'control'
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(live.History, 'exercise', skip):
+            data, _ = simulated_trace('lifecycle', tmp, 'timeout')
+        self.reject_rehashed(list(map(json.loads, data.splitlines())), expected('lifecycle', 'timeout'))
+
+    def test_trace_roundtrip_and_mutants(self):
+        data, digest = simulated_trace()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'trace'
+            path.write_bytes(data)
+            result = reducer.Replay(reducer.records(path, digest)).reduce(expected())
+            self.assertEqual([result['outcome'], result['offers'], result['services']], ['prefix', 12, 1])
+            with self.assertRaises(AssertionError):
+                list(reducer.records(path, '0' * 64))
+            path.write_bytes(data[:-1])
+            with self.assertRaises(AssertionError):
+                list(reducer.records(path, hashlib.sha256(data[:-1]).hexdigest()))
+            events = [json.loads(line) for line in data.splitlines()]
+            for name in ('feedback', 'ms148_observed', 'ms148_verified', 'ms148_excluded',
+                         'cleanup_verified', 'ms148_complete'):
+                pos = next(i for i, e in enumerate(events) if e['event'] == name)
+                with self.subTest(name=name), self.assertRaises(AssertionError):
+                    reducer.Replay(events[:pos] + events[pos+1:]).reduce(expected())
+                with self.subTest(duplicate=name), self.assertRaises(AssertionError):
+                    reducer.Replay(events[:pos+1] + events[pos:]).reduce(expected())
+            close = next(e for e in events if e['event'] == 'ms140_store_close')
+            mutations = close['mutations']
+            write = mutations.pop()
+            with self.assertRaises(AssertionError):
+                reducer.Replay(events).reduce(expected())
+            mutations.append(write)
+            mutations[0], mutations[1] = mutations[1], mutations[0]
+            with self.assertRaises(AssertionError):
+                reducer.Replay(events).reduce(expected())
+            mutations[0], mutations[1] = mutations[1], mutations[0]
+            event = next(e for e in events if e.get('kind') == 'data')
+            event['value']['ledger']['data']['wal_rows'] += 1
+            with self.assertRaises(AssertionError):
+                reducer.Replay(events).reduce(expected())
+
+
+if __name__ == '__main__':
+    unittest.main()

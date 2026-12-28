@@ -227,7 +227,8 @@ class Run(base.Run):
         self.request = None
         self.reason = "missing"
         self.started = time.monotonic()
-        self.deadline = self.started + 180
+        self.max_seconds = 90 * 60 if self.bucket.sustained else 180
+        self.deadline = self.started + self.max_seconds
         self.workers = 0
         self.previous = run.bucket.stats()
         self.expected_failed_deletes = 0
@@ -236,6 +237,8 @@ class Run(base.Run):
         self.last_drain_reconciled = False
         self.low_sentinel_drained = False
         self.max_workers = 21 if self.case == "settle" else 20
+        if self.bucket.sustained:
+            self.max_workers = 64
         self.bucket.set_deadline(self.deadline)
 
     def bounded_sql(self, script):
@@ -364,6 +367,9 @@ class Run(base.Run):
                             "delivery clock uncertain", "publication coverage",
                             "activation deadline", "delivery image capacity",
                             "snapshot count", "snapshot order count",
+                            "MS-147 recovery version reserve", "MS-147 WAL identifier reserve",
+                            "MS-147 sequence identifier reserve", "storage pressure",
+                            "identifier reserve", "compaction stalled", "replay reserve",
                             "postgres row count", "sales output capacity",
                             "source capacity", "MS-147 seed row capacity",
                             "MS-147 order capacity",
@@ -426,6 +432,7 @@ class Run(base.Run):
         self.last_drain_reconciled = True
         self.check_budget()
         stats = self.bucket.stats()
+        limits = self.bucket.request_budget
         postgres_disk = self.check_postgres_disk()
         previous_transport_total = self.previous.get("transport_failure_total", 0)
         record(
@@ -444,21 +451,21 @@ class Run(base.Run):
             postgres_disk=postgres_disk,
         )
         require(
-            stats["peak_count"] < 768 and stats["peak_bytes"] < 48 << 20 and stats["requests"] <= 8192,
+            stats["peak_count"] < 768 and stats["peak_bytes"] < 48 << 20 and stats["requests"] <= limits.request_limit,
             "object or attempt budget",
         )
         require(
-            sum(op["requests"] for op in stats["wire_operations"].values()) <= 8192,
+            sum(op["requests"] for op in stats["wire_operations"].values()) <= limits.request_limit,
             "wire attempt budget",
         )
         equal(stats["wire_handler_iterations"], 0)
         equal(stats["operations_inflight"], 0)
         require(
-            stats["request_budget"]["total"] <= 8192
-            and stats["request_budget"]["product"] <= 8072
-            and stats["request_budget"]["control"] <= 120
-            and stats["request_budget"]["control"] - stats["request_budget"]["cleanup"] <= 88
-            and stats["request_budget"]["cleanup"] <= 32
+            stats["request_budget"]["total"] <= limits.request_limit
+            and stats["request_budget"]["product"] <= limits.product_limit
+            and stats["request_budget"]["control"] <= limits.control_limit
+            and stats["request_budget"]["control"] - stats["request_budget"]["cleanup"] <= limits.control_limit - limits.cleanup_reserve
+            and stats["request_budget"]["cleanup"] <= limits.cleanup_reserve
             and stats["failed_deletes"] == self.expected_failed_deletes,
             "request or deletion budget",
         )
@@ -472,13 +479,14 @@ class Run(base.Run):
             "fixture budget",
         )
         stats = self.bucket.stats()
+        limits = self.bucket.request_budget
         require(
             stats["peak_count"] < 768
             and stats["peak_bytes"] < 48 << 20
-            and stats["request_budget"]["total"] <= 8192
-            and stats["request_budget"]["product"] <= 8072
-            and stats["request_budget"]["control"] <= 120
-            and stats["request_budget"]["cleanup"] <= 32,
+            and stats["request_budget"]["total"] <= limits.request_limit
+            and stats["request_budget"]["product"] <= limits.product_limit
+            and stats["request_budget"]["control"] <= limits.control_limit
+            and stats["request_budget"]["cleanup"] <= limits.cleanup_reserve,
             "physical or request budget",
         )
 
@@ -613,7 +621,7 @@ class Run(base.Run):
         )
         return self.capture(cut, source, 1, gap, prior, mapping=mapping)
 
-    def change(self, prior, dml, keys, freeze=False, mapping=1):
+    def change(self, prior, dml, keys, freeze=False, mapping=1, *, writer=None):
         self.check_budget()
         def notes():
             return json.loads(
@@ -623,7 +631,7 @@ class Run(base.Run):
         before = notes() if mapping == 2 else None
         start = self.sql("SELECT pg_current_wal_insert_lsn()")
         require(re.fullmatch(r"[0-9A-F]+/[0-9A-F]+", start), "invalid WAL position")
-        cut = base.commit(self.sql, dml)
+        cut = base.commit(self.sql if writer is None else writer, dml)
         require(cut > prior["cut"], "regressing commit")
         xid = int(
             self.sql(f"""
@@ -2001,9 +2009,9 @@ def record_fixture_pin(run, case, source_revision, source_tree_sha256, binary_sh
         silo=silo,
         bucket=run.bucket.name,
         starting_inventory=starting_inventory,
-        max_workers=20,
-        max_seconds=180,
-        max_requests=8192,
+        max_workers=run.max_workers,
+        max_seconds=run.max_seconds,
+        max_requests=run.bucket.request_budget.request_limit,
         object_ceiling=768,
         byte_ceiling=48 << 20,
         outbound_egress="permitted by dedicated bridge; not filtered or measured",

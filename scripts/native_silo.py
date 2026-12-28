@@ -182,13 +182,15 @@ class Store:
         self.attestation = attestation
 
     @contextmanager
-    def bucket(self, request_limit=REQUEST_LIMIT, cleanup_reserve=CLEANUP_RESERVE, *, predecessor=None):
+    def bucket(self, request_limit=REQUEST_LIMIT, cleanup_reserve=CLEANUP_RESERVE, *,
+               predecessor=None, sustained=False):
         b = Bucket(
             self.port,
             self.attestation,
             request_limit=request_limit,
             cleanup_reserve=cleanup_reserve,
             predecessor=predecessor,
+            sustained=sustained,
         )
         try:
             yield b
@@ -376,6 +378,9 @@ class Bucket:
     marker = None
     stop_observer = None
     trace_mutations = False
+    sustained = False
+    mutation_limit = REQUEST_LIMIT
+    mutation_byte_limit = 4 << 20
     prior_count = prior_bytes = 0
 
     def __init__(
@@ -386,13 +391,22 @@ class Bucket:
         cleanup_reserve=CLEANUP_RESERVE,
         *,
         predecessor=None,
+        sustained=False,
     ):
         self.upstream = port
         self.attestation = attestation
         self.name = "native-" + uuid4().hex
         self.base = f"http://127.0.0.1:{port}/{self.name}"
         self.deadline = None
-        if predecessor is None:
+        if sustained:
+            if (predecessor is not None or request_limit != REQUEST_LIMIT
+                    or cleanup_reserve != CLEANUP_RESERVE):
+                raise ValueError("MS-148 requires one fresh bucket")
+            self.sustained = True
+            self.request_budget = RequestBudget(524_288 + 2048, 2048, 256)
+            self.mutation_limit = 131_072
+            self.mutation_byte_limit = 64 << 20
+        elif predecessor is None:
             self.request_budget = RequestBudget(
                 request_limit=request_limit, cleanup_reserve=cleanup_reserve)
         else:
@@ -579,7 +593,8 @@ class Bucket:
             keys = []
         size = 512 + sum(256 + 3 * len(k.encode()) for k in keys)
         with self.lock:
-            if len(self.mutation_events) >= REQUEST_LIMIT or self.mutation_bytes + size > 4 * 1024 * 1024:
+            if (len(self.mutation_events) >= self.mutation_limit
+                    or self.mutation_bytes + size > self.mutation_byte_limit):
                 self.mutation_truncated = True
                 self.error = AssertionError("mutation inventory capacity")
                 raise self.error
