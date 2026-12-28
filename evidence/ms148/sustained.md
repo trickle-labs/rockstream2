@@ -61,13 +61,13 @@ Two full windows and 3,034 ordinary debits into window three, 4,781 verified cha
 
 The [offline comparison](https://github.com/trickle-labs/rockstream2/issues/773#issuecomment-8159133617) used the captured objects and another copy omitting the six WALs. Both authenticated at the observed clock on isolated stock writable copies. Manifest 3871, replay floor 9667, epoch six, two suffix files and 7,912 versions free. The recovered images, groups, Q4 generation nine, tail 4,782–4,783 and request 4,858 through 4,782 on generation 26 agreed. Expiry requires a new snapshot. This establishes a reconstruction comparison only. It gives no authority to reuse that installation.
 
-[PR #853](https://github.com/trickle-labs/rockstream2/pull/853) bounds upstream connection reuse for long Silo fixtures. Discard idle EOF, never resend a dispatched operation. The [new lifecycle history](https://github.com/trickle-labs/rockstream2/issues/773#issuecomment-8159349677) saw 1,281 fresh and 142,644 reused connections by request. Charge 993 s including verified teardown for the failure and 917 s for the independent history. Keep both raw traces. No pooled timing or claim that reuse eliminates disconnects.
+[PR #853](https://github.com/trickle-labs/rockstream2/pull/853) bounds upstream connection reuse for long Silo fixtures. Discard idle EOF, never resend a dispatched operation. The [new lifecycle history](https://github.com/trickle-labs/rockstream2/issues/773#issuecomment-8159349677) saw 1,281 fresh and 142,644 reused connections by request. Charge 993 s including verified teardown for the failure and 918 s for the independent history (917 s measured outer plus one second for clock granularity). Keep both raw traces. No pooled timing or claim that reuse eliminates disconnects.
 
 ## Live controls
 
 The 32-row and [target prefixes](https://github.com/trickle-labs/rockstream2/issues/773#issuecomment-8159814767) use 12, 32 and 96 changes each for ordinary and lifecycle. Delivery alone and manual lifecycle use 12. Target automatic lifecycle at 96 verified 390 data debits, three Build groups, midpoint service, 3,677 product requests and 946,530 mutation-accounting bytes. Compare manual with automatic on equal cuts. Automatic completion requires tick progress without the manual fault setting. Separate timeout histories rejected stale activation. At 256 each of 32 separate one-key inert transactions touched no matching orders. The 1,024 variations exercised 16 keys and 32 orders separately. At 32, test protected View retirement and release, the L0 trigger and the independent contention control with no missed slots. The stalled control held compaction while four further offers ran. None receives window credit.
 
-The [first delivery-only prefix](https://github.com/trickle-labs/rockstream2/issues/773#issuecomment-8153323219) failed. Physical deletion by 3.508 s did not establish timely settlement. A reference check took the interval to 17.193 s, past 12 s. All 164 mutations resolved and verified teardown finished within 151 s of launch. No credit. The reviewed schedule permits one early check for exact required inventory without surplus, pending work, checkpoint or suffix. The same deadline applies through final exposure. The earlier failure still fails replay.
+The [first delivery-only prefix](https://github.com/trickle-labs/rockstream2/issues/773#issuecomment-8153323219) failed. Physical deletion by 3.508 s did not establish timely settlement. By the fifth poll the interval was already 13.713 s, past 12 s. The final observation was at 17.193 s. All 164 mutations resolved and verified teardown finished within 151 s of launch. No credit. The reviewed schedule permits one early check for exact required inventory without surplus, pending work, checkpoint or suffix. The same deadline applies through final exposure. The earlier failure still fails replay.
 
 ### Cold interruptions
 
@@ -75,8 +75,8 @@ Each case uses a separate isolated installation at 32 and again at [1,024](https
 
 | Boundary | Cases | Observation |
 | --- | --- | --- |
-| Source and predecessor | seed, after, held | Rebuild from selected objects before releasing catch-up. Refuse takeover during the hold. |
-| Physical funding | refusal, pressure | Deny unfunded Build, retire 135 eligible SSTs, keep the age sentinel, admit after recovery. |
+| Source and predecessor | seed, after, held | Rebuild from selected objects before releasing catch-up. Refuse takeover during the hold. Check slot ownership before feedback separately in the [wire test](../../crates/rock-cli/src/native/cdc.rs). |
+| Physical funding | refusal, pressure | Refusal returned rejected with no WAL. Pressure cancelled a pending Build on cold recovery and interrupted the next before pending admission. Both retired 135 eligible SSTs, kept the age sentinel and admitted a new Build. |
 | Lifecycle | build, tail4, inline, cancel, activate, drop, rebuild | Preserve pending or exact terminal state and generations, reject stale operation. Charge fifth-change cancellation separately. |
 | Storage | flush, output, selected, drain, owner, fence, dependency | Confirm selected state and disposal or protection through recovery. A denied required object blocked readiness until restoration. |
 | Delivery | lag3, lag4, sink, renew-drop, absolute | Preserve retained positions and sink identity or require explicit expiry and resnapshot. |
@@ -134,7 +134,7 @@ Peak is physical inventory over the run. The next column is the largest effectiv
 | 1,024 | Ordinary | 506 / 506 / 503 | 384 / 1664967 | 14 / 90337 | 8 / 80679 | 9 / 81893 | 12 / 87663 | 7 / 79796 |
 | 1,024 | Lifecycle | 1022 / 1023 / 1023 | 391 / 1782120 | 14 / 89267 | 14 / 88061 | 11 / 85662 | 9 / 82764 | 9 / 85895 |
 
-All 65 supervised settlements met the historical physical comparison. At most nine objects and 85,895 bytes were present. Effective charges reached 21 at three intermediate lifecycle settlements, above the historical object target, within 64 / 8 MiB. No pending deletion, eligible obsolete SST, active job, checkpoint or protected manifest remained at these barriers. Each of 13 surplus SST observations with a later barrier disappeared by that barrier. The remaining three were ineligible at the final observation of both 32-row runs and 256 ordinary. No eventual-deletion claim for those. No prior-window surplus survived to the next crossing. The shorter refusal and synthetic pressure controls separately required survival of the age sentinel across two barriers.
+Each of the 18 live crossings had one manifest, one compactions record with a completed job, one WAL file, one run SST and zero to three L0 files. At 1,024 the ordinary and lifecycle runs required 35 and 45 collection polls respectively. The longest collection through exposure across the six runs was 4.530 s rounded up. All 65 supervised settlements met the historical physical comparison. At most nine objects and 85,895 bytes were present. Effective charges reached 21 at three intermediate lifecycle settlements, above the historical object target, within 64 / 8 MiB. No pending deletion, eligible obsolete SST, active job, checkpoint or protected manifest remained at these barriers. Each of 13 surplus SST observations with a later barrier disappeared by that barrier. The remaining three were ineligible at the final observation of both 32-row runs and 256 ordinary. No eventual-deletion claim for those. No prior-window surplus survived to the next crossing. The shorter refusal and synthetic pressure controls separately required survival of the age sentinel across two barriers.
 
 ### Timing
 
@@ -187,7 +187,7 @@ Identifiers remain finite. For each domain let H be the least observed remaining
 
 ## Disposition and follow-up
 
-Apply each row to the corresponding histories in the [index](receipts.tsv). A pass covers only the exercised obligations. A dash means the schedule cannot establish that obligation. A limit is a failed three-window result with the stopping guard identified.
+Apply each row to the corresponding histories in the [index](receipts.tsv) or the separate Phase B and Renew records below. A pass covers only the exercised obligations. A dash means the schedule cannot establish that obligation. A limit is a failed three-window result with the stopping guard identified.
 
 | Schedule | L1 transaction | L2 protection | L3 funding | L4 cold | L5 source | L6 return |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -213,7 +213,7 @@ The index covers all 44 component directories and 88 live attempts outside Phase
 
 The private evidence roots under maintainer custody are `rockstream2-ms148-94a4d348` (14 source cases, 36-entry source manifest SHA-256 `bc973f4b1c67bb4f9ab86ce6b286a2e262a776caaf15e59a0f8443d4332df66a`) and `rockstream2-ms148-8558f098` (1,658 files, SHA256SUMS digest `ae88ee674271e3640a9397ccaf624dc073c1235751eba062ddc3b322165bba04`). Keep raw traces, binaries, failures, checksums, registration commands, reductions and capture inventories private. These are local archives. The checkout alone cannot reproduce measured timings or authenticate those files.
 
-From a private working copy of the second bundle, verify the manifest digest and run the following offline with a clean checkout of `8558f098` at `http853`. Use the original source bundle for the separate Phase B replay. All successful and first-limit C/D receipts must match canonical reduction byte for byte. Do not substitute a regenerated fixture for a missing trace.
+From a private working copy of the second bundle, verify the manifest digest and run the following offline with a clean checkout of `8558f098` at `http853`. The separate Phase B [report](../../scripts/native_ms148_source_report.py) requires the source bundle including both retained diagnosis directories outside the 36-entry manifest. The original traces identify the directories under `/private/tmp` and bind their contents by digest. Check custody there. Restore an isolated copy only to an absent path, with the same owner, mode 0700 and single-link regular files. Never replace existing files or edit the path in a trace. For the historical Renew comparison run `python3 -I -B oracle.py` from the second bundle's `renew-history` directory. All successful and first-limit C/D receipts must match canonical reduction byte for byte. Do not substitute a regenerated fixture for a missing trace.
 
 ```sh
 shasum -a 256 --quiet -c SHA256SUMS
