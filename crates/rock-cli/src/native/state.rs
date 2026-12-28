@@ -433,6 +433,8 @@ pub(super) struct State {
     lifecycle: Option<lifecycle::Lifecycle>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delivery: Option<delivery::Delivery>,
+    #[serde(skip)]
+    pub(in crate::native) subscription_grants: super::subscription::Grants,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     direct: Option<direct::Direct>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

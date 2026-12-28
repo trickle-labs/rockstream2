@@ -142,7 +142,7 @@ impl Session<'_> {
 
     fn outcome(&self, action: Action, token: Option<&str>) -> Outcome<Value> {
         match action {
-            Action::Register => Ok(
+            Action::Register | Action::Acquire => Ok(
                 json!({"status":"registered","generation":self.slot.generation,"binding":self.binding()?,
                 "token":self.token(self.delivery.find(self.slot.selected)?,b'h')?}),
             ),
@@ -163,10 +163,20 @@ impl Session<'_> {
 }
 
 impl State {
+    #[cfg(test)]
     pub(in crate::native) fn delivery_request(
         &mut self,
         cmd: &str,
         ms: u64,
+    ) -> Outcome<(Value, bool)> {
+        self.delivery_request_at(cmd, ms, false)
+    }
+
+    pub(in crate::native) fn delivery_request_at(
+        &mut self,
+        cmd: &str,
+        ms: u64,
+        immutable: bool,
     ) -> Outcome<(Value, bool)> {
         let reject = |message: &str| Ok((error(message), false));
         if cmd.starts_with("grant ") {
@@ -216,25 +226,40 @@ impl State {
             return reject("denied");
         }
         let action = match operation {
+            "register" if immutable => Action::Acquire,
             "register" => Action::Register,
             "ack" => Action::Ack,
+            "renew" if immutable => return reject("renew unsupported"),
             "renew" => Action::Renew,
             "cancel" => Action::Cancel,
             "pull" | "status" if request == 0 => Action::None,
             _ => return reject("invalid operation"),
         };
-        let retry = request != 0 && old.request.0 == request && old.action == action;
-        if (if retry && action == Action::Register {
+        let acquiring = matches!(action, Action::Register | Action::Acquire);
+        let retry = request != 0
+            && old.request.0 == request
+            && (old.action == action
+                || action == Action::Acquire && old.action == Action::Register);
+        if (if retry && acquiring {
             generation.checked_add(1)
         } else {
             Some(generation)
         }) != Some(old.generation.0)
-            || old.status == Status::Revoked && (action != Action::Register || retry)
+            || old.status == Status::Revoked && (!acquiring || retry)
         {
             return reject("invalid identity");
         }
-        let expired = old.status == Status::Expired || old.live() && old.expired(ms);
-        if expired && (action != Action::Register || retry) {
+        let expired = old.status == Status::Expired
+            || old.live()
+                && if immutable {
+                    !self.subscription_grants.valid(index, old.generation.0)
+                } else {
+                    old.expired(ms)
+                };
+        // A signed End receipt can finish exactly one already offered unit
+        // while the durable slot still protects it. It confers no frame access.
+        let completing = immutable && action == Action::Ack && old.live();
+        if expired && !completing && (!acquiring || retry) {
             let mut result = json!({
                 "error": "RS_CURSOR_EXPIRED", "sqlstate": "55000",
                 "last": old.acknowledged.then_some(old.cursor),
@@ -242,7 +267,7 @@ impl State {
                 "resnapshot": true,
             });
             // Resolve a lost reply without guessing the next registration request.
-            if operation == "status" {
+            if operation == "status" || immutable && retry && acquiring {
                 result["generation"] = json!(old.generation);
                 result["request"] = json!(old.request);
             }
@@ -275,17 +300,25 @@ impl State {
         if old.request.0.checked_add(1) != Some(request) {
             return reject("invalid request sequence");
         }
-        if self.pending() && matches!(action, Action::Register | Action::Renew) {
+        if self.pending() && (acquiring || action == Action::Renew) {
             return reject("build pending");
         }
-        if (self.target_sealed() && action == Action::Register)
-            || (old.status == Status::Vacant && action != Action::Register)
-        {
+        if action == Action::Acquire {
+            if !self.subscription_grants.reliable() {
+                return reject("subscription clock unavailable");
+            }
+            if old.live() && !expired {
+                return reject("invalid transition");
+            }
+        }
+        if (self.target_sealed() && acquiring) || (old.status == Status::Vacant && !acquiring) {
             return reject("inactive");
         }
         let upper = d.head()?.delivery_sequence;
         let throttle = match action {
-            Action::Register if old.generation.0 != 0 && (!old.live() || expired) => {
+            Action::Register | Action::Acquire
+                if old.generation.0 != 0 && (!old.live() || expired) =>
+            {
                 Some(old.created)
             }
             Action::Renew if old.renewed != 0 && old.live() => Some(old.renewed),
@@ -297,7 +330,7 @@ impl State {
                 return Ok((json!({"error":"throttled","retry_at_ms":until}), false));
             }
         }
-        let Some(next) = old.transition(action, upper, ms) else {
+        let Some(next) = old.transition(action, upper, ms, immutable) else {
             return reject("invalid transition");
         };
         let result = Session {
@@ -315,13 +348,14 @@ impl State {
                 false,
             ));
         }
+        let keep_receipts = self.ms147();
         let d = self.delivery.as_mut().ok_or("missing delivery")?;
         d.revision = d
             .revision
             .checked_add(1)
             .ok_or("delivery revision overflow")?;
         d.slots[index] = next;
-        d.trim(ms, upper)?;
+        d.trim(ms, upper, keep_receipts)?;
         Ok((result, true))
     }
 }

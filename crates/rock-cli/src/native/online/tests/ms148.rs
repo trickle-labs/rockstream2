@@ -548,3 +548,77 @@ async fn cold_ack_precedes_input_even_when_queued_hint_was_lost() -> Outcome<()>
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn immutable_grant_deadline_and_delayed_control() -> Outcome<()> {
+    use std::time::Duration;
+
+    use subscription::request_with_clock;
+    let (a, _, mut s, _) = seed_with_compaction(PATH, false, true).await?;
+    let tick = |ms| Ok(Duration::from_millis(ms));
+    subscription::request(&a, &mut s, "grant 0 1 1").await?;
+    subscription::request(&a, &mut s, "grant 1 1 1").await?;
+    let register = "sub 0 0 1 register";
+    let first = request_with_clock(&a, &mut s, register, || tick(1_000)).await?;
+    assert_eq!(first["status"], "registered");
+    let mut token = first["token"].as_str().unwrap().to_owned();
+    for kind in ["begin", "rows", "end"] {
+        let cmd = format!("sub 0 1 0 pull {token}");
+        let frame = request_with_clock(&a, &mut s, &cmd, || tick(60_999)).await?;
+        assert_eq!(frame["kind"], kind);
+        token = frame["token"].as_str().unwrap().to_owned();
+    }
+    assert_eq!(
+        request_with_clock(&a, &mut s, register, || tick(60_999)).await?,
+        first
+    );
+    let seq = a.db.snapshot()?.seq();
+    for ms in [60_999, 61_000, 61_001] {
+        let renewed = request_with_clock(&a, &mut s, "sub 0 1 2 renew", || tick(ms)).await?;
+        assert_eq!(renewed, json!({"error":"renew unsupported"}));
+        if ms >= 61_000 {
+            let retry = request_with_clock(&a, &mut s, register, || tick(ms)).await?;
+            assert_eq!(retry["error"], "RS_CURSOR_EXPIRED");
+            assert_eq!(
+                (retry["generation"].as_u64(), retry["request"].as_u64()),
+                (Some(1), Some(1))
+            );
+            let stale =
+                request_with_clock(&a, &mut s, &format!("sub 0 1 0 pull {token}"), || tick(ms))
+                    .await?;
+            assert_eq!(stale["error"], "RS_CURSOR_EXPIRED");
+        }
+        assert_eq!(a.db.snapshot()?.seq(), seq);
+    }
+    // The End selected before expiry still allows the client to finish its
+    // snapshot. The expired grant must stay unavailable after that write.
+    let ack = format!("sub 0 1 2 ack {token}");
+    for expected_seq in [seq + 1, seq + 1] {
+        assert_eq!(
+            request_with_clock(&a, &mut s, &ack, || tick(61_001)).await?,
+            json!({"status":"acked"})
+        );
+        assert_eq!(a.db.snapshot()?.seq(), expected_seq);
+    }
+    assert_eq!(
+        request_with_clock(&a, &mut s, "sub 0 1 0 status", || tick(61_001)).await?["error"],
+        "RS_CURSOR_EXPIRED"
+    );
+
+    let before = a.db.snapshot()?.seq();
+    let mut samples = [62_000, 122_000].into_iter();
+    let second = "sub 1 0 1 register";
+    let delayed = request_with_clock(&a, &mut s, second, || {
+        let ms = samples.next().expect("only authorize and release");
+        // The existing fenced control really selected between our samples.
+        assert_eq!(a.db.snapshot()?.seq(), before + u64::from(ms == 122_000));
+        tick(ms)
+    })
+    .await?;
+    assert_eq!(delayed["error"], "RS_CURSOR_EXPIRED");
+    assert_eq!(delayed["request"], 1);
+    let retry = request_with_clock(&a, &mut s, second, || tick(122_001)).await?;
+    assert_eq!(retry, delayed);
+    assert_eq!(a.db.snapshot()?.seq(), before + 1);
+    a.close().await
+}

@@ -573,3 +573,24 @@ now supplies the coordinated cold runtime/oracle trace. B0 remains incomplete
 pending exact-base Formal CI and independent review; it establishes no runtime
 branch, physical base, zero-replay or zero-copy guarantee, or broader recovery
 bound.
+
+### MS-148 immutable subscription grants
+
+The `immutableGrant` module in [delivery.qnt](delivery.qnt) checks one slot with
+a two-tick grant lifetime, at most three writer epochs, six cuts, one independent
+pin and one end receipt. The serialized writer samples its suspension-aware
+clock before preparing the existing registration control. Selection can complete
+after the deadline, and usability still compares against the original sample.
+Recovery changes the epoch and preserves both the durable position and the
+existing end receipt while starting without local access. The cold poll action
+abstracts #819's serviceable Ack opportunity at the lag-three boundary.
+
+Directed checks cover exact expiry, delayed selection, completion after expiry,
+two replacement clock values, same-cut reacquisition, cold Ack priority and
+sticky clock loss. Negative controls extend a deadline, carry an old grant into
+a new epoch and discard both a protected position and its receipt before a
+required poll. The G2 lane runs 1,000 sampled traces of up to 20 steps (seed 557)
+in addition to the directed runs. The existing renewable delivery model remains
+the legacy-profile regression. These checks abstract fencing, cryptographic
+receipt validation, admission and the duration of a serviceable poll. The native
+tests and [live fixture](../../scripts/native_ms148_ack.py) cover those boundaries.

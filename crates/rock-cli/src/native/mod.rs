@@ -1196,7 +1196,9 @@ async fn serve(
                     && let Some(control) = state::lifecycle::Control::parse(cmd) =>
             {
                 use state::lifecycle::Control;
-                if turns.responding(Instant::now()) && control.needs_idle_delivery() {
+                if turns.protecting_retirement(state, Instant::now())
+                    && control.needs_idle_delivery()
+                {
                     outbox.try_send(json!({"error":"acknowledgement grace"}))?;
                 } else {
                     if matches!(control, Control::Build(..) | Control::Activate(..))
@@ -1271,6 +1273,7 @@ async fn serve(
                 let mut reply = bounded("authority.stats", authority.stats(state)).await?;
                 if state.delivering() {
                     turns.exclude_blocking_turn(started, Instant::now())?;
+                    subscription::sample_grants(authority, state);
                     state.delivery_stats(&mut reply, subscription::now()?)?;
                 }
                 reply["queued"] = json!(source.as_ref().map_or(0, Source::queued));

@@ -114,6 +114,14 @@ trap 'rm -rf "$work"' EXIT
     done
     "$quint" run "$models/delivery.qnt" --backend typescript --invariant safe \
         --max-samples 1000 --max-steps 20 --seed 557 --verbosity 1
+    "$quint" test "$models/delivery.qnt" --main immutableGrant --backend typescript --seed 557 \
+        --out-itf 'immutableGrant-{test}.json'
+    for case in exactGrantExpiry delayedGrant delayedAck coldAckAndReacquire coldAckBeforeEviction stickyClockLoss \
+        lateRenewMutant restoreGrantMutant dropReceiptMutant; do
+        test -s "immutableGrant-${case}Test.json" || { echo "missing immutable grant case: $case" >&2; exit 1; }
+    done
+    "$quint" run "$models/delivery.qnt" --main immutableGrant --backend typescript --invariant safe \
+        --max-samples 1000 --max-steps 20 --seed 557 --verbosity 1
     "$quint" test "$models/branch.qnt" --backend typescript --seed 557 --out-itf '{test}.json'
     test -s ambiguousDivergenceTest.json || { echo "missing B0 ambiguous divergence trace" >&2; exit 1; }
     test -s ambiguousDivergenceBeforeCasTest.json || { echo "missing B0 pre-CAS divergence retry trace" >&2; exit 1; }
