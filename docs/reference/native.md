@@ -323,6 +323,42 @@ some controls and preserve their terminal reservation. Consult the
 [full admission and recovery contract](../planning/ms140.md#admission-and-cold-recovery)
 for the complete bounds and failure actions.
 
+### MS-147 immutable subscription access
+
+For `ms147-v1/`, the [MS-148 contract](../planning/ms148.md#incarnation-bound-subscription-grants)
+supersedes the renewable lease rules above. The writer issues a grant for up
+to 60 elapsed seconds. The deadline is fixed at acquisition. Restart, recovery,
+ownership transfer, retirement or uncertain elapsed time can end access sooner.
+Subscription validity across an incarnation change needs no clock continuity.
+The supervised clock and original seal inputs still apply to independently
+timed durable obligations and store verification.
+
+Use the same authenticated `register` command to acquire a new subscription.
+Start at generation 0, request 1. To reacquire after access ends, use the last
+selected generation and the next request number. Inspect `status` on your last
+known generation, or retry an ambiguous registration with its original
+generation and request. An exact retry recovers the original binding only
+while its grant is valid. The `RS_CURSOR_EXPIRED` response gives the selected
+generation and request for an expired status or registration retry. A minimum
+of five seconds between acquisitions per slot still applies. `renew` returns
+`{"error":"renew unsupported"}` without consuming a request number.
+
+A fresh registration returns a new binding and the snapshot handle for the
+current complete result. Start a fresh staging bag, apply the complete snapshot
+in one transaction and commit its cursor before acknowledging. Use only the
+new binding for subsequent signed edits. The [reference fixture](../../scripts/native_ms148_ack.py)
+uses a separate SQLite application image per generation. Intervening events
+may be missing between the last old acknowledgement and the new snapshot.
+
+If you already received a complete unit, retain its signed end receipt and
+retry the exact acknowledgement when needed, including after a worker loss.
+This can settle the protected old unit while it is still retained. It grants
+no new reads. Finish any such acknowledgement you need before explicitly
+replacing the slot. Reacquisition retires the old position and stale
+generations cannot acknowledge the replacement. Independent `protect` pins
+keep their own retirement rules. Supported stores are opened in place and old
+renewable handles have no active grant after upgrade.
+
 ## Experimental MS-140 sales retention
 
 This earlier sales-only experiment is historical; the application profile above supersedes its scope.

@@ -141,7 +141,13 @@ async fn replay(store: Arc<Store>) -> Outcome<()> {
         check(&s, 2 + acks, through_cancel + acks)?;
     }
     assert_eq!(s.delivery_revision(), rev + 3);
+    // The six-write reservation predates incarnation-bound access. Price
+    // the remaining writes with synthetic end receipts from the pure encoder.
+    // A recovered client cannot get these new frames with its old access.
     for (i, snapshot) in ends.iter().enumerate() {
+        let denied =
+            subscription::request(&a, &mut s, &format!("sub {i} 1 0 pull {snapshot}")).await?;
+        assert_eq!(denied["error"], "RS_CURSOR_EXPIRED");
         let end = pull_end(&mut s, i, snapshot)?;
         let ack = format!("sub {i} 1 3 ack {end}");
         assert_eq!(turns.handle(&a, &mut s, &ack).await?["status"], "acked");

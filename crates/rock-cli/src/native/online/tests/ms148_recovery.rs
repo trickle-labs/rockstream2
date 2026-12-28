@@ -864,7 +864,7 @@ async fn prefix_history(
         if subscriber {
             subscription::request(&a, &mut s, "grant 0 1 1").await?;
             let start = subscription::request(&a, &mut s, "sub 0 0 1 register").await?;
-            cursor = Some(deliver(&a, &mut s, start, true, &[]).await?);
+            cursor = Some(deliver(&a, &mut s, start).await?);
         }
         assert_eq!(s.source_rows(), customers as usize + 1);
         assert_eq!(s.read("view")["rows"], json!([]));
@@ -913,6 +913,19 @@ async fn prefix_history(
     assert_eq!(s.cut, SourceEnd(2));
     assert_eq!(s.read("view")["rows"], json!([]));
     activate(&a, &mut s, &mut engine, work).await?;
+    if let Some(frame) = cursor {
+        let end = frame["token"].as_str().ok_or("missing end receipt")?;
+        // A fresh writer starts without grants at both replacement clock values.
+        let elapsed = std::time::Duration::from_secs(if drain { 1_000_000_000 } else { 0 });
+        let pull = format!("sub 0 1 0 pull {end}");
+        let stale = subscription::request_with_clock(&a, &mut s, &pull, || Ok(elapsed)).await?;
+        assert_eq!(stale["error"], "RS_CURSOR_EXPIRED");
+        let before = s.delivery_revision();
+        let ack = format!("sub 0 1 2 ack {end}");
+        let replay = subscription::request_with_clock(&a, &mut s, &ack, || Ok(elapsed)).await?;
+        assert_eq!(replay, json!({"status":"acked"}));
+        assert_eq!(s.delivery_revision(), before);
+    }
     assert!(a.admit_ms147_ordinary_data()?);
     subscription::barrier(&a).await?;
     // Remove the NULL witness. On the longer arm the same order now hides C64.
@@ -931,36 +944,21 @@ async fn prefix_history(
     regions.sort();
     let expected: Vec<_> = regions.iter().map(|r| json!([[r], 1])).collect();
     assert_eq!(s.read("view")["rows"], json!(expected));
-    if let Some(cursor) = cursor {
-        let expected: Vec<_> = regions.iter().map(|r| json!([r, 1])).collect();
-        deliver(&a, &mut s, cursor, false, &expected).await?;
-    }
     finish(a, store).await
 }
 
-async fn deliver(
-    a: &Authority,
-    s: &mut State,
-    mut frame: Value,
-    snapshot: bool,
-    expected: &[Value],
-) -> Outcome<Value> {
+async fn deliver(a: &Authority, s: &mut State, mut frame: Value) -> Outcome<Value> {
     let mut rows = Vec::new();
-    let pages = if snapshot { 1 } else { 4 };
-    for kind in std::iter::once("begin")
-        .chain(std::iter::repeat_n("rows", pages))
-        .chain(["end"])
-    {
+    for kind in ["begin", "rows", "end"] {
         let cursor = frame["token"].as_str().ok_or("missing view cursor")?;
         frame = subscription::request(a, s, &format!("sub 0 1 0 pull {cursor}")).await?;
         assert_eq!(frame["kind"], kind);
-        assert_eq!(frame["snapshot"], snapshot);
+        assert_eq!(frame["snapshot"], true);
         rows.extend_from_slice(frame["rows"].as_array().ok_or("missing view page")?);
     }
-    assert_eq!(rows, expected);
+    assert!(rows.is_empty());
     let cursor = frame["token"].as_str().ok_or("missing end token")?;
-    let request = if snapshot { 2 } else { 3 };
-    let ack = subscription::request(a, s, &format!("sub 0 1 {request} ack {cursor}")).await?;
+    let ack = subscription::request(a, s, &format!("sub 0 1 2 ack {cursor}")).await?;
     assert_eq!(ack["status"], "acked");
     Ok(frame)
 }
