@@ -758,17 +758,43 @@ class TestSustain(unittest.TestCase):
             mutation_byte_limit=256 << 20, mutation_bytes=252 << 20,
             mutation_events=range(262144 - 4096),
             request_budget=SimpleNamespace(product_limit=1048576, control_limit=2048, cleanup_reserve=256))
-        history = SimpleNamespace(run=SimpleNamespace(bucket=bucket, deadline=live.time.monotonic() + 90),
-                                  record=lambda *a, **kw: None, trace=trace, offers=1, admission='available',
-                                  args=SimpleNamespace(uninterrupted=True), ids={'wal': 8})
-        live.History.guard(history)
+        run = SimpleNamespace(bucket=bucket, deadline=live.time.monotonic() + 90, check_postgres_disk=lambda: 0)
+        args = SimpleNamespace(uninterrupted=True, arm='ordinary', size=32)
+        history = live.History(run, args, None, None, trace)
+        history.record = lambda *a, **kw: None
+        history.offers, history.admission = 1, 'available'
+        history.ids = {'wal': 8, 'sequence': 135}
+        history.guard()
         for change in (patch.dict(requests, product=requests['product'] + 1),
                        patch.dict(requests, control=requests['control'] + 1),
                        patch.object(bucket, 'mutation_bytes', bucket.mutation_bytes + 1),
                        patch.object(bucket, 'mutation_events', range(262144 - 4095)),
                        patch.object(trace, 'used', trace.used + 1)):
             with change, self.assertRaisesRegex(live.Cutoff, 'fixture headroom'):
-                live.History.guard(history)
+                history.guard()
+        history.offers = 0
+        history.record = lambda *a, **kw: trace.write('x')
+        with self.assertRaisesRegex(live.Cutoff, 'fixture headroom'):
+            history.guard()
+        trace.used, history.offers = 0, 1
+        args.uninterrupted = False
+        history.storage = dict(confirmed=[0, 0], dispatched=[0, 0])
+        history.sample_storage = lambda: history.storage
+        history.build_admission = True
+        for stage, count in (('projection', 10), ('pressure', 384), ('before-build', 61)):
+            stats['live_count'] = count
+            history.remaining = 1024 if stage == 'projection' else 4096
+            calls = []
+
+            def spend(reason, **kw):
+                calls.append(reason)
+                history.remaining = 4096
+                requests['product'] += 1
+
+            history.service = history.settle = spend
+            with self.subTest(stage), patch.dict(requests), self.assertRaisesRegex(live.Cutoff, 'fixture headroom'):
+                history.guard(build=stage == 'before-build')
+            self.assertEqual(calls, [stage])
 
     def test_long_trace_keeps_failure_records(self):
         trace = live.Trace(io.StringIO(), long=True)

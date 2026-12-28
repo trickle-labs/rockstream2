@@ -419,7 +419,7 @@ class History:
         self.offset = len(self.run.bucket.mutation_events)
         self.l0.clear()
 
-    def guard(self, build=False, drop=False):
+    def fixture_headroom(self):
         bucket = self.run.bucket
         stats = bucket.stats()
         requests = stats['request_budget']
@@ -438,8 +438,13 @@ class History:
                 or time.monotonic() + 60 >= self.run.deadline):
             self.record('limits', stats=stats, bytes=self.trace.used)
             raise Cutoff('fixture headroom')
+
+    def guard(self, build=False, drop=False):
+        self.fixture_headroom()
         if self.offers % 128 == 0:
             self.record('disk', postgres=self.run.check_postgres_disk())
+            if self.trace.long:
+                self.fixture_headroom()
         # A Build needs both B sets, four possible tails, and inline cancellation.
         projected = 2 * self.n + 781 + int(drop) if build else 129
         if self.args.uninterrupted:
@@ -458,7 +463,7 @@ class History:
                     or (build and not self.build_admission)
                     or self.ids['wal'] < 8 or self.ids['sequence'] < 135):
                 raise Cutoff('no capacity after one legal continuation')
-        sample = bucket.stats()
+        sample = self.run.bucket.stats()
         trigger = dict(live=[sample['live_count'], sample['live_bytes']],
                        confirmed=self.storage['confirmed'], dispatched=self.sample_storage()['dispatched'])
         count, size = self.exposure(**trigger)
@@ -466,6 +471,9 @@ class History:
             self.settle('pressure', trigger=trigger)
         elif build and (count > 60 or size >= 28 << 20):
             self.settle('before-build', trigger=trigger)
+        # Service and the final pressure observation can spend the entry balance.
+        if self.trace.long:
+            self.fixture_headroom()
 
     def update(self, change=None, *, regions=None):
         prior = self.state
