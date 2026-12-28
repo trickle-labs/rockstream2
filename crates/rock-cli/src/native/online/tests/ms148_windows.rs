@@ -29,12 +29,11 @@ async fn ms148_windows() -> Outcome<()> {
                     .arg("--ignored")
                     .stderr(std::process::Stdio::inherit())
                     .output()?;
-                assert!(
-                    out.status.success()
-                        && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
-                    "{}",
-                    String::from_utf8_lossy(&out.stdout)
-                );
+                // Return through with_ms147_env so a failed witness also cleans up.
+                let report = String::from_utf8_lossy(&out.stdout);
+                if !out.status.success() || !report.contains("1 passed") {
+                    return Err(format!("window child {}: {report}", out.status).into());
+                }
                 Ok(())
             },
         );
@@ -47,7 +46,7 @@ async fn ms148_windows() -> Outcome<()> {
     let arm = std::env::var("MS148_ARM")?;
     assert!(matches!(arm.as_str(), "ordinary" | "lifecycle"));
     match mode.as_str() {
-        "uninterrupted" | "supervised" | "preflight" => (),
+        "uninterrupted" | "resume-limit" | "supervised" | "preflight" => (),
         "replay1" | "replay3" => assert!(arm == "ordinary" && n == 1024),
         "replay-check" | "replay-check3" => assert_eq!(arm, "ordinary"),
         _ => panic!("unsupported history"),
@@ -84,7 +83,10 @@ async fn ms148_windows() -> Outcome<()> {
                 5400
             },
         ),
-        MEMORY.scope(store.clone(), run.history(arm == "lifecycle", &mode)),
+        MEMORY.scope(
+            store.clone(),
+            Box::pin(run.history(arm == "lifecycle", &mode)),
+        ),
     )
     .await?;
     run.log(
@@ -161,6 +163,7 @@ struct Writer {
     e: Engine<'static>,
     maintenance: db::Maintenance,
     monitored: Instant,
+    monitor_failed: bool,
     turns: subscription::Turns,
 }
 
@@ -177,6 +180,7 @@ impl Writer {
             turns,
             maintenance: Default::default(),
             monitored: Instant::now(),
+            monitor_failed: false,
         })
     }
 }
@@ -222,6 +226,11 @@ struct Client {
     registered: Option<Instant>,
     token: String,
     binding: String,
+}
+
+enum Update {
+    Complete,
+    AckPressure { prior_token: String },
 }
 
 impl Run {
@@ -379,11 +388,12 @@ impl Run {
     }
 
     async fn request(&mut self, w: &mut Writer, action: &str) -> Outcome<Value> {
-        self.client.request += 1;
-        let mut cmd = format!(
-            "sub 0 {} {} {action}",
-            self.client.generation, self.client.request
-        );
+        let request = self
+            .client
+            .request
+            .checked_add(1)
+            .ok_or("client request overflow")?;
+        let mut cmd = format!("sub 0 {} {} {action}", self.client.generation, request);
         if action == "ack" {
             cmd.push(' ');
             cmd.push_str(&self.client.token);
@@ -399,6 +409,7 @@ impl Run {
             },
         )
         .await?;
+        self.client.request = request;
         Ok(result)
     }
 
@@ -428,7 +439,8 @@ impl Run {
         assert!(tag.len() == 64 && tag.bytes().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(binding, self.client.binding);
         self.client.binding = binding.to_owned();
-        self.deliver(w, true).await?;
+        self.pull(w, true).await?;
+        assert_eq!(self.request(w, "ack").await?["status"], "acked");
         self.log(
             "client",
             json!({"stale":old,"generation":self.client.generation,"request":self.client.request}),
@@ -436,7 +448,7 @@ impl Run {
         Ok(())
     }
 
-    async fn deliver(&mut self, w: &mut Writer, snapshot: bool) -> Outcome<()> {
+    async fn pull(&mut self, w: &mut Writer, snapshot: bool) -> Outcome<()> {
         let mut expected = BTreeMap::new();
         if !snapshot {
             for row in sales_rows(self.cut - 1) {
@@ -483,7 +495,6 @@ impl Run {
             json!({"generation":self.client.generation,
             "binding":self.client.binding,"frames":frames}),
         );
-        assert_eq!(self.request(w, "ack").await?["status"], "acked");
         Ok(())
     }
 
@@ -492,10 +503,18 @@ impl Run {
         w: &mut Writer,
         offered: Instant,
         loss_target: Option<usize>,
-    ) -> Outcome<()> {
+    ) -> Outcome<Update> {
         let start = Instant::now();
         if w.monitored.elapsed() >= Duration::from_secs(1) && !w.turns.responding(Instant::now()) {
-            bounded("maintenance", w.a.monitor(&mut w.maintenance)).await?;
+            if let Err(err) = bounded("maintenance", w.a.monitor(&mut w.maintenance)).await {
+                // Refresh can refuse the offer before its ordinary admission check.
+                w.monitor_failed = true;
+                self.log(
+                    "monitor_failed",
+                    json!({"error":err.to_string(),"stats":self.store.stats()}),
+                );
+                return Err(err);
+            }
             w.monitored = Instant::now();
             self.log(
                 "monitor",
@@ -530,21 +549,66 @@ impl Run {
             loss_target.is_some_and(|limit| self.debits >= limit)
         );
         let observed = self.check(&w.s);
+        let mut update = Update::Complete;
         if self.client.registered.is_some() {
-            self.deliver(w, false).await?;
+            let prior_token = self.client.token.clone();
+            self.pull(w, false).await?;
+            let revision = w.s.delivery_revision();
+            match self.request(w, "ack").await {
+                Ok(reply) => assert_eq!(reply["status"], "acked"),
+                Err(err) if err.to_string() == "storage pressure" => {
+                    // The slot changed only in memory. Never use it as proof of an Ack.
+                    assert_eq!(w.s.delivery_revision(), revision.checked_add(1).unwrap());
+                    update = Update::AckPressure { prior_token };
+                }
+                Err(err) => return Err(err),
+            }
         }
-        self.log(
-            "complete",
-            json!({
-                "offered_us":offered.duration_since(self.start).as_micros(),
+        let mut record = json!({
+            "offered_us":offered.duration_since(self.start).as_micros(),
             "blocked_us":start.duration_since(offered).as_micros(),
             "generation":self.generation, "results":observed,
             "publish_us":publish.as_micros(),"elapsed_us":start.elapsed().as_micros(),
-                "kernel":[w.e.sales.last_work(),w.e.filtered.as_ref().unwrap().last_work()],
-                "client":self.client.generation,"request":self.client.request,
-                "telemetry":w.a.ms148_telemetry(&w.s)?,
-            }),
-        );
+            "kernel":[w.e.sales.last_work(),w.e.filtered.as_ref().unwrap().last_work()],
+            "client":self.client.generation,"request":self.client.request,
+        });
+        if matches!(update, Update::AckPressure { .. }) {
+            record["request"] = json!(self.client.request.checked_add(1).unwrap());
+            self.refusal(w, "ack", next, "storage pressure", record)
+                .await?;
+        } else {
+            record["telemetry"] = w.a.ms148_telemetry(&w.s)?;
+            self.log("complete", record);
+        }
+        Ok(update)
+    }
+
+    async fn refusal(
+        &mut self,
+        w: &Writer,
+        action: &str,
+        offered: u64,
+        error: &str,
+        mut record: Value,
+    ) -> Outcome<()> {
+        assert_eq!(w.a.db.snapshot()?.seq(), self.seq);
+        assert_eq!(w.a.ms148_ledger().remaining(), self.left);
+        let last = WalReader::new(MS147_PATH, self.store.inner.clone())
+            .list(..)
+            .await?
+            .pop()
+            .ok_or("missing WAL")?;
+        let observation = self.exposure(w)?;
+        record["observation"] = json!(observation);
+        record["wal"] = json!(last.id);
+        record["action"] = json!(action);
+        record["offered"] = json!(offered);
+        record["error"] = json!(error);
+        record["telemetry"] = w.a.ms148_telemetry(&w.s)?;
+        self.log("refused", record);
+        if error == "storage pressure" {
+            assert!(observation.effective[0] >= 1536 || observation.effective[1] >= 160 << 20);
+        }
         Ok(())
     }
 
@@ -724,7 +788,12 @@ impl Run {
         self.episodes += 1;
         assert!(self.episodes <= 24);
         let started = Instant::now();
-        self.log("stop",json!({"reason":reason,"offered":self.cut+1,
+        let offered = if reason == "ack" {
+            self.cut
+        } else {
+            self.cut + 1
+        };
+        self.log("stop",json!({"reason":reason,"offered":offered,
             "telemetry":w.a.ms148_telemetry(&w.s)?,"stats":self.store.stats(),"engine":w.e.counters.json()}));
         let interrupted = reason == "interruption";
         let (v, mut left) = self.close(w, interrupted).await?;
@@ -763,7 +832,7 @@ impl Run {
         self.failed_at_open = self.store.failed();
         let open_start = Instant::now();
         let mut e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
-        let a = bounded("open", open(&mut e, false)).await?;
+        let a = bounded("open", Box::pin(open(&mut e, false))).await?;
         let storage = open_start.elapsed();
         self.log(
             "opened",
@@ -786,7 +855,7 @@ impl Run {
         self.write(&a, "owner").await?;
         let mut w = Writer::ready(a, s, e).await?;
         assert!(w.a.admit_ms147_ordinary_data()? && (!build || w.a.admit_ms147_build(self.n)?));
-        if self.client.registered.is_some() {
+        if self.client.registered.is_some() && reason != "ack" {
             let cmd = format!(
                 "sub 0 {} 0 pull {}",
                 self.client.generation, self.client.token
@@ -814,6 +883,32 @@ impl Run {
         let exposure = self.exposure(&w)?;
         self.settle(&mut w, "reopen", exposure).await?;
         Ok(w)
+    }
+
+    async fn retry_ack(&mut self, w: &mut Writer, prior_token: String) -> Outcome<()> {
+        let cmd = format!("sub 0 {} 0 status", self.client.generation);
+        let cursor = w.turns.handle(&w.a, &mut w.s, &cmd).await?;
+        assert_eq!(
+            cursor,
+            json!({
+                "status":"Tail","generation":self.client.generation,
+                "request":self.client.request,"last":self.cut - 1,
+            })
+        );
+        self.log("cursor", cursor);
+        // The consumer retains both tokens. Neither participated in reconstruction.
+        let refused = std::mem::replace(&mut self.client.token, prior_token);
+        self.pull(w, false).await?;
+        assert!(self.client.token == refused, "different redelivery");
+        assert_eq!(self.request(w, "ack").await?["status"], "acked");
+        self.log(
+            "retried",
+            json!({
+                "client":self.client.generation,"request":self.client.request,
+                "telemetry":w.a.ms148_telemetry(&w.s)?,
+            }),
+        );
+        Ok(())
     }
 
     async fn settle(&mut self, w: &mut Writer, reason: &str, observed: Exposure) -> Outcome<()> {
@@ -889,7 +984,8 @@ impl Run {
             "replay-check" => Some(2), // reaches Low/896 with a nonempty suffix
             _ => None,
         };
-        let supervised = mode != "uninterrupted";
+        let resume_limit = mode == "resume-limit";
+        let supervised = !resume_limit && mode != "uninterrupted";
         let offsets = if preflight {
             [0, 48, 96]
         } else {
@@ -937,7 +1033,7 @@ impl Run {
                 }
                 if let Err(err) = self.block(&mut w, phase).await {
                     self.log("refused",json!({"action":"build","error":err.to_string(),"telemetry":w.a.ms148_telemetry(&w.s)?}));
-                    if supervised || err.to_string() != "build admission" {
+                    if supervised || resume_limit || err.to_string() != "build admission" {
                         return Err(err);
                     }
                     break;
@@ -946,25 +1042,57 @@ impl Run {
             }
             let prior = self.cut;
             let interrupt = replay == Some(self.window);
-            if let Err(err) = self
+            match self
                 .update(&mut w, offered, interrupt.then_some(target))
                 .await
             {
-                self.log("refused",json!({"action":"data","offered":prior+1,"error":err.to_string(),"telemetry":w.a.ms148_telemetry(&w.s)?}));
-                if supervised
-                    || self.cut != prior
-                    || w.a.db.snapshot()?.seq() != self.seq
-                    || !matches!(
-                        err.to_string().as_str(),
-                        "MS-147 recovery version reserve"
-                            | "MS-147 sequence identifier reserve"
-                            | "MS-147 WAL identifier reserve"
-                            | "storage pressure"
-                    )
-                {
-                    return Err(err);
+                Ok(Update::Complete) => (),
+                Ok(Update::AckPressure { prior_token }) => {
+                    if !resume_limit || end.is_some() {
+                        return Err("unexpected acknowledgement pressure".into());
+                    }
+                    w = self.service(w, "ack", false).await?;
+                    self.retry_ack(&mut w, prior_token).await?;
+                    end = Some(self.cut + 33);
                 }
-                break;
+                Err(err) => {
+                    if self.cut != prior {
+                        return Err(err);
+                    }
+                    self.refusal(
+                        &w,
+                        "data",
+                        prior + 1,
+                        &err.to_string(),
+                        json!({
+                            "monitor_failed":w.monitor_failed,
+                            "offered_us":offered.duration_since(self.start).as_micros()
+                        }),
+                    )
+                    .await?;
+                    if supervised
+                        || end.is_some()
+                        || !matches!(
+                            err.to_string().as_str(),
+                            "MS-147 recovery version reserve"
+                                | "MS-147 sequence identifier reserve"
+                                | "MS-147 WAL identifier reserve"
+                                | "storage pressure"
+                        )
+                    {
+                        return Err(err);
+                    }
+                    if !resume_limit {
+                        break;
+                    }
+                    w = self.service(w, "data", false).await?;
+                    end = Some(self.cut + 33);
+                    // Retry the same offer before any new client rotation.
+                    assert!(matches!(
+                        self.update(&mut w, offered, None).await?,
+                        Update::Complete
+                    ));
+                }
             }
             offered = Instant::now();
             if let Some(last) = end {
@@ -1006,7 +1134,7 @@ impl Run {
         }
         self.check(&w.s);
         self.close(w, false).await?;
-        if supervised {
+        if supervised || resume_limit {
             assert_eq!(end, Some(self.cut));
         }
         Ok(if preflight {

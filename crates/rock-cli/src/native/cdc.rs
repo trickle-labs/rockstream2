@@ -1680,6 +1680,102 @@ mod tests {
         write_pg_frame(stream, b'D', &body);
     }
 
+    fn queue_active_slot_and_catalog(sql: &mut UnixStream) {
+        let mut reply = |rows: &[&[&str]]| {
+            for row in rows {
+                write_data_row(sql, row);
+            }
+            write_pg_frame(sql, b'C', b"SELECT\0");
+            write_pg_frame(sql, b'Z', b"I");
+        };
+        reply(&[&["active"]]);
+        reply(&[&["0/A", "0/9", "3", "4"]]);
+        reply(&[&["4", "3"]]);
+        reply(&[
+            &["1", "customers", "1", "customer_id", "20", "-1", "2"],
+            &["1", "customers", "2", "region", "25", "-1", "2"],
+            &["2", "orders", "1", "order_id", "20", "-1", "3"],
+            &["2", "orders", "2", "customer_id", "20", "-1", "3"],
+            &["2", "orders", "3", "amount", "1700", "1179654", "3"],
+        ]);
+        reply(&[&["9", "2", "t"]]);
+    }
+
+    #[test]
+    fn native_feedback_rechecks_slot_owner_after_takeover() {
+        fn connection(pid: u32) -> (Connection, UnixStream) {
+            let (socket, peer) = UnixStream::pair().unwrap();
+            socket.set_write_timeout(Some(LIMIT)).unwrap();
+            peer.set_write_timeout(Some(LIMIT)).unwrap();
+            peer.set_read_timeout(Some(LIMIT)).unwrap();
+            (
+                Connection {
+                    socket,
+                    pid,
+                    buf: [0; BYTES + 30],
+                    used: 0,
+                },
+                peer,
+            )
+        }
+
+        // Replay one attempt at a time against the same post-takeover slot
+        // (PID 3). Exclusion of real predecessors remains a supervisor duty.
+        for pid in [2, 3] {
+            for (confirmed, keepalive) in [(None, false), (Some(10), false), (Some(10), true)] {
+                let (control, mut sql) = connection(1);
+                let (conn, mut peer) = connection(pid);
+                queue_active_slot_and_catalog(&mut sql);
+                let mut source = Source {
+                    identity: "ms110:1:9:2:postgres:4:wfpub:3:1:2:wfslot:10".into(),
+                    catalog_mapping: 1,
+                    slot_name: "wfslot".into(),
+                    control,
+                    conn,
+                    decoder: Decoder {
+                        mapping: 1,
+                        latest: 12,
+                        replay: confirmed.is_none(),
+                        seen: [confirmed.is_some(); 2],
+                        ..decoder()
+                    },
+                    confirmed,
+                    peak_queued: 1,
+                    pending: VecDeque::from([12]),
+                };
+                let result = if keepalive {
+                    write_pg_frame(&mut peer, b'd', b"k\0\0\0\0\0\0\0\x0d\0\0\0\0\0\0\0\0\x01");
+                    source.next(0).map(|tx| assert!(tx.is_none()))
+                } else {
+                    let deadline = confirmed.is_none().then(|| Instant::now() + LIMIT);
+                    source.ack(SourceEnd(12), deadline)
+                };
+                if pid == 2 {
+                    assert_eq!(result, Err("slot active, unavailable or ahead".into()));
+                } else {
+                    result.unwrap();
+                    let mut frame = [0; 39];
+                    peer.read_exact(&mut frame).unwrap();
+                    assert_eq!(&frame[..6], b"d\0\0\0\x26r");
+                    let end = if keepalive { 10_u64 } else { 12_u64 };
+                    for offset in [6, 14, 22] {
+                        assert_eq!(&frame[offset..offset + 8], &end.to_be_bytes());
+                    }
+                    assert_eq!(frame[38], 0);
+                }
+                if pid == 2 || keepalive {
+                    assert_eq!(source.confirmed, confirmed);
+                    assert_eq!(source.pending, [12]);
+                } else {
+                    assert_eq!(source.confirmed, Some(12));
+                    assert!(source.pending.is_empty());
+                }
+                drop(source);
+                assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+            }
+        }
+    }
+
     #[test]
     fn ms147_cdc_snapshot_bounds_and_legacy_query_isolation() {
         // 1. append_snapshot_for_format(Ms147) admits exact 1,024 rows (992 C + 32 O)
