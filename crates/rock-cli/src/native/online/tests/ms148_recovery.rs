@@ -63,7 +63,9 @@ pub(super) async fn reconcile() -> Outcome<()> {
         .await?;
     for end in [LowEnd::Complete, LowEnd::Interrupted, LowEnd::Short] {
         let store = Arc::new(InMemory::new());
-        MEMORY.scope(store.clone(), low_retry(store, end)).await?;
+        MEMORY
+            .scope(store.clone(), Box::pin(low_retry(store, end)))
+            .await?;
     }
     Ok(())
 }

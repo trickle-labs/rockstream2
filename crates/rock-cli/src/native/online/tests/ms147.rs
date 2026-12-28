@@ -1600,17 +1600,15 @@ fn with_ms147_env(
     test: &str,
     run: impl FnOnce(&dyn Fn(&str) -> std::process::Command) -> Outcome<()>,
 ) -> Outcome<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let key_path =
-        std::env::temp_dir().join(format!("rockstream-ms147-key-{}.bin", std::process::id()));
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let dir = std::env::temp_dir().join(format!("ms147-{}", ulid::Ulid::new()));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let key_path = dir.join("key");
     std::fs::write(&key_path, [0x42u8; 32])?;
     std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))?;
     let cred_paths: Vec<_> = (0..3)
         .map(|idx| {
-            let p = std::env::temp_dir().join(format!(
-                "rockstream-ms147-cred-{}-{idx}.txt",
-                std::process::id()
-            ));
+            let p = dir.join(format!("principal-{idx}"));
             std::fs::write(&p, format!("secret-ms147-principal-{idx}-0000"))?;
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600))?;
             Ok::<_, Box<dyn std::error::Error>>(p)
@@ -1670,10 +1668,11 @@ fn with_ms147_env(
         cmd
     };
     let result = run(&child);
-    let _ = std::fs::remove_file(&key_path);
+    std::fs::remove_file(&key_path)?;
     for p in &cred_paths {
-        let _ = std::fs::remove_file(p);
+        std::fs::remove_file(p)?;
     }
+    std::fs::remove_dir(dir)?;
     result
 }
 
@@ -1741,7 +1740,7 @@ async fn ms147_native_format_env_selector_exercises_real_subscription_configurat
             crate::native::native_format(Some(ApplicationQuery::Semi))?,
             NativeFormat::Ms147
         );
-        recovery::reconcile().await?;
+        Box::pin(recovery::reconcile()).await?;
     } else {
         assert!(crate::native::native_format(Some(ApplicationQuery::Semi)).is_err());
     }

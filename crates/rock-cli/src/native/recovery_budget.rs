@@ -1127,6 +1127,8 @@ struct Ledger {
     cleanup_gc_compactions_puts: u8,
     ready_recovery: usize,
     confirmed: Cost,
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    pending_denial: Option<(usize, u64, u64, bool)>,
     work_denied: bool,
     control_denied: bool,
 }
@@ -1398,6 +1400,7 @@ impl Budget {
         let ids = ledger.ids.ok_or("missing identifier admission")?;
         Ok(serde_json::json!({
             "remaining": ids.remaining, "spendable": ids.spendable, "successor": ids.successor,
+            "pending_denial": ledger.pending_denial,
             "dispatched": [ledger.dispatched.objects, ledger.dispatched.bytes],
             "confirmed": [ledger.confirmed.objects, ledger.confirmed.bytes],
             "attempts": ledger.attempts, "successor_puts": ledger.successor_puts,
@@ -1461,6 +1464,8 @@ impl Budget {
                 cleanup_gc_compactions_puts: 0,
                 ready_recovery: 0,
                 confirmed: Cost::default(),
+                #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+                pending_denial: None,
                 work_denied: false,
                 control_denied: false,
             })),
@@ -2596,9 +2601,13 @@ impl Budget {
             }
             let id = next.ok_or("missing pending slot")?;
             let mut ids = proposed.ok_or("missing online identifiers")?;
-            if (rows != 0 && !ids.fund_pending_rows(rows, max_batch_rows)?)
-                || !pending_fits(effective, replay, Some(ids), max_batch_rows)?
-            {
+            let sequence_funded = rows == 0 || ids.fund_pending_rows(rows, max_batch_rows)?;
+            if !sequence_funded || !pending_fits(effective, replay, Some(ids), max_batch_rows)? {
+                #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+                {
+                    ledger.pending_denial =
+                        Some((effective.objects, effective.bytes, replay, sequence_funded));
+                }
                 // Cancellation only. No budget replenishment.
                 ledger.append = Append::Batch {
                     id,

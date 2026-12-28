@@ -51,6 +51,9 @@ def events(path, digest=None):
             elif line.startswith(b"test result: "):
                 require(line.startswith(b"test result: ok. 1 passed; 0 failed;"), "test failed")
                 results += 1
+            elif line == (b"test native::online::tests::ms147::recovery::windows::ms148_windows "
+                          b"has been running for over 60 seconds\n"):
+                continue
             elif line.startswith(b"test native::"):
                 require(line.rstrip().endswith(b"::windows::ms148_windows ... ok"), "wrong test")
                 tests += 1
@@ -505,16 +508,34 @@ class Replay:
         error = d["error"]
         require(not self.supervised and d["action"] == action and
                 d.get("offered", self.cut+1) == self.cut+1, "unexpected refusal")
+        cause = error
         if action == "build":
             require(error == "build admission", "wrong build refusal")
+            denial = d["telemetry"]["budget"]["pending_denial"]
+            if self.left < 2*self.n+781:
+                require(denial is None, "pending dispatch after version stop")
+                cause = "build version reserve"
+            else:
+                # At this cut the client has fully acknowledged the publication.
+                # Reject a generic command refusal with no pending ledger witness.
+                require(denial is not None, "unexplained Build refusal")
+                objects, size, replay, sequence_funded = denial
+                if not sequence_funded:
+                    cause = "pending sequence reserve"
+                elif replay > 51:
+                    cause = "pending WAL suffix"
+                elif objects > 134 or size >= 28*MIB:
+                    cause = "pending storage pressure"
+                else:
+                    cause = "pending identifier reserve"
         else:
             require(d["offered"] == self.cut+1, "refusal cut")
             require((error == "MS-147 recovery version reserve" and self.left < 129)
                     or (error == "MS-147 WAL identifier reserve" and self.active["wal"] == 0)
                     or (error == "MS-147 sequence identifier reserve" and self.active["sequence"] < 129)
                     or error == "storage pressure", "wrong data refusal")
-        # A refused Build does not expose the actual admission LIST or a finer cause.
-        self.refusal = {"action": action, "error": error, "offered": self.cut+1,
+        self.refusal = {"action": action, "error": error, "cause": cause,
+                        "denied_pending": d["telemetry"]["budget"].get("pending_denial"), "offered": self.cut+1,
                         "left": self.left, "last_size": self.size, "debits": self.debits}
         return True
 
