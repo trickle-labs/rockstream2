@@ -349,7 +349,7 @@ class TestSustain(unittest.TestCase):
                          [(180, 20), (300, 20), (5400, 64)])
         for bucket, limits in ((old, (8072, 120, 32, 8192, 4 << 20)),
                                (extended, (16384, 120, 32, 8192, 4 << 20)),
-                               (new, (524288, 2048, 256, 131072, 64 << 20))):
+                               (new, (1048576, 2048, 256, 262144, 256 << 20))):
             meter = bucket.request_budget
             self.assertEqual((meter.product_limit, meter.control_limit, meter.cleanup_reserve,
                               bucket.mutation_limit, bucket.mutation_byte_limit), limits)
@@ -746,6 +746,87 @@ class TestSustain(unittest.TestCase):
                 live.proof.record(kind)
         self.assertEqual(len(trace.stream.getvalue().splitlines()), 4)
         self.assertLess(trace.used, live.TRACE_BYTES)
+
+    def test_long_history_headroom(self):
+        trace = live.Trace(io.StringIO(), long=True)
+        self.assertEqual((trace.limit, trace.reserve), (2 << 30, 320 << 20))
+        trace.used = trace.limit - (640 << 20)
+        requests = dict(product=1048576 - 8192, control=1792 - 64, cleanup=0, refused=0)
+        stats = dict(request_budget=requests, live_count=512, live_bytes=32 << 20)
+        bucket = SimpleNamespace(
+            stats=lambda: stats, mutation_truncated=False, mutation_limit=262144,
+            mutation_byte_limit=256 << 20, mutation_bytes=252 << 20,
+            mutation_events=range(262144 - 4096),
+            request_budget=SimpleNamespace(product_limit=1048576, control_limit=2048, cleanup_reserve=256))
+        run = SimpleNamespace(bucket=bucket, deadline=live.time.monotonic() + 90, check_postgres_disk=lambda: 0)
+        args = SimpleNamespace(uninterrupted=True, arm='ordinary', size=32)
+        history = live.History(run, args, None, None, trace)
+        history.record = lambda *a, **kw: None
+        history.offers, history.admission = 1, 'available'
+        history.ids = {'wal': 8, 'sequence': 135}
+        history.guard()
+        for change in (patch.dict(requests, product=requests['product'] + 1),
+                       patch.dict(requests, control=requests['control'] + 1),
+                       patch.object(bucket, 'mutation_bytes', bucket.mutation_bytes + 1),
+                       patch.object(bucket, 'mutation_events', range(262144 - 4095)),
+                       patch.object(trace, 'used', trace.used + 1)):
+            with change, self.assertRaisesRegex(live.Cutoff, 'fixture headroom'):
+                history.guard()
+        history.offers = 0
+        history.record = lambda *a, **kw: trace.write('x')
+        with self.assertRaisesRegex(live.Cutoff, 'fixture headroom'):
+            history.guard()
+        trace.used, history.offers = 0, 1
+        args.uninterrupted = False
+        history.storage = dict(confirmed=[0, 0], dispatched=[0, 0])
+        history.sample_storage = lambda: history.storage
+        history.build_admission = True
+        for stage, count in (('projection', 10), ('pressure', 384), ('before-build', 61)):
+            stats['live_count'] = count
+            history.remaining = 1024 if stage == 'projection' else 4096
+            calls = []
+
+            def spend(reason, **kw):
+                calls.append(reason)
+                history.remaining = 4096
+                requests['product'] += 1
+
+            history.service = history.settle = spend
+            with self.subTest(stage), patch.dict(requests), self.assertRaisesRegex(live.Cutoff, 'fixture headroom'):
+                history.guard(build=stage == 'before-build')
+            self.assertEqual(calls, [stage])
+
+    def test_long_trace_keeps_failure_records(self):
+        trace = live.Trace(io.StringIO(), long=True)
+        key = 'x' * 93
+        mutation = dict(started_ns=10**18, ended_ns=10**18 + 1, method='MULTI_DELETE',
+                        keys=[key], request_bytes=1024, before={key: 4096}, marker=False,
+                        status=200, delivery='delivered', outcome='response', after={key: None})
+        self.assertLess(len(json.dumps(mutation)) + 2, 512 + 256 + 3 * len(key))
+        trace.used = trace.limit - 2 * trace.reserve
+        with redirect_stdout(trace):
+            live.proof.record('ms140_store_close', mutations=[mutation])
+            trace.used = trace.limit - trace.reserve
+            with self.assertRaises(AssertionError):
+                trace.write('overflow')
+            live.proof.record('ms140_pending_mutations', mutations=[mutation])
+            for kind in ('failure', 'reconciliation_required', 'key_custody'):
+                live.proof.record(kind)
+        self.assertEqual(len(trace.stream.getvalue().splitlines()), 5)
+        self.assertTrue(trace.stream.getvalue().endswith('\n'))
+
+    def test_reader_uses_registered_line_cap(self):
+        for long, cap in ((False, 96), (True, 320)):
+            sizes = []
+
+            def truncated(size):
+                sizes.append(size)
+                return b'scenario ms148'
+
+            path = SimpleNamespace(open=lambda mode: nullcontext(SimpleNamespace(readline=truncated)))
+            with self.assertRaisesRegex(AssertionError, 'trace framing'):
+                list(reducer.records(path, '0' * 64, long=long))
+            self.assertEqual(sizes, [cap << 20])
 
     def test_resume_census(self):
         data, _ = simulated_trace()

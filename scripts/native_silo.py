@@ -407,9 +407,9 @@ class Bucket:
         if profile == "ms148":
             self.max_seconds = 5400
             self.max_workers = 64
-            self.request_budget = RequestBudget(524_288 + 2048, 2048, 256)
-            self.mutation_limit = 131_072
-            self.mutation_byte_limit = 64 << 20
+            self.request_budget = RequestBudget(1_048_576 + 2048, 2048, 256)
+            self.mutation_limit = 262_144
+            self.mutation_byte_limit = 256 << 20
         elif profile == "ms148-extended":
             self.max_seconds = 300
             self.request_budget = RequestBudget(16_384 + 120, 120, 32)
