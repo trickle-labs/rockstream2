@@ -425,13 +425,16 @@ class History:
         requests = stats['request_budget']
         require(not bucket.mutation_truncated and not requests['refused'], 'fixture trace')
         limits = bucket.request_budget
+        # Preserve the priced final episode, including a second collection after reopening.
+        product, control, events, charge = ((8192, 64, 4096, 4 << 20) if self.trace.long
+                                            else (512, 12, 256, 512 << 10))
         # Leave room for two ordinary grants before the tighter Silo fixture stop.
         if (stats['live_count'] > 512 or stats['live_bytes'] > 32 << 20
-                or requests['product'] > limits.product_limit - 512
-                or requests['control'] - requests['cleanup'] > limits.control_limit - limits.cleanup_reserve - 12
-                or len(bucket.mutation_events) > bucket.mutation_limit - 256
-                or bucket.mutation_bytes > bucket.mutation_byte_limit - (512 << 10)
-                or self.trace.used > TRACE_BYTES - (160 << 20) or self.offers >= 30_000
+                or requests['product'] > limits.product_limit - product
+                or requests['control'] - requests['cleanup'] > limits.control_limit - limits.cleanup_reserve - control
+                or len(bucket.mutation_events) > bucket.mutation_limit - events
+                or bucket.mutation_bytes > bucket.mutation_byte_limit - charge
+                or self.trace.used > self.trace.limit - 2 * self.trace.reserve or self.offers >= 30_000
                 or time.monotonic() + 60 >= self.run.deadline):
             self.record('limits', stats=stats, bytes=self.trace.used)
             raise Cutoff('fixture headroom')
@@ -559,8 +562,11 @@ class History:
 
 
 class Trace:
-    def __init__(self, stream):
+    def __init__(self, stream, *, long=False):
         self.stream = stream
+        self.long = long
+        self.limit = 2 * TRACE_BYTES if long else TRACE_BYTES
+        self.reserve = (320 if long else 80) << 20
         self.used = 0
         self.digest = hashlib.sha256()
 
@@ -571,8 +577,8 @@ class Trace:
         pending = text.startswith('{"event": "ms140_pending_mutations"')
         emergency = text.startswith(('{"event": "failure"', '{"event": "key_custody"',
                                      '{"event": "reconciliation_required"')) or text == '\n'
-        reserve = 0 if emergency else (1 << 20) if pending else (80 << 20)
-        require(self.used + len(data) <= TRACE_BYTES - reserve, 'trace bound')
+        reserve = 0 if emergency else (1 << 20) if pending else self.reserve
+        require(self.used + len(data) <= self.limit - reserve, 'trace bound')
         self.used += len(data)
         self.digest.update(data)
         return self.stream.write(text)
@@ -645,7 +651,9 @@ def main(argv=None):
                 or args.arm != ('delivery' if args.interrupt in DELIVERY else 'ordinary')):
             parser.error('interruptions require their own registered history')
     output = validate_output_path(args.output)
-    require(shutil.disk_usage(output.parent).free >= 2 * TRACE_BYTES, 'trace disk headroom')
+    profile = fixture_profile(args)
+    long = profile == 'ms148'
+    require(shutil.disk_usage(output.parent).free >= (4 if long else 2) * TRACE_BYTES, 'trace disk headroom')
 
     def on_interrupt(_signum, _frame):
         raise InterruptedError('campaign interrupted')
@@ -654,11 +662,11 @@ def main(argv=None):
         signal.signal(sig, on_interrupt)
     signal.signal(signal.SIGALRM, base.timeout)
     fd = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, 'w', encoding='utf-8') as stream, redirect_stdout(trace := Trace(stream)):
+    with os.fdopen(fd, 'w', encoding='utf-8') as stream, redirect_stdout(trace := Trace(stream, long=long)):
         check_exclusion(expected_daemon=args.expected_daemon)
         with fixture(args.revision, args.tree_sha256, args.binary, args.binary_sha256, 5, 'ms140',
                      expected_daemon=args.expected_daemon,
-                     profile=fixture_profile(args)) as resources:
+                     profile=profile) as resources:
             run, _, _ = resources
             outcome = exercise(run, args, trace)
             equal(proof.source_pin(proof.ROOT), (args.revision, args.tree_sha256))

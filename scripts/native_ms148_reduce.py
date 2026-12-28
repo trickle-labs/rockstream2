@@ -23,15 +23,18 @@ def unique(items):
     return result
 
 
-def records(path, expected, *, interrupt=False):
+def records(path, expected, *, interrupt=False, long=False):
     require(re.fullmatch('[a-f0-9]{64}', expected), 'raw digest required')
+    require(not (interrupt and long), 'invalid interruption profile')
+    line_limit = (320 if long else 96) << 20
+    byte_limit = (2 if long else 1) << 30
     digest = hashlib.sha256()
     previous = total = 0
     complete = False
     with path.open('rb') as stream:
-        while line := stream.readline(96 << 20):
+        while line := stream.readline(line_limit):
             total += len(line)
-            require(not complete and line.endswith(b'\n') and total <= 1 << 30, 'trace framing')
+            require(not complete and line.endswith(b'\n') and total <= byte_limit, 'trace framing')
             if not line.startswith(b'{'):
                 require(line.startswith((b'scenario ms148\n', b'scenario ms140\n', b'exit ',
                                          b'inventory ms148 ', b'inventory ms140 ',
@@ -922,7 +925,7 @@ class Replay:
             and (self.prefix == 96 or (self.n == 1024 and self.prefix in (12, 32))))
         limits = [16504, 20, 300] if extended else [8192, 20, 180]
         equal([pin['max_requests'], pin['max_workers'], pin['max_seconds']],
-              limits if short else [526336, 64, 5400])
+              limits if short else [1050624, 64, 5400])
         if self.special:
             arm, sizes, prefix = CASES[self.special]
             require(self.n in sizes and self.arm == arm and self.prefix == prefix, 'control identity')
@@ -1034,9 +1037,9 @@ class Replay:
         equal([end['stats'], end['mutations'], end['mutation_bytes'], end['outcome']],
               [stats, sum(self.mutations.values()), self.price, final['outcome']])
         budget = stats['request_budget']
-        require(self.row is None and budget['product'] <= 524288
+        require(self.row is None and budget['product'] <= 1048576
                 and budget['control'] - budget['cleanup'] <= 1792 and budget['cleanup'] <= 256
-                and self.price <= 64 << 20 and end['mutations'] <= 131072, 'fixture accounting')
+                and self.price <= 256 << 20 and end['mutations'] <= 262144, 'fixture accounting')
         if short:
             require(budget['product'] <= limits[0] - 120 and budget['control'] - budget['cleanup'] <= 88
                     and budget['cleanup'] <= 32 and self.price <= 4 << 20
@@ -1076,7 +1079,7 @@ def main():
     parser.add_argument('trace', type=Path)
     parser.add_argument('sha256')
     args = registration(parser)
-    result = Replay(records(args.trace, args.sha256)).reduce(args)
+    result = Replay(records(args.trace, args.sha256, long=not (args.control or args.prefix))).reduce(args)
     print(json.dumps(dict(result, sha256=args.sha256), sort_keys=True))
 
 
