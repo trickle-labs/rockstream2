@@ -52,7 +52,7 @@ pub(super) async fn cancel(a: &Authority, s: &mut State, reason: Reason) -> Outc
 
 pub(super) async fn recover(a: &Authority, s: &mut State) -> Outcome<()> {
     if s.pending() {
-        let funded = bounded("recover build", a.admit_pending()).await?
+        let funded = bounded("recover build", a.admit_pending(s)).await?
             && a.admit_ms147_pending_extension(
                 s.pending_tail_len().unwrap_or(0),
                 s.pending_snapshot_count().unwrap_or(0),
@@ -116,7 +116,7 @@ pub(super) async fn command(a: &Authority, s: &mut State, c: Control) -> Outcome
             } else {
                 bounded("view checkpoint", checkpoint(&a.db)).await?;
             }
-            if !bounded("build admission", a.admit_pending()).await? {
+            if !bounded("build admission", a.admit_pending(s)).await? {
                 return Ok(refused);
             }
             s.select(c, a.epoch)?;

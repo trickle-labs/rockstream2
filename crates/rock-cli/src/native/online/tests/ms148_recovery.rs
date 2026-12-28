@@ -41,6 +41,12 @@ async fn open(engine: &mut Engine<'_>, fresh: bool) -> Outcome<Authority> {
 }
 
 pub(super) async fn reconcile() -> Outcome<()> {
+    for n in [889, 888, 1024] {
+        let store = Arc::new(InMemory::new());
+        MEMORY
+            .scope(store.clone(), low_build_cycles(store, n))
+            .await?;
+    }
     inherited_worker().await?;
     for (pending, overlap) in [(false, false), (false, true), (true, false)] {
         let store = Arc::new(InMemory::new());
@@ -307,7 +313,7 @@ async fn seed(pending: bool) -> Outcome<()> {
             command(&a, &mut s, Control::Build(1, 0, SourceEnd(1))).await?["status"],
             "pending"
         );
-        assert!(a.admit_pending().await? && a.admit_ms147_pending_extension(0, 1024)?);
+        assert!(a.admit_pending(&s).await? && a.admit_ms147_pending_extension(0, 1024)?);
         change(&a, &mut s, &mut engine, 2, 9).await?;
     }
     a.db.close_with_options(slatedb::config::CloseOptions {
@@ -386,12 +392,17 @@ async fn interrupted_twice(store: Arc<InMemory>) -> Outcome<()> {
     assert!(a.admit_ms147_ordinary_data()?);
     subscription::barrier(&a).await?;
     change(&a, &mut s, &mut engine, 2, 3).await?;
-    subscription::request(&a, &mut s, "grant 0 1 1").await?;
-    let mut reply = subscription::request(&a, &mut s, "sub 0 0 1 register").await?;
+    delivered_snapshot(&a, &mut s).await?;
+    finish(a, store).await
+}
+
+async fn delivered_snapshot(a: &Authority, s: &mut State) -> Outcome<()> {
+    subscription::request(a, s, "grant 0 1 1").await?;
+    let mut reply = subscription::request(a, s, "sub 0 0 1 register").await?;
     let mut rows = Vec::new();
     for kind in ["begin", "rows", "rows", "end"] {
         let token = reply["token"].as_str().ok_or("missing cursor")?;
-        reply = subscription::request(&a, &mut s, &format!("sub 0 1 0 pull {token}")).await?;
+        reply = subscription::request(a, s, &format!("sub 0 1 0 pull {token}")).await?;
         assert_eq!(reply["kind"], kind);
         assert_eq!(reply["snapshot"], true);
         rows.extend_from_slice(reply["rows"].as_array().unwrap());
@@ -402,10 +413,75 @@ async fn interrupted_twice(store: Arc<InMemory>) -> Outcome<()> {
     assert_eq!(rows, expected);
     let token = reply["token"].as_str().ok_or("missing end cursor")?;
     assert_eq!(
-        subscription::request(&a, &mut s, &format!("sub 0 1 2 ack {token}")).await?["status"],
+        subscription::request(a, s, &format!("sub 0 1 2 ack {token}")).await?["status"],
         "acked"
     );
-    finish(a, store).await
+    Ok(())
+}
+
+// A real interrupted claim and drain reach the three-round Low/200 stage.
+async fn low_build_cycles(store: Arc<InMemory>, n: usize) -> Outcome<()> {
+    let entry = || cold(Counters::with_work_budget(MS147_RECOVERY_WORK));
+    let rows = fixture_1024(n - 32, 32).into_iter().map(ins).collect();
+    let (seed, _, _) = fresh(ApplicationQuery::Semi, rows).await?;
+    seed.close().await?;
+    drop(seed);
+    db::interrupt_ms148_open(&mut entry()?).await?;
+    db::drain(
+        Supervisor::explicit(0, "test", QUERY).dispatch()?,
+        &mut entry()?,
+        Some(5),
+    )
+    .await?;
+    let admin = Admin::builder(MS147_PATH.to_owned(), store.clone()).build();
+    for tail in [709, 392, 328, 264, 200, 136] {
+        let m = admin.read_manifest(None).await?.unwrap();
+        let v = recovery_tail::verify(store.clone(), MS147_PATH, &m).await?;
+        assert_eq!(v.ready_tail, tail);
+        let mut engine = entry()?;
+        let a = open(&mut engine, false).await?;
+        let mut s = State::restore_overlap_ms146(&a.db, &mut engine, 5, FORMAT).await?;
+
+        let work = engine.counters.work_spent();
+        activate(&a, &mut s, &mut engine, work).await?;
+        recover(&a, &mut s).await?;
+        subscription::barrier(&a).await?;
+        if tail == 200 {
+            for id in [1, 2] {
+                // Allow the previous files to reach the collection age.
+                tokio::time::sleep(Duration::from_millis(2350)).await;
+                a.collect().await?;
+
+                let r = command(&a, &mut s, Control::Build(id, 0, SourceEnd(1))).await?;
+                assert_eq!(r["status"], "pending");
+                assert_eq!(count_live_b_keys(&a.db).await?, n);
+                assert_eq!(
+                    command(&a, &mut s, Control::Cancel(id)).await?["status"],
+                    "cancelled"
+                );
+                assert_eq!(count_live_b_keys(&a.db).await?, 0);
+            }
+            assert!(a.admit_ms147_ordinary_data()?);
+            subscription::barrier(&a).await?;
+            change(&a, &mut s, &mut engine, 2, 3).await?;
+            a.db.close_with_options(slatedb::config::CloseOptions { flush_type: None })
+                .await?;
+            continue;
+        }
+        if tail == 136 {
+            assert_eq!(s.cut, SourceEnd(2));
+            assert_eq!(s.status()["operation"], 2);
+            assert_eq!(s.status()["status"], "cancelled");
+            assert_eq!(count_live_b_keys(&a.db).await?, 0);
+            sales(&s, 3);
+            delivered_snapshot(&a, &mut s).await?;
+            assert!(a.admit_ms147_ordinary_data()?);
+            subscription::barrier(&a).await?;
+            change(&a, &mut s, &mut engine, 3, 4).await?;
+        }
+        finish(a, store.clone()).await?;
+    }
+    Ok(())
 }
 
 async fn seed_overlap(
@@ -611,7 +687,7 @@ async fn history(store: Arc<InMemory>, pending: bool, overlap: bool) -> Outcome<
     eprintln!("objects={objects} recovered={}", s.status());
     if s.pending() {
         assert!(pending && objects <= 26);
-        assert!(a.admit_pending().await? && a.admit_ms147_pending_extension(1, 1024)?);
+        assert!(a.admit_pending(&s).await? && a.admit_ms147_pending_extension(1, 1024)?);
     } else {
         if pending {
             assert_eq!(s.status()["reason"], "capacity");

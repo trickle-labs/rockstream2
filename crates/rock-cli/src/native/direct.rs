@@ -287,7 +287,8 @@ pub(super) async fn request(
                         return Ok(error("acknowledgement grace"));
                     }
                     if state.pending() {
-                        let pending_ok = bounded("extend build", authority.admit_pending()).await?
+                        let pending_ok = bounded("extend build", authority.admit_pending(state))
+                            .await?
                             && authority.admit_ms147_pending_extension(
                                 state.pending_tail_len().unwrap_or(0),
                                 state.pending_snapshot_count().unwrap_or(0),

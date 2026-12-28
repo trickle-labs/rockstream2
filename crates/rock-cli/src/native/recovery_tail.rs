@@ -25,6 +25,31 @@ pub(super) const MS147_MAX_BATCH_ROWS: usize = 1_185;
 pub(super) const MS147_MAX_CAPTURE_ROWS: usize = 2_114;
 pub(super) const MS147_MAX_SURVIVING_HEADS: usize = 128;
 pub(super) const MS147_MAX_ORDINARY_DATA_VERSIONS: usize = 129;
+pub(super) const MS147_ACKS: usize = 3 * 2;
+
+// Sequence debits count both sides of replacements, even for one distinct WAL key.
+pub(super) fn ms147_data_rows() -> usize {
+    let groups = if super::subscription::target() == super::state::Target::Sales {
+        16
+    } else {
+        32
+    };
+    2 * MAX_TX_CHANGES + 2 * groups + super::state::MS147_MAX_ORDERS + 1
+}
+
+pub(super) fn ms147_pending_rows(current: usize, snapshot: Option<usize>) -> Outcome<usize> {
+    let terminal = snapshot
+        .unwrap_or(current)
+        .checked_add(1)
+        .ok_or("snapshot rows")?;
+    let data = ms147_data_rows();
+    // An extension can leave the original B keys pending. Inline cancellation costs less.
+    let proposed = if snapshot.is_some() { data } else { terminal };
+    proposed
+        .checked_add(terminal)
+        .and_then(|n| n.checked_add(MS147_ACKS + data))
+        .ok_or_else(|| "pending sequence reserve".into())
+}
 
 pub(super) fn prefix_max_batch_rows(prefix: &str) -> usize {
     if prefix.starts_with("ms147-v1/") {

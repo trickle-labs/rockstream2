@@ -151,7 +151,7 @@ async fn command_charges_actual_build_and_retirement_until_fourth_refusal() -> O
             .is_none()
     );
     refused(&a, &mut s, fourth).await?;
-    assert!(a.admit_pending().await?);
+    assert!(a.admit_pending(&s).await?);
     assert_eq!(a.control_stats().2, 6);
     recovery_tail::verify(store, PATH, &a.db.manifest()).await?;
     close_full_l0(&a).await
@@ -183,7 +183,7 @@ async fn exact_build_wrong_epoch_proof_and_drop_boundaries() -> Outcome<()> {
         assert_eq!(a.admit_ms147_build(1024)?, left == 2_694);
         if left == 2_693 {
             refused(&a, &mut s, BUILD).await?;
-            assert!(a.admit_pending().await?);
+            assert!(a.admit_pending(&s).await?);
         } else {
             assert_eq!(command(&a, &mut s, BUILD).await?["status"], "pending");
             assert_eq!(a.ms148_ledger().remaining(), 1_669);
@@ -252,7 +252,7 @@ async fn pending_recovery_guard_requires_full_extension_or_cancels() -> Outcome<
             let (a, store, mut s, mut engine) = seed(PATH, false).await?;
             assert_eq!(command(&a, &mut s, BUILD).await?["status"], "pending");
             for n in 0..tail {
-                assert!(a.admit_pending().await?);
+                assert!(a.admit_pending(&s).await?);
                 assert!(a.admit_ms147_pending_extension(n, 1_024)?);
                 update(&a, &mut s, &mut engine, n).await?;
                 assert_eq!(a.ms148_ledger().remaining(), 6_135 - 4 * (n + 1));
@@ -262,7 +262,7 @@ async fn pending_recovery_guard_requires_full_extension_or_cancels() -> Outcome<
             assert_eq!(s.pending_snapshot_count(), Some(1_024));
             let balance = exact - usize::from(short);
             leave(&a, balance)?;
-            assert!(a.admit_pending().await?);
+            assert!(a.admit_pending(&s).await?);
             assert!(!s.expired());
             let seq = a.db.snapshot()?.seq();
             recover(&a, &mut s).await?;
@@ -358,7 +358,7 @@ async fn physical_inventory_can_refuse_a_funded_build() -> Outcome<()> {
         assert!(a.admit_ms147_build(1_024)?);
         if objects == 27 {
             refused(&a, &mut s, BUILD).await?;
-            assert!(!a.admit_pending().await?);
+            assert!(!a.admit_pending(&s).await?);
         } else {
             assert_eq!(command(&a, &mut s, BUILD).await?["status"], "pending");
             assert_eq!(
