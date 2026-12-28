@@ -361,7 +361,7 @@ renewable handles have no active grant after upgrade.
 
 ## MS-149 regional Sales dashboard
 
-[MS-149](../planning/implementation-plan.md#ms-149--dogfood-rockstream-with-a-regional-sales-dashboard)
+[MS-149](../planning/implementation-plan.md)
 is an authorized local dogfood example tracked in [#858](https://github.com/trickle-labs/rockstream2/issues/858).
 Build the debug binary with the publication test gate, then launch the disposable
 PostgreSQL 18.7 / pinned Silo demonstration:
