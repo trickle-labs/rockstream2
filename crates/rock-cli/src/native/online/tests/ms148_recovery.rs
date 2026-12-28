@@ -9,6 +9,9 @@ use futures_util::TryStreamExt;
 use object_store::{ObjectStore, ObjectStoreExt};
 use slatedb::{VersionedManifest, admin::Admin};
 
+#[path = "seven.rs"]
+mod seven;
+
 const FORMAT: NativeFormat = NativeFormat::Ms147;
 const QUERY: Option<ApplicationQuery> = Some(ApplicationQuery::Semi);
 const RETRY: usize = 210_773_846;
@@ -1073,3 +1076,6 @@ async fn inherited_worker() -> Outcome<()> {
     tokio::time::resume();
     Ok(())
 }
+
+#[path = "ms148_windows.rs"]
+mod windows;

@@ -708,6 +708,14 @@ impl State {
         self.overlap.as_ref().is_some_and(|o| o.r3_failed.is_some())
     }
 
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    pub(super) fn ms148_receipt(&self) -> serde_json::Value {
+        serde_json::json!({
+            "receipt": self.receipt, "rows": self.images.len(), "bytes": self.live_source_bytes,
+            "wal_rows": self.wal_rows, "batch_rows": self.batch_rows,
+        })
+    }
+
     pub(super) fn batch_rows(&self) -> usize {
         self.batch_rows
     }

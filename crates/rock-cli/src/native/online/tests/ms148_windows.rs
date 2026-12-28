@@ -1,0 +1,753 @@
+//! Stock SlateDB on one in-memory object store. No HTTP or PostgreSQL.
+use super::*;
+use crate::native::online;
+use slatedb::{SstReader, ValueDeletable, WalReader};
+use std::{collections::BTreeSet, time::Instant};
+
+#[path = "ms148_store.rs"]
+mod meter;
+use meter::Store;
+
+#[tokio::test]
+#[ignore = "MS-148 preregistered component history"]
+async fn ms148_windows() -> Outcome<()> {
+    if std::env::var_os("ROCKSTREAM_MS147_ENV_CHILD").is_none() {
+        return with_ms147_env(
+            concat!(module_path!(), "::ms148_windows")
+                .split_once("::")
+                .unwrap()
+                .1,
+            |child| {
+                let mut cmd = child("windows");
+                for name in ["MS148_ROWS", "MS148_ARM", "MS148_SERVICE"] {
+                    cmd.env(name, std::env::var(name)?);
+                }
+                let out = cmd
+                    .arg("--ignored")
+                    .stderr(std::process::Stdio::inherit())
+                    .output()?;
+                assert!(
+                    out.status.success()
+                        && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+                    "{}",
+                    String::from_utf8_lossy(&out.stdout)
+                );
+                Ok(())
+            },
+        );
+    }
+    subscription::configure(QUERY)?;
+    assert_eq!(crate::native::native_format(QUERY)?, FORMAT);
+    assert!(std::env::var_os("ROCKSTREAM_NATIVE_FAULT").is_none());
+    let n = std::env::var("MS148_ROWS")?.parse()?;
+    let mode = std::env::var("MS148_SERVICE")?;
+    let arm = std::env::var("MS148_ARM")?;
+    assert!(matches!(arm.as_str(), "ordinary" | "lifecycle"));
+    assert!(matches!(
+        mode.as_str(),
+        "uninterrupted" | "supervised" | "preflight"
+    ));
+    assert!(matches!(n, 32 | 256 | 1024));
+    let mut run = Run {
+        n,
+        store: Arc::new(Store::default()),
+        start: Instant::now(),
+        seq: 0,
+        handles: 0,
+        charged: BTreeSet::new(),
+        left: 8192,
+        cut: 1,
+        generation: 0,
+        client: Client::default(),
+        episodes: 0,
+        window: 1,
+        debits: 0,
+        events: 0,
+        trace_bytes: 0,
+    };
+    run.log("start", json!({"n":n,"mode":mode,"arm":arm}));
+    let store = run.store.clone();
+    let result = tokio::time::timeout(
+        Duration::from_secs(if mode == "preflight" { 120 } else { 5400 }),
+        MEMORY.scope(store.clone(), run.history(arm == "lifecycle", &mode)),
+    )
+    .await?;
+    run.log(
+        "final",
+        json!({"result":result.as_ref().map_err(ToString::to_string),"stats":store.stats()}),
+    );
+    result?;
+    Ok(())
+}
+
+struct Run {
+    n: usize,
+    store: Arc<Store>,
+    start: Instant,
+    seq: u64,
+    handles: usize,
+    charged: BTreeSet<(u64, Vec<u8>)>,
+    left: usize,
+    cut: u64,
+    generation: u64,
+    client: Client,
+    episodes: usize,
+    window: usize,
+    debits: usize,
+    events: usize,
+    trace_bytes: usize,
+}
+
+struct Writer {
+    a: Authority,
+    s: State,
+    e: Engine<'static>,
+    maintenance: db::Maintenance,
+    monitored: Instant,
+    turns: subscription::Turns,
+}
+
+impl Writer {
+    async fn ready(a: Authority, s: State, e: Engine<'static>) -> Outcome<Self> {
+        assert!(!s.pending());
+        a.check_ms147_sequence(recovery_tail::ms147_data_rows())?;
+        bounded("initial WAL admission", a.admit()).await?;
+        let turns = subscription::Turns::on_ready(&s);
+        Ok(Self {
+            a,
+            s,
+            e,
+            turns,
+            maintenance: Default::default(),
+            monitored: Instant::now(),
+        })
+    }
+}
+
+// Cut 1 is the seed. Pair 16 moves order 101 to customer 2 and back.
+fn orders(cut: u64) -> [(i64, i64, i64); 3] {
+    [
+        (
+            101,
+            if cut.is_multiple_of(32) { 2 } else { 1 },
+            if cut.is_multiple_of(2) { 300 } else { 200 },
+        ),
+        (102, 1, 2000),
+        (103, 2, 700),
+    ]
+}
+fn changing(cut: u64) -> Row {
+    let (id, customer, cents) = orders(cut)[0];
+    Row::O(id, customer, cents)
+}
+
+fn sales_rows(cut: u64) -> Vec<(&'static str, i64, String)> {
+    [(1, "North"), (2, "South")]
+        .into_iter()
+        .map(|(id, r)| {
+            let cents: Vec<_> = orders(cut)
+                .into_iter()
+                .filter_map(|(_, c, x)| (c == id).then_some(x))
+                .collect();
+            (
+                r,
+                i64::try_from(cents.len()).unwrap(),
+                cents.iter().sum::<i64>().to_string(),
+            )
+        })
+        .collect()
+}
+
+#[derive(Default)]
+struct Client {
+    generation: u64,
+    request: u64,
+    registered: Option<Instant>,
+    token: String,
+}
+
+impl Run {
+    fn log(&mut self, event: &str, data: Value) {
+        self.events += 1;
+        let line = json!({
+            "i":self.events, "us":self.start.elapsed().as_micros(), "event":event,
+            "cut":self.cut, "seq":self.seq, "left":self.left, "window":self.window,
+            "debits":self.debits, "episode":self.episodes, "data":data,
+        })
+        .to_string();
+        self.trace_bytes += line.len() + 1;
+        assert!(self.events <= 100_000 && self.trace_bytes <= 64 << 20);
+        eprintln!("{line}");
+    }
+
+    fn check(&self, s: &State) {
+        assert_eq!(s.cut, SourceEnd(self.cut));
+        assert_eq!(s.source_rows(), self.n);
+        let sales = sales_rows(self.cut);
+        let counts: Vec<_> = sales.iter().map(|(r, n, _)| (r, n)).collect();
+        let sums: Vec<_> = sales.iter().map(|(r, _, x)| (r, x)).collect();
+        let paired = orders(self.cut).map(|(id, _, x)| (id, x, x));
+        for (query, rows) in [
+            ("sales", json!(sales)),
+            ("orders", json!(paired)),
+            ("r2", json!(counts)),
+            ("r3", json!(sums)),
+            ("r4", json!(counts)),
+            ("r5", json!(sums)),
+        ] {
+            let result = s.read(query);
+            assert_eq!(result["source"], SOURCE, "{query}");
+            assert_eq!(result["status"], "active");
+            assert_eq!(result["cut"], self.cut);
+            assert_eq!(result["rows"], rows, "{query}");
+        }
+        let view = s.read("view");
+        if self.generation == 0 {
+            assert_eq!(view, json!({"error":"absent"}));
+        } else {
+            assert_eq!(view["generation"], self.generation);
+            assert_eq!(view["cut"], self.cut);
+            assert_eq!(view["rows"], json!([[["North"], 1], [["South"], 1]]));
+        }
+    }
+
+    // Count physical keys at the committed sequence, independently of State::wal_rows.
+    async fn write(&mut self, a: &Authority, kind: &str) -> Outcome<()> {
+        let file = WalReader::new(MS147_PATH, self.store.inner.clone())
+            .list(..)
+            .await?
+            .pop()
+            .ok_or("missing WAL")?;
+        let mut iter = file.iterator().await?;
+        let mut keys = BTreeSet::new();
+        let mut classes = BTreeMap::new();
+        self.seq += 1;
+        assert_eq!(a.db.snapshot()?.seq(), self.seq);
+        while let Some(row) = iter.next().await? {
+            assert_eq!(row.seq, self.seq);
+            let class = match (&row.key[..], row.value) {
+                (b"owner", ValueDeletable::Value(_)) => "owner",
+                (b"0head", ValueDeletable::Value(_)) => "head",
+                (b"catalog", ValueDeletable::Value(_)) => "catalog",
+                ([b'B', ..], ValueDeletable::Tombstone) => "retire",
+                ([b'B', ..], ValueDeletable::Value(_)) => "build",
+                ([b'O', ..], ValueDeletable::Value(_)) => "order",
+                ([b'C', ..], ValueDeletable::Value(_)) => "customer",
+                ([b'S', ..], ValueDeletable::Value(_)) => "sales",
+                ([b'P', ..], ValueDeletable::Value(_)) => "paired",
+                _ => return Err("unexpected WAL row".into()),
+            };
+            if class != "owner" {
+                assert!(
+                    self.charged.len() < 8192 && self.charged.insert((row.seq, row.key.to_vec()))
+                );
+            }
+            assert!(keys.insert(row.key) && keys.len() <= 1185);
+            *classes.entry(class).or_insert(0usize) += 1;
+        }
+        let rows = keys.len() - classes.get("owner").copied().unwrap_or(0);
+        assert_eq!(
+            classes.contains_key("owner"),
+            matches!(kind, "seed" | "owner")
+        );
+        assert_eq!(classes.contains_key("head"), kind != "owner");
+        match kind {
+            "seed" => assert_eq!(rows, self.n + 7),
+            "owner" => assert_eq!(rows, 0),
+            "data" => {
+                assert_eq!((classes["order"], classes["paired"]), (1, 1));
+                assert_eq!(
+                    classes["sales"],
+                    if self.cut.is_multiple_of(32) || (self.cut - 1).is_multiple_of(32) {
+                        2
+                    } else {
+                        1
+                    }
+                );
+                assert_eq!(rows, 3 + classes["sales"]);
+                self.debits += rows;
+            }
+            "build" => assert_eq!((classes["build"], rows), (self.n, self.n + 1)),
+            "activate" | "cancel" => assert_eq!((classes["retire"], rows), (self.n, self.n + 1)),
+            _ => assert_eq!(rows, 1),
+        }
+        self.left = self.left.checked_sub(rows).ok_or("version overdraft")?;
+        assert_eq!(self.left + self.charged.len(), 8192);
+        assert_eq!(self.left, a.ms148_ledger().remaining());
+        self.log(
+            kind,
+            json!({
+                "wal":file.id,"charges":classes,"epoch":a.epoch,"store":self.store.size(),
+                "keys":keys.iter().map(|key|&key[..]).collect::<Vec<_>>(),
+            }),
+        );
+        Ok(())
+    }
+
+    async fn request(&mut self, w: &mut Writer, action: &str) -> Outcome<Value> {
+        self.client.request += 1;
+        let mut cmd = format!(
+            "sub 0 {} {} {action}",
+            self.client.generation, self.client.request
+        );
+        if action == "ack" {
+            cmd.push(' ');
+            cmd.push_str(&self.client.token);
+        }
+        let result = w.turns.handle(&w.a, &mut w.s, &cmd).await?;
+        assert!(result.get("error").is_none(), "{action}: {result}");
+        self.write(
+            &w.a,
+            if action == "cancel" {
+                "unsubscribe"
+            } else {
+                action
+            },
+        )
+        .await?;
+        Ok(result)
+    }
+
+    async fn register(&mut self, w: &mut Writer) -> Outcome<()> {
+        let old = self.client.generation;
+        if old == 0 {
+            assert_eq!(
+                subscription::request(&w.a, &mut w.s, "grant 0 1 1").await?["status"],
+                "granted"
+            );
+            self.write(&w.a, "grant").await?;
+        } else {
+            assert_eq!(self.request(w, "cancel").await?["status"], "cancelled");
+        }
+        self.client.registered = Some(Instant::now());
+        let frame = self.request(w, "register").await?;
+        assert_eq!(frame["status"], "registered");
+        self.client.generation += 1;
+        assert_eq!(frame["generation"], self.client.generation);
+        assert_eq!(
+            subscription::request(&w.a, &mut w.s, &format!("sub 0 {old} 0 status")).await?["error"],
+            "invalid identity"
+        );
+        self.client.token = frame["token"].as_str().unwrap().to_owned();
+        self.deliver(w, true).await?;
+        self.log(
+            "client",
+            json!({"stale":old,"generation":self.client.generation,"request":self.client.request}),
+        );
+        Ok(())
+    }
+
+    async fn deliver(&mut self, w: &mut Writer, snapshot: bool) -> Outcome<()> {
+        let mut expected = BTreeMap::new();
+        if !snapshot {
+            for row in sales_rows(self.cut - 1) {
+                expected.insert(row, -1);
+            }
+        }
+        for row in sales_rows(self.cut) {
+            *expected.entry(row).or_default() += 1;
+        }
+        let expected: Vec<_> = expected
+            .into_iter()
+            .filter_map(|((r, n, x), weight)| (weight != 0).then_some((r, n, x, weight)))
+            .collect();
+        for (ordinal, kind) in ["begin", "rows", "end"].into_iter().enumerate() {
+            let cmd = format!(
+                "sub 0 {} 0 pull {}",
+                self.client.generation, self.client.token
+            );
+            let frame = w.turns.handle(&w.a, &mut w.s, &cmd).await?;
+            assert_eq!(frame["kind"], kind, "cut {}", self.cut);
+            assert_eq!(frame["ordinal"], ordinal);
+            assert_eq!(frame["snapshot"], snapshot);
+            assert_eq!(frame["cut"], self.cut);
+            assert_eq!(frame["sequence"], self.cut);
+            assert_eq!(frame["xid"], if self.cut == 1 { 0 } else { self.cut });
+            assert_eq!(
+                frame["rows"],
+                if ordinal == 1 {
+                    json!(expected)
+                } else {
+                    json!([])
+                }
+            );
+            self.client.token = frame["token"].as_str().unwrap().to_owned();
+        }
+        assert_eq!(self.request(w, "ack").await?["status"], "acked");
+        Ok(())
+    }
+
+    async fn update(&mut self, w: &mut Writer, offered: Instant) -> Outcome<()> {
+        let start = Instant::now();
+        if w.monitored.elapsed() >= Duration::from_secs(1) && !w.turns.responding(Instant::now()) {
+            bounded("maintenance", w.a.monitor(&mut w.maintenance)).await?;
+            w.monitored = Instant::now();
+            self.log(
+                "monitor",
+                json!({"size":self.store.size(),"stats":self.store.stats()}),
+            );
+        }
+        w.turns.settle(&w.a, &mut w.s).await?;
+        assert!(w.turns.before_input(&w.a, &mut w.s).await?);
+        if !w.a.admit_ms147_ordinary_data()? {
+            return Err("MS-147 recovery version reserve".into());
+        }
+        bounded("source admission", subscription::barrier(&w.a)).await?;
+        let next = self.cut + 1;
+        let input = tx(next, vec![upd(changing(self.cut), changing(next))]);
+        let batch = w.s.apply_bound(&mut w.e, &input, SOURCE, 1)?;
+        bounded(
+            "authority.commit",
+            w.a.commit_with_wal_rows(batch, BatchKind::Data, w.s.batch_rows(), w.s.wal_rows()),
+        )
+        .await?;
+        bounded("source checkpoint", checkpoint(&w.a.db)).await?;
+        let publish = start.elapsed();
+        self.cut = next;
+        self.write(&w.a, "data").await?;
+        self.check(&w.s);
+        if self.client.registered.is_some() {
+            self.deliver(w, false).await?;
+        }
+        self.log(
+            "complete",
+            json!({
+                "offered_us":offered.duration_since(self.start).as_micros(),
+            "blocked_us":start.duration_since(offered).as_micros(),
+            "generation":self.generation, "sales":sales_rows(self.cut),
+            "publish_us":publish.as_micros(),"elapsed_us":start.elapsed().as_micros(),
+                "kernel":[w.e.sales.last_work(),w.e.filtered.as_ref().unwrap().last_work()],
+                "client":self.client.generation,"request":self.client.request,
+                "telemetry":w.a.ms148_telemetry(&w.s)?,
+            }),
+        );
+        Ok(())
+    }
+
+    async fn block(&mut self, w: &mut Writer, phase: usize) -> Outcome<()> {
+        let mut op = u64::try_from((self.window - 1) * 4 + phase + 1)?;
+        if phase == 2 {
+            let drop = Control::Drop(op, self.generation, w.s.cut);
+            assert_eq!(command(&w.a, &mut w.s, drop).await?["status"], "dropped");
+            self.generation = 0;
+            self.write(&w.a, "drop").await?;
+            self.check(&w.s);
+            op += 1;
+        }
+        let start = Instant::now();
+        let begin = Control::Build(op, self.generation, w.s.cut);
+        if command(&w.a, &mut w.s, begin).await?["status"] == "rejected" {
+            assert!(!w.s.pending());
+            return Err("build admission".into());
+        }
+        self.write(&w.a, "build").await?;
+        assert_eq!(count_live_b_keys(&w.a.db).await?, self.n);
+        let activate = Control::Activate(op, w.s.cut);
+        if phase == 1 {
+            assert_eq!(
+                command(&w.a, &mut w.s, Control::Cancel(op)).await?["reason"],
+                "operator"
+            );
+            self.write(&w.a, "cancel").await?;
+            assert_eq!(
+                command(&w.a, &mut w.s, activate).await?["status"],
+                "rejected"
+            );
+        } else {
+            for _ in 0..36 {
+                if !w.s.needs_step() {
+                    break;
+                }
+                online::tick(&w.a, &mut w.s).await?;
+            }
+            assert_eq!(w.s.status()["status"], "verified");
+            assert_eq!(command(&w.a, &mut w.s, activate).await?["status"], "active");
+            self.generation = op;
+            self.write(&w.a, "activate").await?;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20));
+        assert!(!w.s.pending());
+        assert_eq!(count_live_b_keys(&w.a.db).await?, 0);
+        self.check(&w.s);
+        self.log("lifecycle",json!({"op":op,"phase":phase,"generation":self.generation,"us":start.elapsed().as_micros()}));
+        Ok(())
+    }
+
+    async fn inspect_closed(&mut self) -> Outcome<(recovery_tail::Verified, usize)> {
+        // InMemory responds synchronously with no provider-side retries. After close
+        // and drop the task-local store must have no surviving engine handles.
+        assert_eq!(Arc::strong_count(&self.store), self.handles);
+        let store = &self.store.inner;
+        let admin = Admin::builder(MS147_PATH, store.clone()).build();
+        let head = admin.read_manifest(None).await?.unwrap();
+        let (v, left) =
+            recovery_tail::verify_with_versions(store.clone(), MS147_PATH, &head, None).await?;
+        assert_eq!(
+            (v.seq, v.files),
+            (self.seq, 0),
+            "clean close must flush the complete WAL"
+        );
+        let reader = SstReader::new(MS147_PATH, store.clone(), None, None);
+        let mut selected = BTreeSet::new();
+        let mut heads = 0;
+        for view in head.all_sst_views() {
+            let file = reader.open(view.sst.id.value()).await?;
+            for i in 0..file.index().await?.len() {
+                for row in file.read_block(i).await? {
+                    if row.key != b"owner"[..] {
+                        heads += usize::from(row.key == b"0head"[..]);
+                        assert!(
+                            selected.insert((row.seq, row.key.to_vec())) && selected.len() <= 8192
+                        );
+                    }
+                }
+            }
+        }
+        assert!(selected.is_subset(&self.charged));
+        assert_eq!(selected.len() + left, 8192);
+        assert!(heads <= 128 && self.left <= left);
+        self.charged = selected;
+        self.log("closed",json!({"selected":self.charged.len(),"heads":heads,"verified":left,
+            "survivors":self.charged,"handles":self.handles,"stats":self.store.stats(),
+            "manifest":head.id(),"l0":head.l0().len(),"runs":head.compacted().len(),"replay_after":head.replay_after_wal_id(),
+            "files":v.files,"epoch":v.epoch,"tail":v.ready_tail,"continuation":format!("{:?}",v.continuation),
+            "inventory":self.store.inventory().await?}));
+        Ok((v, left))
+    }
+
+    async fn close(&mut self, w: Writer) -> Outcome<(recovery_tail::Verified, usize)> {
+        let start = Instant::now();
+        bounded("close", w.a.close()).await?;
+        self.log(
+            "released",
+            json!({
+                "us":start.elapsed().as_micros(),"telemetry":w.a.ms148_telemetry(&w.s)?,
+                "control":w.a.control_stats(),"stats":self.store.stats(),
+            }),
+        );
+        drop(w);
+        self.inspect_closed().await
+    }
+
+    async fn service(&mut self, w: Writer, reason: &str) -> Outcome<Writer> {
+        self.episodes += 1;
+        assert!(self.episodes <= 24);
+        let started = Instant::now();
+        self.log("stop",json!({"reason":reason,"offered":self.cut+1,
+            "telemetry":w.a.ms148_telemetry(&w.s)?,"stats":self.store.stats(),"engine":w.e.counters.json()}));
+        let (v, left) = self.close(w).await?;
+        if recovery_budget::Budget::continuation_requires_drain(v.continuation, v.ready_tail) {
+            let drain_start = Instant::now();
+            let mut engine = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+            bounded(
+                "drain",
+                db::drain(
+                    Supervisor::explicit(0, "test", QUERY).dispatch()?,
+                    &mut engine,
+                    Some(5),
+                ),
+            )
+            .await?;
+            // Exclusive drain advances the owner sequence via SST even with zero WAL files.
+            self.seq += 1;
+            self.log(
+                "drain",
+                json!({"us":drain_start.elapsed().as_micros(),"work":engine.counters.work_spent()}),
+            );
+            let (drained, after) = self.inspect_closed().await?;
+            assert_eq!((drained.epoch, after), (v.epoch + 1, left));
+        }
+        let open_start = Instant::now();
+        let mut e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+        let a = bounded("open", open(&mut e, false)).await?;
+        let storage = open_start.elapsed();
+        self.log(
+            "opened",
+            json!({"us":storage.as_micros(),"work":e.counters.work_spent(),"epoch":a.epoch}),
+        );
+        assert_eq!(a.ms148_ledger().remaining(), left);
+        self.left = left;
+        let mut s = State::restore_overlap_ms146(&a.db, &mut e, 5, FORMAT).await?;
+        self.check(&s);
+        let work = e.counters.work_spent();
+        bounded("activation", activate(&a, &mut s, &mut e, work)).await?;
+        recover(&a, &mut s).await?;
+        self.write(&a, "owner").await?;
+        let mut w = Writer::ready(a, s, e).await?;
+        assert!(open_start.elapsed() < Duration::from_secs(20));
+        assert!(w.a.admit_ms147_ordinary_data()? && w.a.admit_ms147_build(self.n)?);
+        if self.client.registered.is_some() {
+            let cmd = format!(
+                "sub 0 {} 0 pull {}",
+                self.client.generation, self.client.token
+            );
+            assert_eq!(
+                w.turns.handle(&w.a, &mut w.s, &cmd).await?["status"],
+                "current"
+            );
+        }
+        self.log(
+            "resumed",
+            json!({"work":work,"retry":RETRY,"work_cap":MS147_RECOVERY_WORK,
+            "open_us":open_start.elapsed().as_micros(),"us":started.elapsed().as_micros(),
+            "telemetry":w.a.ms148_telemetry(&w.s)?}),
+        );
+        self.settle(&mut w, "reopen").await?;
+        Ok(w)
+    }
+
+    async fn settle(&mut self, w: &mut Writer, reason: &str) -> Outcome<()> {
+        let start = Instant::now();
+        self.log("pause", json!({"reason":reason,"size":self.store.size()}));
+        // Quiesce through checkpoint expiry, then run ordinary monitoring at its one-second cadence.
+        for pass in 1..=6 {
+            tokio::time::sleep(Duration::from_millis(1020)).await;
+            bounded("monitor", w.a.monitor(&mut w.maintenance)).await?;
+            w.monitored = Instant::now();
+            self.log("monitor",json!({"reason":reason,"pass":pass,"size":self.store.size(),"stats":self.store.stats()}));
+            if pass >= 3
+                && w.a.db.manifest().l0().len() < 4
+                && w.a.db.manifest().checkpoints().is_empty()
+            {
+                break;
+            }
+        }
+        let refs = w.a.references().await?;
+        let (objects, bytes) = self.store.size();
+        let files = self.store.inventory().await?;
+        let eligible = self.store.eligible(&refs).await?;
+        self.log(
+            "settled",
+            json!({"reason":reason,"us":start.elapsed().as_micros(),"size":[objects,bytes],"historical":objects<18 && bytes<13<<18,
+           "files":files,"eligible":eligible,"stats":self.store.stats(),"refs":refs}),
+        );
+        assert!(eligible.is_empty() && objects <= 64 && bytes <= 8 << 20);
+        assert!(u64::try_from(self.left)? <= refs["verified_remaining"].as_u64().unwrap());
+        Ok(())
+    }
+
+    async fn history(&mut self, client: bool, mode: &str) -> Outcome<&'static str> {
+        self.handles = Arc::strong_count(&self.store);
+        let rows = [Row::C(1, "North".into()), Row::C(2, "South".into())]
+            .into_iter()
+            .chain((9..9 + i64::try_from(self.n - 5)?).map(|id| Row::C(id, format!("R{id:031}"))))
+            .chain(orders(1).map(|(id, c, x)| Row::O(id, c, x)))
+            .map(ins)
+            .collect();
+        let (a, s, e) =
+            tokio::time::timeout(Duration::from_secs(20), fresh(ApplicationQuery::Semi, rows))
+                .await??;
+        self.write(&a, "seed").await?;
+        self.check(&s);
+        let mut w = Writer::ready(a, s, e).await?;
+        let preflight = mode == "preflight";
+        let supervised = mode != "uninterrupted";
+        let offsets = if preflight {
+            [0, 48, 96]
+        } else {
+            [0, 2731, 5462]
+        };
+        let target = if preflight { 128 } else { 8192 };
+        let mut phase = 0;
+        let mut previous_merge = None;
+        let mut previous_deletes = 0;
+        let mut end = None;
+        let mut offered = Instant::now();
+        for _ in 0..30_000 {
+            let build = client && phase < 3 && self.debits >= offsets[phase] && end.is_none();
+            let telemetry = w.a.ms148_telemetry(&w.s)?;
+            let ids = &telemetry["budget"]["spendable"];
+            // Include a possible three-control rotation and Drop ahead of Build.
+            let controls = 3 + usize::from(phase == 2);
+            if supervised
+                && (self.left <= 1024
+                    || build && self.left < 2 * self.n + 781 + controls
+                    || ids["wal"].as_u64().unwrap() < 8
+                    || ids["sequence"].as_u64().unwrap() < 135)
+            {
+                w = self.service(w, "projection").await?;
+            }
+            let (objects, bytes) = self.store.size();
+            if supervised && (objects >= 384 || bytes >= 80 << 20) {
+                self.settle(&mut w, "pressure").await?;
+            }
+            if client
+                && self.client.registered.is_none_or(|at| {
+                    at.elapsed() >= Duration::from_secs(if preflight { 6 } else { 30 })
+                })
+            {
+                self.register(&mut w).await?;
+            }
+            if build {
+                if supervised && self.store.size().0 > if preflight { 18 } else { 60 } {
+                    self.settle(&mut w, "prebuild").await?;
+                }
+                if let Err(err) = self.block(&mut w, phase).await {
+                    self.log("refused",json!({"action":"build","error":err.to_string(),"telemetry":w.a.ms148_telemetry(&w.s)?}));
+                    if supervised || err.to_string() != "build admission" {
+                        return Err(err);
+                    }
+                    break;
+                }
+                phase += 1;
+            }
+            let prior = self.cut;
+            if let Err(err) = self.update(&mut w, offered).await {
+                self.log("refused",json!({"action":"data","offered":prior+1,"error":err.to_string(),"telemetry":w.a.ms148_telemetry(&w.s)?}));
+                if supervised
+                    || self.cut != prior
+                    || w.a.db.snapshot()?.seq() != self.seq
+                    || !matches!(
+                        err.to_string().as_str(),
+                        "MS-147 recovery version reserve"
+                            | "MS-147 sequence identifier reserve"
+                            | "MS-147 WAL identifier reserve"
+                            | "storage pressure"
+                    )
+                {
+                    return Err(err);
+                }
+                break;
+            }
+            offered = Instant::now();
+            if let Some(last) = end {
+                if self.cut == last {
+                    break;
+                }
+            } else if self.debits >= target {
+                assert!(!client || phase == 3);
+                if !supervised {
+                    return Err("unexpected uninterrupted crossing".into());
+                }
+                w = self.service(w, "crossing").await?;
+                let merge = w.a.db.manifest().last_compacted_l0_sst_view_id();
+                let deletes = self.store.stats()["sst_deletes"].as_u64().unwrap();
+                assert!(merge.is_some() && merge != previous_merge && deletes > previous_deletes);
+                previous_merge = merge;
+                previous_deletes = deletes;
+                self.log(
+                    "crossing",
+                    json!({"merge":merge.map(|id|id.to_string()),"sst_deletes":deletes}),
+                );
+                if self.window == 3 || preflight {
+                    end = Some(self.cut + if preflight { 1 } else { 33 });
+                }
+                self.window += 1;
+                self.debits = 0;
+                phase = 0;
+            }
+        }
+        self.check(&w.s);
+        self.close(w).await?;
+        if supervised {
+            assert_eq!(end, Some(self.cut));
+        }
+        Ok(if preflight {
+            "preflight"
+        } else if supervised {
+            "three windows"
+        } else {
+            "first limit"
+        })
+    }
+}

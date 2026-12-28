@@ -1596,61 +1596,63 @@ async fn ms147_cold_drain_with_real_env_selector_and_2b_recovery_budget() -> Out
 }
 
 #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
-#[tokio::test]
-async fn ms147_native_format_env_selector_exercises_real_subscription_configuration() -> Outcome<()>
-{
-    const CHILD: &str = "ROCKSTREAM_MS147_ENV_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        use std::os::unix::fs::PermissionsExt;
-        let key_path =
-            std::env::temp_dir().join(format!("rockstream-ms147-key-{}.bin", std::process::id()));
-        std::fs::write(&key_path, [0x42u8; 32])?;
-        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))?;
-        let cred_paths: Vec<_> = (0..3)
-            .map(|idx| {
-                let p = std::env::temp_dir().join(format!(
-                    "rockstream-ms147-cred-{}-{idx}.txt",
-                    std::process::id()
-                ));
-                std::fs::write(&p, format!("secret-ms147-principal-{idx}-0000"))?;
-                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600))?;
-                Ok::<_, Box<dyn std::error::Error>>(p)
-            })
-            .collect::<Outcome<Vec<_>>>()?;
-        let wall_ms = u64::try_from(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_millis(),
-        )?;
-        let ticks = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
-        let mono_ms = u64::try_from(ticks.tv_sec)?
-            .checked_mul(1000)
-            .and_then(|s| s.checked_add(u64::try_from(ticks.tv_nsec).ok()? / 1_000_000))
-            .ok_or("monotonic clock overflow")?;
-        let now_ms = wall_ms
-            .checked_sub(mono_ms)
-            .ok_or("clock origin underflow")?
-            .to_string();
-        let exe = std::env::current_exe()?;
-        let run_case = |mode: &str, ms146: Option<&str>| -> Outcome<std::process::Output> {
-            let query = if matches!(mode, "prefix" | "subscriber") {
-                ApplicationQuery::NotIn
-            } else {
-                ApplicationQuery::Semi
-            };
-            let mut cmd = std::process::Command::new(&exe);
-            cmd.args([
-                "--exact",
-                "native::online::tests::ms147::ms147_native_format_env_selector_exercises_real_subscription_configuration",
-                "--nocapture",
-            ])
+fn with_ms147_env(
+    test: &str,
+    run: impl FnOnce(&dyn Fn(&str) -> std::process::Command) -> Outcome<()>,
+) -> Outcome<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let key_path =
+        std::env::temp_dir().join(format!("rockstream-ms147-key-{}.bin", std::process::id()));
+    std::fs::write(&key_path, [0x42u8; 32])?;
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))?;
+    let cred_paths: Vec<_> = (0..3)
+        .map(|idx| {
+            let p = std::env::temp_dir().join(format!(
+                "rockstream-ms147-cred-{}-{idx}.txt",
+                std::process::id()
+            ));
+            std::fs::write(&p, format!("secret-ms147-principal-{idx}-0000"))?;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600))?;
+            Ok::<_, Box<dyn std::error::Error>>(p)
+        })
+        .collect::<Outcome<Vec<_>>>()?;
+    let wall_ms = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis(),
+    )?;
+    let ticks = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    let mono_ms = u64::try_from(ticks.tv_sec)?
+        .checked_mul(1000)
+        .and_then(|s| s.checked_add(u64::try_from(ticks.tv_nsec).ok()? / 1_000_000))
+        .ok_or("monotonic clock overflow")?;
+    let now_ms = wall_ms
+        .checked_sub(mono_ms)
+        .ok_or("clock origin underflow")?
+        .to_string();
+    let exe = std::env::current_exe()?;
+    let child = |mode: &str| {
+        let query = if matches!(mode, "prefix" | "subscriber") {
+            ApplicationQuery::NotIn
+        } else {
+            ApplicationQuery::Semi
+        };
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(["--exact", test, "--nocapture"])
             .env_clear()
-            .env(CHILD, mode)
+            .env("ROCKSTREAM_MS147_ENV_CHILD", mode)
             .env("ROCKSTREAM_NATIVE_RESULTS", "5")
             .env("ROCKSTREAM_NATIVE_SQL", query.sql())
             .env("ROCKSTREAM_NATIVE_MS120", "1")
             .env("ROCKSTREAM_NATIVE_MS140", &key_path)
-            .env("ROCKSTREAM_NATIVE_TARGET", if mode == "subscriber" { "view" } else { "sales" })
+            .env(
+                "ROCKSTREAM_NATIVE_TARGET",
+                if mode == "subscriber" {
+                    "view"
+                } else {
+                    "sales"
+                },
+            )
             .env("ROCKSTREAM_NATIVE_CLOCK_ORIGIN_MS", &now_ms)
             .env(
                 "ROCKSTREAM_NATIVE_PRINCIPAL_0",
@@ -1665,47 +1667,67 @@ async fn ms147_native_format_env_selector_exercises_real_subscription_configurat
                 format!("file:{}", cred_paths[2].display()),
             )
             .env("ROCKSTREAM_NATIVE_MS147", "1");
-            if let Some(v) = ms146 {
-                cmd.env("ROCKSTREAM_NATIVE_MS146", v);
-            }
-            Ok(cmd.output()?)
-        };
-        let ok = run_case("ok", None)?;
-        eprint!("{}", String::from_utf8_lossy(&ok.stderr));
-        let prefix = run_case("prefix", None)?;
-        eprint!("{}", String::from_utf8_lossy(&prefix.stderr));
-        let subscriber = run_case("subscriber", None)?;
-        eprint!("{}", String::from_utf8_lossy(&subscriber.stderr));
-        let conflict = run_case("conflict", Some("1"))?;
-        let _ = std::fs::remove_file(&key_path);
-        for p in &cred_paths {
-            let _ = std::fs::remove_file(p);
-        }
-        assert!(
-            subscriber.status.success()
-                && String::from_utf8_lossy(&subscriber.stdout).contains("1 passed"),
-            "{}",
-            String::from_utf8_lossy(&subscriber.stdout)
+        cmd
+    };
+    let result = run(&child);
+    let _ = std::fs::remove_file(&key_path);
+    for p in &cred_paths {
+        let _ = std::fs::remove_file(p);
+    }
+    result
+}
+
+#[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+#[tokio::test]
+async fn ms147_native_format_env_selector_exercises_real_subscription_configuration() -> Outcome<()>
+{
+    const CHILD: &str = "ROCKSTREAM_MS147_ENV_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        return with_ms147_env(
+            "native::online::tests::ms147::ms147_native_format_env_selector_exercises_real_subscription_configuration",
+            |child| {
+                let run_case = |mode: &str, ms146: Option<&str>| -> Outcome<std::process::Output> {
+                    let mut cmd = child(mode);
+                    if let Some(v) = ms146 {
+                        cmd.env("ROCKSTREAM_NATIVE_MS146", v);
+                    }
+                    Ok(cmd.output()?)
+                };
+                let ok = run_case("ok", None)?;
+                eprint!("{}", String::from_utf8_lossy(&ok.stderr));
+                let prefix = run_case("prefix", None)?;
+                eprint!("{}", String::from_utf8_lossy(&prefix.stderr));
+                let subscriber = run_case("subscriber", None)?;
+                eprint!("{}", String::from_utf8_lossy(&subscriber.stderr));
+                let conflict = run_case("conflict", Some("1"))?;
+                assert!(
+                    subscriber.status.success()
+                        && String::from_utf8_lossy(&subscriber.stdout).contains("1 passed"),
+                    "{}",
+                    String::from_utf8_lossy(&subscriber.stdout)
+                );
+                assert!(
+                    prefix.status.success()
+                        && String::from_utf8_lossy(&prefix.stdout).contains("1 passed"),
+                    "prefix child: {}",
+                    String::from_utf8_lossy(&prefix.stdout)
+                );
+                assert!(
+                    ok.status.success() && String::from_utf8_lossy(&ok.stdout).contains("1 passed"),
+                    "ok child: {} {}",
+                    String::from_utf8_lossy(&ok.stdout),
+                    String::from_utf8_lossy(&ok.stderr)
+                );
+                assert!(
+                    conflict.status.success()
+                        && String::from_utf8_lossy(&conflict.stdout).contains("1 passed"),
+                    "conflict child: {} {}",
+                    String::from_utf8_lossy(&conflict.stdout),
+                    String::from_utf8_lossy(&conflict.stderr)
+                );
+                Ok(())
+            },
         );
-        assert!(
-            prefix.status.success() && String::from_utf8_lossy(&prefix.stdout).contains("1 passed"),
-            "prefix child: {}",
-            String::from_utf8_lossy(&prefix.stdout)
-        );
-        assert!(
-            ok.status.success() && String::from_utf8_lossy(&ok.stdout).contains("1 passed"),
-            "ok child: {} {}",
-            String::from_utf8_lossy(&ok.stdout),
-            String::from_utf8_lossy(&ok.stderr)
-        );
-        assert!(
-            conflict.status.success()
-                && String::from_utf8_lossy(&conflict.stdout).contains("1 passed"),
-            "conflict child: {} {}",
-            String::from_utf8_lossy(&conflict.stdout),
-            String::from_utf8_lossy(&conflict.stderr)
-        );
-        return Ok(());
     }
 
     let mode = std::env::var(CHILD)?;

@@ -983,6 +983,8 @@ async fn serve(
     let mut lag = source.as_mut().map_or(Ok(0), Source::retention)?;
     let mut maintenance = db::Maintenance::default();
     let mut monitored = Instant::now();
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    let mut polls = [0_u64; 3];
     authority.check()?;
     if authority.ms110() {
         // Do not acknowledge a source cut or emit READY unless the next
@@ -1095,6 +1097,15 @@ async fn serve(
     loop {
         authority.check()?;
         // Do not spend a lag-three subscriber's response window in maintenance.
+        #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+        if state.ms147() && monitored.elapsed() >= Duration::from_secs(1) {
+            let index = if turns.responding(Instant::now()) {
+                2
+            } else {
+                usize::from(state.pending())
+            };
+            polls[index] = polls[index].checked_add(1).ok_or("poll counter")?;
+        }
         if monitored.elapsed() >= Duration::from_secs(1) && !turns.responding(Instant::now()) {
             if let Some(source) = &mut source {
                 lag = source.retention()?;
@@ -1164,6 +1175,43 @@ async fn serve(
                 outbox.try_send(json!({"error":"build pending"}))?;
             }
             Ok(cmd) if cmd == "quit" => return Ok(()),
+            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+            Ok(cmd) if cmd == "lineage" && state.ms147() => {
+                outbox.try_send(state.lineage())?;
+            }
+            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+            Ok(cmd) if cmd == "ledger" && state.ms147() => {
+                let mut reply = inspection_result(state, "orders", _overlap, &mut engine.counters)?;
+                reply["view"] = state.read("view");
+                reply["ledger"] = authority.ms148_telemetry(state)?;
+                reply["polls"] = json!({
+                    "due": polls[0], "pending": polls[1], "grace": polls[2],
+                });
+                reply["work"] = json!({
+                    "charged": engine.counters.work_spent(),
+                    "last_sales": engine.sales.last_work(),
+                    "last_filtered": engine.filtered.as_ref().map(|v| v.last_work()),
+                });
+                // Read-only projection. Never acquire a physical grant for a diagnostic.
+                let admission = match authority.admit_ms147_ordinary_data() {
+                    Ok(true) => "available",
+                    Ok(false) => "version reserve",
+                    Err(e) if e.to_string() == "MS-147 sequence identifier reserve" => {
+                        "sequence reserve"
+                    }
+                    Err(e) => return Err(e),
+                };
+                reply["data_admission"] = json!(admission);
+                reply["build_admission"] = json!(authority.admit_ms147_build(state.source_rows())?);
+                let (serialized, puts, commits) = authority.control_stats();
+                reply["access"]["control_serialized_bytes"] = json!(serialized);
+                reply["access"]["control_put_bytes"] = json!(puts);
+                reply["access"]["control_commits"] = json!(commits);
+                reply["queued"] = json!(source.as_ref().map_or(0, Source::queued));
+                reply["peak_queued"] = json!(source.as_ref().map_or(0, |s| s.peak_queued));
+                reply["source_restart_lag"] = json!(lag);
+                outbox.try_send(reply)?;
+            }
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
             Ok(cmd) if cmd == "references" && authority.ms110() => {
                 outbox.try_send(bounded("references", authority.references()).await?)?;

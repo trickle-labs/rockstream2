@@ -852,6 +852,10 @@ enum IdCounter {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    all(debug_assertions, feature = "test-publication-gate"),
+    derive(serde::Serialize)
+)]
 struct IdSpend {
     manifest: u64,
     compactions: u64,
@@ -1386,6 +1390,19 @@ impl Budget {
         }
         ledger.ids = Some(ids);
         Ok(())
+    }
+
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    pub(super) fn ms148_ledger(&self) -> Outcome<serde_json::Value> {
+        let ledger = self.ledger.lock().map_err(|_| "storage accounting")?;
+        let ids = ledger.ids.ok_or("missing identifier admission")?;
+        Ok(serde_json::json!({
+            "remaining": ids.remaining, "spendable": ids.spendable, "successor": ids.successor,
+            "attempts": ledger.attempts, "successor_puts": ledger.successor_puts,
+            "work": [ledger.work.calls, ledger.work.puts.objects, ledger.work.puts.bytes],
+            "control": [ledger.control.calls, ledger.control.puts.objects, ledger.control.puts.bytes],
+            "terminal_wal": ledger.terminal_wal, "ready_tail": ledger.ready_tail,
+        }))
     }
 
     pub(super) fn reserve_builder(&self) -> Outcome<()> {
@@ -2717,7 +2734,21 @@ impl Charge for Budget {
         if ledger.control_denied || (!self.control && ledger.work_denied) {
             return false;
         }
-        if ledger.charge(self.control, put).is_none() {
+        let accepted = ledger.charge(self.control, put).is_some();
+        #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+        if let Some((key, n)) = put
+            && std::env::var_os("MS148_SEVEN_TRACE").is_some()
+        {
+            let pool = if self.control {
+                "control"
+            } else if key.contains("/wal/") {
+                "wal"
+            } else {
+                "work"
+            };
+            eprintln!("PUT {pool} {n} {accepted} {key}");
+        }
+        if !accepted {
             ledger.deny(self.control);
             return false;
         }
@@ -2734,6 +2765,10 @@ impl Charge for Budget {
         if let Ok(mut ledger) = self.ledger.lock() {
             if let Some(total) = ledger.confirmed.add(Cost { objects: 1, bytes }) {
                 ledger.confirmed = total;
+                #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+                if std::env::var_os("MS148_SEVEN_TRACE").is_some() {
+                    eprintln!("CONFIRMED {bytes} {} {}", total.objects, total.bytes);
+                }
             } else {
                 ledger.deny(self.control);
             }

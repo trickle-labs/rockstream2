@@ -1550,7 +1550,7 @@ impl ProfileVersionLedger {
         Ok(Self { remaining })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, all(debug_assertions, feature = "test-publication-gate")))]
     pub(in crate::native) fn remaining(&self) -> usize {
         self.remaining
     }
@@ -1611,7 +1611,7 @@ impl ProfileVersionLedger {
     }
 }
 
-#[cfg(any(test, all(debug_assertions, feature = "test-publication-gate")))]
+#[cfg(test)]
 pub(super) async fn verify(
     store: Arc<dyn ObjectStore>,
     path: &str,

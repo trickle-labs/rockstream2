@@ -1527,6 +1527,29 @@ impl Authority {
     }
 
     #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    pub(super) fn ms148_telemetry(&self, state: &State) -> Outcome<Value> {
+        let remaining = self
+            .version_ledger
+            .as_ref()
+            .ok_or("missing version ledger")?
+            .lock()
+            .map_err(|_| "version ledger")?
+            .remaining();
+        let budget = self
+            .budget
+            .as_ref()
+            .ok_or("missing budget")?
+            .ms148_ledger()?;
+        let manifest = self.db.manifest();
+        let l0: Vec<_> = manifest.l0().iter().map(|v| v.sst.id.value()).collect();
+        Ok(json!({
+            "epoch": self.epoch, "remaining": remaining, "budget": budget,
+            "data": state.ms148_receipt(), "l0": l0, "last_compacted": manifest
+                .last_compacted_l0_sst_view_id().map(|id| id.to_string()),
+        }))
+    }
+
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
     pub async fn references(&self) -> Outcome<Value> {
         for attempt in 0..8u8 {
             match self.references_once().await {
@@ -1579,7 +1602,9 @@ impl Authority {
         if head.id() != total.manifest || jobs.id() != total.compactions {
             return Err("changing reference sample".into());
         }
-        let verified = recovery_tail::verify(self.store.clone(), &self.path, &head).await?;
+        let (verified, verified_remaining) =
+            recovery_tail::verify_with_versions(self.store.clone(), &self.path, &head, None)
+                .await?;
         let sequence_highwater = verified.seq;
         let recovery_continuation = match verified.continuation {
             recovery_tail::Continuation::Normal => "Normal",
@@ -1627,6 +1652,7 @@ impl Authority {
         self.check()?;
         Ok(json!({
             "head":head,
+            "verified_remaining":verified_remaining,
             "protected":protected,
             "highwaters":{
                 "manifest_revision":head.id(),
