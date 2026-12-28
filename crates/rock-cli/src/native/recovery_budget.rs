@@ -2551,22 +2551,32 @@ impl Budget {
             return Err("storage pressure".into());
         }
         let max_batch_rows = super::recovery_tail::prefix_max_batch_rows(&ledger.prefix);
+        let mut proposed = ledger.ids;
         if ledger.prefix.starts_with("ms147-v1/") {
-            let ids = ledger.ids.as_mut().ok_or("missing online identifiers")?;
+            let ids = proposed.as_mut().ok_or("missing online identifiers")?;
             ids.fund_service(IdDemand::fresh(max_batch_rows)?.mul(2)?);
-        }
-        if next.is_some() && ledger.prefix.starts_with("ms147-v1/") {
-            // Only the serialized owner can append. Probe both ID limits here and debit at dispatch.
-            let mut ids = ledger.ids.ok_or("missing online identifiers")?;
-            ids.take(IdCounter::WalId, 1)
-                .ok_or("MS-147 WAL identifier reserve")?;
+            // Probe the entire grant under the lock. Only dispatch consumes IDs.
+            let mut probe = *ids;
+            if next.is_some() {
+                probe
+                    .take(IdCounter::WalId, 1)
+                    .ok_or("MS-147 WAL identifier reserve")?;
+            }
+            if pending.is_none() {
+                let work = ORDINARY_WORK_PUTS as u64;
+                probe
+                    .take(IdCounter::ManifestRevision, work + CONTROL_PUTS as u64)
+                    .and_then(|()| probe.take(IdCounter::CompactionsRevision, work))
+                    .and_then(|()| probe.take(IdCounter::SortedRunId, work))
+                    .ok_or("MS-147 metadata identifier reserve")?;
+            }
         }
         if let Some((replay, rows)) = pending {
             if !online {
                 return Err("wrong budget profile".into());
             }
             let id = next.ok_or("missing pending slot")?;
-            let mut ids = ledger.ids.ok_or("missing online identifiers")?;
+            let mut ids = proposed.ok_or("missing online identifiers")?;
             if (rows != 0 && !ids.fund_pending_rows(rows, max_batch_rows)?)
                 || !pending_fits(effective, replay, Some(ids), max_batch_rows)?
             {
@@ -2588,6 +2598,7 @@ impl Budget {
             };
             ledger.terminal_wal = Some(id.checked_add(1).ok_or("terminal WAL overflow")?);
         } else {
+            ledger.ids = proposed;
             ledger.work = limits.pool(Cost {
                 objects: ORDINARY_WORK_PUTS,
                 bytes: limits.ordinary.bytes - 2 * MIB,
@@ -2666,6 +2677,7 @@ fn pending_fits(
     // for every physical counter. Preserve the accepted Low successor.
     let max = max_batch_rows;
     let successor = IdDemand::fresh(max)?.mul(2)?;
+    let mut installed = ids;
     if ids.reserve_successor(successor).is_none() {
         return Ok(false);
     }
@@ -2688,7 +2700,9 @@ fn pending_fits(
             if ms147 { 54 + 8 * 111 } else { 23 + 111 },
         ),
     ] {
-        if ids.take(counter, amount).is_none() {
+        if ids.take(counter, amount).is_none()
+            || (ms147 && installed.take(counter, amount).is_none())
+        {
             return Ok(false);
         }
     }
@@ -3422,6 +3436,12 @@ mod tests {
         assert!(!fits(effective, 51, ids)?);
         ids.remaining.wal = 619;
         ids.fund_service(prior);
+        let mut stronger = ids;
+        stronger.successor = Some(IdSpend {
+            manifest: prior.manifest_revisions + 1,
+            ..IdSpend::default()
+        });
+        assert!(!fits(effective, 51, stronger)?);
         let active = ids.spendable;
         ids.fund_service(prior);
         assert_eq!(ids.spendable, active);
@@ -3457,6 +3477,86 @@ mod tests {
             exact.fund_service(prior);
             assert!(exact.take(axis, 1).is_none());
         }
+        Ok(())
+    }
+
+    fn ms148_boundary_writer() -> Outcome<Budget> {
+        use super::super::recovery_tail::Continuation::Low;
+        let demand = IdDemand::low_for_tail_with_cleanup(1185, 1264, false)?;
+        let control = Budget::new("ms147-v1/test");
+        let mut high = id_highwater_with_headroom(demand);
+        high.wal = WalId(64);
+        control.attach_ids(high, demand)?;
+        let b = control.activate_transition(
+            Cost::default(),
+            64,
+            false,
+            u64::MAX,
+            0,
+            false,
+            Low,
+            Low,
+            1264,
+        )?;
+        assert!(b.charge(Some(("ms147-v1/test/wal/00000000000000000065.sst", 0))));
+        assert!(b.charge(Some(("ms147-v1/test/wal/00000000000000000066.sst", 128))));
+        Ok(b)
+    }
+
+    #[test]
+    fn ms148_grant_probes_each_metadata_domain_before_append_or_monitor() -> Outcome<()> {
+        let zero = Cost::default();
+        for (axis, spent) in [
+            (IdCounter::ManifestRevision, 65),
+            (IdCounter::CompactionsRevision, 54),
+            (IdCounter::SortedRunId, 56),
+        ] {
+            let b = ms148_boundary_writer()?;
+            let debit = |n| {
+                b.ledger
+                    .lock()
+                    .unwrap()
+                    .ids
+                    .as_mut()
+                    .unwrap()
+                    .take(axis, n)
+                    .unwrap()
+            };
+            debit(spent);
+            b.refresh(zero, zero, None)?;
+            b.refresh(zero, zero, Some(67))?;
+            assert!(b.charge(Some(("ms147-v1/test/wal/00000000000000000067.sst", 128))));
+            debit(1);
+            let before = b.ledger.lock().unwrap().ids.unwrap();
+            for next in [Some(68), None, Some(68)] {
+                assert!(b.refresh(zero, zero, next).is_err(), "{axis:?}");
+                let after = b.ledger.lock().unwrap().ids.unwrap();
+                assert_eq!(after.remaining, before.remaining);
+                assert_eq!(after.spendable, before.spendable);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ms148_grant_refusal_preserves_only_existing_allowances() -> Outcome<()> {
+        let b = ms148_boundary_writer()?;
+        let before = b.ledger.lock().unwrap().ids.unwrap();
+        assert!(!b.refresh_pending(
+            Cost::default(),
+            Cost {
+                objects: 133,
+                bytes: 0
+            },
+            67,
+            0,
+            2185
+        )?);
+        let after = b.ledger.lock().unwrap().ids.unwrap();
+        assert_eq!(after.remaining, before.remaining);
+        assert_eq!(after.spendable, before.spendable);
+        assert!(b.charge(Some(("ms147-v1/test/wal/00000000000000000067.sst", 128))));
+        assert!(!b.charge(Some(("ms147-v1/test/wal/00000000000000000068.sst", 128))));
         Ok(())
     }
 
