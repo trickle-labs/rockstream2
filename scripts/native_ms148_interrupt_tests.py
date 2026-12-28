@@ -31,7 +31,7 @@ def check(events, case, size):
 
 def simulated(case='seed', directory=None):
     """Drive a real History through a synthetic seed, lag or SQLite lost-Ack fork."""
-    run = SimpleNamespace(ms147=True, slot='wfslot', case='ms140', sql=lambda _: 1, epoch=1 if case == 'seed' else 0,
+    run = SimpleNamespace(ms147=True, slot='wfslot', case='ms140', sql=lambda _: live.time.time_ns(), epoch=1 if case == 'seed' else 0,
                           ms140_credentials=['fixture'], states={}, client=0, remaining=8153,
                           pending=None, view=None, last_drain_reconciled=True,
                           check_budget=lambda _: None)
@@ -239,16 +239,21 @@ def simulated(case='seed', directory=None):
     def high_water():
         record('child_high_water', cumulative_peak_rss_bytes=100, cumulative_child_cpu_seconds=1.)
 
+    def inventory(name, before, **fields):
+        record(name, before=before, after=current, operations=stats['operations'],
+               live=[stats['live_count'], stats['live_bytes']], peak=[stats['peak_count'], stats['peak_bytes']],
+               failed_deletes=0, transport_failures={}, protected=[], **fields)
+
     def kill(_run, mode, site):
         record('start', worker=1, mode=mode, fault=site)
         wal()
         raw = f"OWNER_EPOCH 1\nHIT {site}".encode()
         record('fault_gate', mode=mode, fault=site, sites=[site], bytes=len(raw), digest=hashlib.sha256(raw).hexdigest(),
-               manifest_epoch_before=None, manifest_epoch_after=None)
-        record('ms140_exit', code=-9)
+               manifest_epoch_before=None, manifest_epoch_after=None, object_failures=[], object_failure_total=0)
+        record('ms140_exit', code=-9, worker=1, mode=mode, guard=None)
         high_water()
         close()
-        record('interrupted_inventory')
+        inventory('interrupted_inventory', {}, prior_operations={}, mode=mode, fault=site)
 
     @contextmanager
     def process(mode, **kwargs):
@@ -260,7 +265,7 @@ def simulated(case='seed', directory=None):
         wal()
         yield ask, None
         if kwargs.get('kill'):
-            record('ms140_exit', code=-9)
+            record('ms140_exit', code=-9, worker=2 if case == 'held' else worker, mode=mode, guard=None)
             run.ordinal = 0
         high_water()
         if not kwargs.get('delayed'):
@@ -284,17 +289,20 @@ def simulated(case='seed', directory=None):
         with patch.object(run, 'slot_status', return_value=dict(active=False, confirmed=prior)):
             faults.excluded(h, prior)
             run.epoch = 2
+            started = live.now()
             record('start', worker=4, mode='inspect-stale', fault=None)
             wal()
             high_water()
             close()
-            h.record('d_inspection', cut=h.state['cut'], epoch=2, elapsed_ns=100)
+            h.record('d_inspection', cut=h.state['cut'], epoch=2, elapsed_ns=live.now() - started)
+            before = dict(current)
             run.epoch = 3
             record('start', worker=5, mode='drain', fault=None)
             record('drain_result', continuation_before='Low', continuation='Low', ready_tail=709,
-                   files=0, epoch=3, next_wal=4, manifest_epoch_before=2, replay_after=3)
+                   files=0, epoch=3, next_wal=4, manifest_epoch_before=2, owner_epoch_before=2, replay_after=3)
             high_water()
             close()
+            inventory('drain_inventory', before, fault=None, interrupted_inventory=current, new_objects=None)
             faults.excluded(h, prior)
         run.debit = run.batch = 0
         h.open(fault='redeliver')
@@ -366,6 +374,53 @@ class TestInterrupt(unittest.TestCase):
             late[field] = mutation[field] = rejected
             with self.subTest(field=field), self.assertRaises(AssertionError):
                 check(rows, 'held', 32)
+
+    def test_drain_and_duplicate_must_match_worker_and_storage(self):
+        data, _ = simulated('held')
+        for mutant in ('owners', 'watermark', 'duplicate', 'inspection', 'handoff', 'inventory'):
+            rows = list(map(json.loads, data.splitlines()))
+            result = next(e for e in rows if e['event'] == 'drain_result')
+            if mutant == 'owners':
+                result.update(epoch=777, manifest_epoch_before=776, owner_epoch_before=755)
+            elif mutant == 'watermark':
+                result.update(replay_after=876, next_wal=877)
+            elif mutant == 'duplicate':
+                next(e for e in rows if e['event'] == 'ms148_d_duplicate')['owner'] = 'missing'
+            elif mutant == 'inspection':
+                next(e for e in rows if e['event'] == 'ms148_d_inspection')['elapsed_ns'] = 1
+            elif mutant == 'inventory':
+                for e in rows:
+                    if e['event'] == 'drain_inventory':
+                        e['after'] = {}
+            else:
+                result['owner_epoch_before'] = 1
+            with self.subTest(mutant=mutant), self.assertRaises(AssertionError):
+                check(rows, 'held', 32)
+
+    def test_terminal_funding_and_gate_consistency(self):
+        data, _ = simulated('seed')
+        for mutant in ('copy', 'admission', 'inventory', 'failures', 'exit', 'clock', 'gate in tail'):
+            rows = list(map(json.loads, data.splitlines()))
+            if mutant == 'copy':
+                next(e for e in rows if e.get('command') == 'verify 1')['result']['copied'] = 0
+            elif mutant == 'admission':
+                [e for e in rows if e['event'] == 'ms148_observed'][-1]['value']['data_admission'] = 'version reserve'
+            elif mutant == 'inventory':
+                next(e for e in rows if e['event'] == 'interrupted_inventory').update(
+                    before={'wrong':1234}, after={}, failed_deletes=2)
+            elif mutant == 'failures':
+                next(e for e in rows if e['event'] == 'fault_gate').update(
+                    object_failures=[{'status':500}], object_failure_total=1)
+            elif mutant == 'exit':
+                next(e for e in rows if e['event'] == 'ms140_exit').update(
+                    mode='drain', worker=500, guard='invalid online binding')
+            elif mutant == 'clock':
+                next(e for e in rows if e['event'] == 'ms148_verified').update(
+                    source_commit_unix_ns=1, verified_unix_ns=10**20)
+            else:
+                rows.insert(-3, dict(event='drain_fault_gate', ns=rows[-3]['ns']))
+            with self.subTest(mutant=mutant), self.assertRaises(AssertionError):
+                check(rows, 'seed', 32)
 
     def test_registered_boundaries(self):
         self.assertEqual(len(set(faults.CASES) - {'stalled'}), 24)
