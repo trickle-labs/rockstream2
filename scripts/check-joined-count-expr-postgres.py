@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Original joined COUNT(expression) SQL and wrong-argument control."""
+"""Joined COUNT SQL controls, including a BIGINT predicate boundary history."""
 import os
 import subprocess
 from pathlib import Path
@@ -32,3 +32,53 @@ assert subprocess.run(cargo+['--','--sql'],cwd=ROOT,env=os.environ,text=True,cap
 engine=subprocess.run(cargo,cwd=ROOT,env=os.environ,text=True,capture_output=True,check=True).stdout.splitlines(); assert engine==EXPECTED,(engine,EXPECTED)
 pg=subprocess.run(['psql','-X','-v','ON_ERROR_STOP=1','-qAt','-d','postgres'],input='\n'.join(commands),env=os.environ,text=True,capture_output=True,check=True).stdout.splitlines(); assert pg==EXPECTED,pg
 print('joined COUNT expression original SQL and control passed')
+
+BOUNDARY_SQL = 'SELECT c.region, COUNT(*) AS n FROM customers c JOIN orders o ON c.customer_id = o.customer_id WHERE o.score > 9223372036854775805 GROUP BY c.region'
+BOUNDARY_EXPECTED = [
+    '0|',
+    '1|North:2',
+    '2|North:1',
+    '3|',
+    'wrong-threshold|North:1',
+    '4|North:1',
+    '5|',
+]
+def boundary_cut(name, query=BOUNDARY_SQL):
+    return f"SELECT '{name}|' || COALESCE(string_agg(region || ':' || n::text, ',' ORDER BY region), '') FROM ({query}) AS q;"
+
+boundary_commands = [
+    'CREATE TEMP TABLE customers (customer_id bigint, region text);',
+    'CREATE TEMP TABLE orders (customer_id bigint, enabled boolean, score bigint);',
+    boundary_cut('0'),
+    'BEGIN;',
+    "INSERT INTO customers VALUES (7, 'North');",
+    'INSERT INTO orders VALUES (7, true, 9223372036854775806), (7, true, 9223372036854775806);',
+    'COMMIT;',
+    boundary_cut('1'),
+    'BEGIN;',
+    'DELETE FROM orders WHERE ctid = (SELECT ctid FROM orders WHERE score=9223372036854775806 LIMIT 1);',
+    'COMMIT;',
+    boundary_cut('2'),
+    'BEGIN;',
+    'DELETE FROM orders WHERE score=9223372036854775806;',
+    'INSERT INTO orders VALUES (7, true, 9223372036854775805);',
+    'COMMIT;',
+    boundary_cut('3'),
+    boundary_cut('wrong-threshold', BOUNDARY_SQL.replace('5805', '5804')),
+    'BEGIN;',
+    'DELETE FROM orders WHERE score=9223372036854775805;',
+    'INSERT INTO orders VALUES (7, true, 9223372036854775806);',
+    'COMMIT;',
+    boundary_cut('4'),
+    'BEGIN;',
+    'DELETE FROM orders;',
+    'DELETE FROM customers;',
+    'COMMIT;',
+    boundary_cut('5'),
+]
+boundary_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-qAt', '-d', 'postgres'],
+    input='\n'.join(boundary_commands), env=os.environ, text=True, capture_output=True, check=True,
+).stdout.splitlines()
+assert boundary_pg == BOUNDARY_EXPECTED, boundary_pg
+print('joined BIGINT predicate boundary and one-lower control passed')
