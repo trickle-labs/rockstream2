@@ -479,20 +479,29 @@ class TestInterrupt(unittest.TestCase):
         for case in faults.PHYSICAL:
             flush = case == 'flush'
             count = 2 if flush else 5
-            prior = dict(head=dict(head, l0=views[:1 if flush else 3]))
+            prior = dict(head=dict(head, l0=views[:1 if flush else 3]), protected=[])
             end = {'flush':91, 'output':91, 'selected':62, 'stalled':87}[case]
             writes = [dict(method='PUT', keys=[k], started_ns=10*i, ended_ns=10*i+1,
                            request_bytes=100, status=200, before={k:None}, after={k:100})
                       for i, k in enumerate(keys[:count])]
+            if not flush:
+                writes[-2].update(started_ns=43, ended_ns=45)
             target = writes[-1]
             target.update(started_ns=50, ended_ns=end, outcome='response', delivery='delivered')
             if case in ('flush', 'output'):
                 target.update(outcome='ambiguous', delivery='unobserved')
             inventory = dict.fromkeys(keys[:count], 100)
+            manifest = 'ms147-v1/b/manifest/00000000000000000002.manifest'
+            inventory[manifest] = 400
             sst = dict(ns=60, case=case, before=prior, output=keys[count-1], puts=keys[1:2] if flush else keys[3:])
-            refs = dict(head=dict(head, l0=views[4:] if case == 'selected' else views[:4]))
+            runs = [dict(id=0, sst_views=views[4:])]
+            refs = dict(head=dict(head, id=2, l0=[] if case == 'selected' else views[:4],
+                                  compacted=runs if case == 'selected' else []), protected=[])
             frontier = dict(ns=70, refs=refs, inventory=inventory.copy(), output=keys[count-1])
-            close = dict(mutations=writes, inventory=inventory)
+            previous_manifest = dict(method='PUT', keys=['ms147-v1/b/manifest/00000000000000000001.manifest'],
+                                     status=200, started_ns=33, ended_ns=35)
+            split = 1 if flush else 3
+            close = dict(mutations=writes[:split] + [previous_manifest] + writes[split:], inventory=inventory)
 
             def verify():
                 faults.physical_evidence(case, run, sst, frontier, close, 40, 90, 85)
@@ -502,12 +511,46 @@ class TestInterrupt(unittest.TestCase):
                              dict(ended_ns=88 if case == 'selected' else 81)):
                 with self.subTest(case=case, change=mutation), patch.dict(target, mutation), self.assertRaises(AssertionError):
                     verify()
+            with patch.dict(previous_manifest, ended_ns=51), self.assertRaises(AssertionError):
+                verify()
             with patch.dict(prior['head'], l0=[]), self.assertRaises(AssertionError):
                 verify()
+            with patch.dict(prior['head'], compacted=runs), self.assertRaises(AssertionError):
+                verify()
+            with patch.dict(prior, protected=[prior['head']]), self.assertRaises(AssertionError):
+                verify()
             if not flush:
+                # A prior L0 and the new flush are both in the four-input set.
+                # Swapping their identities must still invalidate the barrier.
+                with patch.dict(prior['head'], l0=views[1:4]), patch.dict(
+                        sst, puts=[keys[0], keys[4]]), self.assertRaises(AssertionError):
+                    verify()
+                with patch.dict(writes[-2], started_ns=39), self.assertRaises(AssertionError):
+                    verify()
+                with patch.dict(sst, puts=[keys[4]]), self.assertRaises(AssertionError):
+                    verify()
+                with patch.dict(frontier['inventory']):
+                    del frontier['inventory'][manifest]
+                    with self.assertRaises(AssertionError):
+                        verify()
+                with patch.dict(refs, protected=[prior['head']]), self.assertRaises(AssertionError):
+                    verify()
+                wrong = (dict(l0=views[4:], compacted=[]) if case == 'selected'
+                         else dict(l0=[], compacted=[dict(id=0, sst_views=views[:4])]))
+                with patch.dict(refs['head'], wrong), self.assertRaises(AssertionError):
+                    verify()
                 del frontier['inventory'][keys[3]]
                 with self.assertRaises(AssertionError):
                     verify()
+
+    def test_cold_selection_excludes_l0_and_orphan_outputs(self):
+        output = 'ms147-v1/b/compacted/output.sst'
+        for case in (*faults.OFFLINE, 'seed', 'after', 'held', 'flush', 'output', 'selected'):
+            expected = ['output'] if case == 'selected' else []
+            faults.cold_runs(case, output, expected)
+            for mutant in (['l0'], [] if case == 'selected' else ['output']):
+                with self.subTest(case=case, mutant=mutant), self.assertRaises(AssertionError):
+                    faults.cold_runs(case, output, mutant)
 
     def test_sst_success_withheld_until_kill_then_drained(self):
         output = 'fixture/compacted/X.sst'

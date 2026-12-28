@@ -79,7 +79,8 @@ def app(run, command):
 def expected(arm='ordinary', control=None):
     return SimpleNamespace(revision='a' * 40, tree_sha256='b' * 64, binary_sha256='c' * 64,
                            size=32, arm=arm, expected_daemon=DEFAULT_DAEMON, control=control,
-                           prefix=12 if control != 'timeout' else None, uninterrupted=False)
+                           prefix={'timeout': None, 'contention': 96}.get(control, 12),
+                           uninterrupted=control == 'contention')
 
 
 def simulated_trace(arm='ordinary', directory=None, control=None):
@@ -101,7 +102,7 @@ def simulated_trace(arm='ordinary', directory=None, control=None):
     run.bucket = bucket
     record = live.proof.record
     args = SimpleNamespace(arm=arm, size=32, prefix=expected(arm, control).prefix,
-                           uninterrupted=False, control=control)
+                           uninterrupted=control == 'contention', control=control)
     trace = live.Trace(io.StringIO())
 
     inventory, mutations = {}, []
@@ -471,6 +472,75 @@ class TestSustain(unittest.TestCase):
                 wal[index].update(started_ns=reply+1, ended_ns=reply+2)
                 self.reject_rehashed(events, expected('lifecycle'))
 
+    def test_offer_clock_and_limits(self):
+        data, _ = simulated_trace()
+        rows = list(map(json.loads, data.splitlines()))
+        offer = [e for e in rows if e['event'] == 'ms148_offer'][1]
+        verified = [e for e in rows if e['event'] == 'ms148_verified'][1]
+        offer['started_ns'] -= live.SECOND
+        for field in ('elapsed_ns', 'capture_ns', 'feedback_ns', 'read_ns'):
+            verified[field] += live.SECOND
+        with self.subTest('overlap'):
+            self.reject_rehashed(rows, expected())
+        rows = list(map(json.loads, data.splitlines()))
+        i = next(i for i, e in enumerate(rows) if e['event'] == 'ms148_disk')
+        rows[i]['event'] = 'ms148_limits'
+        with self.subTest('continued after limits'):
+            self.reject_rehashed(rows, expected())
+
+    def test_contention_and_headroom_stop(self):
+        def short(h):
+            h.open()
+            h.rotate()
+            h.due = live.now()
+            h.guard()
+            h.update()
+            h.run.deadline = 0
+            try:
+                h.guard()
+            except live.Cutoff as stop:
+                h.record('cutoff', reason=str(stop), remaining=h.remaining,
+                         data_admission=h.admission, build_admission=h.build_admission)
+                return 'incomplete'
+            raise AssertionError('missing fixture limit')
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(live.History, 'exercise', short):
+            data, _ = simulated_trace('delivery', directory, 'contention')
+        pins = expected('delivery', 'contention')
+        rows = list(map(json.loads, data.splitlines()))
+        self.assertEqual(reducer.Replay(rows).reduce(pins)['cutoff'], 'fixture headroom')
+        for case in ('before registration', 'after start', 'wrong cutoff', 'missing limit'):
+            with self.subTest(case):
+                events = deepcopy(rows)
+                offer = next(e for e in events if e['event'] == 'ms148_offer')
+                if case == 'before registration':
+                    offer['due_ns'] = next(e for e in events if e['event'] == 'ms148_registered')['ns'] - 1
+                elif case == 'after start':
+                    offer['due_ns'] = offer['started_ns'] + 1
+                elif case == 'wrong cutoff':
+                    next(e for e in events if e['event'] == 'ms148_cutoff')['reason'] = 'service cap'
+                else:
+                    events = [e for e in events if e['event'] != 'ms148_limits']
+                self.reject_rehashed(events, pins)
+
+    def test_lifecycle_clock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data, _ = simulated_trace('lifecycle', directory)
+        for case in ('negative', 'different origin', 'fraction', 'polls', 'excess polls'):
+            with self.subTest(case):
+                events = list(map(json.loads, data.splitlines()))
+                commands = [e for e in events if e['event'] == 'ms148_lifecycle']
+                if case == 'negative':
+                    for command in commands:
+                        command['elapsed_ns'] = -1
+                elif case == 'different origin':
+                    commands[1]['elapsed_ns'] += live.SECOND
+                elif case == 'fraction':
+                    commands[0]['elapsed_ns'] = float(commands[0]['elapsed_ns'])
+                else:
+                    next(e for e in events if e['event'] == 'ms148_tick')['polls'] = -1 if case == 'polls' else 201
+                self.reject_rehashed(events, expected('lifecycle'))
+
     def test_early_settlement(self):
         data, _ = simulated_trace()
         rows = list(map(json.loads, data.splitlines()))
@@ -508,9 +578,12 @@ class TestSustain(unittest.TestCase):
         rows = list(map(json.loads, data.splitlines()))
         polls = [e for e in rows if e['event'] == 'ms148_collection']
         self.assertEqual(len(polls), 12)
-        for poll in polls:
+        for i, poll in enumerate(polls):
             for key in ('probe', 'fixture_product', 'fixture_bytes'):
                 poll.pop(key)
+            if i in (0, 5):
+                with self.subTest(missing=i + 1):
+                    self.reject_rehashed(rows, expected())
         self.assertEqual(reducer.Replay(rows).reduce(expected())['outcome'], 'prefix')
         rows.remove(polls[5])
         self.reject_rehashed(rows, expected())

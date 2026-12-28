@@ -906,16 +906,29 @@ def recovered_intent(case, status, starts):
         equal(status['started_ms'], None)
 
 
+def cold_runs(case, output, compacted):
+    # db.rs records the verified manifest's sorted runs, never its L0s.
+    # The offline histories have at most three L0s before writable reopen.
+    if case == 'selected':
+        equal(compacted, [Path(output).stem])
+    elif case in OFFLINE + ('seed', 'after', 'held', 'flush', 'output'):
+        equal(compacted, [])
+
+
 def physical_evidence(case, run, sst, frontier, close, verified_ns, death, fourth):
     # The barrier sees the upstream success before the proxy completes
     # the request. A key in a later LIST alone does not date the write.
     prior, output, puts = sst['before'], sst['output'], sst['puts']
-    equal([sst['case'], puts[-1], len(puts)], [case, output, 1 if case == 'flush' else 2])
-    equal(len(prior['head']['l0']), 1 if case == 'flush' else 3)
+    equal([sst['case'], len(puts)], [case, 1 if case == 'flush' else 2])
+    equal(puts[-1], output)
+    equal([len(prior['head']['l0']), prior['head']['compacted'], prior['protected']],
+          [1 if case == 'flush' else 3, [], []])
     prefix = f"ms147-v1/{run.bucket.name}/compacted/"
-    inputs = {prefix + v['sst']['id'] + '.sst' for v in prior['head']['l0']}
+    prior_keys = proof.reference_keys(run, prior)
+    inputs = {k for k in prior_keys if k.startswith(prefix)}
     require(len(inputs) == len(prior['head']['l0']) and inputs.isdisjoint(puts)
             and len(set(puts)) == len(puts), 'wrong predecessor SSTs')
+    manifest, = prior_keys - inputs
     inputs.update(puts[:-1])
     keys = inputs | {output}
     writes = {}
@@ -930,7 +943,12 @@ def physical_evidence(case, run, sst, frontier, close, verified_ns, death, fourt
     equal(sorted(writes), sorted(keys))
     target = writes[output]
     start, end = target['started_ns'], target['ended_ns']
-    require(verified_ns <= start <= sst['ns'] and all(writes[k]['ended_ns'] <= start for k in inputs),
+    first = writes[puts[0]]['started_ns']
+    require(any(m['method'] == 'PUT' and m['keys'] == [manifest] and m['status'] == 200
+                and m['ended_ns'] <= first for m in close['mutations']), 'missing pre-flush manifest')
+    require(verified_ns <= first <= start <= sst['ns']
+            and all(writes[k]['ended_ns'] <= start for k in inputs)
+            and all(writes[k]['ended_ns'] <= first for k in inputs.intersection(prior_keys)),
             'SST write outside flush')
     if case in ('flush', 'output'):
         require(sst['ns'] <= death <= end, 'SST reply released before death')
@@ -938,16 +956,24 @@ def physical_evidence(case, run, sst, frontier, close, verified_ns, death, fourt
     else:
         equal([target['outcome'], target['delivery']], ['response', 'delivered'])
     if case != 'flush':
-        head = proof.reference_keys(run, dict(frontier['refs'], protected=[]))
+        refs = frontier['refs']
+        head = refs['head']
+        require(proof.reference_keys(run, refs) <= frontier['inventory'].keys(),
+                'missing referenced manifest or SST')
         equal(frontier['output'], output)
-        require(inputs.isdisjoint(head) if case == 'selected' else inputs <= head, 'wrong frontier')
-        equal(output in head, case == 'selected')
         if case == 'selected':
+            runs = head['compacted']
+            equal([head['l0'], len(runs)], [[], 1])
+            equal([runs[0]['id'], [v['sst']['id'] for v in runs[0]['sst_views']]],
+                  [0, [Path(output).stem]])
             require(end <= frontier['ns'] <= death, 'unconfirmed selection')
-        elif case == 'stalled':
-            require(frontier['ns'] < fourth <= end, 'early compaction release')
         else:
-            require(frontier['ns'] <= death, 'late frontier')
+            equal([len(head['l0']), head['compacted']], [4, []])
+            equal(sorted(prefix + v['sst']['id'] + '.sst' for v in head['l0']), sorted(inputs))
+            if case == 'stalled':
+                require(frontier['ns'] < fourth <= end, 'early compaction release')
+            else:
+                require(frontier['ns'] <= death, 'late frontier')
         for key in keys:
             equal(frontier['inventory'].get(key), writes[key]['request_bytes'])
     if case != 'stalled':
@@ -1330,6 +1356,7 @@ def replay(events, case, size, registration):
             refs = e['refs']
             proof.check_id_highwater_sample(refs)
             equal([refs['inventory']['verified_suffix_files'], refs['head']['writer_epoch']], [0, epoch])
+            equal([len(refs['head']['l0']), refs['head']['compacted']], [1, []])
             require(proof.reference_keys(run, refs) <= listing.keys(), 'lost offline reference')
             selected = sorted(proof.reference_keys(run, dict(refs, protected=[])))
         elif name == 'ms148_d_denied':
@@ -1541,6 +1568,7 @@ def replay(events, case, size, registration):
                 startup = ledger['startup_remaining'], ledger['startup_manifest']
                 compacted = ledger['startup_compacted']
                 if kind == 'resume':
+                    cold_runs(case, output, compacted)
                     manifest = max(int(Path(k).stem) for k in listing if '/manifest/' in k)
                     equal(startup[1], manifest)
                     require(manifest > last_manifest and len(set(compacted)) == len(compacted)

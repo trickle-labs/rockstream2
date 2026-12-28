@@ -161,6 +161,7 @@ class Replay:
         self.stopped = None
         self.window_settlements, self.resources = [], []
         self.fixture = (0, 0)
+        self.priced_collections = None
 
     def price_sample(self, product, size):
         require(type(product) is int and type(size) is int, "fixture counters")
@@ -407,11 +408,21 @@ class Replay:
         threshold = (self.prefix * self.phase // 3 if self.prefix else (0, 2731, 5462)[self.phase])
         require((self.offers if self.prefix else self.debits) >= threshold, 'early lifecycle')
         cut = self.state['cut']
+        earliest, latest, previous = self.last_ns, None, 0
 
         def command(text, status):
+            nonlocal earliest, latest, previous
             prior = self.last_ns
             row = self.take('ms148_lifecycle')
-            require(prior <= row['started_ns'] <= row['ns'], 'lifecycle interval')
+            started, elapsed = row['started_ns'], row['elapsed_ns']
+            require(type(started) is int and prior <= started <= row['ns'], 'lifecycle interval')
+            require(type(elapsed) is int and previous <= elapsed < 20 * 10**9, 'lifecycle latency')
+            # All commands measure from the same phase start. The elapsed sample
+            # is taken between command dispatch and recording the reply.
+            earliest = max(earliest, started - elapsed)
+            latest = min(started if latest is None else latest, row['ns'] - elapsed)
+            require(earliest <= latest, 'inconsistent lifecycle origin')
+            previous = elapsed
             result = row['result']
             equal(row['command'], text)
             if status == 'pending' and result == {'status': 'rejected'}:
@@ -419,7 +430,6 @@ class Replay:
                 require(self.at('ms148_cutoff'), 'unaccounted refusal')
                 return False
             equal([result['status'], result['operation']], [status, self.operations])
-            require(row['elapsed_ns'] < 20 * 10**9, 'lifecycle latency')
             if status == 'pending':
                 equal(self.build_admission, True)
             if status != 'verified':
@@ -446,6 +456,7 @@ class Replay:
                 command(f'verify {self.operations}', 'verified')
             readiness = self.take('ms148_tick')
             equal(readiness['manual'], manual)
+            require(type(readiness['polls']) is int and 1 <= readiness['polls'] <= 200, 'verification polls')
             tick = readiness['result']
             equal([tick['operation'], tick['status'], tick['copied'], tick['retained']],
                   [self.operations, 'verified', self.n, 0])
@@ -453,6 +464,7 @@ class Replay:
             self.generation = self.operations
             self.observe('activate', self.n + 1)
         self.current()
+        require(self.last_ns - latest < 20 * 10**9, 'lifecycle deadline')
         self.phase += 1
 
     def update(self):
@@ -464,7 +476,10 @@ class Replay:
             threshold = self.prefix * self.phase // 3 if self.prefix else (0, 2731, 5462)[self.phase]
             require((self.offers if self.prefix else self.debits) < threshold, 'missed lifecycle')
         self.offers += 1
+        prior = self.last_ns
         row = self.take('ms148_offer')
+        started = row['started_ns']
+        require(type(started) is int and prior <= started <= row['ns'], 'offer interval')
         self.price_sample(row['fixture_product'], row['fixture_bytes'])
         seq = self.offers + 1
         key = 101
@@ -490,11 +505,14 @@ class Replay:
             key = 'regions'
             fields = regions = [[i, f'R{self.offers-1:02d}-{i:028d}'] for i in ids]
         if self.special == 'contention':
+            due = row['due_ns']
+            require(type(due) is int and self.schedule_floor <= due <= started, 'scheduled offer clock')
             if self.schedule is None:
-                self.schedule = row['due_ns']
-            equal(row['due_ns'], self.schedule + (self.offers - 1) * 10**9)
-            self.lateness.append(row['ns'] - row['due_ns'])
-            require(self.lateness[-1] >= 0, 'early scheduled offer')
+                self.schedule = due
+            equal(due, self.schedule + (self.offers - 1) * 10**9)
+            self.lateness.append(started - due)
+        else:
+            equal(row['due_ns'], None)
         equal([row['key'], row['fields'], row['sequence']], [key, fields, seq])
         debit, batch = self.oracle([key, customer, cents], regions)
         oracle_ns = self.last_ns
@@ -516,8 +534,7 @@ class Replay:
                 'missing per-offer WAL cost')
         equal([result['cut'], result['sequence'], result['debit'], result['remaining']],
               [self.state['cut'], seq, debit, self.remaining])
-        started = row['started_ns']
-        require(started <= row['ns'] <= oracle_ns <= started + result['capture_ns']
+        require(row['ns'] <= oracle_ns <= started + result['capture_ns']
                 <= feedback_ns <= started + result['feedback_ns'] <= read_ns
                 <= started + result['read_ns'] <= result['done_ns'] <= result['ns'],
                 'invalid transaction timing')
@@ -571,8 +588,14 @@ class Replay:
         while self.at('ms148_collection'):
             poll = self.take('ms148_collection')
             equal([poll['attempt'], poll['result']['cut']], [attempts, self.state['cut']])
-            if reason not in ('interruption', 'restoration') and 'probe' in poll:
-                self.price_sample(poll.get('fixture_product'), poll.get('fixture_bytes'))
+            if reason not in ('interruption', 'restoration'):
+                if self.priced_collections is None:
+                    self.priced_collections = 'probe' in poll
+                for field in ('probe', 'fixture_product', 'fixture_bytes'):
+                    equal(field in poll, self.priced_collections)
+                if self.priced_collections:
+                    require(type(poll['probe']) is bool, 'probe flag')
+                    self.price_sample(poll['fixture_product'], poll['fixture_bytes'])
             if poll.get('probe'):
                 require(attempts < 5 and not probes, 'extra reference probe')
                 probes += 1
@@ -915,6 +938,7 @@ class Replay:
         self.opened('init')
         if self.arm != 'ordinary':
             self.register()
+            self.schedule_floor = self.last_ns
         terminal_settled = False
         while not self.at('ms148_final'):
             if self.at('ms148_current'):
@@ -941,9 +965,13 @@ class Replay:
                     terminal_settled = True
                     self.current()
                     require(self.at('ms148_final'), 'misplaced terminal settlement')
-            elif self.at('ms148_cutoff'):
+            elif self.at('ms148_limits') or self.at('ms148_cutoff'):
+                limited = self.at('ms148_limits')
+                if limited:
+                    self.take('ms148_limits')
                 stop = self.take('ms148_cutoff')
                 self.reason = stop['reason']
+                equal(limited, self.reason == 'fixture headroom')
                 equal([stop['remaining'], stop['data_admission'], stop['build_admission']],
                       [self.remaining, self.admission, self.build_admission])
                 if self.reason.startswith('data admission refused'):
@@ -952,8 +980,8 @@ class Replay:
                     equal(self.build_admission, False)
                 self.current()
                 break
-            elif self.at('ms148_disk') or self.at('ms148_limits'):
-                self.take(self.row['event'])
+            elif self.at('ms148_disk'):
+                self.take('ms148_disk')
             else:
                 raise AssertionError(f"unexpected event {self.row['event'] if self.row else 'end'}")
         require(self.reason or self.uninterrupted or terminal_settled, 'missing terminal settlement')
