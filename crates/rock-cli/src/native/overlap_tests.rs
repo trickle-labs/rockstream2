@@ -151,3 +151,76 @@ fn pin_expires_when_r3_newly_quarantines() -> Outcome<()> {
     );
     Ok(())
 }
+
+#[test]
+fn delayed_pinned_reply_keeps_its_cut_after_pin_expiry() -> Outcome<()> {
+    use std::{
+        io::{Read, Write},
+        os::unix::net::UnixStream,
+    };
+
+    let (plan, schemas) = w1g_profile()?;
+    let mut e = engine(&plan, schemas);
+    let mut state = State::new_overlap("a:1".into(), 5);
+    state.apply(
+        &mut e,
+        &transaction(
+            1,
+            vec![
+                insert(Row::C(1, "N".into())),
+                insert(Row::O(1, 1, 5000)),
+                insert(Row::O(2, 1, 4999)),
+            ],
+        ),
+    )?;
+
+    let mut pin = Pin::None;
+    assert_eq!(pin.read(&state, "begin"), json!({"ok": true}));
+    let reply = pin.read(&state, "sales");
+    assert_eq!(reply["rows"], json!([["N", 2, "9999"]]));
+    let mut expected = serde_json::to_vec(&reply)?;
+    expected.push(b'\n');
+
+    let (mut writer, mut reader) = UnixStream::pair()?;
+    writer.set_nonblocking(true)?;
+    let mut filled = 0;
+    loop {
+        match writer.write(&[0; 4096]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    assert!(filled > expected.len());
+    writer.set_nonblocking(false)?;
+
+    let (outbox, replies) = mpsc::sync_channel(1);
+    outbox.send(reply).unwrap();
+    let (started, wait_for_start) = mpsc::channel();
+    let output = thread::spawn(move || {
+        let reply = replies.recv().unwrap();
+        let mut bytes = serde_json::to_vec(&reply).unwrap();
+        bytes.push(b'\n');
+        started.send(()).unwrap();
+        writer.write_all(&bytes).unwrap();
+        bytes
+    });
+    wait_for_start.recv()?;
+    assert!(!output.is_finished());
+
+    state.apply(
+        &mut e,
+        &transaction(2, vec![update(Row::O(2, 1, 4999), Row::O(2, 1, 4998))]),
+    )?;
+    assert_eq!(state.read("sales")["rows"], json!([["N", 2, "9998"]]));
+    thread::sleep(Duration::from_millis(2100));
+    assert!(!output.is_finished());
+    assert_eq!(pin.read(&state, "sales"), json!({"error": "expired"}));
+
+    let mut received = vec![0; filled + expected.len()];
+    reader.read_exact(&mut received)?;
+    assert_eq!(&received[filled..], expected);
+    assert_eq!(output.join().unwrap(), expected);
+    Ok(())
+}
