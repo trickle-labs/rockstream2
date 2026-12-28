@@ -2,7 +2,7 @@
 
 [Approved charter](../../docs/planning/ms148.md) · [MS-147 reference](../ms147/README.md) · [Resource derivation](../../docs/planning/ms147.md)
 
-**Current work.** See the [assisted lifetime results](sustained.md) and [revised contract](../../docs/planning/ms148.md#ms-148-resource-contract). Preserve the historical holds below as findings at their recorded revisions. The campaign supersedes those launch holds only in its reviewed scope. See the [immutable subscription correction](#immutable-subscription-correction) for the MS-147 developer profile and the outstanding maintainer decision.
+**Formally accepted.** The maintainer [accepted MS-148](https://github.com/trickle-labs/rockstream2/issues/773#issuecomment-8164068114) at `3ebef967e712fde12fdf1343b9470b2a70a74025`. The [closeout package](https://github.com/trickle-labs/rockstream2/issues/773#issuecomment-8164036776) records the accepted checks and requirement dispositions. See the [assisted lifetime results](sustained.md) and [revised contract](../../docs/planning/ms148.md#ms-148-resource-contract). Preserve the historical holds below as findings at their recorded revisions. The campaign supersedes those launch holds only in its reviewed scope. See the [immutable subscription correction](#immutable-subscription-correction) for the MS-147 developer profile.
 
 ## Immutable subscription correction
 
