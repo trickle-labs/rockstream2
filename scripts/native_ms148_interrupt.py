@@ -1,5 +1,6 @@
 """One supervised MS-148 short history, invoked by native_ms148_sustain --interrupt."""
 import argparse
+import hashlib
 import json
 import select
 import threading
@@ -484,11 +485,28 @@ def deliver(h, state, *, replay=False):
     h.observe('ack', debit=1)
 
 
+def lease_clock():
+    # Same clock as the worker. The trace clock may have a different origin.
+    return time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+
+
+def absolute_lease(periods):
+    registration, first, second, expiry = periods
+    for begin, end in periods:
+        require(0 < begin <= end, 'invalid lease interval')
+    for prior, current in zip(periods, periods[1:]):
+        require(prior[1] <= current[0] and current[1] - prior[0] < 60 * SECOND,
+                'ordinary lease lapse masks absolute expiry')
+    require(expiry[0] - registration[1] >= 120 * SECOND, 'early absolute expiry')
+
+
 def delivery(h, case):
     c, run = h.client, h.run
     delayed = case == 'renew-drop'
     h.open(fault='manual', kill=True, delayed=delayed)
+    lower = lease_clock()
     h.rotate()
+    periods = [[lower, lease_clock()]]
     initial = h.state
     registered_upper = now()
     states = []
@@ -496,9 +514,13 @@ def delivery(h, case):
         _, offset, _ = _hold_control(run, proof, h.child, c, 'renew')
         proof.stop_at_idle(h.child, run.bucket, held_wal=True)
     elif case == 'absolute':
-        for seconds in (45, 90):
+        # Limit online polling. The second lease covers the offline wait
+        # and must still be valid through the post-resume check.
+        for seconds in (35, 66):
             time.sleep(max(0, seconds - (now() - h.registered) / SECOND))
+            lower = lease_clock()
             equal(c.mutate(h.ask, 'renew'), {'status': 'renewed'})
+            periods.append([lower, lease_clock()])
             require(now() - h.registered < (seconds + 5) * SECOND, 'late renewal')
             h.observe('renew', debit=1)
     else:
@@ -507,6 +529,7 @@ def delivery(h, case):
             equal(h.ask('protect 1'), pin)
             h.observe('protect', debit=1)
             before = run.bucket.inventory()
+            before_count = len(run.bucket.mutation_events)
             pin_started = now()
             equal(h.ask('begin'), {'ok': True})
         count = {'lag3': 3, 'lag4': 4, 'sink': 1}[case]
@@ -520,7 +543,8 @@ def delivery(h, case):
                 equal(h.ask('protected 1'), pin)
                 require(now() - pin_started < 2 * SECOND, 'reader pin expired')
                 h.record('d_pin', pin=pin, current=h.state['cut'], before=before,
-                         during=run.bucket.inventory(), elapsed_ns=now() - pin_started)
+                         before_count=before_count, during=run.bucket.inventory(),
+                         during_count=len(run.bucket.mutation_events), elapsed_ns=now() - pin_started)
         if case == 'sink':
             c.unit(h.ask, h.state)  # SQLite commits, the producer receives no Ack.
             require(c.client.cursor != c.ack_token, 'sink did not advance')
@@ -540,15 +564,22 @@ def delivery(h, case):
             require(now() - h.registered < 60 * SECOND, 'lease expiry masks lag')
         expired = dict(error='RS_CURSOR_EXPIRED', sqlstate='55000', last=initial['sequence'],
                        earliest=h.state['sequence'], resnapshot=True)
+        lower = lease_clock()
         equal(c.status(h.ask), dict(expired, generation=c.generation, request=c.request))
         equal(c.pull(h.ask), expired)
         equal(c.mutate(h.ask, 'renew'), expired)
-        h.record('d_expired', expired=expired, age_ns=now() - h.registered)
+        if case == 'absolute':
+            periods.append([lower, lease_clock()])
+            absolute_lease(periods)
+        h.record('d_expired', expired=expired, age_ns=now() - h.registered,
+                 periods=periods if case == 'absolute' else None)
         time.sleep(max(0, 5.1 - (now() - registered_upper) / SECOND))
         old = c.generation
         h.registered = now()
         c.register(h.ask)
-        equal(c.status(h.ask, generation=old), {'error': 'invalid identity'})
+        stale = c.status(h.ask, generation=old)
+        equal(stale, {'error': 'invalid identity'})
+        h.record('d_reregister', started_ns=h.registered, generation=c.generation, request=c.request, stale=stale)
         c.unit(h.ask, h.state, snapshot=True)
         c.ack(h.ask)
         h.observe('resnapshot', debit=2)
@@ -563,9 +594,13 @@ def delivery(h, case):
         for state in states:
             deliver(h, state, replay=case == 'sink')
         if case == 'lag3':
-            equal(h.ask('protected 1'), pin)
-            equal(h.ask('release 1'), {'status': 'released', 'id': 1})
-            equal(h.ask('protected 1'), {'error': 'RS_SNAPSHOT_EXPIRED'})
+            restored = h.ask('protected 1')
+            equal(restored, pin)
+            released = h.ask('release 1')
+            equal(released, {'status': 'released', 'id': 1})
+            retired = h.ask('protected 1')
+            equal(retired, {'error': 'RS_SNAPSHOT_EXPIRED'})
+            h.record('d_release', restored=restored, released=released, retired=retired)
             h.observe('release', debit=1)
     h.check_delivery()
 
@@ -591,7 +626,7 @@ def replace_witness(h):
         deliver(h, h.state)
         h.check_delivery()
     h.debits += 7
-    h.record('d_replace', elapsed_ns=now() - start, cut=h.state['cut'],
+    h.record('d_replace', started_ns=start, elapsed_ns=now() - start, cut=h.state['cut'],
              source_commit_unix_ns=commit, verified_unix_ns=time.time_ns())
 
 
@@ -646,6 +681,8 @@ def step(previous, state, index):
     seq, cut, xid = boundary(state)
     equal([seq, state['source']], [previous['sequence'] + 1, previous['source']])
     require(cut > previous['cut'] and xid > 0, 'regressing transaction')
+    equal([state['lineage'][k] for k in ('source', 'cut', 'sequence', 'floor', 'mapping', 'gap', 'gaps')],
+          [state['source'], cut, seq, cut, 1, None, []])
     before = previous['lineage']['images']
     images = list(before)
     if index == 4:
@@ -701,33 +738,79 @@ def verify_barriers(case, observed, exits):
     equal(exits, [] if case in ('dependency', 'stalled') else [-9])
 
 
-def prefix(case):
-    initial = [] if case == 'seed' else ['init']
-    active = ['build', 'activate']
+def timeline(case):
+    """Exact evidence order through restored service, including cold boundaries."""
+    init = 'start slot_initial oracle feedback opened :init '
+    resume = 'start feedback opened :resume '
+    end = 'child_high_water ms140_store_close '
+    stop = 'ms140_exit ' + end
+    close = stop + 'd_quiescent '
+    inspect = 'start ' + end + 'd_inspection '
+    drain = 'start drain_result ' + end + 'd_quiescent '
+    verify = 'd_control d_control :activate '
+    build = 'd_control :build ' + verify
+    data = 'oracle feedback :data '
     if case in DELIVERY:
-        offered = {'lag3': 3, 'lag4': 4, 'sink': 1}.get(case, 0)
-        before = {'lag3': ['protect'], 'absolute': ['renew'] * 2}.get(case, [])
-        after = {'lag3': ['ack'] * 3 + ['release'], 'sink': ['ack'], 'lag4': ['resnapshot'],
-                 'renew-drop': ['renew'],
-                 'absolute': ['resnapshot']}.get(case, [])
-        return initial + ['register'] + before + ['data'] * offered + ['resume'] + after + active
+        grant = 'registered-control apply acked :register current registered '
+        before = {'lag3': ':protect ' + data + 'd_pin ' + data * 2,
+                  'lag4': data * 4, 'sink': data + 'apply ',
+                  'absolute': 'renewed :renew ' * 2,
+                  'renew-drop': 'ms140_fault_hit ms140_held_stop '}[case]
+        resolve = 'ms140_fault_resolved ' if case == 'renew-drop' else ''
+        expired = 'RS_CURSOR_EXPIRED d_expired registered-control d_reregister apply acked :resnapshot '
+        replay = {'lag3': 'apply acked :ack ' * 3 + 'd_release :release ', 'sink': 'apply acked :ack ',
+                  'renew-drop': 'renewed :renew ', 'lag4': expired, 'absolute': expired}[case]
+        return (init + grant + before + 'd_client ' + stop + resolve + 'd_quiescent ' + resume
+                + replay + 'current ' + build + 'current ').split()
     if case in PHYSICAL:
-        if case == 'flush':
-            return initial + ['data', 'resume'] + active
-        return initial + active + ['data'] * (5 if case == 'stalled' else 1) + ['resume']
+        prior = '' if case == 'flush' else build
+        frontier = '' if case == 'flush' else 'd_frontier '
+        finish = data * 4 + 'd_released ' + end + 'd_quiescent ' if case == 'stalled' else close
+        return (init + prior + 'offer ' + data + 'verified d_sst ' + frontier + finish + resume
+                + ('' if prior else build)).split()
     if case in ('held', 'after'):
-        return initial + ['resume', 'duplicate'] + active
-    return initial + {
-        'build': ['resume', 'activate'],
-        'tail4': ['build'] + ['data'] * 4 + ['resume', 'activate'],
-        'inline': ['build'] + ['data'] * 4 + ['inline', 'resume'] + active,
-        'cancel': ['build', 'resume'] + active,
-        'activate': ['build', 'resume'],
-        'drop': active + ['resume'] + active,
-        'rebuild': active + ['drop'] + active + ['resume'],
-        'pressure': ['build', 'resume', 'resume', 'settled'] + active,
-        'refusal': ['resume', 'refusal', 'resume', 'settled'] + active,
-    }.get(case, ['resume'] + active)
+        reject = 'start child_high_water rejected '
+        held = 'ms140_held_stop ' + reject + 'ms140_exit child_high_water ' + reject
+        gate = held + 'ms140_store_close d_late ' if case == 'held' else 'd_hit ' + stop
+        return (init + 'oracle ' + gate + 'd_quiescent ' + inspect + drain + resume
+                + ':duplicate d_duplicate ' + build).split()
+    owner = 'start fault_gate ' + stop + 'interrupted_inventory '
+    if case == 'seed':
+        return (owner + 'slot_initial oracle d_quiescent ' + resume + build).split()
+    if case in OFFLINE:
+        gap = {'dependency': 'start child_high_water rejected ms140_store_close d_denied d_quiescent ',
+               'drain': inspect + 'start drain_fault_gate ' + stop + drain,
+               'owner': owner + drain, 'fence': owner + 'd_quiescent '}[case]
+        return (init + end + 'd_quiescent d_offline ' + gap + resume + build).split()
+    if case in ('refusal', 'pressure'):
+        pending = 'd_control :build ' if case == 'pressure' else ''
+        refused = 'd_lifecycle d_control d_hit ' if pending else 'd_control :refusal '
+        return (init + pending + end + 'd_quiescent physical_inventory_seed ms140_store_close d_quiescent '
+                + resume + refused + 'd_refusal ' + close + drain + resume
+                + 'd_preserved flush settled :settled d_restored ' + build).split()
+    first = 'd_control :build '
+    before = {'build': 'd_hit ', 'tail4': first + data * 4 + 'd_control ',
+              'inline': first + data * 4 + 'oracle feedback :inline ',
+              'cancel': first + 'd_hit ', 'activate': first + 'd_control d_hit ',
+              'drop': build + 'd_hit ', 'rebuild': build + 'd_control :drop ' + build}[case]
+    after = {'build': verify, 'tail4': verify, 'activate': 'd_control ',
+             'rebuild': 'd_control d_control ', 'drop': 'd_control ' + build}.get(case, build)
+    return (init + before + close + resume + 'd_lifecycle d_control ' + after).split()
+
+
+def prefix(case):
+    return [event[1:] for event in timeline(case) if event.startswith(':')]
+
+
+def timed_update(offer, oracle_ns, feedback_ns, read_ns, result):
+    started = offer['started_ns']
+    equal(offer['due_ns'], None)
+    require(started <= offer['ns'] <= oracle_ns <= started + result['capture_ns']
+            <= feedback_ns <= started + result['feedback_ns'] <= read_ns
+            <= started + result['read_ns'] <= result['done_ns'] <= result['ns'],
+            'invalid transaction timing')
+    equal(started + result['elapsed_ns'], result['done_ns'])
+    equal(result['continuation_ns'], None)
 
 
 def commands(case, first, last):
@@ -798,7 +881,8 @@ def quiescent(row, cut, listing):
 
 def replay(events, case, size, registration):
     """The short fixture's exceptional prefix, then the ordinary strict continuation grammar."""
-    from native_ms148_reduce import PG_SETTINGS, SQL, Replay, check_registration, raw_results, results
+    from native_ms148_reduce import (PG_SETTINGS, SQL, Replay, check_age, check_clock,
+                                     check_registration, raw_results, results)
     from native_ms140_costs import confirmed
 
     require(case in CASES and size in (32, 1024), 'unknown schedule')
@@ -824,7 +908,14 @@ def replay(events, case, size, registration):
     probe = Replay([{}])
     cold, inspections = [], []
     death = None
-    sampled = 0
+    sampled = epochs_closed = 0
+    ordered = []
+    order = timeline(case)
+    registered_ns = None
+    renewals = []
+    pin_wals = set()
+    pin_result = None
+    last_ns = 0
 
     def high_water(e):
         nonlocal sampled
@@ -883,12 +974,31 @@ def replay(events, case, size, registration):
         probe.last_started = row['ns']
 
     def close(row, tail=None):
-        nonlocal price, mutations, ambiguous, stats, listing, last_wal
+        nonlocal price, mutations, ambiguous, stats, listing, last_wal, epochs_closed
         listing = row['inventory']
         namespace = f"ms147-v1/{run.bucket.name}/"
         require(all(k.startswith(namespace) and type(n) is int and n >= 0 for k, n in listing.items()),
                 'foreign inventory')
         equal(row['truncated'], False)
+        if epochs_closed < len(probe.resources):
+            # Only worker epochs with ledger observations have a lower
+            # bound. Shutdown and a withheld reply can add physical writes.
+            epochs_closed += 1
+            equal(epochs_closed, len(probe.resources))
+            charged = probe.resources[-1]['budget']
+            puts = [m for m in row['mutations'] if m['method'] == 'PUT']
+            for field, writes in [('dispatched', puts), ('confirmed', [m for m in puts if confirmed(m)])]:
+                count, size = charged[field]
+                require(count <= len(writes) and size <= sum(m['request_bytes'] for m in writes),
+                        'storage charges exceed worker writes')
+            # The last sampled ledger must cover every durable WAL through
+            # that sample, excluding a fault injected afterwards.
+            logged = [m['request_bytes'] for m in puts if confirmed(m) and '/wal/' in m['keys'][0]
+                      and m['request_bytes'] and m['ended_ns'] <= last_sample_ns]
+            require(charged['confirmed'][0] >= len(logged) and charged['confirmed'][1] >= sum(logged),
+                    'missing WAL charges')
+            require(charged['attempts'] <= row['stats']['requests'] - (stats['requests'] if stats else 0),
+                    'attempts exceed worker requests')
         prior = stats['request_budget'] if stats else {}
         stats = row['stats']
         budget = stats['request_budget']
@@ -960,21 +1070,42 @@ def replay(events, case, size, registration):
         name = e['event']
         if name in expected:
             observed.append(name)
-        if name.startswith('ms148_'):
-            require(name in expected or name in (
-                'ms148_start', 'ms148_d_start', 'ms148_opened', 'ms148_observed', 'ms148_d_quiescent',
-                'ms148_d_ready', 'ms148_d_control', 'ms148_d_offline', 'ms148_current',
-                'ms148_registered', 'ms148_verified', 'ms148_offer', 'ms148_flush',
-                'ms148_collection', 'ms148_settled'), 'unexpected interruption event')
+        prior_ns, last_ns = last_ns, e.get('ns', -1)
+        require(prior_ns <= last_ns, 'time reversal')
+        if name == 'ms148_observed':
+            ordered.append(':' + e['kind'])
+        elif name.startswith('ms148_') and name not in (
+                'ms148_start', 'ms148_d_start', 'ms148_collection', 'ms148_d_ready'):
+            ordered.append(name[6:])
+        elif name == 'ms140_fault_applied':
+            ordered.append('apply')
+        elif name == 'ms140_fault_control':
+            ordered.append('registered-control' if e['outcome'] == 'registered' else e['outcome'])
+        elif name.startswith('ms140_fault_') or name in expected or name in (
+                'start', 'slot_initial', 'oracle', 'feedback', 'ms140_exit', 'child_high_water',
+                'ms140_store_close', 'physical_inventory_seed', 'drain_result', 'dropped',
+                'silo_teardown', 'silo_stop', 'silo_network_teardown', 'cleanup_verified'):
+            ordered.append(name)
+        require(len(ordered) <= len(order) and (not ordered or ordered[-1] == order[len(ordered) - 1]),
+                'out-of-order prefix event: ' + name)
+        if name.startswith('ms148_') and name != 'ms148_start':
+            if name == 'ms148_offer':
+                offers += 1
+            if name == 'ms148_verified':
+                debits += 4
+            equal([e['offers'], e['debits'], e['window'], e['services']], [offers, debits, 1, 0])
         if (name in ('ms148_d_late', 'ms148_d_inspection') or name == 'ms148_d_hit' and case != 'pressure'
                 or name == 'fault_gate' and e['fault'] == 'owner-durable'):
             expected_wal.append((previous_ns, e['ns']))
             previous_ns = e['ns']
-        if name in ('fixture_start', 'ms140_store_open', 'ms140_commit_clock',
+        if name in ('fixture_start', 'ms140_clock', 'ms140_store_open', 'ms140_commit_clock',
                     'fixture_pin', 'ms148_start', 'ms148_d_start'):
+            require(not ordered, 'late fixture header')
             headers.append(name)
         if name == 'fixture_start':
             fixture = e
+        elif name == 'ms140_clock':
+            check_clock(e)
         elif name == 'ms140_store_open':
             equal(e['inventory'], {})
         elif name == 'ms140_commit_clock':
@@ -998,6 +1129,7 @@ def replay(events, case, size, registration):
         elif name == 'ms148_d_start':
             equal([e['case'], e['size']], [case, size])
         elif name == 'start':
+            worker_ns = e['ns']
             workers += 1
             equal(e['worker'], workers)
             starts.append((e['mode'], e['fault']))
@@ -1052,7 +1184,19 @@ def replay(events, case, size, registration):
             generation = 1 if case == 'activate' else None
         elif name == 'fault_gate':
             equal(e['fault'], 'owner-before-write' if case == 'fence' else 'owner-durable')
-            equal(e['lines'][-1], 'HIT ' + e['fault'])
+            before = None if case == 'seed' else 1
+            after = None if case == 'seed' else 2
+            equal([e['mode'], e['manifest_epoch_before'], e['manifest_epoch_after']],
+                  ['init' if case == 'seed' else 'resume', before, after])
+            # quiet_diagnostics stores only a digest and HIT sites.
+            raw = f"OWNER_EPOCH {1 if case == 'seed' else 2}\nHIT {e['fault']}".encode()
+            equal([e['sites'], e['bytes'], e['digest']],
+                  [[e['fault']], len(raw), hashlib.sha256(raw).hexdigest()])
+            require('lines' not in e, 'unredacted worker diagnostics')
+        elif name == 'drain_fault_gate':
+            equal([e['sites'], e['files'], e['manifest_epoch'], e['verified_epoch'],
+                   e['post_open_epoch'], e['continuation'], e['ready_tail']],
+                  [['drain-owner-before-flush'], 0, 2, 2, 3, 'Low', 896])
         elif name == 'drain_result':
             drained += 1
             files = {'owner': 2, 'pressure': 1}.get(case, 0)
@@ -1061,7 +1205,14 @@ def replay(events, case, size, registration):
                    e['manifest_epoch_before'] + 1, e['replay_after'] + 1])
         elif name == 'ms148_d_duplicate':
             equal([e['cut'], e['sequence']], [state['cut'], state['sequence']])
+        elif name == 'ms148_d_offline':
+            refs = e['refs']
+            proof.check_id_highwater_sample(refs)
+            equal([refs['inventory']['verified_suffix_files'], refs['head']['writer_epoch']], [0, epoch])
+            require(proof.reference_keys(run, refs) <= listing.keys(), 'lost offline reference')
+            selected = sorted(proof.reference_keys(run, dict(refs, protected=[])))
         elif name == 'ms148_d_denied':
+            equal(e['selected'], selected)
             require(e['status'] == 403 and set(e['keys']) & set(e['selected']), 'untested denial')
         elif name == 'ms148_d_sst':
             output = e['output']
@@ -1124,11 +1275,19 @@ def replay(events, case, size, registration):
                   [phase, reason, 4 if case == 'tail4' else 0, state['cut']])
             equal([status['start'], status['at'], status['copied'], status['applied']],
                   [intent_boundary(states[1]), intent_boundary(state), 0, 0])
-            require(e['elapsed_ns'] < 20 * SECOND, 'missed lifecycle deadline')
+            require(0 < e['elapsed_ns'] < 20 * SECOND, 'missed lifecycle deadline')
         elif name == 'ms148_d_pin':
             equal(e['pin'], dict(status='protected', id=1, cut=states[1]['cut'], rows=states[1]['sales']['rows']))
             equal([e['current'], state['sequence']], [state['cut'], 2])
             require(0 < e['elapsed_ns'] < 2 * SECOND, 'lost reader pin')
+            require(0 < e['before_count'] < e['during_count'], 'no update while pinned')
+            for stage in ('before', 'during'):
+                probe.checkpoints.append((e[stage + '_count'], e[stage], e['ns']))
+                pin_wals.update(k for k in e[stage] if '/wal/' in k and e[stage][k])
+            pin_result = e['pin']
+        elif name == 'ms148_d_release':
+            equal([e['restored'], e['released'], e['retired']],
+                  [pin_result, {'status':'released', 'id':1}, {'error':'RS_SNAPSHOT_EXPIRED'}])
         elif name == 'ms140_fault_hit':
             equal([e['operation'], e['slot'], e['request'], e['withheld_reply'], e['in_flight']],
                   ['renew', 0, 3, True, 1])
@@ -1140,17 +1299,46 @@ def replay(events, case, size, registration):
         elif name == 'ms148_d_client':
             equal([e['case'], e['carried'], e['first'], e['request']],
                   [case, {'lag3': 3, 'lag4': 4, 'sink': 1}.get(case, 0), 1, request])
+            if case == 'absolute':
+                require(prior_ns <= registered_ns + e['age_ns'] <= e['ns'], 'registration clock')
+            else:
+                check_age(registered_ns, prior_ns, e)
         elif name == 'ms148_d_expired':
             equal(e['expired'], dict(error='RS_CURSOR_EXPIRED', sqlstate='55000', last=1,
                                      earliest=state['sequence'], resnapshot=True))
-            require(e['age_ns'] >= 120 * SECOND if case == 'absolute' else e['age_ns'] < 60 * SECOND,
-                    'wrong expiry evidence')
+            if case == 'absolute':
+                absolute_lease(e['periods'])
+                require(prior_ns <= registered_ns + e['age_ns'] <= e['ns']
+                        and e['age_ns'] >= 120 * SECOND
+                        and e['ns'] - renewals[-1] < 60 * SECOND, 'wrong expiry evidence')
+                for renewal, target in zip(renewals, (35, 66)):
+                    require(target * SECOND <= renewal - registered_ns < (target + 5) * SECOND,
+                            'untimely absolute renewal')
+            else:
+                check_age(registered_ns, prior_ns, e)
+                equal(e['periods'], None)
+            expired_ns = e['ns']
+        elif name == 'ms148_d_reregister':
+            equal([e['generation'], e['request']], [client, request])
+            equal(e['stale'], {'error':'invalid identity'})
+            require(e['started_ns'] - registered_ns >= 5 * SECOND, 'premature reregistration')
+            registered_ns = e['started_ns']
+            expected_wal[registration_index] = (registered_ns, registration_ns)
+            require(expired_ns <= registered_ns <= registration_ns, 'resnapshot clock')
         elif name == 'ms148_registered':
             registered += 1
             equal([e['stale_denied'], e['generation'], e['sequence']], [0, 1, 1])
+            registered_ns = e['started_ns']
+            require(initial_ns <= registered_ns <= registration_ns, 'registration clock')
+            check_age(registered_ns, previous_current_ns, first_current)
+            expected_wal[registration_index] = (registered_ns, registration_ns)
         elif name == 'ms148_current':
-            require(client and 0 <= e['age_ns'] < 60 * SECOND, 'invalid subscriber age')
+            require(client > 0 and case in DELIVERY, 'unexpected current check')
             equal([e['generation'], e['sequence'], e['request']], [client, state['sequence'], request])
+            if not registered:
+                first_current, previous_current_ns = e, prior_ns
+            else:
+                check_age(registered_ns, prior_ns, e)
         elif name == 'ms140_fault_applied':
             equal(e['slot'], 0)
             previous_ns = e['ns']
@@ -1159,7 +1347,11 @@ def replay(events, case, size, registration):
             applies.append((e['boundary'][0], e['snapshot'], e['replay']))
             app.append('apply')
         elif name == 'ms140_fault_control':
+            equal(e['operation'], {'registered':'register', 'acked':'ack', 'renewed':'renew',
+                                   'RS_CURSOR_EXPIRED':'renew'}.get(e['outcome']))
             app.append(e['outcome'])
+            if e['outcome'] == 'renewed':
+                renewals.append(e['ns'])
             equal(e['slot'], 0)
             if e['outcome'] != 'RS_CURSOR_EXPIRED':
                 request += 1
@@ -1167,11 +1359,15 @@ def replay(events, case, size, registration):
                 expected_wal.extend([(previous_ns, e['ns'])] * count)
                 previous_ns = e['ns']
             if e['operation'] == 'register':
+                registration_ns = e['ns']
+                registration_index = len(expected_wal) - 1
                 client += 1
                 equal(e['generation'], client)
             equal(e['request'], request + int(e['outcome'] == 'RS_CURSOR_EXPIRED'))
         elif name == 'oracle':
             previous, state = state, e['expected']
+            oracle_ns = e['ns']
+            equal([state['lineage'][k] for k in ('mapping','gap','gaps')], [1, None, []])
             check = Replay([e])
             check.state, check.n, check.special = previous, size, None
             check.offers = previous['sequence'] if previous else 0
@@ -1188,7 +1384,9 @@ def replay(events, case, size, registration):
             feedbacks += 1
         elif name == 'ms148_opened':
             opened.append(e['mode'])
-            require(0 < e['elapsed_ns'] <= 20 * SECOND, 'missed activation deadline')
+            require(0 < e['elapsed_ns'] <= 20 * SECOND and
+                    max(excluded_at, spec['ns']) <= e['started_ns'] <= worker_ns <= feedback_ns
+                    <= e['started_ns'] + e['elapsed_ns'] <= e['ns'], 'missed activation deadline')
             equal([e['lineage'], e['ready'], feedback], [state['lineage'], {'ready':state['cut']}, state['cut']])
             if e['mode'] == 'resume':
                 require(0 < excluded_at < e['ns'], 'unexcluded resume')
@@ -1196,8 +1394,14 @@ def replay(events, case, size, registration):
                 cold.append(e['elapsed_ns'])
         elif name == 'ms148_observed':
             kind = e['kind']
+            last_sample_ns = e['ns']
+            if kind == 'init':
+                initial_ns = e['ns']
+            if kind == 'data':
+                read_ns = e['ns']
             kinds.append(kind)
             value = e['value']
+            equal(value['data_admission'], 'available')
             data = results(state, value, e['q4'], generation, size)
             ledger = value['ledger']
             pending = (kind == 'build' or kind == 'resume' and case in ('build', 'tail4')
@@ -1253,13 +1457,19 @@ def replay(events, case, size, registration):
             equal([ledger['epoch'], ledger['remaining']], [epoch, remaining])
             maximum = 8192 - size - len(state['orders']['rows']) - len(state['sales']['rows']) - 2
             require(0 <= remaining <= maximum, 'overdraft')
+        elif name == 'ms148_offer':
+            require(case in PHYSICAL and offers == 1 and prior_ns <= e['started_ns'] <= e['ns'],
+                    'unexpected physical offer')
+            equal([e['key'], e['fields'], e['sequence']], [101, 'customer_id=1, amount=3', 2])
+            offer = e
         elif name == 'ms148_verified':
-            offers += 1
-            debits += 4
+            timed_update(offer, oracle_ns, feedback_ns, read_ns, e)
+            equal([e['cut'], e['sequence'], e['debit'], e['remaining']], [state['cut'], 2, 4, remaining])
         elif name == 'ms148_d_ready':
             ready = e
             break
-    equal(headers, ['fixture_start', 'ms140_store_open', 'ms140_commit_clock',
+    equal(ordered, order)
+    equal(headers, ['fixture_start', 'ms140_clock', 'ms140_store_open', 'ms140_commit_clock',
                     'fixture_pin', 'ms148_start', 'ms148_d_start'])
     equal(starts, schedule(case))
     equal(sampled, workers - 1)
@@ -1297,39 +1507,52 @@ def replay(events, case, size, registration):
     selected = (e for e in events if e['event'].startswith(('ms148_', 'ms140_fault_'))
                 or e['event'] in ('oracle', 'feedback', 'ms140_store_close', 'ms140_exit', 'child_high_water',
                                   'dropped', 'cleanup_verified', 'start', 'silo_teardown', 'silo_stop',
-                                  'silo_network_teardown', 'fixture_pin', 'fixture_start', 'slot_initial'))
+                                  'silo_network_teardown', 'fixture_pin', 'fixture_start', 'slot_initial',
+                                  'ms140_clock', 'ms140_store_open', 'ms140_commit_clock'))
     t = Replay(selected)
     t.n, t.arm, t.state, t.generation = size, arm, state, generation
     t.bag, t.special, t.startup = raw_results(state), None, startup
     t.offers, t.debits, t.client, t.request = offers, debits, client, request
     t.remaining, t.epoch, t.after = remaining, epoch, ready['ns']
     t.run = run
+    t.last_ns, t.registered_ns = ready['ns'], registered_ns
     t.workers, t.resources, t.startup_compacted = workers, probe.resources, compacted
     for i in range(1, 34):
         if t.at('ms148_current'):
             t.current()
             t.register()
         t.offers += 1
+        prior_ns = t.last_ns
         if i != 4:
             offer = t.take('ms148_offer')
+            require(prior_ns <= offer['started_ns'] <= offer['ns'], 'offer clock')
             key = 102 if i == 2 else 101 if i < 4 else 104
             assignment = ('customer_id=2' if i <= 2 else 'customer_id=1' if i == 3
                           else 'amount=2' if i % 2 else 'amount=3')
             equal([offer['sequence'], offer['key'], offer['fields']], [state['sequence'] + i, key, assignment])
         previous, t.state = t.state, t.take('oracle')['expected']
+        oracle_ns = t.last_ns
         debit, batch = step(previous, t.state, i)
         t.bag = raw_results(t.state)
         t.feedback()
+        feedback_ns = t.last_ns
         data = t.observe('replace' if i == 4 else 'data', debit)
+        read_ns = t.last_ns
+        equal(t.admission, 'available')
         equal([data['wal_rows'], data['batch_rows']], [debit, batch])
         if client:
             t.delivery(False)
         t.debits += debit
+        verified_lower = t.last_ns
         verified = t.take('ms148_d_replace' if i == 4 else 'ms148_verified')
         equal(verified['cut'], t.state['cut'])
         require(0 < verified['source_commit_unix_ns'] <= verified['verified_unix_ns'] + 100_000_000,
                 'invalid commit time')
-        if i != 4:
+        if i == 4:
+            require(prior_ns <= verified['started_ns'] <= oracle_ns <= verified_lower
+                    <= verified['started_ns'] + verified['elapsed_ns'] <= verified['ns'], 'replace clock')
+        else:
+            timed_update(offer, oracle_ns, feedback_ns, read_ns, verified)
             equal([verified['debit'], verified['sequence'], verified['remaining']],
                   [debit, t.state['sequence'], t.remaining])
         done = t.take('ms148_d_followup')
@@ -1339,6 +1562,7 @@ def replay(events, case, size, registration):
             first_ns = done['ns'] - excluded_at
             since_exit = done['ns'] - death if death else None
     settled = t.settle('interruption')
+    last_sample_ns = t.last_ns
     if output:
         disposal = t.take('ms148_d_disposal')
         equal(disposal['key'], output)
@@ -1360,6 +1584,8 @@ def replay(events, case, size, registration):
     for mutation, (start, finish) in zip(wal, expected_wal):
         require(start <= mutation['started_ns'] <= mutation['ended_ns'] <= finish, 'mistimed prefix WAL')
     require(obsolete <= deleted, 'missing confirmed orphan deletion')
+    if case == 'lag3':
+        require(pin_wals and pin_wals <= deleted, 'missing pin WAL retirement')
     teardown, stop, network = t.take('silo_teardown'), t.take('silo_stop'), t.take('silo_network_teardown')
     silo = pin['silo']
     equal([teardown['container_id'], teardown['removed'], stop['container_id'], stop['returncode'],
@@ -1384,6 +1610,7 @@ def replay(events, case, size, registration):
                 first_after_exit_ns=since_exit, reopen_ns=cold, inspection_ns=inspections,
                 peak_rss=probe.rss, child_cpu_seconds=probe.cpu, resources=t.resources,
                 selected=probe.verified_rows + t.verified_rows,
+                pin_wals_retired=sorted(pin_wals & deleted),
                 registrations=t.client, requests=budget, mutations=mutations, mutation_bytes=price,
                 settled=t.settled, synthetic_pressure=case in ('pressure', 'refusal'),
                 elapsed_ns=complete['ns'] - fixture['ns'])

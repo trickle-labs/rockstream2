@@ -1,4 +1,5 @@
 """Offline regressions. No database, Silo daemon or worker is launched."""
+import hashlib
 import io
 import json
 import re
@@ -42,6 +43,18 @@ def simulated(case='seed', directory=None):
     bucket = SimpleNamespace(name='b', stats=lambda: stats, mutation_truncated=False,
                              mutation_events=[], pending_puts={}, unresolved_puts=set(), active=lambda: 0)
     run.bucket = bucket
+    # The simulated CLOCK_MONOTONIC epoch deliberately differs from the
+    # trace epoch. Only elapsed intervals may be compared across them.
+    elapsed = 0
+    clock = live.now
+
+    def now():
+        return clock() + elapsed
+
+    def advance(seconds):
+        nonlocal elapsed
+        elapsed += round(seconds * faults.SECOND)
+
     record = live.proof.record
     refs = dict(head=dict(id=2, l0=[], compacted=[], segments=[], external_dbs=[],
                           writer_epoch=2, compactor_epoch=1, last_l0_seq=1, replay_after_wal_id=1),
@@ -89,6 +102,7 @@ def simulated(case='seed', directory=None):
             persist(key, 10)
 
     def capture(state):
+        state['lineage'].update(mapping=1, gap=None, gaps=[])
         run.state = state
         run.seq = state['sequence']
         run.states[run.seq] = state
@@ -131,12 +145,18 @@ def simulated(case='seed', directory=None):
             return dict(ready=run.state['cut'] if run.states else model(1)['cut'])
         if cmd.startswith('app '):
             op = cmd.split()[5]
-            if run.client and run.acked and run.seq - run.acked > 3 and op != 'register':
+            expired = case == 'absolute' and run.client == 1 and run.epoch == 2
+            if run.client and run.acked and (expired or run.seq - run.acked > 3) and op != 'register':
                 value = dict(error='RS_CURSOR_EXPIRED', sqlstate='55000', last=run.acked,
                              earliest=run.seq, resnapshot=True)
                 if op == 'status':
                     value.update(generation=run.client, request=run.request)
                 return value
+            if op == 'renew':
+                wal()
+                run.request += 1
+                run.remaining -= 1
+                return dict(status='renewed')
             if op in ('register', 'ack', 'cancel'):
                 wal()
             upper = run.seq
@@ -222,7 +242,9 @@ def simulated(case='seed', directory=None):
     def kill(_run, mode, site):
         record('start', worker=1, mode=mode, fault=site)
         wal()
-        record('fault_gate', fault=site, lines=['OWNER_EPOCH 1', 'HIT ' + site])
+        raw = f"OWNER_EPOCH 1\nHIT {site}".encode()
+        record('fault_gate', mode=mode, fault=site, sites=[site], bytes=len(raw), digest=hashlib.sha256(raw).hexdigest(),
+               manifest_epoch_before=None, manifest_epoch_after=None)
         record('ms140_exit', code=-9)
         high_water()
         close()
@@ -293,7 +315,9 @@ def simulated(case='seed', directory=None):
                            prefix=None, uninterrupted=False, interrupt=case, control=None)
     trace = live.Trace(io.StringIO())
     h = live.History(run, args, directory, None, trace)
-    with redirect_stdout(trace), patch.object(live.time, 'sleep'), patch.object(
+    with redirect_stdout(trace), patch.object(live.time, 'sleep', advance), patch.object(
+            live.time, 'monotonic_ns', now), patch.object(live, 'now', now), patch.object(
+            faults, 'now', now), patch.object(faults, 'lease_clock', lambda: now() + 10**15), patch.object(
             live, 'snapshot', side_effect=lambda *_: run.q4), patch.object(
                 faults.proof, 'interrupt_at', kill), patch.object(
                 faults, 'committed', held if case == 'held' else faults.committed):
@@ -301,6 +325,7 @@ def simulated(case='seed', directory=None):
         record('fixture_start', fixture_id='fixture', revision=pins.revision, binary_sha256=pins.binary_sha256,
                image=live.proof.SILO_IMAGE, case='ms140', count=5,
                daemon_id=pins.expected_daemon.split()[0], network_name='net')
+        record('ms140_clock', origin_ms=12345, uncertainty_ms=100)
         record('ms140_store_open', inventory={})
         record('ms140_commit_clock', enabled=True)
         record('fixture_pin', source_revision=pins.revision, source_tree_sha256=pins.tree_sha256,
@@ -351,6 +376,13 @@ class TestInterrupt(unittest.TestCase):
             with self.subTest(case=case), self.assertRaises(AssertionError):
                 faults.verify_barriers(case, schedule[:-1], exits)
             self.assertLessEqual(faults.prefix(case).count('data'), 5)
+            turns = faults.timeline(case)
+            launches = faults.schedule(case)
+            self.assertEqual(turns.count('start'), sum(isinstance(x, tuple) for x in launches))
+            self.assertEqual(turns.count('child_high_water'), turns.count('start') - 1)
+            self.assertEqual(turns.count('ms140_store_close'), launches.count('close'))
+            self.assertEqual(turns.count('d_quiescent'), launches.count('excluded'))
+            self.assertEqual(turns.count('d_control'), len(faults.commands(case, 1, 2)))
 
     def test_sst_success_withheld_until_kill_then_drained(self):
         output = 'fixture/compacted/X.sst'
@@ -530,6 +562,77 @@ class TestInterrupt(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, 'predecessor'):
             faults.excluded(SimpleNamespace(run=run), 7)
 
+    def test_delivery_prefix_requires_order_clock_and_storage_evidence(self):
+        with tempfile.TemporaryDirectory() as root:
+            data, _ = simulated('lag3', root)
+        for mutant in ('operation', 'missing current', 'extra current', 'offer', 'startup', 'origin',
+                       'age', 'storage', 'dispatch', 'attempts', 'registration', 'pin inventory',
+                       'pin release', 'storage undercharge', 'storage bytes'):
+            rows = list(map(json.loads, data.splitlines()))
+            currents = [i for i, e in enumerate(rows) if e['event'] == 'ms148_current']
+            if mutant == 'operation':
+                [e for e in rows if e['event'] == 'ms140_fault_control' and e['operation'] == 'ack'][1]['operation'] = 'renew'
+            elif mutant == 'missing current':
+                rows.pop(currents[1])
+            elif mutant == 'extra current':
+                rows.insert(currents[0], rows[currents[0]])
+            elif mutant == 'offer':
+                i = next(i for i, e in enumerate(rows) if e['event'] == 'ms148_d_ready')
+                rows.insert(i, dict(rows[i], event='ms148_offer'))
+            elif mutant == 'startup':
+                next(e for e in rows if e['event'] == 'ms148_opened' and e['mode'] == 'resume')['started_ns'] += 10**11
+            elif mutant == 'origin':
+                rows = [e for e in rows if e['event'] != 'ms140_clock']
+            elif mutant == 'age':
+                rows[currents[1]]['age_ns'] = 0
+            elif mutant == 'registration':
+                next(e for e in rows if e['event'] == 'ms148_registered')['started_ns'] += 10**11
+            elif mutant == 'pin inventory':
+                next(e for e in rows if e['event'] == 'ms148_d_pin')['during'] = {}
+            elif mutant == 'pin release':
+                next(e for e in rows if e['event'] == 'ms148_d_release')['retired'] = {}
+            elif mutant in ('storage undercharge', 'storage bytes'):
+                for e in rows:
+                    if e['event'] == 'ms140_exit':
+                        break
+                    if e['event'] == 'ms148_observed':
+                        b = e['value']['ledger']['budget']
+                        b['confirmed'][1] = b['dispatched'][1] = 1 if mutant == 'storage undercharge' else 10**9
+            else:
+                for e in rows:
+                    if e['event'] == 'ms148_observed':
+                        b = e['value']['ledger']['budget']
+                        b['attempts'] = 100000
+                        if mutant != 'attempts':
+                            b['dispatched'] = [100000, 10**10]
+                        if mutant == 'storage':
+                            b['confirmed'] = b['dispatched']
+                    if e['event'] == 'ms148_settled' and mutant == 'storage':
+                        e['confirmed_before'] = [100000, 10**10]
+            with self.subTest(mutant=mutant), self.assertRaises(AssertionError):
+                check(rows, 'lag3', 32)
+
+    def test_continuation_identity_and_clocks(self):
+        data, _ = simulated()
+        for mutant in ('lineage', 'admission', 'offer', 'verified', 'gate', 'digest'):
+            rows = list(map(json.loads, data.splitlines()))
+            if mutant == 'lineage':
+                [e for e in rows if e['event'] == 'oracle'][1]['expected']['lineage'].update(
+                    source='foreign', mapping=9, sequence=-2, cut=1)
+            elif mutant == 'admission':
+                next(e for e in rows if e.get('kind') == 'resume')['value']['data_admission'] = 'version reserve'
+            elif mutant == 'offer':
+                next(e for e in rows if e['event'] == 'ms148_offer')['started_ns'] += 10**11
+            elif mutant == 'verified':
+                next(e for e in rows if e['event'] == 'ms148_verified')['elapsed_ns'] = -1
+            elif mutant == 'digest':
+                altered = b'OWNER_EPOCH 5\nHIT owner-durable'
+                next(e for e in rows if e['event'] == 'fault_gate')['digest'] = hashlib.sha256(altered).hexdigest()
+            else:
+                next(e for e in rows if e['event'] == 'fault_gate')['lines'] = ['OWNER_EPOCH 50', 'HIT owner-durable']
+            with self.subTest(mutant=mutant), self.assertRaises(AssertionError):
+                check(rows, 'seed', 32)
+
     def test_exact_lag_limit_and_expired_resnapshot(self):
         for case, registrations in (('lag3', 1), ('lag4', 2)):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as root:
@@ -545,6 +648,28 @@ class TestInterrupt(unittest.TestCase):
                 target['earliest' if case == 'lag4' else 'cut'] = 0
                 with self.assertRaises(AssertionError):
                     check(rows, case, 32)
+
+    def test_absolute_expiry_while_renewed_lease_is_current(self):
+        with tempfile.TemporaryDirectory() as root:
+            data, _ = simulated('absolute', root)
+        rows = list(map(json.loads, data.splitlines()))
+        self.assertEqual(check(rows, 'absolute', 32)['registrations'], 2)
+        for mutant in ('early', 'late renewal', 'ordinary expiry', 'age', 'late registration'):
+            rows = list(map(json.loads, data.splitlines()))
+            expiry = next(row for row in rows if row['event'] == 'ms148_d_expired')
+            registered, first, second, check_at = expiry['periods']
+            if mutant == 'early':
+                check_at[0] = registered[1] + 120 * faults.SECOND - 1
+            elif mutant == 'late renewal':
+                first[1] = registered[0] + 60 * faults.SECOND
+            elif mutant == 'ordinary expiry':
+                check_at[1] = second[0] + 60 * faults.SECOND
+            elif mutant == 'age':
+                expiry['age_ns'] = 60 * faults.SECOND
+            else:
+                next(e for e in rows if e['event'] == 'ms148_d_reregister')['started_ns'] += faults.SECOND
+            with self.subTest(mutant=mutant), self.assertRaises(AssertionError):
+                check(rows, 'absolute', 32)
 
     def test_lost_sink_ack_and_durable_replay(self):
         with tempfile.TemporaryDirectory() as root:
