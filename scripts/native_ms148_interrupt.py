@@ -886,6 +886,75 @@ def quiescent(row, cut, listing):
             'takeover before exclusion')
 
 
+def check_hit(case, cut, event):
+    command = {'build': f'build 1 0 {cut}', 'cancel': 'cancel 1', 'activate': f'activate 1 {cut}',
+               'drop': f'drop 2 1 {cut}', 'pressure': f'build 2 0 {cut}', 'after': None}[case]
+    site = {'pressure': 'before-build', 'after': 'after'}.get(case, case + '-durable')
+    equal([event['site'], event['command']], [site, command])
+
+
+def recovered_intent(case, status, starts):
+    op = {'drop': 2, 'rebuild': 3}.get(case, 1)
+    parent = dict(generation=1, plan='indexed') if case == 'drop' else None
+    active = dict(generation=op, plan='indexed') if case in ('activate', 'rebuild') else None
+    equal([status['operation'], status['parent'], status['active']], [op, parent, active])
+    if status['status'] == 'pending':
+        started = status['started_ms']
+        require(type(started) is int and started > 0, 'missing pending deadline')
+        equal(started, starts.setdefault(op, started))
+    else:
+        equal(status['started_ms'], None)
+
+
+def physical_evidence(case, run, sst, frontier, close, verified_ns, death, fourth):
+    # The barrier sees the upstream success before the proxy completes
+    # the request. A key in a later LIST alone does not date the write.
+    prior, output, puts = sst['before'], sst['output'], sst['puts']
+    equal([sst['case'], puts[-1], len(puts)], [case, output, 1 if case == 'flush' else 2])
+    equal(len(prior['head']['l0']), 1 if case == 'flush' else 3)
+    prefix = f"ms147-v1/{run.bucket.name}/compacted/"
+    inputs = {prefix + v['sst']['id'] + '.sst' for v in prior['head']['l0']}
+    require(len(inputs) == len(prior['head']['l0']) and inputs.isdisjoint(puts)
+            and len(set(puts)) == len(puts), 'wrong predecessor SSTs')
+    inputs.update(puts[:-1])
+    keys = inputs | {output}
+    writes = {}
+    for m in close['mutations']:
+        if m['method'] != 'PUT' or m['keys'][0] not in keys:
+            continue
+        key, = m['keys']
+        require(key not in writes and key.startswith(prefix) and m['status'] == 200
+                and m['request_bytes'] > 0 and m['before'][key] is None
+                and m['after'][key] == m['request_bytes'], 'invalid SST PUT')
+        writes[key] = m
+    equal(sorted(writes), sorted(keys))
+    target = writes[output]
+    start, end = target['started_ns'], target['ended_ns']
+    require(verified_ns <= start <= sst['ns'] and all(writes[k]['ended_ns'] <= start for k in inputs),
+            'SST write outside flush')
+    if case in ('flush', 'output'):
+        require(sst['ns'] <= death <= end, 'SST reply released before death')
+        equal([target['outcome'], target['delivery']], ['ambiguous', 'unobserved'])
+    else:
+        equal([target['outcome'], target['delivery']], ['response', 'delivered'])
+    if case != 'flush':
+        head = proof.reference_keys(run, dict(frontier['refs'], protected=[]))
+        equal(frontier['output'], output)
+        require(inputs.isdisjoint(head) if case == 'selected' else inputs <= head, 'wrong frontier')
+        equal(output in head, case == 'selected')
+        if case == 'selected':
+            require(end <= frontier['ns'] <= death, 'unconfirmed selection')
+        elif case == 'stalled':
+            require(frontier['ns'] < fourth <= end, 'early compaction release')
+        else:
+            require(frontier['ns'] <= death, 'late frontier')
+        for key in keys:
+            equal(frontier['inventory'].get(key), writes[key]['request_bytes'])
+    if case != 'stalled':
+        for key in keys:
+            equal(close['inventory'].get(key), writes[key]['request_bytes'])
+
+
 def replay(events, case, size, registration):
     """The short fixture's exceptional prefix, then the ordinary strict continuation grammar."""
     from native_ms148_reduce import (PG_SETTINGS, SQL, Replay, check_age, check_clock,
@@ -922,7 +991,8 @@ def replay(events, case, size, registration):
     registered_ns = None
     renewals = []
     pin_wals = set()
-    pin_result = None
+    pin_result = frontier = fourth = None
+    build_starts = {}
     last_ns = 0
 
     def high_water(e):
@@ -1192,6 +1262,8 @@ def replay(events, case, size, registration):
             inspections.append(e['elapsed_ns'])
         elif name == 'ms140_store_close':
             close_ns = e['ns']
+            if workers == 1 and case in PHYSICAL:
+                physical_evidence(case, run, sst, frontier, e, verified_ns, death, fourth)
             starts.append('close')
             close(e)
         elif name == 'ms148_d_quiescent':
@@ -1200,9 +1272,7 @@ def replay(events, case, size, registration):
             quiescent(e, cut, listing)
             excluded_at = e['ns']
         elif name == 'ms148_d_hit':
-            equal(e['site'], {'pressure': 'before-build', 'after': 'after'}.get(case, case + '-durable'))
-            if case == 'pressure':
-                equal(e['command'], f"build 2 0 {state['cut']}")
+            check_hit(case, state['cut'], e)
             generation = 1 if case == 'activate' else None
         elif name == 'fault_gate':
             equal(e['fault'], 'owner-before-write' if case == 'fence' else 'owner-durable')
@@ -1266,19 +1336,14 @@ def replay(events, case, size, registration):
             equal(e['selected'], selected)
             require(e['status'] == 403 and set(e['keys']) & set(e['selected']), 'untested denial')
         elif name == 'ms148_d_sst':
-            output = e['output']
-            equal([e['case'], e['puts'][-1], len(e['puts'])], [case, output, 1 if case == 'flush' else 2])
-            inputs = {k for k in proof.reference_keys(run, e['before']) if '/compacted/' in k}
-            if case != 'flush':
-                inputs.add(e['puts'][0])
-                equal(len(inputs), 4)
+            sst, output = e, e['output']
+            proof.check_id_highwater_sample(e['before'])
         elif name == 'ms148_d_frontier':
-            head = proof.reference_keys(run, dict(e['refs'], protected=[]))
-            require(inputs <= e['inventory'].keys(), 'lost protected input')
-            require(inputs.isdisjoint(head) if case == 'selected' else inputs <= head, 'wrong frontier')
-            equal([e['output'], output in head, output in e['inventory']], [output, case == 'selected', True])
+            frontier = e
+            proof.check_id_highwater_sample(e['refs'])
         elif name == 'ms148_d_released':
-            equal(e['offers_held'], 4)
+            equal([e['offers_held'], state['sequence']], [4, 6])
+            fourth = oracle_ns
         elif name == 'physical_inventory_seed':
             require(not obsolete and case in ('pressure', 'refusal'), 'unexpected injection')
             obsolete, sentinel = set(e['eligible']), e['newer']
@@ -1311,8 +1376,15 @@ def replay(events, case, size, registration):
         elif name == 'ms148_d_control':
             answer = e['result']
             controls.append((e['command'], answer['status']))
-            if answer['status'] != 'rejected':
+            if answer['status'] == 'rejected':
+                equal(answer, {'status':'rejected'})
+            else:
                 equal(answer['operation'], int(e['command'].split()[1]))
+            if case in LIFECYCLE and answer['status'] in ('pending', 'verified'):
+                start_ms = answer['started_ms']
+                equal(start_ms, build_starts.setdefault(answer['operation'], start_ms))
+            if case in ('build', 'tail4') and answer['status'] == 'active':
+                require(e['ns'] - initial_ns < 20 * SECOND, 'activation after pending deadline')
             if answer['status'] == 'verified':
                 equal(answer['copied'], size)
             if answer['status'] == 'active':
@@ -1328,7 +1400,9 @@ def replay(events, case, size, registration):
                   [phase, reason, 4 if case == 'tail4' else 0, state['cut']])
             equal([status['start'], status['at'], status['copied'], status['applied']],
                   [intent_boundary(states[1]), intent_boundary(state), 0, 0])
-            require(0 < e['elapsed_ns'] < 20 * SECOND, 'missed lifecycle deadline')
+            recovered_intent(case, status, build_starts)
+            require(0 < prior_ns - worker_ns <= e['elapsed_ns'] <= e['ns'] - initial_ns < 20 * SECOND,
+                    'missed lifecycle deadline')
         elif name == 'ms148_d_pin':
             equal(e['pin'], dict(status='protected', id=1, cut=states[1]['cut'], rows=states[1]['sales']['rows']))
             equal([e['current'], state['sequence']], [state['cut'], 2])
@@ -1516,6 +1590,7 @@ def replay(events, case, size, registration):
             equal([e['key'], e['fields'], e['sequence']], [101, 'customer_id=1, amount=3', 2])
             offer = e
         elif name == 'ms148_verified':
+            verified_ns = e['ns']
             timed_update(offer, oracle_ns, feedback_ns, read_ns, e)
             equal([e['cut'], e['sequence'], e['debit'], e['remaining']], [state['cut'], 2, 4, remaining])
         elif name == 'ms148_d_ready':

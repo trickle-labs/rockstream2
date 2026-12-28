@@ -439,6 +439,76 @@ class TestInterrupt(unittest.TestCase):
             self.assertEqual(turns.count('d_quiescent'), launches.count('excluded'))
             self.assertEqual(turns.count('d_control'), len(faults.commands(case, 1, 2)))
 
+    def test_interrupted_intent_identity_and_deadline(self):
+        for case, event in (('build', 'build 1 0 150'), ('drop', 'drop 2 1 150'),
+                            ('activate', 'activate 1 150'), ('cancel', 'cancel 1')):
+            row = dict(site=case + '-durable', command=event)
+            faults.check_hit(case, 150, row)
+            with self.subTest(case=case), self.assertRaises(AssertionError):
+                faults.check_hit(case, 150, dict(row, command='cancel 9'))
+        one, three = [dict(plan='indexed', generation=i) for i in (1, 3)]
+        for case, op, phase, parent, active in (
+            ('build', 1, 'pending', None, None), ('tail4', 1, 'pending', None, None),
+            ('cancel', 1, 'cancelled', None, None), ('activate', 1, 'active', None, one),
+            ('drop', 2, 'dropped', one, None), ('rebuild', 3, 'active', None, three)):
+            row = dict(operation=op, status=phase, parent=parent, active=active,
+                       started_ms=777 if phase == 'pending' else None)
+            faults.recovered_intent(case, row, {1:777})
+            for mutation in (dict(operation=op + 1), dict(parent=three), dict(active={'generation':9}),
+                             dict(started_ms=0), dict(started_ms=778)):
+                with self.subTest(case=case, change=mutation), self.assertRaises(AssertionError):
+                    faults.recovered_intent(case, dict(row, **mutation), {1:777})
+
+    def test_rejection_follows_each_cold_intent(self):
+        for case in faults.LIFECYCLE:
+            stale = [cmd for cmd, status in faults.commands(case, 150, 350)
+                     if status == 'rejected' and cmd.startswith('activate ')]
+            if case in ('activate', 'rebuild'):
+                expected = ['activate 1 149'] if case == 'activate' else ['activate 1 150', 'activate 3 149']
+            elif case == 'drop':
+                expected = ['activate 1 150', 'activate 2 150']
+            else:
+                expected = ['activate 1 150'] if case == 'pressure' else ['activate 1 350']
+            self.assertEqual(stale, expected)
+
+    def test_physical_evidence_binds_sst_and_held_duration(self):
+        run = SimpleNamespace(case='ms140', ms147=True, bucket=SimpleNamespace(name='b'))
+        keys = [f'ms147-v1/b/compacted/{i}.sst' for i in range(5)]
+        views = [dict(sst=dict(id=str(i))) for i in range(5)]
+        head = dict(id=1, segments=[], external_dbs=[], compacted=[])
+        for case in faults.PHYSICAL:
+            flush = case == 'flush'
+            count = 2 if flush else 5
+            prior = dict(head=dict(head, l0=views[:1 if flush else 3]))
+            end = {'flush':91, 'output':91, 'selected':62, 'stalled':87}[case]
+            writes = [dict(method='PUT', keys=[k], started_ns=10*i, ended_ns=10*i+1,
+                           request_bytes=100, status=200, before={k:None}, after={k:100})
+                      for i, k in enumerate(keys[:count])]
+            target = writes[-1]
+            target.update(started_ns=50, ended_ns=end, outcome='response', delivery='delivered')
+            if case in ('flush', 'output'):
+                target.update(outcome='ambiguous', delivery='unobserved')
+            inventory = dict.fromkeys(keys[:count], 100)
+            sst = dict(ns=60, case=case, before=prior, output=keys[count-1], puts=keys[1:2] if flush else keys[3:])
+            refs = dict(head=dict(head, l0=views[4:] if case == 'selected' else views[:4]))
+            frontier = dict(ns=70, refs=refs, inventory=inventory.copy(), output=keys[count-1])
+            close = dict(mutations=writes, inventory=inventory)
+
+            def verify():
+                faults.physical_evidence(case, run, sst, frontier, close, 40, 90, 85)
+
+            verify()
+            for mutation in (dict(status=412), dict(keys=['wrong']), dict(started_ns=61),
+                             dict(ended_ns=88 if case == 'selected' else 81)):
+                with self.subTest(case=case, change=mutation), patch.dict(target, mutation), self.assertRaises(AssertionError):
+                    verify()
+            with patch.dict(prior['head'], l0=[]), self.assertRaises(AssertionError):
+                verify()
+            if not flush:
+                del frontier['inventory'][keys[3]]
+                with self.assertRaises(AssertionError):
+                    verify()
+
     def test_sst_success_withheld_until_kill_then_drained(self):
         output = 'fixture/compacted/X.sst'
         listing = {}
