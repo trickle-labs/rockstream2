@@ -156,6 +156,7 @@ class Replay:
         self.startup = (0, 8192)
         self.parent_tail = self.first_due_poll = None
         self.failed_base = self.puts_base = [0, 0]
+        self.prior_puts = {"confirmed": [0, 0], "dispatched": [0, 0]}
         self.source_bytes = sum(9+len(json.dumps(r, separators=(",", ":"))) for r in rows)
         self.i = self.us = self.seq = self.debits = self.episode = self.sequence_spent = 0
         self.last_complete = self.generation = self.request = self.slot = 0
@@ -212,6 +213,15 @@ class Replay:
         if event in TELEMETRY_EVENTS:
             published = event == "complete" or (event == "refused" and d["action"] == "ack")
             self.telemetry(d["telemetry"], published)
+            if self.resume and self.epoch == 1:
+                budget = d["telemetry"]["budget"]
+                for k, prior in self.prior_puts.items():
+                    current = budget[k]
+                    require(len(current) == 2 and all(type(b) is int and a <= b
+                            for a, b in zip(prior, current)), "first writer PUT regression")
+                    self.prior_puts[k] = current
+                require(all(a <= b for a, b in zip(budget["confirmed"], budget["dispatched"])),
+                        "first writer confirmations")
         if event in STATS_EVENTS:
             stats = d["stats"]
             pairs = ("peak", "puts", "deletes", "failed")
@@ -518,8 +528,11 @@ class Replay:
         self.service_start = self.us
         require(stop["reason"] == reason and stop["offered"] == self.cut+int(reason != "ack"), "lost offer")
         if retry:
-            require(all(s <= p for s, p in zip(self.refusal["observation"]["size"],
-                                               stop["stats"]["peak"])), "first limit inventory")
+            sample, stats = self.refusal["observation"], stop["stats"]
+            for i in (0, 1):
+                require(sample["size"][i] <= stats["peak"][i] and
+                        sample["confirmed"][i] <= stats["puts"][i] - stats["failed"][i],
+                        "first limit inventory")
         interrupted = reason == "interruption"
         closed = self.close(interrupted)
         verified = closed["verified"]
@@ -617,9 +630,12 @@ class Replay:
             require(self.last_complete <= d["offered_us"] <= self.us, "first limit offer")
             objects, size = exposure(d)
             sample, budget = d["observation"], d["telemetry"]["budget"]
-            require(all(len(sample[k]) == len(budget[k]) == 2 and
-                        all(0 <= a <= b for a, b in zip(sample[k], budget[k]))
-                        for k in ("confirmed", "dispatched")) and len(sample["size"]) == 2,
+            # Exposure samples confirmations before inventory and dispatches
+            # afterwards. Require a stable sample at refusal. The monotone
+            # first-writer budgets then also supply both lower bounds.
+            require(all(sample[k] == budget[k] for k in ("confirmed", "dispatched"))
+                    and all(len(sample[k]) == 2 and all(type(v) is int for v in sample[k])
+                            for k in ("size", "effective", "confirmed", "dispatched")),
                     "first limit exposure")
             if error == "storage pressure":
                 require(objects >= 1536 or size >= 160*MIB, "missing pressure")
@@ -724,7 +740,10 @@ class Replay:
                     "changed retry offer")
         for key, value in (("blocked", blocked), ("publish", publish), ("elapsed", elapsed),
                            ("end_to_end", self.us-offer)):
-            self.times[key].append(value)
+            if self.resume and self.service_start is not None:
+                self.refusal[key + "_us"] = value
+            else:
+                self.times[key].append(value)
         if self.service_start is not None:
             require(offer <= self.service_start, "late offer")
             self.times["downtime"].append(self.us-self.service_start)
@@ -830,6 +849,7 @@ def mutations(path, fixture, counts, due_poll=None):
     if fixture[2] == "resume-limit":
         cases.extend([("refusal_wal", "refused"), ("refusal_cut", "refused"),
                       ("wrong_reason", "stop"), ("wrong_offer", "stop"),
+                      ("regress_sample", "refused"), ("regress_budget", "refused"),
                       ("omit_last", "complete")])
         if counts.get("retried"):
             cases.extend([("no_pressure", "refused"), ("bad_request", "refused"),
@@ -891,6 +911,14 @@ def mutations(path, fixture, counts, due_poll=None):
                     d["offered"] += 1
                 if action == "wrong_reason":
                     d["reason"] = "data" if d["reason"] == "ack" else "ack"
+                if action == "regress_sample":
+                    d["observation"] = {"size": [1, 1], "confirmed": [0, 0],
+                                        "dispatched": [1535, 0], "effective": [1536, 1]}
+                if action == "regress_budget":
+                    # Preserve exposure arithmetic and apparent stability.
+                    for k in ("confirmed", "dispatched"):
+                        d["observation"][k] = d["telemetry"]["budget"][k] = [0, 0]
+                    d["observation"]["effective"] = d["observation"]["size"]
                 if action == "no_pressure":
                     sample = d["observation"]
                     sample["size"] = sample["effective"] = [1, 1]

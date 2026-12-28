@@ -83,7 +83,10 @@ async fn ms148_windows() -> Outcome<()> {
                 5400
             },
         ),
-        MEMORY.scope(store.clone(), run.history(arm == "lifecycle", &mode)),
+        MEMORY.scope(
+            store.clone(),
+            Box::pin(run.history(arm == "lifecycle", &mode)),
+        ),
     )
     .await?;
     run.log(
@@ -819,7 +822,7 @@ impl Run {
         self.failed_at_open = self.store.failed();
         let open_start = Instant::now();
         let mut e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
-        let a = bounded("open", open(&mut e, false)).await?;
+        let a = bounded("open", Box::pin(open(&mut e, false))).await?;
         let storage = open_start.elapsed();
         self.log(
             "opened",
