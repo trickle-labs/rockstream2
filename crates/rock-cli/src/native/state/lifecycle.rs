@@ -905,6 +905,11 @@ impl State {
         json!({"generation":a.generation,"plan":a.plan,"cut":self.cut,"sequence":self.sequence,"rows":l.rows})
     }
 
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    pub(in crate::native) fn activation_charge(&self) -> Option<usize> {
+        self.lifecycle.as_ref().map(|l| l.work)
+    }
+
     pub(in crate::native) fn record_activation_work(&mut self, work: usize) -> Outcome<()> {
         self.lifecycle.as_mut().ok_or("missing online head")?.work = work;
         Ok(())

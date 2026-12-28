@@ -341,6 +341,8 @@ pub(super) struct Authority {
     budget: Option<Budget>,
     #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
     startup_versions: Option<(u64, usize)>,
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    startup_compacted: Vec<String>,
     version_ledger: Option<std::sync::Mutex<recovery_tail::ProfileVersionLedger>>,
     through: u64,
     continuation: recovery_tail::Continuation,
@@ -358,6 +360,8 @@ struct Prepared {
     budget: Option<Budget>,
     #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
     startup_manifest: u64,
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    startup_compacted: Vec<String>,
     versions_left: Option<usize>,
     expected: u64,
     through: u64,
@@ -453,6 +457,8 @@ async fn prepare(
         (format == super::NativeFormat::Ms147).then_some(recovery_tail::ONLINE_VERSIONS);
     let remaining = u64::MAX;
     let mut id_highwater = IdHighwater::new(0, 0, 0, 0, 0, 0, 0);
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    let mut startup_compacted = Vec::new();
     let expected = if fresh {
         0
     } else {
@@ -510,6 +516,15 @@ async fn prepare(
                     .ok_or("missing recovery meter")?
                     .check_ms147_continuation(drain)?;
                 versions_left = Some(verified_versions_left);
+                #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+                {
+                    startup_compacted = manifest
+                        .compacted()
+                        .iter()
+                        .flat_map(|run| run.sst_views())
+                        .map(|v| v.sst.id.value().to_string())
+                        .collect();
+                }
             }
             files = verified.files;
             continuation = verified.continuation;
@@ -841,6 +856,8 @@ async fn prepare(
         budget,
         #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
         startup_manifest: total.manifest,
+        #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+        startup_compacted,
         versions_left,
         expected,
         through: last_wal,
@@ -1118,6 +1135,8 @@ impl Authority {
             budget,
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
             startup_manifest,
+            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+            startup_compacted,
             versions_left,
             expected,
             through,
@@ -1151,6 +1170,8 @@ impl Authority {
             budget,
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
             startup_versions: versions_left.map(|n| (startup_manifest, n)),
+            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+            startup_compacted,
             version_ledger,
             through,
             continuation,
@@ -1555,6 +1576,7 @@ impl Authority {
         let (startup_manifest, startup_remaining) =
             self.startup_versions.ok_or("missing startup versions")?;
         Ok(json!({
+            "startup_compacted": self.startup_compacted,
             "startup_manifest": startup_manifest, "startup_remaining": startup_remaining,
             "epoch": self.epoch, "remaining": remaining, "budget": budget,
             "data": state.ms148_receipt(), "l0": l0, "last_compacted": manifest
@@ -1788,6 +1810,8 @@ impl Authority {
             budget: Some(budget),
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
             startup_versions: None,
+            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+            startup_compacted: Vec::new(),
             version_ledger: Some(std::sync::Mutex::new(versions)),
             through: 0,
             continuation: recovery_tail::Continuation::Normal,

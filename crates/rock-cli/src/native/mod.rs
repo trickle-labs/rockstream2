@@ -1021,6 +1021,12 @@ async fn serve(
     authority.check()?;
     let (requests, inbox) = mpsc::sync_channel(1);
     let (outbox, replies) = mpsc::sync_channel(1);
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    // Fresh resets before owner commit. Recovery continues charging through readiness.
+    let activation_charged = state
+        .activation_charge()
+        .unwrap_or_default()
+        .max(engine.counters.work_spent());
     // Slow clients cannot hold the writer or an expired snapshot.
     if authority.ms110() {
         expire_before_ready(authority, state).await?;
@@ -1188,6 +1194,7 @@ async fn serve(
                     "due": polls[0], "pending": polls[1], "grace": polls[2],
                 });
                 reply["work"] = json!({
+                    "activation_charged": activation_charged,
                     "charged": engine.counters.work_spent(),
                     "last_sales": engine.sales.last_work(),
                     "last_filtered": engine.filtered.as_ref().map(|v| v.last_work()),
