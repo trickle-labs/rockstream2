@@ -95,6 +95,13 @@ class SourceTests(unittest.TestCase):
                 next(r for r in bad if r['event'] == event).update(fields)
                 with self.subTest(event=event), self.assertRaises(AssertionError):
                     check_rows(bad)
+            for alias in [dict(event='ms148_feedback1'),
+                          dict(event='start', mode='feedback1', worker=2, fault=None)]:
+                bad = deepcopy(rows)
+                i = next(i for i, r in enumerate(bad) if r['event'] == 'feedback' and r['cut'] == 11)
+                bad[i] = dict(alias, ns=bad[i]['ns'])
+                with self.subTest(alias=alias), self.assertRaises(AssertionError):
+                    check_rows(bad)
             bad = deepcopy(rows)
             next(r for r in bad if r['event'] == 'ms148_selected')['actual']['lineage']['receipt'][0] += 1
             with self.assertRaises(AssertionError):

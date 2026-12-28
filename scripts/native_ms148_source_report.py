@@ -93,6 +93,8 @@ def check_legacy(case, rows):
                 'resume oracle feedback observed inspect-stale inspection dropped resume rejected loss '
                 'inspect-stale inspection request resnapshot gate resnapshot rejected oracle oracle seeded '
                 'feedback ready feedback observed caught_up manual_stop inspect-stale inspection').split()
+    modes = {'init', 'resume', 'drain', 'inspect-stale', 'resnapshot'}
+    require(all(r['mode'] in modes for r in all_rows('start')), 'unknown legacy worker')
     # Only a worker start denotes exclusive drain. Routine transport samples share the name.
     same([r['mode'] if r['event'] == 'start' else r['event'] for r in rows
           if r['event'] == 'start' or (r['event'] != 'drain' and r['event'] in timeline)], timeline, 'legacy schedule')
@@ -204,6 +206,7 @@ def check_source(case, rows):
         event = row['event']
         if event == 'start':
             mode = row['mode']
+            require(mode in ('init', 'resume', 'inspect-stale', 'drain'), 'unknown worker')
             selector = None
             if mode == 'resume' or mode == 'init' and case == 'ready':
                 selector = 'ms148-source-step'
@@ -262,6 +265,8 @@ def check_source(case, rows):
                 verify_diagnosis(row, states[0], prior[-1]['inventory'])
             elif event == 'ms148_before_feedback':
                 same(row['guard'], 'publication coverage: publication schema mismatch', 'premature feedback')
+            else:
+                raise AssertionError('unknown source event')
     same(order, schedule(case), 'wrong barrier, worker or feedback order')
     return dict(cuts=cuts, sequence=order)
 
