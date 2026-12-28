@@ -231,7 +231,7 @@ def exercise(run, base, proof, site, ms130_query=None):
         record("fault_continuation", site=site, generation=operation, cut=current["cut"])
 
 
-def fixed_schema(run, base, proof, site):
+def fixed_schema(run, base, proof, site, *, capture=False):
     """No orders message is needed to notice an incompatible catalog."""
     reason = "online source mapping"
     equal = base.equal
@@ -268,6 +268,8 @@ def fixed_schema(run, base, proof, site):
     run.drain()
     status, view = value.pop("lifecycle"), value.pop("view")
     proof.verify_inspection(value, current, run.count)
+    if capture:
+        proof.record("inspection", actual=value)
     equal(view, {"error": "absent"})
     check_status(status, "before-activate", current, current, equal, proof.require)
     equal(run.slot_status()["confirmed"], cut)

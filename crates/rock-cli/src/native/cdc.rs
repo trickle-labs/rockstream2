@@ -1242,6 +1242,10 @@ impl Source {
                 .map_err(msg)?;
         }
         self.conn.send(Some(b'd'), &payload)?;
+        #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+        if self.confirmed.is_none() && super::step_source_enabled() {
+            eprintln!("HIT ms148-source-sent {lsn}");
+        }
         if deadline.is_some() {
             self.conn
                 .socket

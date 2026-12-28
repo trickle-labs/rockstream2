@@ -178,7 +178,9 @@ fn construct_after_seed<T>(
 #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
 fn hit(site: &str) -> Result<()> {
     let fault = env::var("ROCKSTREAM_NATIVE_FAULT").unwrap_or_default();
-    if fault == site || (site == "after" && fault == "handoff-after") {
+    if fault == site
+        || (site == "after" && matches!(fault.as_str(), "handoff-after" | "ms148-source-crash"))
+    {
         eprintln!("HIT {site}");
         thread::sleep(Duration::from_secs(20));
         return Err("test gate timed out".into());
@@ -892,21 +894,32 @@ fn inspect(
     Ok(result)
 }
 
+#[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+fn step_source_enabled() -> bool {
+    matches!(
+        env::var("ROCKSTREAM_NATIVE_FAULT").as_deref(),
+        Ok("ms148-source-handoff" | "ms148-source-step" | "ms148-source-crash")
+    )
+}
+
 fn snapshot_gate(phase: cdc::SnapshotPhase) -> Result<()> {
     #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
     {
         use cdc::SnapshotPhase;
 
         let fault = env::var("ROCKSTREAM_NATIVE_FAULT").unwrap_or_default();
-        let site = match (fault.as_str(), phase) {
-            ("snapshot", SnapshotPhase::CustomerScanComplete) => Some("snapshot"),
-            (
-                "handoff" | "handoff-after" | "handoff-lostreply",
-                SnapshotPhase::SnapshotComplete,
-            ) => Some("handoff-after-final-scan"),
-            ("handoff" | "handoff-after" | "handoff-lostreply", SnapshotPhase::StreamStarted) => {
-                Some("handoff-after-stream-start")
-            }
+        let handoff = matches!(
+            fault.as_str(),
+            "handoff"
+                | "handoff-after"
+                | "handoff-lostreply"
+                | "ms148-source-handoff"
+                | "ms148-source-crash"
+        );
+        let site = match phase {
+            SnapshotPhase::CustomerScanComplete if fault == "snapshot" => Some("snapshot"),
+            SnapshotPhase::SnapshotComplete if handoff => Some("handoff-after-final-scan"),
+            SnapshotPhase::StreamStarted if handoff => Some("handoff-after-stream-start"),
             _ => None,
         };
         if let Some(site) = site {
@@ -1100,7 +1113,27 @@ async fn serve(
     }
 
     let mut turns = subscription::Turns::on_ready(state);
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    let step_source = state.ms147() && step_source_enabled();
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    let mut observed_cut = None;
     loop {
+        // Hold each confirmed cut until the fixture checks feedback, before decoding the next.
+        #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+        if step_source && observed_cut != Some(state.cut) {
+            eprintln!("HIT ms148-source-cut {}", state.cut.0);
+            if inbox.recv_timeout(Duration::from_secs(3))? != "continue" {
+                return Err("source checkpoint".into());
+            }
+            outbox.try_send(inspect(
+                authority,
+                state,
+                "orders stale",
+                _overlap,
+                &mut engine.counters,
+            )?)?;
+            observed_cut = Some(state.cut);
+        }
         authority.check()?;
         // Do not spend a lag-three subscriber's response window in maintenance.
         #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
