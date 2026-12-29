@@ -1,13 +1,18 @@
 import unittest
 from contextlib import redirect_stdout
 import io
+from pathlib import Path
+import tempfile
 import time
+from unittest.mock import patch
 
 from native_ms151_compare import (
     EXTRA_CUSTOMERS,
+    DirectClient,
     HARDCODED_ROWS,
     READ_OFFSETS_NS,
     assert_rows,
+    close_app_resources,
     marker_value,
     estimate_canonical_source_bytes,
     paired_order,
@@ -114,6 +119,47 @@ class Ms151ComparisonTests(unittest.TestCase):
         Client.last_bag = {("West", 2, "3001"): 1}
         with self.assertRaisesRegex(AssertionError, "direct display cut 1"):
             verify_direct_display(Client(), 1)
+
+    def test_client_constructor_closes_process_when_readiness_fails(self):
+        class Process:
+            def __init__(self):
+                self.stdin = io.StringIO()
+                self.stderr = io.StringIO()
+                self.returncode = 0
+                self.waited = False
+
+            def poll(self):
+                return self.returncode if self.waited else None
+
+            def wait(self, timeout):
+                self.waited = True
+                return self.returncode
+
+        process = Process()
+        with patch("native_ms151_compare.subprocess.Popen", return_value=process), \
+             patch.object(DirectClient, "_query", side_effect=RuntimeError("readiness failed")):
+            with self.assertRaisesRegex(RuntimeError, "readiness failed"):
+                DirectClient(Path("/private/tmp"))
+        self.assertTrue(process.waited)
+        self.assertIn("\\q", process.stdin.getvalue())
+
+    def test_app_directory_is_removed_on_partial_setup_or_close_failure(self):
+        class FailedSubscription:
+            def close(self):
+                raise RuntimeError("close failed")
+
+        with tempfile.TemporaryDirectory() as scratch:
+            app_dir = Path(scratch) / "app"
+            app_dir.mkdir()
+            (app_dir / "partial.sqlite3").write_text("partial")
+            close_app_resources(None, app_dir)
+            self.assertFalse(app_dir.exists())
+
+            app_dir.mkdir()
+            (app_dir / "partial.sqlite3").write_text("partial")
+            with self.assertRaisesRegex(RuntimeError, "close failed"):
+                close_app_resources(FailedSubscription(), app_dir)
+            self.assertFalse(app_dir.exists())
 
 
 if __name__ == "__main__":

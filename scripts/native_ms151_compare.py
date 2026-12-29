@@ -307,6 +307,14 @@ def bag_rows(bag):
     return [list(row) for row in sorted(bag)]
 
 
+def close_app_resources(sub, app_dir):
+    try:
+        if sub is not None:
+            sub.close()
+    finally:
+        shutil.rmtree(app_dir)
+
+
 def verify_direct_display(client, cut_index):
     if client.last_bag is None:
         raise AssertionError("direct display did not retain the fetched Sales bag")
@@ -328,7 +336,14 @@ class DirectClient:
         self.position = None
         self.cursor = "direct-postgresql-session"
         self.last_bag = None
-        self._query("SET statement_timeout='10s'; SELECT '__MS151_READY__';", "__MS151_READY__")
+        try:
+            self._query("SET statement_timeout='10s'; SELECT '__MS151_READY__';", "__MS151_READY__")
+        except BaseException as error:
+            try:
+                self.close()
+            except BaseException as cleanup_error:
+                raise RuntimeError(f"direct client readiness failed and cleanup failed: {cleanup_error}") from error
+            raise
 
     def _query(self, statement, marker):
         if self.process.poll() is not None:
@@ -462,9 +477,13 @@ def direct_arm(arm_id, cohort, demand, binary):
                 snapshot_before = pg_snapshot(sql, scratch, include_plans=True)
                 launch_ns = time.monotonic_ns()
                 client = DirectClient(scratch)
-                dashboard = Dashboard()
-                process_run = type("Run", (), {"root": Path(scratch), "worker_pid": client.process.pid, "silo_id": None})()
-                process_samples = {"client_ready": process_sample(process_run)}
+                try:
+                    dashboard = Dashboard()
+                    process_run = type("Run", (), {"root": Path(scratch), "worker_pid": client.process.pid, "silo_id": None})()
+                    process_samples = {"client_ready": process_sample(process_run)}
+                except BaseException:
+                    client.close()
+                    raise
                 try:
                     position = (1, source["cut"])
                     initial_ack_ns = source["commit_ack_ns"]
@@ -587,10 +606,7 @@ def direct_arm(arm_id, cohort, demand, binary):
                     print(json.dumps({"event": "arm_complete", **measurements}), flush=True)
                     return measurements
                 finally:
-                    try:
-                        client.close()
-                    except BaseException:
-                        pass
+                    client.close()
 
 
 def native_arm(arm_id, cohort, demand, binary):
@@ -607,13 +623,14 @@ def native_arm(arm_id, cohort, demand, binary):
         store_start = run.bucket.stats()
         postgres_start = pg_snapshot(run.sql, run.root, include_plans=True)
         app_dir = Path(tempfile.mkdtemp(dir="/private/tmp", prefix="ms151-app-"))
-        app_dir.chmod(0o700)
-        sub_dir = app_dir / "slot-0"
-        sub_dir.mkdir(mode=0o700)
-        sub = Subscription(0, run.ms140_credentials[0], str(sub_dir), replacement.record)
-        dashboard = Dashboard()
-        launch_ns = time.monotonic_ns()
+        sub = None
         try:
+            app_dir.chmod(0o700)
+            sub_dir = app_dir / "slot-0"
+            sub_dir.mkdir(mode=0o700)
+            sub = Subscription(0, run.ms140_credentials[0], str(sub_dir), replacement.record)
+            dashboard = Dashboard()
+            launch_ns = time.monotonic_ns()
             with run.process("init") as (ask, _child):
                 ready = ask()
                 process_samples = {"worker_ready": process_sample(run)}
@@ -807,13 +824,10 @@ def native_arm(arm_id, cohort, demand, binary):
         finally:
             app_cleanup_start = time.monotonic_ns()
             try:
-                sub.close()
+                close_app_resources(sub, app_dir)
             finally:
-                try:
-                    shutil.rmtree(app_dir)
-                finally:
-                    if "measurements" in locals():
-                        measurements["cleanup_seconds"] += (time.monotonic_ns() - app_cleanup_start) / 1e9
+                if "measurements" in locals():
+                    measurements["cleanup_seconds"] += (time.monotonic_ns() - app_cleanup_start) / 1e9
 
 
 def fairness_control(control_id, binary):
