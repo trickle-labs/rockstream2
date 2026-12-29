@@ -124,6 +124,8 @@ def marker_value(line, marker):
 def source_commit_ack(sql, root, dml, trace=None):
     env = {"PATH": os.environ["PATH"], "LC_ALL": "C", "TZ": "UTC",
            "PGOPTIONS": "-c statement_timeout=10s"}
+    if trace is not None:
+        trace.launch_uncertain = True
     process = subprocess.Popen(
         ["psql", "-XqAtw", "-v", "ON_ERROR_STOP=1", "-h", str(root), "-p", "5432",
          "-U", "postgres", "-d", "postgres"],
@@ -133,6 +135,8 @@ def source_commit_ack(sql, root, dml, trace=None):
     start_lsn = xid = None
     begin_ns = ack_ns = None
     try:
+        if trace is not None:
+            trace.track_client(process)
         process.stdin.write("SELECT pg_current_wal_insert_lsn()::text AS start \\gset\n"
                             "\\echo __MS151_START__ :start\n")
         process.stdin.flush()
@@ -351,16 +355,21 @@ class DirectClient:
         if trace is not None:
             trace.mark("client_launch")
         env = {"PATH": os.environ["PATH"], "LC_ALL": "C", "TZ": "UTC"}
-        self.process = subprocess.Popen(
-            ["psql", "-XqAtw", "-v", "ON_ERROR_STOP=1", "-F", "\x1f", "-h", str(root),
-             "-p", "5432", "-U", "postgres", "-d", "postgres"],
-            cwd="/private/tmp", env=env, text=True, stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=1, start_new_session=True,
-        )
-        self.position = None
-        self.cursor = "direct-postgresql-session"
-        self.last_bag = None
+        self.process = None
         try:
+            if trace is not None:
+                trace.launch_uncertain = True
+            self.process = subprocess.Popen(
+                ["psql", "-XqAtw", "-v", "ON_ERROR_STOP=1", "-F", "\x1f", "-h", str(root),
+                 "-p", "5432", "-U", "postgres", "-d", "postgres"],
+                cwd="/private/tmp", env=env, text=True, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=1, start_new_session=True,
+            )
+            if trace is not None:
+                trace.track_client(self.process)
+            self.position = None
+            self.cursor = "direct-postgresql-session"
+            self.last_bag = None
             self._query("SET statement_timeout='10s'; SELECT '__MS151_READY__';", "__MS151_READY__")
             if trace is not None:
                 trace.mark("client_ready")
@@ -368,7 +377,8 @@ class DirectClient:
             if trace is not None:
                 trace.failure(error)
             try:
-                self.close()
+                if self.process is not None:
+                    self.close()
             except BaseException as cleanup_error:
                 if trace is not None:
                     print(json.dumps({"event": "client_cleanup_failure", "error_type": type(cleanup_error).__name__,

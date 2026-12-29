@@ -24,6 +24,12 @@ class Trace:
         self.logging_ns = 0
         self.deadline_ns = None
         self.failed = False
+        self.clients = []
+        self.launch_uncertain = False
+
+    def track_client(self, process):
+        self.clients.append(process)
+        self.launch_uncertain = False
 
     def disarm(self):
         if self.deadline_ns is not None:
@@ -168,16 +174,27 @@ def process_exists(pid):
 
 
 @contextmanager
-def fixture_directory(state):
+def fixture_directory(state, clients=()):
     root = Path(tempfile.mkdtemp(dir="/private/tmp", prefix="ms151-pg-"))
     try:
         yield str(root)
     finally:
         pid = state.get("pid")
-        if ((root / "pg" / "postmaster.pid").exists() or
+        unresolved_clients = []
+        for client in clients:
+            try:
+                stopped = client.poll() is not None
+            except BaseException:
+                stopped = False
+            if not stopped:
+                unresolved_clients.append(getattr(client, "pid", None))
+        if (unresolved_clients or (state.get("trace") and state["trace"].launch_uncertain) or
+                (root / "pg" / "postmaster.pid").exists() or
                 (state.get("attempted") and not state.get("stopped")) or
                 (pid is not None and process_exists(pid))):
-            raise RuntimeError(f"PostgreSQL cleanup uncertain; fixture retained at {root}")
+            raise RuntimeError(f"fixture process cleanup uncertain; fixture retained at {root}; "
+                               f"unresolved client pids={unresolved_clients}; "
+                               f"launch uncertain={bool(state.get('trace') and state['trace'].launch_uncertain)}")
         shutil.rmtree(root)
 
 
@@ -237,10 +254,10 @@ def diagnostic(binary, revision, tree_sha256, binary_sha256, output):
             with trace.phase("preflight"):
                 preflight(expected)
             scratch = None
-            state = {}
+            state = {"trace": trace}
             try:
                 with trace.phase("temporary_directory"):
-                    temporary = fixture_directory(state)
+                    temporary = fixture_directory(state, trace.clients)
                 with temporary as scratch:
                     try:
                         with postgres_fixture(trace, scratch, state) as (sql, _):

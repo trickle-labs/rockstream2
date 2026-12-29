@@ -448,9 +448,10 @@ class Ms151OfflineDiagnosticTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "kill second"):
                 diagnostic.ms.source_commit_ack(None, Path("/private/tmp"), "", trace)
         events = [json.loads(line) for line in output.getvalue().splitlines()]
-        self.assertEqual(events[0]["error"], "timeout first")
-        self.assertEqual(events[1]["event"], "source_client_cleanup_failure")
-        self.assertEqual(events[1]["error"], "kill second")
+        first = next(event for event in events if event["event"] == "first_failure")
+        cleanup = next(event for event in events if event["event"] == "source_client_cleanup_failure")
+        self.assertEqual(first["error"], "timeout first")
+        self.assertEqual(cleanup["error"], "kill second")
 
     def test_blocking_client_timeout_disarms_before_cleanup(self):
         class Output:
@@ -506,6 +507,43 @@ class Ms151OfflineDiagnosticTests(unittest.TestCase):
             trace.disarm()
         self.assertEqual(timer.call_args_list[0].args, (diagnostic.signal.ITIMER_REAL, 2.0))
         self.assertEqual(timer.call_args_list[1].args, (diagnostic.signal.ITIMER_REAL, 0))
+
+    def test_unresolved_client_prevents_fixture_removal(self):
+        import shutil
+        import native_ms151_diagnostic as diagnostic
+        class Client:
+            pid = 12345
+            def __init__(self, unknown):
+                self.unknown = unknown
+            def poll(self):
+                if self.unknown:
+                    raise OSError("cannot inspect client")
+                return None
+        for unknown in (False, True):
+            root = None
+            try:
+                with self.assertRaisesRegex(RuntimeError, "12345"):
+                    with diagnostic.fixture_directory({"stopped": True}, [Client(unknown)]) as scratch:
+                        root = Path(scratch)
+                self.assertTrue(root.exists())
+            finally:
+                if root is not None:
+                    shutil.rmtree(root)
+
+    def test_interrupted_client_launch_retains_fixture(self):
+        import shutil
+        import native_ms151_diagnostic as diagnostic
+        trace = diagnostic.Trace()
+        trace.launch_uncertain = True
+        root = None
+        try:
+            with self.assertRaisesRegex(RuntimeError, "launch uncertain=True"):
+                with diagnostic.fixture_directory({"trace": trace}) as scratch:
+                    root = Path(scratch)
+            self.assertTrue(root.exists())
+        finally:
+            if root is not None:
+                shutil.rmtree(root)
 
     def test_uncertain_cleanup_retains_fixture(self):
         import shutil
