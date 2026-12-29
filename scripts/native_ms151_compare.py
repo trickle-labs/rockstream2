@@ -19,7 +19,7 @@ from types import SimpleNamespace
 sys.dont_write_bytecode = True
 
 from benchmark_native_overlap import RESULTS, expected_snapshot, source_commit
-from native_lifecycle_fixture import DEFAULT_DAEMON, fixture, ids, local_endpoint, lock_fixture, replacement
+from native_lifecycle_fixture import DEFAULT_DAEMON, PG_SETTINGS, fixture, ids, local_endpoint, lock_fixture, replacement
 from native_ms140_faults import Subscription
 from native_ms147_diagnostic import estimate_canonical_source_bytes, seed_unmatched_customers_sql
 from native_ms149_dashboard import CLEANUP_SQL, Dashboard, SEED, TRANSACTIONS, commit_mono_ns, q4_check, verify_application_state, wire_totals
@@ -167,7 +167,7 @@ def pg_snapshot(sql, root, include_plans=False):
     require(settings["unix_socket_directories"] == str(root), "PostgreSQL fixture socket path changed")
     settings["unix_socket_directories"] = "<fixture-root>"
     settings_sha256 = hashlib.sha256(json.dumps(settings, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    require(settings_sha256 == replacement.PG_SETTINGS, "PostgreSQL settings differ from the accepted fixture")
+    require(settings_sha256 == PG_SETTINGS, "PostgreSQL settings differ from the accepted fixture")
     wal = json.loads(sql("SELECT to_jsonb(s) FROM pg_stat_wal AS s"))
     database = json.loads(sql("SELECT to_jsonb(s) FROM pg_stat_database AS s WHERE datname=current_database()"))
     io = json.loads(sql("SELECT coalesce(json_agg(to_jsonb(s) ORDER BY backend_type,object,context),'[]') FROM pg_stat_io AS s"))
@@ -750,7 +750,7 @@ def campaign_manifest(binary, negative_controls):
         "host": {"system": platform.platform(), "machine": platform.machine(),
                  "python": sys.version, "postgres_client": subprocess.check_output(["psql", "--version"], text=True).strip()},
         "postgres_server_version_num": "180007",
-        "postgres_settings_sha256": replacement.PG_SETTINGS,
+        "postgres_settings_sha256": PG_SETTINGS,
         "slatedb_version": "0.18.1",
         "silo_image": replacement.SILO_IMAGE,
         "docker_daemon": DEFAULT_DAEMON,
