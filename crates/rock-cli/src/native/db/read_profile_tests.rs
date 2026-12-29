@@ -216,8 +216,14 @@ async fn attribute_ms106_inventory_sweep_and_pressure_lists() -> Outcome<()> {
     authority.monitor(&mut monitor).await?;
     let full = meter.take_lists();
     println!("MS106 full monitor: {full:?}");
+    // Pinned single-page control. Measure a changed plan before updating
+    // this expectation, rather than projecting eight onto the live trace.
+    assert_eq!(full.len(), 8);
     assert_eq!(full.last(), Some(&"root"));
-    assert!(full.contains(&"wal") && full.contains(&"sst"));
+    assert!(full.contains(&"sst"));
+    for class in ["manifest", "wal", "compactions"] {
+        assert_eq!(full.iter().filter(|&&name| name == class).count(), 2);
+    }
     for _ in 0..2 {
         authority.monitor(&mut monitor).await?;
         assert_eq!(meter.take_lists(), ["root"]);

@@ -300,6 +300,7 @@ class Handler(BaseHTTPRequestHandler):
         self.command = None
         self.read_start = None
         self.read_status = None
+        self.read_detail = None
         self.wire_finished = False
         self._product_charged = self.server.bucket.request_budget.product_request()
         with self.server.bucket.lock:
@@ -335,6 +336,8 @@ class Handler(BaseHTTPRequestHandler):
                             b.read_trace.append((self.read_start, time.clock_gettime_ns(time.CLOCK_MONOTONIC),
                                                  operation, object_class("GET", key, b""), self.read_status,
                                                  incoming.bytes, outgoing.bytes))
+                            if self.read_detail is not None:
+                                b.read_ledger.details.append(self.read_detail)
                     if not self.wire_finished or incoming.failed or outgoing.failed:
                         counts["incomplete"] += 1
 
@@ -376,6 +379,12 @@ class Handler(BaseHTTPRequestHandler):
         status, headers, data = response
         self.read_status = status
         try:
+            if getattr(b, "read_ledger", None) is not None and self.read_start is not None:
+                try:
+                    self.read_detail = b.read_ledger.observe(self.path, self.headers, status, data)
+                except Exception as error:
+                    # Finish the original response, but invalidate the diagnostic.
+                    b.error = error
             self.send_response_only(status)
             for name, value in headers:
                 if name.lower() not in ("connection", "transfer-encoding"):
@@ -979,5 +988,7 @@ class Bucket:
                           operations_inflight=self.operations_inflight)
             if self.upstream_sends is not None:
                 result["upstream_sends"] = self.upstream_sends.copy()
+            if getattr(self, "read_ledger", None) is not None:
+                result["read_sample_ns"] = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
         result["request_budget"] = self.request_budget.stats()
         return result

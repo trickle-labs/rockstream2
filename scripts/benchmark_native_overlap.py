@@ -19,7 +19,8 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from compactions_capture import CompactionsCapture
-from native_silo import silo
+from native_read_profile import ReadLedger, report
+from native_silo import REQUEST_LIMIT, silo
 
 MODULE = importlib.util.spec_from_file_location("native_checks", Path(__file__).with_name("check-native.py"))
 checks = importlib.util.module_from_spec(MODULE)
@@ -598,10 +599,12 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
         initial = ([expected(sql, i) for i in range(count)], checks.oracle(sql, 1)[1]["rows"])
         if profile:
             bucket.read_trace = []
+            bucket.read_ledger = ReadLedger(REQUEST_LIMIT)
         phases = []
 
         def mark(phase, stats):
-            phases.append((phase, monotonic_ns(), stats["wire_operations"], stats["operations_inflight"]))
+            stamp = stats["read_sample_ns"] if profile else monotonic_ns()
+            phases.append((phase, stamp, stats["wire_operations"], stats["operations_inflight"]))
 
         mark("initial", bucket.stats())
         with worker(binary, root, bucket, count, "init", profile) as (process, ask):
@@ -826,6 +829,13 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                                                                   collected["wire_handler_iterations"]],
                                 "settled": settled, "peak_queued": after.get("peak_queued")})
                 windows[-1]["worker_proxy_rates"] = http_rates(windows[-1]["worker_proxy_http"], elapsed, changes)
+                if profile:
+                    windows[-1]["pre_window_sample"] = {
+                        "source": ("baseline" if window == 0 else "prior_collect") if reuse_stats else "stats",
+                        "state": {field: before[field] for field in
+                                  ("objects", "bytes", "last_compacted", "replay_after")},
+                        "proxy_objects": prior["live_count"], "proxy_bytes": prior["live_bytes"],
+                    }
                 start = cut
             for field, allowance in (("objects", 8), ("bytes", 65536)):
                 values = [window["settled"][field] for window in windows]
@@ -840,10 +850,12 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
         if profile:
             require_maintenance(spans, phases, changes, reuse_stats)
         bucket.drain()
+        if profile:
+            bucket.read_ledger.finish_worker()
         cold_before = bucket.stats()
         mark("shutdown", cold_before)
         cold_start = monotonic_seconds()
-        with worker(binary, root, bucket, count, "resume") as (process, ask):
+        with worker(binary, root, bucket, count, "resume", profile) as (process, ask):
             checks.equal(ask()["ready"], cut)
             cold_ready = monotonic_seconds() - cold_start
             cold_stats = ask("stats")
@@ -865,6 +877,11 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
             raise AssertionError(f"incomplete proxy transfer: {cold_after['transport_failures']}")
         if any(value["incomplete"] for value in cold_after["wire_operations"].values()):
             raise AssertionError(f"incomplete worker-proxy HTTP: {cold_after['wire_operations']}")
+        read_profile = None
+        if profile:
+            read_profile = profile_reads(windows, spans, bucket.read_trace, cold_after["wire_operations"])
+            read_profile["ledger"] = report(bucket.read_ledger, bucket.read_trace, spans + process.spans,
+                                            phases, cold_after["operations_by_class"], windows)
         capture_result = None
         if capture:
             capture_result = capture.result()
@@ -887,8 +904,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
             "transactions": changes * 3, "windows": windows, "source_rate_per_second": rate,
             "single_request": single, "reuse_stats": reuse_stats, "idle_seconds": 2 if idle else 0,
             "monotonic_clock": "CLOCK_MONOTONIC", "phase_ends": phases, "lifecycle_worker_proxy_http": cold_after["wire_operations"],
-            "profile": profile_reads(windows, spans, bucket.read_trace, cold_after["wire_operations"])
-            if profile else None,
+            "profile": read_profile,
             "final_window_elapsed_seconds": elapsed, "final_window_transactions_per_second": changes / elapsed,
             "maximum_offer_lateness_seconds": max(w["maximum_offer_lateness_seconds"] for w in windows),
             "event_latency_upper_seconds": {"p50": percentile(latencies, .5), "p99": percentile(latencies, .99),
