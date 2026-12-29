@@ -37,6 +37,8 @@ pub(super) enum BatchKind {
 }
 
 mod inherited;
+#[cfg(test)]
+mod read_profile_tests;
 
 const ONLINE_L0: usize = 4;
 const CHECKPOINT_LIFETIME: Duration = Duration::from_secs(2);

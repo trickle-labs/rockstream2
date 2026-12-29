@@ -2166,6 +2166,7 @@ dependencies = [
  "serde_json",
  "slatedb",
  "slatedb-common",
+ "slatedb-txn-obj",
  "subtle",
  "tokio",
  "tokio-postgres",
