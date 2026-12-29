@@ -1,0 +1,8 @@
+{
+  "event": "launcher_failure",
+  "stage": "campaign_manifest_before_any_fixture",
+  "time_utc": "2026-12-29T10:08:01.744745+00:00",
+  "error_type": "AttributeError",
+  "error": "module native_replacement has no attribute PG_SETTINGS",
+  "experimental_arm_started": false
+}
