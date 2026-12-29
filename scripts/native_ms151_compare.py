@@ -160,14 +160,21 @@ def source_commit_ack(sql, root, dml, trace=None):
         process.wait(timeout=5)
         if process.returncode != 0:
             raise RuntimeError("source PostgreSQL client failed: " + process.stderr.read(512))
-    except BaseException:
+    except BaseException as error:
         if trace is not None:
-            trace.disarm()
+            trace.failure(error)
         raise
     finally:
         if process.poll() is None:
-            process.kill()
-            process.wait(timeout=5)
+            try:
+                process.kill()
+                process.wait(timeout=5)
+            except BaseException as cleanup_error:
+                if trace is not None:
+                    print(json.dumps({"event": "source_client_cleanup_failure",
+                                      "error_type": type(cleanup_error).__name__,
+                                      "error": str(cleanup_error)[:512]}), flush=True)
+                raise
     if not start_lsn or not xid or begin_ns is None or ack_ns is None:
         raise RuntimeError("source PostgreSQL client missed a commit marker")
     cut = sql(f"""
@@ -359,10 +366,13 @@ class DirectClient:
                 trace.mark("client_ready")
         except BaseException as error:
             if trace is not None:
-                trace.disarm()
+                trace.failure(error)
             try:
                 self.close()
             except BaseException as cleanup_error:
+                if trace is not None:
+                    print(json.dumps({"event": "client_cleanup_failure", "error_type": type(cleanup_error).__name__,
+                                      "error": str(cleanup_error)[:512]}), flush=True)
                 raise RuntimeError(f"direct client readiness failed and cleanup failed: {cleanup_error}") from error
             raise
 

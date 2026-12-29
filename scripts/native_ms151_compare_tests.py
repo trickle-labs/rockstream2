@@ -259,9 +259,11 @@ class Ms151OfflineDiagnosticTests(unittest.TestCase):
                          ["seed_ack", "query_start", "query_end"])
         self.assertGreater(events[-1]["ack_to_failure_ns"], 0)
         self.assertEqual(events[-1]["overrun_at_failure_ns"], 0)
+        second = diagnostic.Trace()
+        second.marks["seed_ack"] = 1
         with patch.object(diagnostic.time, "monotonic_ns", return_value=3_000_000_001), \
              redirect_stdout(output):
-            trace.failure(TimeoutError("deadline"))
+            second.failure(TimeoutError("deadline"))
         self.assertIn('"overrun_at_failure_ns": 1000000000', output.getvalue())
 
     def test_direct_result_preserves_duplicate_multiplicity(self):
@@ -410,6 +412,45 @@ class Ms151OfflineDiagnosticTests(unittest.TestCase):
                         pass
             self.assertTrue(stopped)
             self.assertTrue(state["stopped"])
+
+    def test_readiness_failure_precedes_client_cleanup_failure(self):
+        import json
+        import native_ms151_diagnostic as diagnostic
+        trace = diagnostic.Trace()
+        output = io.StringIO()
+        with patch.object(diagnostic.ms.subprocess, "Popen", return_value=object()), \
+             patch.object(DirectClient, "_query", side_effect=TimeoutError("deadline first")), \
+             patch.object(DirectClient, "close", side_effect=RuntimeError("cleanup second")), \
+             redirect_stdout(output):
+            with self.assertRaisesRegex(RuntimeError, "cleanup second"):
+                DirectClient(Path("/private/tmp"), trace)
+        events = [json.loads(line) for line in output.getvalue().splitlines()]
+        first = next(event for event in events if event["event"] == "first_failure")
+        cleanup = next(event for event in events if event["event"] == "client_cleanup_failure")
+        self.assertEqual(first["error"], "deadline first")
+        self.assertEqual(cleanup["error"], "cleanup second")
+
+    def test_source_failure_precedes_client_cleanup_failure(self):
+        import json
+        import native_ms151_diagnostic as diagnostic
+        class Process:
+            stdin = io.StringIO()
+            stdout = io.StringIO()
+            def poll(self):
+                return None
+            def kill(self):
+                raise RuntimeError("kill second")
+        trace = diagnostic.Trace()
+        output = io.StringIO()
+        with patch.object(diagnostic.ms.subprocess, "Popen", return_value=Process()), \
+             patch.object(diagnostic.ms.BASE, "line", side_effect=TimeoutError("timeout first")), \
+             redirect_stdout(output):
+            with self.assertRaisesRegex(RuntimeError, "kill second"):
+                diagnostic.ms.source_commit_ack(None, Path("/private/tmp"), "", trace)
+        events = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual(events[0]["error"], "timeout first")
+        self.assertEqual(events[1]["event"], "source_client_cleanup_failure")
+        self.assertEqual(events[1]["error"], "kill second")
 
     def test_blocking_client_timeout_disarms_before_cleanup(self):
         class Output:

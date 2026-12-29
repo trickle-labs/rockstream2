@@ -23,6 +23,7 @@ class Trace:
         self.marks = {}
         self.logging_ns = 0
         self.deadline_ns = None
+        self.failed = False
 
     def disarm(self):
         if self.deadline_ns is not None:
@@ -57,6 +58,9 @@ class Trace:
 
     def failure(self, error):
         self.disarm()
+        if self.failed:
+            return
+        self.failed = True
         now = time.monotonic_ns()
         ack = self.marks.get("seed_ack")
         elapsed = None if ack is None else now - ack
