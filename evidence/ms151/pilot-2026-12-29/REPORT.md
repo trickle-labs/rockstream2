@@ -10,7 +10,7 @@ A prior launcher invocation failed before any fixture started because the Postgr
 
 ## Reproduction and identity
 
-Prepared host: macOS 27.2.1 arm64, Python 3.9.6, PostgreSQL client/server 18.7, Docker Desktop 29.10.1. The manifest pins the Silo image digest, PostgreSQL settings, source revision, source tree hash and CLI binary hash.
+Prepared host: macOS 27.2.1 arm64, Python 3.9.6, PostgreSQL client/server 18.7, Docker Desktop 29.10.1. The pilot manifest pins the Silo image digest, PostgreSQL settings, source revision, source tree hash and CLI binary hash. It does not record the host `initdb`, `pg_ctl` or PostgreSQL server binary identities or cache state, so campaign reproducibility remains partial.
 
 Build and focused checks:
 
@@ -39,15 +39,15 @@ Do not reuse either preserved output directory. The run evidence was copied from
 - After this recorded attempt, the candidate harness was updated to write first-read and delivery-timeout measurements before enforcing deadlines, time source transactions from a psql-observed COMMIT acknowledgement, record the separate post-ACK cut-lookup delay, and compare each actual display bag with the independent expected cut. Focused tests cover the direct-bag mismatch, timeout/marker paths, process cleanup after readiness failure, and application-directory cleanup after partial setup or close failure. These code changes do not recover the missing latency, and no fixture was run again.
 - Cleanup reconciliation found no owned Docker containers or networks and no remaining MS-151 PostgreSQL or application temp directories.
 - The frozen experiment was not retried after the deadline failure.
-- After the pilot, `python3 -B -m unittest discover -s scripts -p 'native_ms151_compare_tests.py'` passed 11 tests on candidate `e94b931`; Python syntax, `bash -n scripts/check-fast.sh`, and `git diff --check` passed. The pinned docs-link suite could not start because Lychee 0.24.2 is absent; the changed local report link was checked directly.
-- Fresh-context independent review covered the implementation at `c9b7f77` and the cleanup correction at `e94b931`. Review verified the direct-output exactness, failure-timing and client-ACK corrections, identified the partial-setup cleanup gap, and confirmed its fix; the final review delta had no new blocker. No fixture or full CI lane was run in review.
+- After the pilot, `python3 -B -m unittest discover -s scripts -p 'native_ms151_compare_tests.py'` passed 11 tests on candidate `e94b931`; Python syntax, `bash -n scripts/check-fast.sh`, and `git diff --check` passed. The pinned docs-link suite could not start locally because Lychee 0.24.2 was absent; hosted Fast checks later passed Markdown and local-link validation.
+- Fresh-context independent review covered exact PR head `fe215703a0594ca2fbaca75e00b805410685c167` against base `1afae6af71bf77df5114eac4c2473788f0e03dce`; it confirmed the direct-output exactness, failure-timing, client-ACK, gate and cleanup corrections. It noted the PostgreSQL binary/cache manifest gap and recommended merging as an incomplete harness implementation. The reviewer ran no fixtures.
 
 ## Acceptance matrix
 
 | Requirement | Status | Evidence |
 | --- | --- | --- |
 | Maintainer authorization and frozen planning | Complete | #861 approval; merged planning PR #862; `docs/planning/ms151.md` |
-| Reproducible harness, manifest and comparison command | Partial | Harness, focused checks and `manifest.json` exist; pilot failed |
+| Reproducible harness, manifest and comparison command | Partial | Harness and `manifest.json` exist; manifest lacks host PostgreSQL binary identities/cache state, and the pilot failed before a complete comparison |
 | Exact completed cuts against independent PostgreSQL oracle | Incomplete | No cut completed through the full read and oracle boundary |
 | All five configured native results | Not run | Arm B did not start |
 | Wrong, stale and partial negative controls | Complete for comparator | `manifest.json` records all three rejected controls |
@@ -55,9 +55,9 @@ Do not reuse either preserved output directory. The run evidence was copied from
 | Fixture custody and cleanup | Complete for attempted arm | `pilot-reconciliation.json` |
 | All failures and incomplete attempts preserved | Complete for this campaign | Launcher failure, manifest, campaign and attempt log are retained |
 | Comparative analysis and cost characterization | Not possible | No matched data; no economic claim made |
-| Fresh-context independent implementation review | Complete for the corrected candidate | Reviewed implementation at `c9b7f77` and cleanup correction at `e94b931`; no remaining code blocker |
-| Applicable CI on exact integration revision | Pending | No implementation PR or hosted workflow run yet; local docs-link suite was unavailable because Lychee 0.24.2 is absent |
-| Main integration and post-merge checks | Pending | Not performed |
+| Fresh-context independent implementation review | Complete | Exact PR head `fe215703a0594ca2fbaca75e00b805410685c167`; reviewer confirmed candidate fixes and recorded the remaining manifest gap |
+| Applicable CI on exact integration revision | Complete | Fast checks, selector, Rust advisories and formal proofs passed on `fe215703a0594ca2fbaca75e00b805410685c167` |
+| Main integration and post-merge checks | Complete | PR #866 merged at `60180ed88c5bc92c61384490f19b733e81b1e69e`; Fast checks, Rust advisories and formal verification passed on that main revision |
 | Formal maintainer acceptance | Not requested | Acceptance criteria are not met |
 
 ## Recommendation
