@@ -17,10 +17,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          fetch-depth: 2
+      - name: Classify the exact integration revision
+        if: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
+        id: scope
+        timeout-minutes: 1
+        run: |
+          mode="$(python3 -B scripts/select-fast.py)" || mode=full
+          case "$mode" in docs|full) ;; *) mode=full ;; esac
+          echo "Verification scope: $mode"
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
       - name: Install locked Quint
+        if: ${{ steps.scope.outputs.mode != 'docs' }}
         working-directory: models/g2
         run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Check induction, algebra, controls and replay fixtures
+        if: ${{ steps.scope.outputs.mode != 'docs' }}
         run: |
           export JAVA_HOME="$JAVA_HOME_21_X64"
           export PATH="$JAVA_HOME/bin:$PWD/models/g2/node_modules/.bin:$PATH"
