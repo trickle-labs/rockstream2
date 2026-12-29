@@ -547,6 +547,58 @@ def window_baseline(ask, previous, reuse):
     return previous if reuse else ask("stats")
 
 
+def list_balance(spans, proxy, phases):
+    """Compare independent owner and wire totals. Do not assign pages by proximity."""
+    reads = [row for row in proxy if row[2] == "LIST"]
+    cursor = owner = previous = sent = received = 0
+    rows = []
+    for phase, end, wire, _ in phases:
+        observed = wire.get("LIST", {})
+        stop = observed.get("requests", 0)
+        if end < previous or not cursor <= stop <= len(reads) or observed.get("incomplete", 0):
+            raise AssertionError("invalid LIST phase")
+        # The proxy appends the trace and increments wire counters under the
+        # same lock. Use that order even for requests tied on the clock.
+        start = cursor
+        request_bytes = response_bytes = crossings = 0
+        while cursor < stop:
+            begin, finish, _, _, status, incoming, outgoing = reads[cursor]
+            if not 0 <= begin <= finish <= end or status != 200:
+                raise AssertionError("invalid LIST completion")
+            request_bytes += incoming
+            response_bytes += outgoing
+            crossings += begin < previous
+            cursor += 1
+        sent += request_bytes
+        received += response_bytes
+        if (sent, received) != (observed.get("request_bytes", 0), observed.get("response_bytes", 0)):
+            raise AssertionError("LIST phase byte mismatch")
+        stages = dict.fromkeys(("admission", "retention", "collection", "inventory",
+                                "admin_collection", "stats"), 0)
+        partial = 0
+        while owner < len(spans) and spans[owner][2] <= end:
+            name, begin, _ = spans[owner]
+            if name in stages:
+                stages[name] += 1
+                partial += begin < previous
+            owner += 1
+        roots = stages["admission"] + stages["inventory"] + stages["stats"]
+        sweeps = stages["collection"] + stages["admin_collection"]
+        predicted = roots + 7 * sweeps
+        rows.append({"phase": phase, "completed_stages": stages, "crossing_stages": partial,
+                     "pages": stop - start, "crossing_pages": crossings,
+                     "request_bytes": request_bytes, "response_bytes": response_bytes,
+                     "single_page_model": predicted, "residual_pages": stop - start - predicted})
+        previous = end
+    if cursor != len(reads) or owner != len(spans):
+        raise AssertionError("unreconciled LIST profile")
+    return {"phases": rows,
+            "scope": "Ordered like phase_ends. Retention counts poll starts. Charge stages at completion. "
+                     "One root per admission, inventory or stats and seven prefixes per collection. "
+                     "Signed residuals include untraced work, extra pages, pressure during admission "
+                     "and phase splits. Even a zero residual does not establish caller identity."}
+
+
 def http_rates(wire, seconds, changes):
     result = {}
     for name, counts in wire.items():
@@ -889,6 +941,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
             "monotonic_clock": "CLOCK_MONOTONIC", "phase_ends": phases, "lifecycle_worker_proxy_http": cold_after["wire_operations"],
             "profile": profile_reads(windows, spans, bucket.read_trace, cold_after["wire_operations"])
             if profile else None,
+            **({"list_balance": list_balance(spans + process.spans, bucket.read_trace, phases)} if profile else {}),
             "final_window_elapsed_seconds": elapsed, "final_window_transactions_per_second": changes / elapsed,
             "maximum_offer_lateness_seconds": max(w["maximum_offer_lateness_seconds"] for w in windows),
             "event_latency_upper_seconds": {"p50": percentile(latencies, .5), "p99": percentile(latencies, .99),

@@ -275,3 +275,62 @@ fn delayed_pinned_reply_keeps_its_cut_after_pin_expiry() -> Outcome<()> {
     assert_eq!(output.join().unwrap(), expected);
     Ok(())
 }
+
+// Measure the pinned client's request sizes independently of the historical
+// LIST counts. Keep the endpoint local and retain no request contents.
+#[tokio::test]
+async fn ms106_list_prefix_bytes_and_continuation() -> Outcome<()> {
+    use futures_util::TryStreamExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let bucket = format!("native-{}", "a".repeat(32));
+    let store = crate::silo_store(listener.local_addr()?.port(), &bucket, 1)?;
+    let server = async {
+        let mut sizes = [0; 7];
+        for (index, size) in sizes.iter_mut().enumerate() {
+            let (mut socket, _) = listener.accept().await?;
+            let mut buf = [0; 4096];
+            while !buf[..*size].ends_with(b"\r\n\r\n") {
+                let n = socket.read(&mut buf[*size..]).await?;
+                assert!(n > 0, "incomplete or oversized LIST request");
+                *size += n;
+            }
+            let line = buf.split(|b| *b == b'\r').next().unwrap();
+            assert!(line.starts_with(b"GET /"));
+            let query = std::str::from_utf8(line)?;
+            assert!(query.contains("list-type=2"));
+            assert_eq!(query.contains("continuation-token=next"), index == 6);
+            let page = if index == 5 {
+                "<IsTruncated>true</IsTruncated><NextContinuationToken>next</NextContinuationToken>"
+            } else {
+                "<IsTruncated>false</IsTruncated>"
+            };
+            let body = format!("<ListBucketResult>{page}</ListBucketResult>");
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).await?;
+        }
+        Ok::<_, Box<dyn Error>>(sizes)
+    };
+    let client = async {
+        for dir in ["", "manifest", "wal", "compactions", "compacted", ""] {
+            let prefix = (!dir.is_empty()).then(|| format!("ms106-v1/{bucket}/{dir}").into());
+            assert!(store.list(prefix.as_ref()).try_next().await?.is_none());
+        }
+        Ok::<_, Box<dyn Error>>(())
+    };
+    let (sizes, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::try_join!(server, client)
+    })
+    .await??;
+    let [root, manifest, wal, compactions, sst, first, next] = sizes;
+    assert_eq!(first, root);
+    assert_eq!(next, first + "&continuation-token=next".len());
+    let extra = [manifest, wal, compactions, sst].map(|bytes| bytes - root);
+    assert_eq!(extra, [72, 67, 75, 73]);
+    println!("MS106 LIST request bytes {sizes:?}, prefix increments {extra:?}");
+    Ok(())
+}
