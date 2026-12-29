@@ -26,7 +26,10 @@ class SelectFast(unittest.TestCase):
         self.git('config', 'user.name', 'Fixture')
         self.docs = ['docs/adr/0004-arrangement-storage.md', 'docs/adr/README.md',
                      'docs/planning/implementation-plan.md', 'docs/planning/requirements.md']
-        for path in self.docs + ['README.md', 'Cargo.lock', 'scripts/check-fast.sh', 'fixtures/test.md']:
+        self.pr860 = ['docs/planning/implementation-plan.md', 'docs/planning/requirements.md',
+                      'docs/reference/native.md', 'evidence/ms149/README.md']
+        for path in set(self.docs + self.pr860 + ['README.md', 'Cargo.lock',
+                                                'scripts/check-fast.sh', 'fixtures/test.md']):
             self.write(path, 'base\n')
         self.git('add', '.')
         self.git('commit', '-qm', 'base')
@@ -63,6 +66,7 @@ class SelectFast(unittest.TestCase):
         env = self.merge()
         self.assertEqual(selector.select(env), 'docs')
         for change in ({'GITHUB_RUN_ATTEMPT': '2'}, {'GITHUB_EVENT_NAME': 'push'},
+                       {'GITHUB_EVENT_NAME': 'schedule'}, {'GITHUB_EVENT_NAME': 'workflow_dispatch'},
                        {'GITHUB_SHA': 'a' * 40}, {'GITHUB_EVENT_PATH': 'missing'}):
             self.assertEqual(selector.select(dict(env, **change)), 'full')
         event = Path(env['GITHUB_EVENT_PATH'])
@@ -70,6 +74,13 @@ class SelectFast(unittest.TestCase):
         payload['pull_request']['base']['sha'] = payload['pull_request']['head']['sha']
         event.write_text(json.dumps(payload))
         self.assertEqual(selector.select(env), 'full')
+
+    def test_pr_860_shape(self):
+        for path in self.pr860:
+            self.write(path, 'changed\n')
+        env = self.merge()
+        self.assertEqual(selector.select(env), 'docs')
+        self.assertEqual(selector.select(dict(env, GITHUB_RUN_ATTEMPT='2')), 'full')
 
     def test_mixed_code(self):
         self.write(self.docs[0], 'changed\n')
@@ -102,6 +113,23 @@ class SelectFast(unittest.TestCase):
         self.write('fixtures/test.md', 'changed\n')
         self.assertEqual(selector.select(self.merge()), 'full')
 
+    def test_expanded_allowlist_boundaries(self):
+        header = b':100644 100644 ' + b'a' * 40 + b' ' + b'b' * 40 + b' M\0'
+        for path in (b'docs/reference/sql-and-apis.md', b'evidence/ms148/README.md'):
+            with self.subTest(path=path):
+                self.assertTrue(selector.docs_only(header + path + b'\0'))
+        for path in (b'README.md', b'DEVELOPMENT.md', b'AGENTS.md',
+                     b'docs/design/agent-development.md', b'docs/reference/sub/a.md',
+                     b'evidence/ms110/storage/README.md', b'evidence/ms149/report.json',
+                     b'evidence/ms149/other.md', b'evidence/ms149/README.md.bak',
+                     b'models/g2/README.md', b'models/g2/lifecycle.qnt',
+                     b'.github/workflows/formal.yml', b'scripts/select-fast.py',
+                     b'tests/test_select_fast.py', b'crates/rock-cli/src/lib.rs',
+                     b'Cargo.lock', b'models/g2/package-lock.json'):
+            with self.subTest(path=path):
+                self.assertFalse(selector.docs_only(header + b'docs/reference/native.md\0'
+                                                    + header + path + b'\0'))
+
     def test_empty(self):
         self.assertEqual(selector.select(self.merge()), 'full')
 
@@ -116,7 +144,7 @@ class SelectFast(unittest.TestCase):
 
 if __name__ == '__main__':
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(SelectFast)
-    if suite.countTestCases() != 10:
-        raise SystemExit('expected exactly 10 selection regression tests')
+    if suite.countTestCases() != 12:
+        raise SystemExit('expected exactly 12 selection regression tests')
     result = unittest.TextTestRunner().run(suite)
     raise SystemExit(not result.wasSuccessful())

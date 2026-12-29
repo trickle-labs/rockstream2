@@ -6,7 +6,9 @@ import subprocess
 import sys
 
 SHA = re.compile(r'[0-9a-f]{40}')
-DOC = re.compile(rb'docs/(?:adr|planning)/[A-Za-z0-9_-]+\.md')
+# Only reviewed prose paths. Nested evidence may contain checksummed inputs.
+DOC = re.compile(rb'(?:docs/(?:adr|planning|reference)/[A-Za-z0-9_-]+|'
+                 rb'evidence/ms[0-9]+/README)\.md')
 MODIFIED = re.compile(rb':100644 100644 [0-9a-f]{40} [0-9a-f]{40} M')
 
 

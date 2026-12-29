@@ -1,8 +1,11 @@
 # G2 publication and join checks
 
 The [formal workflow](../../.github/workflows/formal.yml) runs the proof
-and fixture checks on every PR, push to main and manual dispatch. It runs
-in parallel with Fast, which exercises the Rust replay. The workflow uses a
+and fixture checks on full-scope PRs, pushes to main, manual dispatch and
+reruns. An initial PR attempt may omit them only under the reviewed
+[docs-only selector](../../DEVELOPMENT.md#4-ci-implementation).
+It runs in parallel with Fast, which exercises the Rust replay on full scope.
+The workflow uses a
 read-only token, locked npm dependencies with install scripts disabled and a
 checksum-pinned Apalache archive. It does not change branch protection.
 
