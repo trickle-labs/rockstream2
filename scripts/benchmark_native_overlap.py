@@ -104,19 +104,19 @@ def snapshot_phase(rate, offset_ms, wait_ms):
 def wait_for_publication(process, previous, poll_start, wait_ms):
     """One reader-side hint per poll. Always issue the ordinary snapshot afterwards."""
     if not wait_ms:
-        return "disabled"
+        return "disabled", previous
     with process.event_lock:
         if process.event_error:
             raise AssertionError(process.event_error[0])
         if process.latest_cut > previous:
-            return "ready"
+            return "ready", process.latest_cut
         remaining = poll_start + wait_ms / 1000 - monotonic_seconds()
         if remaining <= 0 or not process.event_lock.wait_for(
                 lambda: process.latest_cut > previous or process.event_error, remaining):
-            return "timeout"
+            return "timeout", previous
         if process.event_error:
             raise AssertionError(process.event_error[0])
-        return "woken"
+        return "woken", process.latest_cut
 
 
 def check_snapshot_lateness(target, now):
@@ -397,9 +397,13 @@ def polling_summary(baseline, oracle, events, schedule, responses, dispatches, o
     for i, (cut, wall, end, *_) in enumerate(responses):
         target, actual = schedule[i]
         start = round(actual * 1e9)
-        _, dispatch = dispatches[i]
+        _, dispatch, minimum_cut = dispatches[i]
         if not start <= dispatch <= end:
             raise AssertionError("invalid polling clocks")
+        # MS106_COMMIT follows publication. Include receipts racing with
+        # dispatch, but never require a trace that arrived during a pinned read.
+        if cut < minimum_cut or any(newer > cut and stamp < dispatch for newer, stamp in events):
+            raise AssertionError(f"stale snapshot at poll {i}: cut {cut}, dispatch {dispatch}")
         delayed += i > 0 and responses[i - 1][2] > round(target * 1e9)
         intervals["poll_to_dispatch"].append(dispatch - start)
         intervals["dispatch_to_completion"].append(end - dispatch)
@@ -422,7 +426,7 @@ def polling_summary(baseline, oracle, events, schedule, responses, dispatches, o
     return {"published": len(events), "matched": len(seen), "skipped_cut_ids": sorted(receipts.keys() - seen),
             "west_openings": openings, "missed_west_openings": openings - detected,
             "polls": len(responses), "prior_response_past_target": delayed,
-            "outcomes": {state: sum(outcome == state for outcome, _ in dispatches)
+            "outcomes": {state: sum(outcome == state for outcome, _, _ in dispatches)
                          for state in ("disabled", "ready", "woken", "timeout")},
             "intervals_ns": {name: summary(values) for name, values in intervals.items()}}
 
@@ -772,11 +776,12 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                         snapshot_schedule.append((next_read, actual_start))
                         next_read = first_read + len(snapshot_schedule) * read_period
                         last_cut = read_responses[-1][0] if read_responses else start
-                        outcome = wait_for_publication(process, last_cut, actual_start, snapshot_wait_ms)
+                        outcome, minimum_cut = wait_for_publication(
+                            process, last_cut, actual_start, snapshot_wait_ms)
                         values, orders, previous_stages = read_snapshot(ask, count, single)
                         response_mono, response_wall, response_bracket = clock_pair()
                         dispatch = previous_stages["commands_ns"][0][1]
-                        dispatches.append((outcome, dispatch))
+                        dispatches.append((outcome, dispatch, minimum_cut))
                         previous_stages["poll_outcome"] = outcome
                         previous_stages["poll_to_dispatch_ns"] = dispatch - round(actual_start * 1e9)
                         if profile:
@@ -1085,8 +1090,9 @@ if __name__ == "__main__":
                        f"At {args.snapshot_rate} snapshots/s, each issues five result reads; smaller arms repeat sales. "
                        "Snapshot targets start snapshot_offset_ms after the source target. Each poll must start "
                        "less than 100 ms late. The schedule and read_summary include any reader-side wait. "
-                       "poll_dispatches_ns records the wait outcome and first command start. Polling freshness "
-                       "uses first exact matches only. Equal rates may coalesce cuts. "
+                       "poll_dispatches_ns records the outcome, first command start and minimum cut from "
+                       "the previous snapshot or wake hint. Polling freshness uses first exact matches only. "
+                       "Equal rates may coalesce cuts. "
                       "Steady operations include continuous maintenance "
                        "and result reads. Admin phase includes maintenance. Cold recovery phase "
                        "includes one stats request. Counters cover complete "
