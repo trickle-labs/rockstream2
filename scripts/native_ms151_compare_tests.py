@@ -172,6 +172,16 @@ class Ms151ComparisonTests(unittest.TestCase):
 
 
 class Ms151OfflineDiagnosticTests(unittest.TestCase):
+    def setUp(self):
+        original_mkdtemp = tempfile.mkdtemp
+        def portable_mkdtemp(*args, **kwargs):
+            if kwargs.get("dir") == "/private/tmp":
+                kwargs["dir"] = None
+            return original_mkdtemp(*args, **kwargs)
+        patcher = patch.object(tempfile, "mkdtemp", side_effect=portable_mkdtemp)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_manifest_requires_exact_identities_and_unknown_cache(self):
         import hashlib
         import native_ms151_diagnostic as diagnostic
