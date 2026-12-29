@@ -55,7 +55,7 @@ def equal(actual, expected):
 
 
 @contextmanager
-def postgres(root, separate_admin=False, bounded=False, *, timestamps=False):
+def postgres(root, separate_admin=False, bounded=False, *, timestamps=False, on_failure=None):
     data = root / "pg"
     env = {"PATH": os.environ["PATH"], "LC_ALL": "C", "TZ": "UTC"}
     ctl = ["pg_ctl", "-D", data, "-w", "-t", "20", "-s"]
@@ -111,6 +111,10 @@ log_temp_files = -1
                            preexec_fn=bound_pg_file_size if bounded else None)
 
         yield sql, restart
+    except BaseException as error:
+        if on_failure is not None:
+            on_failure(error)
+        raise
     finally:
         if (data / "postmaster.pid").exists():
             subprocess.run([*ctl, "-m", "fast", "stop"], env=env, timeout=25, check=True,

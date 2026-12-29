@@ -1,0 +1,9 @@
+# MS-151 offline diagnostic handoff
+
+The frozen pilot remains inconclusive: its first direct PostgreSQL display missed the deadline, but its elapsed time was not retained and the cause is unknown. The [original pilot report and raw records](pilot-2026-12-29/REPORT.md) remain unchanged. This offline work has not started another MS-151 fixture or spent the single authorized diagnostic attempt. MS-151 remains unaccepted.
+
+[PR #869](https://github.com/trickle-labs/rockstream2/pull/869) tracks the diagnostic implementation, independent review, exact revisions and hosted CI. The prospective command, prerequisites and stop conditions are in the [MS-151 specification](../../docs/planning/ms151.md#offline-diagnostic-candidate). A future execution requires exact-candidate and build-provenance review and a successful prepared-host preflight. The preflight does not establish the state of the operating-system page cache, which is recorded as unknown. No prospective execution manifest or phase measurements exist yet.
+
+Offline checks on the candidate include the focused diagnostic suite with simulated clocks, clients and cleanup failures, the fast command-contract tests and mocked fixture lifecycle tests. Local documentation-link checks are blocked by the absence of pinned Lychee 0.24.2; provisioned hosted checks are required. The PR records the actual review, checks and any further changes. These checks cannot establish live timing, process attribution, host identity, cleanup or a cause for the historical deadline failure.
+
+The independent review of initial candidate `79ee4c97367002c15001e308d2a5b018247d58f7` found that deadline expiry could allow additional work and that setup failure could be obscured by cleanup failure. Follow-up changes require review and applicable CI on their actual integration revision. No comparative, economic or production-readiness conclusion follows from this offline work.

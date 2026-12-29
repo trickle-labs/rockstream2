@@ -120,6 +120,15 @@ class Ms151ComparisonTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "direct display cut 1"):
             verify_direct_display(Client(), 1)
 
+    def test_direct_client_retains_duplicate_rows(self):
+        client = DirectClient.__new__(DirectClient)
+        client.position = (1, 7)
+        client.trace = None
+        with patch.object(client, "_query", return_value=["North\x1f1\x1f10.00"] * 2):
+            self.assertEqual(client.bag("sales"), {("North", 1, "1000"): 2})
+        with self.assertRaisesRegex(AssertionError, "complete result differs"):
+            verify_direct_display(client, 0)
+
     def test_client_constructor_closes_process_when_readiness_fails(self):
         class Process:
             def __init__(self):
@@ -160,6 +169,425 @@ class Ms151ComparisonTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "close failed"):
                 close_app_resources(FailedSubscription(), app_dir)
             self.assertFalse(app_dir.exists())
+
+
+class Ms151OfflineDiagnosticTests(unittest.TestCase):
+    def setUp(self):
+        original_mkdtemp = tempfile.mkdtemp
+        def portable_mkdtemp(*args, **kwargs):
+            if kwargs.get("dir") == "/private/tmp":
+                kwargs["dir"] = None
+            return original_mkdtemp(*args, **kwargs)
+        patcher = patch.object(tempfile, "mkdtemp", side_effect=portable_mkdtemp)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_manifest_requires_exact_identities_and_unknown_cache(self):
+        import hashlib
+        import native_ms151_diagnostic as diagnostic
+
+        with tempfile.TemporaryDirectory() as scratch:
+            binary = Path(scratch) / "rockstream"
+            binary.write_bytes(b"cli")
+            binary.chmod(0o700)
+            sha = hashlib.sha256(b"cli").hexdigest()
+            identity = {name: {"path": "/p/" + name, "version": "18.7", "sha256": "a" * 64}
+                        for name in ("psql", "initdb", "pg_ctl", "postgres")}
+            with patch.object(diagnostic.ms.replacement, "source_pin", return_value=("b" * 40, "c" * 64)), \
+                 patch.object(diagnostic, "postgres_identities", return_value=identity):
+                manifest = diagnostic.manifest(binary, "b" * 40, "c" * 64, sha)
+                self.assertEqual(manifest["cache"]["os_cache_state"], "unknown")
+                for revision, tree, cli in (("", "c" * 64, sha), ("b" * 40, "", sha),
+                                            ("b" * 40, "c" * 64, "0" * 64)):
+                    with self.assertRaises(AssertionError):
+                        diagnostic.manifest(binary, revision, tree, cli)
+
+    def test_postgres_executable_identities_reject_missing_and_wrong_versions(self):
+        from types import SimpleNamespace
+        import native_ms151_diagnostic as diagnostic
+        with tempfile.TemporaryDirectory() as scratch:
+            paths = {}
+            for name in ("psql", "initdb", "pg_ctl", "postgres"):
+                executable = Path(scratch) / name
+                executable.write_bytes(name.encode())
+                executable.chmod(0o700)
+                paths[name] = str(executable)
+            with patch.object(diagnostic.shutil, "which", side_effect=lambda name: paths.get(name)), \
+                 patch.object(diagnostic.subprocess, "run", return_value=SimpleNamespace(stdout="PostgreSQL 18.7\n")):
+                actual = diagnostic.postgres_identities()
+                self.assertEqual(set(actual), set(paths))
+                self.assertTrue(all(len(item["sha256"]) == 64 for item in actual.values()))
+            with patch.object(diagnostic.shutil, "which", return_value=None):
+                with self.assertRaisesRegex(AssertionError, "missing PostgreSQL executable"):
+                    diagnostic.postgres_identities()
+            with patch.object(diagnostic.shutil, "which", side_effect=lambda name: paths.get(name)), \
+                 patch.object(diagnostic.subprocess, "run", return_value=SimpleNamespace(stdout="PostgreSQL 18.6\n")):
+                with self.assertRaisesRegex(AssertionError, "18.7 required"):
+                    diagnostic.postgres_identities()
+
+    def test_preflight_failure_cannot_create_fixture(self):
+        from contextlib import nullcontext
+        import native_ms151_diagnostic as diagnostic
+
+        with tempfile.TemporaryDirectory() as scratch, \
+             patch.object(diagnostic, "manifest", return_value={}), \
+             patch.object(diagnostic.ms, "lock_fixture", return_value=nullcontext()), \
+             patch.object(diagnostic.ms, "local_endpoint", return_value=nullcontext()), \
+             patch.object(diagnostic, "preflight", side_effect=RuntimeError("preflight refused")), \
+             patch.object(diagnostic.ms.BASE, "postgres") as postgres, \
+             redirect_stdout(io.StringIO()) as output:
+            with self.assertRaisesRegex(RuntimeError, "preflight refused"):
+                diagnostic.diagnostic(Path("unused"), "", "", "", Path(scratch))
+        postgres.assert_not_called()
+        self.assertIn('"event": "first_failure"', output.getvalue())
+
+    def test_fresh_output_is_never_overwritten(self):
+        import native_ms151_diagnostic as diagnostic
+        with tempfile.TemporaryDirectory() as scratch:
+            output = Path(scratch) / "evidence"
+            output.mkdir()
+            (output / "existing").write_text("preserve")
+            with self.assertRaises(FileExistsError):
+                diagnostic.main(["unused", "--output", str(output), "--source-revision", "x",
+                                 "--source-tree-sha256", "x", "--binary-sha256", "x"])
+            self.assertEqual((output / "existing").read_text(), "preserve")
+
+    def test_trace_records_partial_failure_and_deadline_overrun(self):
+        import json
+        import native_ms151_diagnostic as diagnostic
+        trace = diagnostic.Trace()
+        output = io.StringIO()
+        with patch.object(diagnostic.time, "monotonic_ns", side_effect=iter(range(10, 60))), \
+             patch.object(diagnostic.signal, "setitimer"), redirect_stdout(output):
+            trace.mark("seed_ack", 1)
+            with self.assertRaisesRegex(ValueError, "failed"):
+                with trace.phase("query"):
+                    raise ValueError("failed")
+            trace.failure(ValueError("failed"))
+        events = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual([event.get("phase") for event in events[:3]],
+                         ["seed_ack", "query_start", "query_end"])
+        self.assertGreater(events[-1]["ack_to_failure_ns"], 0)
+        self.assertEqual(events[-1]["overrun_at_failure_ns"], 0)
+        second = diagnostic.Trace()
+        second.marks["seed_ack"] = 1
+        with patch.object(diagnostic.time, "monotonic_ns", return_value=3_000_000_001), \
+             redirect_stdout(output):
+            second.failure(TimeoutError("deadline"))
+        self.assertIn('"overrun_at_failure_ns": 1000000000', output.getvalue())
+
+    def test_direct_result_preserves_duplicate_multiplicity(self):
+        from native_ms151_compare import bag_rows
+        self.assertEqual(bag_rows({("North", 1, "1000"): 2}),
+                         [["North", 1, "1000"], ["North", 1, "1000"]])
+
+    def test_seed_only_flow_and_cleanup_on_failure(self):
+        from contextlib import ExitStack, contextmanager, nullcontext
+        import itertools
+        import json
+        import native_ms151_diagnostic as diagnostic
+
+        for mode in ("success", "read_failure", "late_wrong", "expired_before_read"):
+            fail = mode == "read_failure"
+            calls = []
+            class Clock:
+                value = 1
+                def __call__(self):
+                    self.value += 1_000_000
+                    return self.value
+            clock = Clock()
+
+            @contextmanager
+            def postgres(*args, **kwargs):
+                calls.append("fixture")
+                root = args[0]
+                (root / "pg").mkdir()
+                (root / "pg" / "postmaster.pid").write_text("12345\n")
+                try:
+                    yield lambda statement: "0", None
+                finally:
+                    (root / "pg" / "postmaster.pid").unlink()
+                    calls.append("postgres_cleanup")
+
+            def seed(sql, cohort, root, trace):
+                self.assertEqual(cohort, "small")
+                trace.mark("seed_begin")
+                trace.mark("seed_ack")
+                if mode == "expired_before_read":
+                    clock.value += 3_000_000_000
+                trace.mark("cut_resolved")
+                return {"cut": 7, "commit_ack_ns": trace.marks["seed_ack"]}
+
+            class Client:
+                process = type("Process", (), {"pid": 1})()
+                last_bag = {("North", 1, "1001" if mode == "late_wrong" else "1000"): 1}
+                def __init__(self, root, trace):
+                    trace.mark("client_launch")
+                    trace.mark("client_ready")
+                def close(self):
+                    calls.append("client_cleanup")
+
+            def display(*args):
+                calls.append("display")
+                if fail:
+                    raise RuntimeError("read failed")
+                if mode == "late_wrong":
+                    clock.value += 3_000_000_000
+                return "display"
+
+            with tempfile.TemporaryDirectory() as scratch, ExitStack() as stack:
+                patches = [
+                    patch.object(diagnostic, "manifest", return_value={"postgres_executables": {"postgres": {}}}),
+                    patch.object(diagnostic, "preflight"),
+                    patch.object(diagnostic, "postgres_identities", return_value={"postgres": {}}),
+                    patch.object(diagnostic, "verify_server_executable"),
+                    patch.object(diagnostic, "process_exists", return_value=False),
+                    patch.object(diagnostic.ms, "lock_fixture", return_value=nullcontext()),
+                    patch.object(diagnostic.ms, "local_endpoint", return_value=nullcontext()),
+                    patch.object(diagnostic.ms, "ids", return_value=[]),
+                    patch.object(diagnostic.ms.BASE, "postgres", side_effect=postgres),
+                    patch.object(diagnostic.ms, "seed_and_history", side_effect=seed),
+                    patch.object(diagnostic.ms, "pg_snapshot", return_value={"track_commit_timestamp": "on"}),
+                    patch.object(diagnostic.ms, "DirectClient", Client),
+                    patch.object(diagnostic.ms, "process_sample", return_value={"postgres_processes": [{"pid": 1}], "worker": {"pid": 1}}),
+                    patch.object(diagnostic.ms, "display", side_effect=display),
+                    patch.object(diagnostic.ms, "row_values", return_value=list(HARDCODED_ROWS[0].values())),
+                    patch.object(diagnostic.ms, "native_arm", side_effect=AssertionError("campaign expansion")),
+                    patch.object(diagnostic.ms, "fairness_control", side_effect=AssertionError("campaign expansion")),
+                    patch.object(diagnostic.time, "monotonic_ns", side_effect=clock),
+                    patch.object(diagnostic.signal, "setitimer"),
+                ]
+                for item in patches:
+                    stack.enter_context(item)
+                output = stack.enter_context(redirect_stdout(io.StringIO()))
+                if fail:
+                    with self.assertRaisesRegex(RuntimeError, "read failed"):
+                        diagnostic.diagnostic(Path("unused"), "", "", "", Path(scratch))
+                elif mode in ("late_wrong", "expired_before_read"):
+                    expected_error = AssertionError if mode == "late_wrong" else TimeoutError
+                    with self.assertRaisesRegex(expected_error, "two-second deadline"):
+                        diagnostic.diagnostic(Path("unused"), "", "", "", Path(scratch))
+                else:
+                    result = diagnostic.diagnostic(Path("unused"), "", "", "", Path(scratch))
+                    self.assertEqual(result["completed_reads"], 1)
+                events = [json.loads(line) for line in output.getvalue().splitlines()]
+                phases = [event.get("phase") for event in events if event["event"] == "phase"]
+                if mode == "expired_before_read":
+                    self.assertNotIn("display_start", phases)
+                    self.assertNotIn("postgres_observation_start", phases)
+                else:
+                    self.assertLess(phases.index("seed_ack"), phases.index("display_start"))
+                self.assertIn("fixture_reconciled", phases)
+                if mode != "success":
+                    self.assertEqual(sum(event["event"] == "first_failure" for event in events), 1)
+                    self.assertNotIn("independent_oracle_start", phases)
+                    if mode == "late_wrong":
+                        self.assertNotIn("expected_result_start", phases)
+                        read = next(event for event in events if event["event"] == "first_read")
+                        self.assertGreater(read["deadline_overrun_ns"], 0)
+                else:
+                    self.assertIn("independent_oracle_end", phases)
+            if mode == "expired_before_read":
+                self.assertEqual(calls, ["fixture", "postgres_cleanup"])
+            else:
+                self.assertEqual(calls, ["fixture", "display", "client_cleanup", "postgres_cleanup"])
+
+    def test_telemetry_errors_cannot_skip_postgres_teardown(self):
+        from contextlib import contextmanager
+        import native_ms151_diagnostic as diagnostic
+
+        for failure_phase in ("fixture_initialization_end", "postgres_cleanup_start"):
+            stopped = []
+            class BrokenTrace:
+                def mark(self, phase):
+                    if phase == failure_phase:
+                        raise RuntimeError("trace failed")
+                def failure(self, error):
+                    pass
+                def disarm(self):
+                    pass
+            @contextmanager
+            def postgres(root, **kwargs):
+                (root / "pg").mkdir()
+                (root / "pg" / "postmaster.pid").write_text("12345\n")
+                try:
+                    yield None, None
+                finally:
+                    stopped.append(True)
+            with tempfile.TemporaryDirectory() as scratch, \
+                 patch.object(diagnostic.ms.BASE, "postgres", side_effect=postgres):
+                state = {}
+                with self.assertRaisesRegex(RuntimeError, "trace failed"):
+                    with diagnostic.postgres_fixture(BrokenTrace(), scratch, state):
+                        pass
+            self.assertTrue(stopped)
+            self.assertTrue(state["stopped"])
+
+    def test_readiness_failure_precedes_client_cleanup_failure(self):
+        import json
+        import native_ms151_diagnostic as diagnostic
+        trace = diagnostic.Trace()
+        output = io.StringIO()
+        with patch.object(diagnostic.ms.subprocess, "Popen", return_value=object()), \
+             patch.object(DirectClient, "_query", side_effect=TimeoutError("deadline first")), \
+             patch.object(DirectClient, "close", side_effect=RuntimeError("cleanup second")), \
+             redirect_stdout(output):
+            with self.assertRaisesRegex(RuntimeError, "cleanup second"):
+                DirectClient(Path("/private/tmp"), trace)
+        events = [json.loads(line) for line in output.getvalue().splitlines()]
+        first = next(event for event in events if event["event"] == "first_failure")
+        cleanup = next(event for event in events if event["event"] == "client_cleanup_failure")
+        self.assertEqual(first["error"], "deadline first")
+        self.assertEqual(cleanup["error"], "cleanup second")
+
+    def test_source_failure_precedes_client_cleanup_failure(self):
+        import json
+        import native_ms151_diagnostic as diagnostic
+        class Process:
+            stdin = io.StringIO()
+            stdout = io.StringIO()
+            def poll(self):
+                return None
+            def kill(self):
+                raise RuntimeError("kill second")
+        trace = diagnostic.Trace()
+        output = io.StringIO()
+        with patch.object(diagnostic.ms.subprocess, "Popen", return_value=Process()), \
+             patch.object(diagnostic.ms.BASE, "line", side_effect=TimeoutError("timeout first")), \
+             redirect_stdout(output):
+            with self.assertRaisesRegex(RuntimeError, "kill second"):
+                diagnostic.ms.source_commit_ack(None, Path("/private/tmp"), "", trace)
+        events = [json.loads(line) for line in output.getvalue().splitlines()]
+        first = next(event for event in events if event["event"] == "first_failure")
+        cleanup = next(event for event in events if event["event"] == "source_client_cleanup_failure")
+        self.assertEqual(first["error"], "timeout first")
+        self.assertEqual(cleanup["error"], "kill second")
+
+    def test_blocking_client_timeout_disarms_before_cleanup(self):
+        class Output:
+            def readline(self, size):
+                raise TimeoutError("deadline during read")
+        class Process:
+            stdin = io.StringIO()
+            stdout = Output()
+            def poll(self):
+                return None
+        class Trace:
+            disarmed = False
+            def mark(self, name):
+                pass
+            def disarm(self):
+                self.disarmed = True
+        client = DirectClient.__new__(DirectClient)
+        client.process = Process()
+        client.trace = Trace()
+        with self.assertRaisesRegex(TimeoutError, "deadline during read"):
+            client._query("select", "__MS151_RESULT_END__")
+        self.assertTrue(client.trace.disarmed)
+
+    def test_setup_failure_is_recorded_before_cleanup_failure(self):
+        import native_ms151_diagnostic as diagnostic
+        events = []
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            def run(args, **kwargs):
+                if args[0] == "initdb":
+                    (root / "pg").mkdir()
+                    (root / "pg" / "postgresql.conf").write_text("")
+                elif args[0] == "pg_ctl" and args[-1] == "start":
+                    (root / "pg" / "postmaster.pid").write_text("12345\n")
+                elif args[0] == "psql":
+                    raise RuntimeError("first setup failure")
+                elif args[0] == "pg_ctl" and args[-1] == "stop":
+                    events.append("cleanup")
+                    raise RuntimeError("cleanup failure")
+            with patch.object(diagnostic.ms.BASE.subprocess, "run", side_effect=run):
+                with self.assertRaisesRegex(RuntimeError, "cleanup failure"):
+                    with diagnostic.ms.BASE.postgres(root, on_failure=lambda error: events.append(str(error))):
+                        self.fail("setup must fail")
+        self.assertEqual(events, ["first setup failure", "cleanup"])
+
+    def test_deadline_timer_is_armed_and_cancelled(self):
+        import native_ms151_diagnostic as diagnostic
+        trace = diagnostic.Trace()
+        with patch.object(diagnostic.signal, "setitimer") as timer, \
+             patch.object(diagnostic.time, "monotonic_ns", return_value=100), \
+             redirect_stdout(io.StringIO()):
+            trace.mark("seed_ack", 100)
+            trace.disarm()
+        self.assertEqual(timer.call_args_list[0].args, (diagnostic.signal.ITIMER_REAL, 2.0))
+        self.assertEqual(timer.call_args_list[1].args, (diagnostic.signal.ITIMER_REAL, 0))
+
+    def test_unresolved_client_prevents_fixture_removal(self):
+        import shutil
+        import native_ms151_diagnostic as diagnostic
+        class Client:
+            pid = 12345
+            def __init__(self, unknown):
+                self.unknown = unknown
+            def poll(self):
+                if self.unknown:
+                    raise OSError("cannot inspect client")
+                return None
+        for unknown in (False, True):
+            root = None
+            try:
+                with self.assertRaisesRegex(RuntimeError, "12345"):
+                    with diagnostic.fixture_directory({"stopped": True}, [Client(unknown)]) as scratch:
+                        root = Path(scratch)
+                self.assertTrue(root.exists())
+            finally:
+                if root is not None:
+                    shutil.rmtree(root)
+
+    def test_interrupted_sql_retains_uncertain_process_custody(self):
+        import shutil
+        import native_ms151_diagnostic as diagnostic
+        trace = diagnostic.Trace()
+        def interrupted(statement):
+            raise TimeoutError("observer interrupted")
+        with self.assertRaisesRegex(TimeoutError, "observer interrupted"):
+            diagnostic.guarded_sql(interrupted, trace)("query")
+        self.assertTrue(trace.launch_uncertain)
+        root = None
+        try:
+            with self.assertRaisesRegex(RuntimeError, "launch uncertain=True"):
+                with diagnostic.fixture_directory({"trace": trace}) as scratch:
+                    root = Path(scratch)
+        finally:
+            if root is not None:
+                shutil.rmtree(root)
+        self.assertEqual(diagnostic.guarded_sql(lambda statement: "ok", trace)("query"), "ok")
+        self.assertFalse(trace.launch_uncertain)
+
+    def test_interrupted_client_launch_retains_fixture(self):
+        import shutil
+        import native_ms151_diagnostic as diagnostic
+        trace = diagnostic.Trace()
+        trace.launch_uncertain = True
+        root = None
+        try:
+            with self.assertRaisesRegex(RuntimeError, "launch uncertain=True"):
+                with diagnostic.fixture_directory({"trace": trace}) as scratch:
+                    root = Path(scratch)
+            self.assertTrue(root.exists())
+        finally:
+            if root is not None:
+                shutil.rmtree(root)
+
+    def test_uncertain_cleanup_retains_fixture(self):
+        import shutil
+        import native_ms151_diagnostic as diagnostic
+        state = {"attempted": True, "stopped": False}
+        root = None
+        try:
+            with self.assertRaisesRegex(RuntimeError, "fixture retained"):
+                with diagnostic.fixture_directory(state) as scratch:
+                    root = Path(scratch)
+            self.assertTrue(root.exists())
+        finally:
+            if root is not None:
+                shutil.rmtree(root)
 
 
 if __name__ == "__main__":
