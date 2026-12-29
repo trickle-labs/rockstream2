@@ -14,7 +14,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from types import SimpleNamespace
 
 sys.dont_write_bytecode = True
 
@@ -22,7 +21,7 @@ from benchmark_native_overlap import RESULTS, expected_snapshot, source_commit
 from native_lifecycle_fixture import DEFAULT_DAEMON, PG_SETTINGS, fixture, ids, local_endpoint, lock_fixture, replacement
 from native_ms140_faults import Subscription
 from native_ms147_diagnostic import estimate_canonical_source_bytes, seed_unmatched_customers_sql
-from native_ms149_dashboard import CLEANUP_SQL, Dashboard, SEED, TRANSACTIONS, commit_mono_ns, q4_check, verify_application_state, wire_totals
+from native_ms149_dashboard import CLEANUP_SQL, Dashboard, SEED, TRANSACTIONS, q4_check, verify_application_state, wire_totals
 from native_ms145_diagnostic import Q4_SQL
 
 
@@ -113,16 +112,77 @@ def self_check():
     return {"positive_exact_cut": True, "rejected": rejected}
 
 
-def seed_and_history(sql, cohort):
-    cleanup_cut, cleanup_xid = source_commit(sql, CLEANUP_SQL)
-    commit_ack_ns, clock_bracket_ns = commit_mono_ns(SimpleNamespace(sql=sql), cleanup_xid)
+def marker_value(line, marker):
+    prefix = f"__MS151_{marker}__"
+    if line == prefix:
+        return ""
+    if not line.startswith(prefix + " "):
+        raise RuntimeError(f"expected {prefix} marker, got {line[:128]!r}")
+    return line[len(prefix) + 1:]
+
+
+def source_commit_ack(sql, root, dml):
+    env = {"PATH": os.environ["PATH"], "LC_ALL": "C", "TZ": "UTC",
+           "PGOPTIONS": "-c statement_timeout=10s"}
+    process = subprocess.Popen(
+        ["psql", "-XqAtw", "-v", "ON_ERROR_STOP=1", "-h", str(root), "-p", "5432",
+         "-U", "postgres", "-d", "postgres"],
+        cwd="/private/tmp", env=env, text=True, stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=1, start_new_session=True,
+    )
+    start_lsn = xid = None
+    begin_ns = ack_ns = None
+    try:
+        process.stdin.write("SELECT pg_current_wal_insert_lsn()::text AS start \\gset\n"
+                            "\\echo __MS151_START__ :start\n")
+        process.stdin.flush()
+        start_lsn = marker_value(BASE.line(process.stdout), "START")
+        begin_ns = time.monotonic_ns()
+        process.stdin.write("BEGIN;\n\\echo __MS151_BEGIN__\n")
+        process.stdin.flush()
+        marker_value(BASE.line(process.stdout), "BEGIN")
+        process.stdin.write("SELECT pg_current_xact_id()::text AS tx \\gset\n"
+                            "\\echo __MS151_XID__ :tx\n")
+        process.stdin.flush()
+        xid = marker_value(BASE.line(process.stdout), "XID")
+        process.stdin.write(dml + "\nCOMMIT;\n\\echo __MS151_ACK__\n")
+        process.stdin.flush()
+        marker_value(BASE.line(process.stdout), "ACK")
+        ack_ns = time.monotonic_ns()
+        print(json.dumps({"event": "source_commit_ack", "xid": xid, "begin_ns": begin_ns,
+                          "commit_ack_ns": ack_ns, "source_transaction_ns": ack_ns - begin_ns}), flush=True)
+        process.stdin.write("\\q\n")
+        process.stdin.flush()
+        process.wait(timeout=5)
+        if process.returncode != 0:
+            raise RuntimeError("source PostgreSQL client failed: " + process.stderr.read(512))
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+    if not start_lsn or not xid or begin_ns is None or ack_ns is None:
+        raise RuntimeError("source PostgreSQL client missed a commit marker")
+    cut = sql(f"""
+        SELECT (end_lsn - '0/0')::text FROM pg_get_wal_records_info(
+          '{start_lsn}', pg_current_wal_flush_lsn())
+        WHERE xid='{xid}' AND resource_manager='Transaction' AND record_type='COMMIT'
+    """)
+    cut_resolved_ns = time.monotonic_ns()
+    if not cut.isdigit() or not xid.isdigit():
+        raise RuntimeError("source commit WAL record was not identified")
+    print(json.dumps({"event": "source_cut_resolved", "cut": int(cut), "xid": int(xid),
+                      "ack_to_cut_resolution_ns": cut_resolved_ns - ack_ns}), flush=True)
+    return int(cut), int(xid), begin_ns, ack_ns, cut_resolved_ns
+
+
+def seed_and_history(sql, cohort, root):
+    cleanup_cut, cleanup_xid, begin_ns, commit_ack_ns, cut_resolved_ns = source_commit_ack(sql, root, CLEANUP_SQL)
     cut, xid = cleanup_cut, cleanup_xid
     if cohort == "large":
         statement = seed_unmatched_customers_sql(EXTRA_CUSTOMERS)
         require(statement.count("West-CH-Region-Unmatched-") == EXTRA_CUSTOMERS,
                 "large cohort customer count")
-        cut, xid = source_commit(sql, statement)
-        commit_ack_ns, clock_bracket_ns = commit_mono_ns(SimpleNamespace(sql=sql), xid)
+        cut, xid, begin_ns, commit_ack_ns, cut_resolved_ns = source_commit_ack(sql, root, statement)
     elif cohort != "small":
         raise ValueError("invalid cohort")
     current = replacement.images(sql)
@@ -135,8 +195,8 @@ def seed_and_history(sql, cohort):
             "existing source admission limits")
     estimate = estimate_canonical_source_bytes(EXTRA_CUSTOMERS if cohort == "large" else 0)
     require(estimate <= MAX_CANONICAL_BYTES, "existing canonical source byte limit")
-    return {"cut": cut, "xid": xid, "commit_ack_ns": commit_ack_ns,
-            "clock_bracket_ns": clock_bracket_ns,
+    return {"cut": cut, "xid": xid, "begin_ns": begin_ns, "commit_ack_ns": commit_ack_ns,
+            "cut_resolution_seconds": (cut_resolved_ns - commit_ack_ns) / 1e9,
             "cleanup_cut": cleanup_cut, "cleanup_xid": cleanup_xid,
             "counts": counts, "canonical_source_bytes_upper_bound": estimate}
 
@@ -243,6 +303,17 @@ def display(dashboard, client, position):
     return dashboard.commit(client)
 
 
+def bag_rows(bag):
+    return [list(row) for row in sorted(bag)]
+
+
+def verify_direct_display(client, cut_index):
+    if client.last_bag is None:
+        raise AssertionError("direct display did not retain the fetched Sales bag")
+    assert_rows(bag_rows(client.last_bag), HARDCODED_ROWS[cut_index]["sales"],
+                f"direct display cut {cut_index}")
+
+
 class DirectClient:
     """One persistent psql connection; every bag read fetches the full direct query result."""
 
@@ -256,6 +327,7 @@ class DirectClient:
         )
         self.position = None
         self.cursor = "direct-postgresql-session"
+        self.last_bag = None
         self._query("SET statement_timeout='10s'; SELECT '__MS151_READY__';", "__MS151_READY__")
 
     def _query(self, statement, marker):
@@ -285,6 +357,7 @@ class DirectClient:
             if cents != cents.to_integral_value():
                 raise AssertionError("direct query returned fractional cents")
             bag[(region, int(count), str(int(cents)))] = 1
+        self.last_bag = bag
         return bag
 
     def close(self):
@@ -316,7 +389,10 @@ def unit_without_oracle(sub, ask, sequence, cut, xid, snapshot=False, deadline_n
         polls += 1
         if frame == {"status": "current"}:
             if time.monotonic_ns() >= deadline_ns:
-                raise TimeoutError("native delivery did not reach the requested cut within two seconds")
+                elapsed_ns = time.monotonic_ns() - started
+                print(json.dumps({"event": "delivery_timeout", "sequence": sequence, "cut": cut,
+                                  "pull_requests": polls, "elapsed_ns": elapsed_ns}), flush=True)
+                raise TimeoutError(f"native delivery missed the two-second deadline; elapsed_ns={elapsed_ns}")
             time.sleep(0.002)
             continue
         if (type(frame) is not dict or "error" in frame
@@ -360,10 +436,12 @@ def read_window(demand, ack_ns, dashboard, client, position):
             "duration_ns": finished - started,
             "display_sha256": hashlib.sha256(rendered.encode()).hexdigest(),
             "display": rendered,
+            "sales_rows": bag_rows(client.last_bag),
             "complete": True,
         }
         samples.append(sample)
         print(json.dumps({"event": "read", **sample}), flush=True)
+        verify_direct_display(client, position[0] - 1)
         if index == 1 and finished - ack_ns > FIRST_DISPLAY_DEADLINE_NS:
             raise TimeoutError("first PostgreSQL display exceeded two-second deadline")
     wait_until(ack_ns + READ_WINDOW_NS)
@@ -379,7 +457,7 @@ def direct_arm(arm_id, cohort, demand, binary):
         with temporary as scratch:
             postgres = TimedContext(BASE.postgres(Path(scratch), bounded=True, timestamps=True))
             with postgres as (sql, _restart):
-                source = seed_and_history(sql, cohort)
+                source = seed_and_history(sql, cohort, scratch)
                 setup_done = time.monotonic_ns()
                 snapshot_before = pg_snapshot(sql, scratch, include_plans=True)
                 launch_ns = time.monotonic_ns()
@@ -393,16 +471,18 @@ def direct_arm(arm_id, cohort, demand, binary):
                     first_start = time.monotonic_ns()
                     initial_display = display(dashboard, client, position)
                     first_display_ns = time.monotonic_ns()
-                    require(first_display_ns - initial_ack_ns <= FIRST_DISPLAY_DEADLINE_NS,
-                            "first direct PostgreSQL display exceeded two-second deadline")
                     initial_reads = [{
                         "read": 1, "scheduled_offset_ns": 0,
                         "actual_start_offset_ns": first_start - initial_ack_ns,
                         "schedule_lateness_ns": 0,
                         "duration_ns": first_display_ns - first_start,
                         "display_sha256": hashlib.sha256(initial_display.encode()).hexdigest(),
-                        "display": initial_display, "complete": True,
+                        "display": initial_display, "sales_rows": bag_rows(client.last_bag), "complete": True,
                     }]
+                    print(json.dumps({"event": "read", "cut": source["cut"], **initial_reads[0]}), flush=True)
+                    verify_direct_display(client, 0)
+                    require(first_display_ns - initial_ack_ns <= FIRST_DISPLAY_DEADLINE_NS,
+                            f"first direct PostgreSQL display exceeded two-second deadline; elapsed_ns={first_display_ns - initial_ack_ns}")
                     if demand == 8:
                         for index, offset in enumerate(READ_OFFSETS_NS, start=2):
                             target = initial_ack_ns + offset
@@ -410,17 +490,23 @@ def direct_arm(arm_id, cohort, demand, binary):
                             read_start = time.monotonic_ns()
                             rendered = display(dashboard, client, position)
                             read_end = time.monotonic_ns()
-                            initial_reads.append({
+                            sample = {
                                 "read": index, "scheduled_offset_ns": offset,
                                 "actual_start_offset_ns": read_start - initial_ack_ns,
                                 "schedule_lateness_ns": max(0, read_start - target),
                                 "duration_ns": read_end - read_start,
                                 "display_sha256": hashlib.sha256(rendered.encode()).hexdigest(),
-                                "display": rendered, "complete": True,
-                            })
+                                "display": rendered, "sales_rows": bag_rows(client.last_bag), "complete": True,
+                            }
+                            initial_reads.append(sample)
+                            print(json.dumps({"event": "read", "cut": source["cut"], **sample}), flush=True)
+                            verify_direct_display(client, 0)
                     wait_until(initial_ack_ns + READ_WINDOW_NS)
                     process_samples["after_seed"] = process_sample(process_run)
-                    verify_hardcoded(row_values(sql), 0, cohort)
+                    seed_oracle = row_values(sql)
+                    verify_hardcoded(seed_oracle, 0, cohort)
+                    for sample in initial_reads:
+                        assert_rows(sample["sales_rows"], seed_oracle[0], "direct seed display versus PostgreSQL oracle")
                     after_seed = pg_snapshot(sql, scratch)
                     tx = []
                     offer_origin = initial_ack_ns + TX_SPACING_NS
@@ -431,22 +517,27 @@ def direct_arm(arm_id, cohort, demand, binary):
                             target_offer = max(target_offer, previous_offer_ns + TX_SPACING_NS)
                         wait_until(target_offer)
                         offer_ns = time.monotonic_ns()
-                        cut, xid = source_commit(sql, statement)
-                        commit_ack_ns, clock_bracket_ns = commit_mono_ns(SimpleNamespace(sql=sql), xid)
+                        cut, xid, begin_ns, commit_ack_ns, cut_resolved_ns = \
+                            source_commit_ack(sql, scratch, statement)
                         position = (step + 1, cut)
                         reads = read_window(demand, commit_ack_ns, dashboard, client, position)
                         require(reads[0]["actual_start_offset_ns"] + reads[0]["duration_ns"] <= FIRST_DISPLAY_DEADLINE_NS,
                                 "first direct PostgreSQL display exceeded two-second deadline")
-                        verify_hardcoded(row_values(sql), step, cohort)
+                        oracle_rows = row_values(sql)
+                        verify_hardcoded(oracle_rows, step, cohort)
+                        for sample in reads:
+                            assert_rows(sample["sales_rows"], oracle_rows[0],
+                                        f"direct cut {step} display versus PostgreSQL oracle")
                         previous_offer_ns = offer_ns
                         process_samples[f"after_cut_{step}"] = process_sample(process_run)
                         tx.append({
                             "step": step, "cut": cut, "xid": xid,
                             "offer_target_ns": target_offer, "offer_ns": offer_ns,
                             "offer_lateness_ns": max(0, offer_ns - target_offer),
-                            "source_offer_to_commit_seconds": (commit_ack_ns - offer_ns) / 1e9,
+                            "source_offer_to_begin_seconds": (begin_ns - offer_ns) / 1e9,
+                            "source_transaction_seconds": (commit_ack_ns - begin_ns) / 1e9,
+                            "source_ack_to_cut_resolution_seconds": (cut_resolved_ns - commit_ack_ns) / 1e9,
                             "commit_ack_ns": commit_ack_ns,
-                            "commit_clock_bracket_ns": clock_bracket_ns,
                             "commit_to_first_display_seconds": (reads[0]["actual_start_offset_ns"] + reads[0]["duration_ns"]) / 1e9,
                             "reads": reads, "correct_transactions": 1,
                             "logical_changes": (2, 1, 1, 1)[step - 1],
@@ -468,7 +559,10 @@ def direct_arm(arm_id, cohort, demand, binary):
                         "launch_to_first_correct_display_seconds": (first_display_ns - launch_ns) / 1e9,
                         "seed_commit_to_first_display_seconds": (first_display_ns - initial_ack_ns) / 1e9,
                         "seed": {"cut": source["cut"], "counts": source["counts"], "reads": initial_reads},
-                        "seed_clock_bracket_ns": source["clock_bracket_ns"],
+                        "seed_begin_ns": source["begin_ns"],
+                        "seed_commit_ack_ns": source["commit_ack_ns"],
+                        "seed_source_transaction_seconds": (source["commit_ack_ns"] - source["begin_ns"]) / 1e9,
+                        "seed_ack_to_cut_resolution_seconds": source["cut_resolution_seconds"],
                         "transactions": tx,
                         "source_transactions_completed": len(tx),
                         "correct_transactions": len(tx),
@@ -508,7 +602,7 @@ def native_arm(arm_id, cohort, demand, binary):
     with timed_fixture as (run, _base, _replacement):
         run.ms140_sql = Q4_SQL
         run.ms147 = True
-        source = seed_and_history(run.sql, cohort)
+        source = seed_and_history(run.sql, cohort, run.root)
         run.bucket.trace_mutations = True
         store_start = run.bucket.stats()
         postgres_start = pg_snapshot(run.sql, run.root, include_plans=True)
@@ -533,17 +627,18 @@ def native_arm(arm_id, cohort, demand, binary):
                 first_start = time.monotonic_ns()
                 rendered = display(dashboard, sub.client, position)
                 first_display_ns = time.monotonic_ns()
-                require(first_display_ns - initial_ack_ns <= FIRST_DISPLAY_DEADLINE_NS,
-                        "first native display exceeded two-second deadline")
-                sub.ack(ask)
                 initial_reads = [{
                     "read": 1, "scheduled_offset_ns": 0,
                     "actual_start_offset_ns": first_start - source["commit_ack_ns"],
                     "schedule_lateness_ns": 0,
                     "duration_ns": first_display_ns - first_start,
                     "display_sha256": hashlib.sha256(rendered.encode()).hexdigest(),
-                    "display": rendered, "complete": True,
+                    "display": rendered, "sales_rows": bag_rows(dashboard.bag), "complete": True,
                 }]
+                print(json.dumps({"event": "read", "cut": source["cut"], **initial_reads[0]}), flush=True)
+                require(first_display_ns - initial_ack_ns <= FIRST_DISPLAY_DEADLINE_NS,
+                        f"first native display exceeded two-second deadline; elapsed_ns={first_display_ns - initial_ack_ns}")
+                sub.ack(ask)
                 if demand == 8:
                     for index, offset in enumerate(READ_OFFSETS_NS, start=2):
                         target = initial_ack_ns + offset
@@ -551,18 +646,23 @@ def native_arm(arm_id, cohort, demand, binary):
                         read_start = time.monotonic_ns()
                         rendered = display(dashboard, sub.client, position)
                         read_end = time.monotonic_ns()
-                        initial_reads.append({
+                        sample = {
                             "read": index, "scheduled_offset_ns": offset,
                             "actual_start_offset_ns": read_start - initial_ack_ns,
                             "schedule_lateness_ns": max(0, read_start - target),
                             "duration_ns": read_end - read_start,
                             "display_sha256": hashlib.sha256(rendered.encode()).hexdigest(),
-                            "display": rendered, "complete": True,
-                        })
+                            "display": rendered, "sales_rows": bag_rows(dashboard.bag), "complete": True,
+                        }
+                        initial_reads.append(sample)
+                        print(json.dumps({"event": "read", "cut": source["cut"], **sample}), flush=True)
                 wait_until(initial_ack_ns + READ_WINDOW_NS)
                 seed_state = run.snapshot()
                 q4_check(seed_state, replacement)
                 verify_application_state(sub, seed_state, SEED, "seed")
+                for sample in initial_reads:
+                    assert_rows(sample["sales_rows"], seed_state["sales"]["rows"],
+                                "native seed display versus PostgreSQL oracle")
                 run.observe(ask, seed_state)
                 verify_hardcoded([seed_state[name]["rows"] for name in NAMES], 0, cohort)
                 post_seed_stats = run.bucket.stats()
@@ -578,25 +678,26 @@ def native_arm(arm_id, cohort, demand, binary):
                         target_offer = max(target_offer, previous_offer_ns + TX_SPACING_NS)
                     wait_until(target_offer)
                     offer_ns = time.monotonic_ns()
-                    cut, xid = source_commit(run.sql, statement)
-                    commit_ack_ns, clock_bracket_ns = commit_mono_ns(run, xid)
+                    cut, xid, begin_ns, commit_ack_ns, cut_resolved_ns = \
+                        source_commit_ack(run.sql, run.root, statement)
                     unit_without_oracle(sub, ask, step + 1, cut, xid,
                                         deadline_ns=commit_ack_ns + FIRST_DISPLAY_DEADLINE_NS)
                     position = sub.client.position
                     read_start = time.monotonic_ns()
                     rendered = display(dashboard, sub.client, position)
                     first_end = time.monotonic_ns()
-                    require(first_end - commit_ack_ns <= FIRST_DISPLAY_DEADLINE_NS,
-                            "first native display exceeded two-second deadline")
-                    sub.ack(ask)
                     first_read = {
                         "read": 1, "scheduled_offset_ns": 0,
                         "actual_start_offset_ns": read_start - commit_ack_ns,
                         "schedule_lateness_ns": max(0, read_start - commit_ack_ns),
                         "duration_ns": first_end - read_start,
                         "display_sha256": hashlib.sha256(rendered.encode()).hexdigest(),
-                        "display": rendered, "complete": True,
+                        "display": rendered, "sales_rows": bag_rows(dashboard.bag), "complete": True,
                     }
+                    print(json.dumps({"event": "read", "cut": cut, **first_read}), flush=True)
+                    require(first_end - commit_ack_ns <= FIRST_DISPLAY_DEADLINE_NS,
+                            f"first native display exceeded two-second deadline; elapsed_ns={first_end - commit_ack_ns}")
+                    sub.ack(ask)
                     reads = [first_read]
                     if demand == 8:
                         for index, offset in enumerate(READ_OFFSETS_NS, start=2):
@@ -605,19 +706,24 @@ def native_arm(arm_id, cohort, demand, binary):
                             read_start = time.monotonic_ns()
                             rendered = display(dashboard, sub.client, position)
                             read_end = time.monotonic_ns()
-                            reads.append({
+                            sample = {
                                 "read": index, "scheduled_offset_ns": offset,
                                 "actual_start_offset_ns": read_start - commit_ack_ns,
                                 "schedule_lateness_ns": max(0, read_start - target),
                                 "duration_ns": read_end - read_start,
                                 "display_sha256": hashlib.sha256(rendered.encode()).hexdigest(),
-                                "display": rendered, "complete": True,
-                            })
+                                "display": rendered, "sales_rows": bag_rows(dashboard.bag), "complete": True,
+                            }
+                            reads.append(sample)
+                            print(json.dumps({"event": "read", "cut": cut, **sample}), flush=True)
                     wait_until(commit_ack_ns + READ_WINDOW_NS)
                     state = run.capture(cut, prior["source"], prior["sequence"] + 1,
                                         prior["lineage"]["gap"], prior, xid, keys)
                     q4_check(state, replacement)
                     verify_application_state(sub, state, expected, f"step {step}")
+                    for sample in reads:
+                        assert_rows(sample["sales_rows"], state["sales"]["rows"],
+                                    f"native cut {step} display versus PostgreSQL oracle")
                     run.observe(ask, state)
                     verify_hardcoded([state[name]["rows"] for name in NAMES], step, cohort)
                     previous_offer_ns = offer_ns
@@ -626,9 +732,10 @@ def native_arm(arm_id, cohort, demand, binary):
                         "step": step, "cut": cut, "xid": xid,
                         "offer_target_ns": target_offer, "offer_ns": offer_ns,
                         "offer_lateness_ns": max(0, offer_ns - target_offer),
-                        "source_offer_to_commit_seconds": (commit_ack_ns - offer_ns) / 1e9,
+                        "source_offer_to_begin_seconds": (begin_ns - offer_ns) / 1e9,
+                        "source_transaction_seconds": (commit_ack_ns - begin_ns) / 1e9,
+                        "source_ack_to_cut_resolution_seconds": (cut_resolved_ns - commit_ack_ns) / 1e9,
                         "commit_ack_ns": commit_ack_ns,
-                        "commit_clock_bracket_ns": clock_bracket_ns,
                         "commit_to_first_display_seconds": (first_end - commit_ack_ns) / 1e9,
                         "reads": reads, "correct_transactions": 1,
                         "logical_changes": (2, 1, 1, 1)[step - 1],
@@ -660,7 +767,10 @@ def native_arm(arm_id, cohort, demand, binary):
                 "launch_to_first_correct_display_seconds": (first_display_ns - launch_ns) / 1e9,
                 "seed_commit_to_first_display_seconds": (first_display_ns - initial_ack_ns) / 1e9,
                 "seed": {"cut": source["cut"], "counts": source["counts"], "reads": initial_reads},
-                "seed_clock_bracket_ns": source["clock_bracket_ns"],
+                "seed_begin_ns": source["begin_ns"],
+                "seed_commit_ack_ns": source["commit_ack_ns"],
+                "seed_source_transaction_seconds": (source["commit_ack_ns"] - source["begin_ns"]) / 1e9,
+                "seed_ack_to_cut_resolution_seconds": source["cut_resolution_seconds"],
                 "transactions": tx,
                 "source_transactions_completed": len(tx),
                 "correct_transactions": len(tx),
@@ -714,7 +824,7 @@ def fairness_control(control_id, binary):
             raise RuntimeError("another owned PostgreSQL/Silo fixture is active")
         with tempfile.TemporaryDirectory(dir="/private/tmp", prefix="ms151-fairness-") as scratch:
             with BASE.postgres(Path(scratch), bounded=True, timestamps=True) as (sql, _restart):
-                source = seed_and_history(sql, "large")
+                source = seed_and_history(sql, "large", scratch)
                 cut_rows = []
                 query_measurements = []
                 query_started = time.monotonic_ns()
@@ -766,7 +876,7 @@ def campaign_manifest(binary, negative_controls):
         "transactions": [statement for _label, statement, _keys, _expected in TRANSACTIONS],
         "query_definitions": list(RESULTS),
         "query_plans": "retained in each PostgreSQL fixture snapshot",
-        "commit_clock": "pg_xact_commit_timestamp mapped to host monotonic with a <=10 ms clock-pair bracket",
+        "commit_clock": "host monotonic time when psql receives its post-COMMIT marker; post-ACK cut lookup delay is recorded separately",
         "schedule": {"reads_at_ack_seconds": [0, 2.00, 2.15, 2.30, 2.45, 2.60, 2.75, 2.90],
                      "one_read_window_seconds": 3, "transaction_offer_spacing_seconds": 4,
                      "first_display_deadline_seconds": 2, "final_idle_seconds": 5},

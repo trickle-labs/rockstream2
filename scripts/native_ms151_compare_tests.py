@@ -1,18 +1,21 @@
 import unittest
 from contextlib import redirect_stdout
 import io
+import time
 
 from native_ms151_compare import (
     EXTRA_CUSTOMERS,
     HARDCODED_ROWS,
     READ_OFFSETS_NS,
     assert_rows,
+    marker_value,
     estimate_canonical_source_bytes,
     paired_order,
     seed_unmatched_customers_sql,
     self_check,
     unit_without_oracle,
     verify_pilot,
+    verify_direct_display,
     verify_hardcoded,
 )
 
@@ -45,6 +48,29 @@ class Ms151ComparisonTests(unittest.TestCase):
     def test_pilot_gate_stops_on_an_incomplete_arm(self):
         with self.assertRaisesRegex(AssertionError, "pilot pair is incomplete"):
             verify_pilot([{"status": "incomplete"}])
+
+    def test_delivery_timeout_keeps_elapsed_time(self):
+        class Client:
+            def frame(self, _value):
+                raise AssertionError("current response must not reach the client")
+
+        class Sub:
+            token = "before"
+            client = Client()
+
+            def pull(self, _ask, _token):
+                return {"status": "current"}
+
+        output = io.StringIO()
+        with redirect_stdout(output), self.assertRaisesRegex(TimeoutError, "elapsed_ns="):
+            unit_without_oracle(Sub(), None, 2, 14, 7, deadline_ns=time.monotonic_ns() - 1)
+        self.assertIn('"event": "delivery_timeout"', output.getvalue())
+
+    def test_source_ack_markers_are_strict(self):
+        self.assertEqual(marker_value("__MS151_START__ 0/1A", "START"), "0/1A")
+        self.assertEqual(marker_value("__MS151_ACK__", "ACK"), "")
+        with self.assertRaisesRegex(RuntimeError, "expected __MS151_ACK__"):
+            marker_value("unexpected", "ACK")
 
     def test_native_unit_rejects_wrong_cut_before_display(self):
         class Client:
@@ -79,6 +105,15 @@ class Ms151ComparisonTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "complete result differs"):
             assert_rows({"sales": [["North", 1, "1001"]]},
                         {"sales": [["North", 1, "1000"]]}, "wrong cents")
+
+    def test_direct_display_checks_the_bag_it_actually_fetched(self):
+        class Client:
+            last_bag = {("West", 2, "3000"): 1}
+
+        verify_direct_display(Client(), 1)
+        Client.last_bag = {("West", 2, "3001"): 1}
+        with self.assertRaisesRegex(AssertionError, "direct display cut 1"):
+            verify_direct_display(Client(), 1)
 
 
 if __name__ == "__main__":

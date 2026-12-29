@@ -1,0 +1,2 @@
+{"event": "attempt_start", "id": "pilot-small-1-A", "started_ns": 567987833}
+{"event": "attempt_end", "id": "pilot-small-1-A", "status": "incomplete", "error_type": "AssertionError", "error": "first direct PostgreSQL display exceeded two-second deadline"}
