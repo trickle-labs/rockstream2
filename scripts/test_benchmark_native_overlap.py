@@ -12,10 +12,12 @@ from benchmark_native_overlap import (
     check_diagnostic_lateness,
     check_snapshot_lateness,
     class_delta,
+    clock_pair,
     delta,
     http_rates,
     measure_first_cold_update,
     measured_reads,
+    monotonic_seconds,
     percentile,
     profile_reads,
     read_snapshot,
@@ -25,6 +27,7 @@ from benchmark_native_overlap import (
     require_commit_bracket,
     require_event_cuts,
     require_latency_samples,
+    require_maintenance,
     require_snapshot_schedule,
     retry_cold_samples,
     retry_sample,
@@ -38,6 +41,35 @@ from benchmark_native_overlap import (
 
 
 class MeasurementTests(unittest.TestCase):
+    def test_each_window_requires_monitor_inventory_collection_and_periodic_flush(self):
+        phases, spans = [], [("stats", 0, 0)]
+        for i in range(3):
+            start = 100 * i
+            phases.extend([("before", start), ("workload", start + 50)])
+            stages = ["retention", "collection", "inventory", "retention", "inventory",
+                      "retention", "inventory", "flush", "flush", "flush"]
+            spans.extend((stage, start + j, start + j + 1) for j, stage in enumerate(stages))
+            admin = ["stats", "admin_flush", "admin_collection", "stats", "admin_collection", "stats"]
+            spans.extend((stage, start + 60 + j, start + 61 + j) for j, stage in enumerate(admin))
+        require_maintenance(spans, phases, 48, True)
+        for missing in {stage for stage, _, _ in spans}:
+            i = next(i for i, row in enumerate(spans) if row[0] == missing)
+            with self.subTest(missing=missing), self.assertRaises(AssertionError):
+                require_maintenance(spans[:i] + spans[i + 1:], phases, 48, True)
+        with self.assertRaises(AssertionError):
+            require_maintenance(spans, phases, 48, False)
+
+    def test_schedule_and_clock_pairs_share_the_worker_clock_even_with_an_epoch_offset(self):
+        with (patch("time.monotonic", return_value=12345),
+              patch("time.monotonic_ns", return_value=12345_000_000_000),
+              patch("time.clock_gettime_ns", return_value=7_000_000_000) as clock):
+            start = monotonic_seconds()
+            _, _, stages = read_snapshot(lambda _: [{}] * 6, 5, True)
+            end, _, _ = clock_pair()
+            self.assertEqual((start, end), (7, 7_000_000_000))
+            self.assertEqual(stages["commands_ns"], [("snapshot", end, end)])
+            clock.assert_called_with(time.CLOCK_MONOTONIC)
+
     def test_one_round_trip_matches_eight_including_padding(self):
         rows = {name: {"cut": 2, "rows": [[name]]} for name in ("sales", "r2", "r3", "r4", "r5", "orders")}
         for count in (1, 2, 5):

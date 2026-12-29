@@ -104,22 +104,26 @@ def diagnostic_result(action):
         return {"diagnostic_error": type(error).__name__}
 
 
-def profile_now():
+def monotonic_ns():
     # Match rustix and the proxy explicitly, including on Darwin.
     return time.clock_gettime_ns(time.CLOCK_MONOTONIC)
 
 
+def monotonic_seconds():
+    return monotonic_ns() / 1_000_000_000
+
+
 def timed_request(ask, command, timings):
-    start = profile_now()
+    start = monotonic_ns()
     try:
         return ask(command)
     finally:
-        timings.append((command, start, profile_now()))
+        timings.append((command, start, monotonic_ns()))
 
 
 def read_snapshot(ask, count, single=False):
     """Read and validate the same result set used by the scheduled benchmark loop."""
-    started = time.monotonic()
+    started = monotonic_seconds()
     commands = []
     if single:
         response = timed_request(ask, "snapshot", commands)
@@ -134,7 +138,7 @@ def read_snapshot(ask, count, single=False):
         checks.equal(timed_request(ask, "end", commands), {"ok": True})
     for value in values[count:]:
         checks.equal(value, values[0])
-    return values[:count], orders, {"snapshot": time.monotonic() - started, "commands_ns": commands}
+    return values[:count], orders, {"snapshot": monotonic_seconds() - started, "commands_ns": commands}
 
 
 def verify_read(values, orders, published, oracle):
@@ -166,13 +170,50 @@ def read_summary(schedule, responses, events):
 def record_span(payload, spans):
     fields = payload.split()
     if (len(payload) > 128 or len(fields) != 4 or fields[0] != b"MS106_SPAN"
-            or fields[1] not in (b"retention", b"inventory", b"collection", b"flush",
+            or fields[1] not in (b"retention", b"inventory", b"collection", b"flush", b"admin_flush", b"admin_collection",
                                  b"admission", b"commit", b"read", b"stats") or len(spans) >= 8192):
         raise ValueError("invalid or excessive worker spans")
     start, end = map(int, fields[2:])
     if start < 0 or end < start or (spans and start < spans[-1][2]):
         raise ValueError("worker span clock regressed")
     spans.append((fields[1].decode(), start, end))
+
+
+def require_maintenance(spans, phases, changes, reuse_stats):
+    starts = [stamp for phase, stamp, *_ in phases if phase == "before"]
+    ends = [stamp for phase, stamp, *_ in phases if phase == "workload"]
+    checks.equal((len(starts), len(ends)), (3, 3))
+    stages = [name for name, _, _ in spans]
+    # Baseline plus per-window [before], after, maintain and collect.
+    checks.equal(stages.count("stats"), 10 if reuse_stats else 13)
+    checks.equal(stages.count("admin_flush"), 3)
+    checks.equal(stages.count("admin_collection"), 6)
+    for begin, finish in zip(starts, ends):
+        during = [name for name, start, end in spans if begin <= start <= end <= finish]
+        checks.equal(during.count("flush"), changes // 16)
+        for stage in ("retention", "collection", "inventory"):
+            if stage not in during:
+                raise AssertionError(f"missing {stage} span")
+    # Each maintenance turn samples inventory. Pressure can add a second
+    # sample around a forced collection. No other command can interleave.
+    polls = 0
+    pending = []
+    for stage in [*stages, "end"]:
+        if stage in ("inventory", "collection"):
+            if not pending or len(pending) >= 4:
+                raise AssertionError("orphan maintenance span")
+            pending.append(stage)
+            continue
+        if pending:
+            if polls == 0:
+                checks.equal(pending, ["retention", "collection", "inventory"])
+                polls = 2
+            elif pending == ["retention", "inventory"]:
+                polls -= 1
+            else:
+                checks.equal(pending, ["retention", "inventory", "collection", "inventory"])
+                polls = 2
+        pending = [stage] if stage == "retention" else []
 
 
 def profile_reads(windows, spans, proxy, totals):
@@ -307,9 +348,9 @@ def measured_reads(commits, responses, offsets):
 
 
 def clock_pair():
-    first = time.monotonic_ns()
+    first = monotonic_ns()
     wall = time.time_ns()
-    last = time.monotonic_ns()
+    last = monotonic_ns()
     if last - first > 10_000_000:
         raise AssertionError("clock sample exceeded 10 ms")
     return (first + last) // 2, wall, last - first
@@ -385,7 +426,7 @@ def worker(binary, root, bucket, count, mode, profile=False):
                         if process.poll() is not None:
                             return
                         continue
-                    timestamp = time.monotonic_ns()
+                    timestamp = monotonic_ns()
                     try:
                         if profile and payload.startswith(b"MS106_SPAN "):
                             record_span(payload, process.spans)
@@ -560,7 +601,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
         phases = []
 
         def mark(phase, stats):
-            phases.append((phase, profile_now(), stats["wire_operations"], stats["operations_inflight"]))
+            phases.append((phase, monotonic_ns(), stats["wire_operations"], stats["operations_inflight"]))
 
         mark("initial", bucket.stats())
         with worker(binary, root, bucket, count, "init", profile) as (process, ask):
@@ -582,7 +623,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                 mark("before", prior)
                 latencies = []
                 raw_latencies = []
-                begin = time.monotonic()
+                begin = monotonic_seconds()
                 cut = start
                 lock = threading.Lock()
                 boundaries = {}
@@ -595,13 +636,13 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                     late = []
                     for index in range(changes):
                         target = begin + index * offer_period
-                        time.sleep(max(0, target - time.monotonic()))
+                        time.sleep(max(0, target - monotonic_seconds()))
                         start_mono, start_wall, start_bracket = clock_pair()
                         transaction_start = start_mono / 1_000_000_000
                         late.append(transaction_start - target)
                         position, xid = source_commit(sql, change(index))
                         with lock:
-                            producer_metrics["last_commit_and_wal_lookup_seconds"] = time.monotonic() - transaction_start
+                            producer_metrics["last_commit_and_wal_lookup_seconds"] = monotonic_seconds() - transaction_start
                             if position in boundaries or any(item[2] == xid for item in boundaries.values()):
                                 raise AssertionError("duplicate source transaction")
                             boundaries[position] = (index, transaction_start, xid, start_mono, start_wall, start_bracket)
@@ -617,8 +658,8 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                 with ThreadPoolExecutor(1) as pool:
                     producer = pool.submit(produce)
                     while True:
-                        time.sleep(max(0, next_read - time.monotonic()))
-                        actual_start = time.monotonic()
+                        time.sleep(max(0, next_read - monotonic_seconds()))
+                        actual_start = monotonic_seconds()
                         def context():
                             source = {"error": "producer lock deadline"}
                             if lock.acquire(timeout=.25):
@@ -653,29 +694,29 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                             raise AssertionError("snapshot cut regressed")
                         read_responses.append((published, response_wall, response_mono, response_bracket))
                         if published != start and published not in seen:
-                            boundary_started = time.monotonic()
-                            deadline = time.monotonic() + 20
+                            boundary_started = monotonic_seconds()
+                            deadline = monotonic_seconds() + 20
                             while True:
                                 with lock:
                                     entry = boundaries.get(published)
                                 if entry is not None:
                                     break
-                                if producer.done() or time.monotonic() > deadline:
+                                if producer.done() or monotonic_seconds() > deadline:
                                     raise AssertionError("no source transaction for cut")
                                 time.sleep(.001)
-                            previous_stages["boundary_wait"] = time.monotonic() - boundary_started
+                            previous_stages["boundary_wait"] = monotonic_seconds() - boundary_started
                             index, _, _, _, _, _ = entry
                             selected = oracle[index]
                             seen.add(published)
-                        oracle_started = time.monotonic()
+                        oracle_started = monotonic_seconds()
                         verify_read(values, orders, published, selected)
-                        previous_stages["oracle"] = time.monotonic() - oracle_started
+                        previous_stages["oracle"] = monotonic_seconds() - oracle_started
                         if producer.done():
                             cut, offer_lateness = producer.result()
                             if published == cut:
                                 workload_finished = response_mono / 1_000_000_000
                                 break
-                        if time.monotonic() - begin > 60:
+                        if monotonic_seconds() - begin > 60:
                             raise TimeoutError("producer or publication failed to drain")
                     cut, offer_lateness = producer.result()
                 if profile:
@@ -683,7 +724,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                 after = ask("stats")
                 steady = bucket.stats()
                 mark("steady", steady)
-                deadline = time.monotonic() + 20
+                deadline = monotonic_seconds() + 20
                 event_receipts = []
                 for position, (_, _, _, start_mono, _, _) in boundaries.items():
                     while True:
@@ -693,7 +734,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                             raise AssertionError(process.event_error[0])
                         if event_time is not None:
                             break
-                        if time.monotonic() >= deadline:
+                        if monotonic_seconds() >= deadline:
                             raise AssertionError(f"missing durable publication event {position}")
                         time.sleep(.001)
                     if event_time < start_mono:
@@ -706,8 +747,8 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                     raise AssertionError(f"missing source boundaries: {len(latencies)}/{changes}")
                 require_latency_samples(boundaries, raw_latencies)
                 require_snapshot_schedule(begin, snapshot_rate, snapshot_schedule)
-                elapsed, trace_collection_seconds = workload_and_trace_time(begin, workload_finished, time.monotonic())
-                postprocess_start = time.monotonic()
+                elapsed, trace_collection_seconds = workload_and_trace_time(begin, workload_finished, monotonic_seconds())
+                postprocess_start = monotonic_seconds()
                 xids = [item[2] for item in boundaries.values()]
                 xid_values = ",".join(f"('{xid}'::xid)" for xid in xids)
                 timestamp_rows = json.loads(sql(f"""
@@ -721,7 +762,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                     raise AssertionError("missing or duplicate commit timestamp identity")
                 commits = [(position, item[2], timestamps[item[2]]) for position, item in boundaries.items()]
                 read_latencies = measured_reads(commits, read_responses, clock_offsets)
-                postprocess_seconds = time.monotonic() - postprocess_start
+                postprocess_seconds = monotonic_seconds() - postprocess_start
                 expected_event_cuts.update(boundaries)
                 if offer_lateness >= offer_period:
                     raise AssertionError(f"producer missed offer schedule by {offer_lateness}s")
@@ -797,15 +838,14 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
         require_event_cuts(expected_event_cuts, process.commit_events)
         spans = process.spans
         if profile:
-            # Baseline plus per-window [before], after, maintain and collect.
-            checks.equal(sum(name == "stats" for name, _, _ in spans), 10 if reuse_stats else 13)
+            require_maintenance(spans, phases, changes, reuse_stats)
         bucket.drain()
         cold_before = bucket.stats()
         mark("shutdown", cold_before)
-        cold_start = time.monotonic()
+        cold_start = monotonic_seconds()
         with worker(binary, root, bucket, count, "resume") as (process, ask):
             checks.equal(ask()["ready"], cut)
-            cold_ready = time.monotonic() - cold_start
+            cold_ready = monotonic_seconds() - cold_start
             cold_stats = ask("stats")
             if retry_enabled:
                 retry_sample(cold_stats)
@@ -846,7 +886,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
             "snapshot_rate_per_second": snapshot_rate,
             "transactions": changes * 3, "windows": windows, "source_rate_per_second": rate,
             "single_request": single, "reuse_stats": reuse_stats, "idle_seconds": 2 if idle else 0,
-            "phase_ends": phases, "lifecycle_worker_proxy_http": cold_after["wire_operations"],
+            "monotonic_clock": "CLOCK_MONOTONIC", "phase_ends": phases, "lifecycle_worker_proxy_http": cold_after["wire_operations"],
             "profile": profile_reads(windows, spans, bucket.read_trace, cold_after["wire_operations"])
             if profile else None,
             "final_window_elapsed_seconds": elapsed, "final_window_transactions_per_second": changes / elapsed,

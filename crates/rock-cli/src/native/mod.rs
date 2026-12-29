@@ -320,6 +320,12 @@ fn measured_read(
     Ok(value)
 }
 
+// The line reader also needs space for the final newline.
+fn overlap_reply_size(bytes: usize, value: &Value) -> Outcome<Option<usize>> {
+    let size = serde_json::to_vec(value)?.len();
+    Ok(bytes.checked_add(size).filter(|&total| total < 65536))
+}
+
 // MS-106 only. Run the same logical reads and charge the same copies as
 // the eight-command client. Never end a pin owned by an earlier request.
 fn overlap_snapshot(
@@ -346,14 +352,11 @@ fn overlap_snapshot(
             measured_read(reader, state, "end", counters)?;
             return Ok(value);
         }
-        // The line reader also needs space for the final newline.
-        bytes = bytes
-            .checked_add(serde_json::to_vec(&value)?.len())
-            .ok_or("snapshot size")?;
-        if bytes >= 65536 {
+        let Some(total) = overlap_reply_size(bytes, &value)? else {
             measured_read(reader, state, "end", counters)?;
             return Ok(json!({"error":"snapshot capacity"}));
-        }
+        };
+        bytes = total;
         values.push(value);
     }
     let end = measured_read(reader, state, "end", counters)?;
@@ -1335,13 +1338,17 @@ async fn serve(
             }
             Ok(cmd) if matches!(cmd.as_str(), "stats" | "collect" | "maintain") => {
                 if cmd == "maintain" {
+                    let started = profile.now();
                     bounded("authority.flush", authority.flush()).await?;
+                    profile.finish("admin_flush", started)?;
                 }
                 if cmd != "stats" {
                     if state.online() {
                         bounded("maintenance", authority.monitor(&mut maintenance)).await?;
                     } else {
+                        let started = profile.now();
                         bounded("authority.collect", authority.collect()).await?;
+                        profile.finish("admin_collection", started)?;
                     }
                 }
                 let started = Instant::now();

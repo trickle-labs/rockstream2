@@ -47,6 +47,15 @@ fn engine<'a>(plan: &'a rock_algebra::Plan, schemas: [rock_meta::RelationSchema;
 }
 
 #[test]
+fn snapshot_reply_reserves_one_byte_for_the_line_ending() -> Outcome<()> {
+    let value = json!("x".repeat(65526));
+    assert_eq!(overlap_reply_size(7, &value)?, Some(65535));
+    assert_eq!(overlap_reply_size(8, &value)?, None);
+    assert_eq!(overlap_reply_size(usize::MAX, &value)?, None);
+    Ok(())
+}
+
+#[test]
 fn single_request_preserves_results_charges_and_pin_ownership() -> Outcome<()> {
     for mode in [1, 2, 5] {
         let (plan, schemas) = w1g_profile()?;
