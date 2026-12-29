@@ -15,7 +15,10 @@ def require(condition, reason):
 
 
 def checked(path, digest):
-    data = path.read_bytes()
+    with path.open("rb") as source:
+        limit = 3 << 20  # Largest checked input is 2,120,027 bytes.
+        data = source.read(limit + 1)
+    require(len(data) <= limit, "archive too large")
     require(sha256(data).hexdigest() == digest, f"archive digest mismatch for {path.name}")
     return data
 

@@ -563,7 +563,7 @@ def list_balance(spans, proxy, phases):
         request_bytes = response_bytes = crossings = 0
         while cursor < stop:
             begin, finish, _, _, status, incoming, outgoing = reads[cursor]
-            if not 0 <= begin <= finish <= end or status != 200:
+            if not 0 <= begin <= finish <= end or finish < previous or status != 200:
                 raise AssertionError("invalid LIST completion")
             request_bytes += incoming
             response_bytes += outgoing
@@ -653,7 +653,8 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
         phases = []
 
         def mark(phase, stats):
-            phases.append((phase, monotonic_ns(), stats["wire_operations"], stats["operations_inflight"]))
+            stamp = stats["read_sample_ns"] if profile else monotonic_ns()
+            phases.append((phase, stamp, stats["wire_operations"], stats["operations_inflight"]))
 
         mark("initial", bucket.stats())
         with worker(binary, root, bucket, count, "init", profile) as (process, ask):
@@ -895,7 +896,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
         cold_before = bucket.stats()
         mark("shutdown", cold_before)
         cold_start = monotonic_seconds()
-        with worker(binary, root, bucket, count, "resume") as (process, ask):
+        with worker(binary, root, bucket, count, "resume", profile) as (process, ask):
             checks.equal(ask()["ready"], cut)
             cold_ready = monotonic_seconds() - cold_start
             cold_stats = ask("stats")
@@ -910,6 +911,9 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
             print("quit", file=process.stdin, flush=True)
             checks.equal(process.wait(timeout=20), 0)
         require_event_cuts({next_cut}, process.commit_events)
+        if profile:
+            cold_stages = [name for name, _, _ in process.spans if name in ("admission", "stats", "commit")]
+            checks.equal(cold_stages, ["stats", "admission", "commit"] + (["stats"] if retry_enabled else []))
         bucket.drain()
         cold_after = bucket.stats()
         mark("cold_update_and_shutdown", cold_after)
@@ -941,7 +945,6 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
             "monotonic_clock": "CLOCK_MONOTONIC", "phase_ends": phases, "lifecycle_worker_proxy_http": cold_after["wire_operations"],
             "profile": profile_reads(windows, spans, bucket.read_trace, cold_after["wire_operations"])
             if profile else None,
-            **({"list_balance": list_balance(spans + process.spans, bucket.read_trace, phases)} if profile else {}),
             "final_window_elapsed_seconds": elapsed, "final_window_transactions_per_second": changes / elapsed,
             "maximum_offer_lateness_seconds": max(w["maximum_offer_lateness_seconds"] for w in windows),
             "event_latency_upper_seconds": {"p50": percentile(latencies, .5), "p99": percentile(latencies, .99),
@@ -949,6 +952,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
             "worker_cpu_seconds": usage.ru_utime + usage.ru_stime,
             "peak_rss_bytes_darwin": usage.ru_maxrss,
             "state_counters_start": baseline, "state_counters_end": after,
+            **({"list_balance": list_balance(spans + process.spans, bucket.read_trace, phases)} if profile else {}),
             "final_window_steady_operations": delta(prior["operations"], steady["operations"]),
             "final_window_admin_operations": delta(steady["operations"], collected["operations"]),
             "cold_recovery_operations": delta(cold_before["operations"], cold_recovered["operations"]),

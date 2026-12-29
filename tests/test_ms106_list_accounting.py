@@ -2,16 +2,39 @@
 from pathlib import Path
 import unittest
 import sys
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 sys.path.insert(0, str(ROOT / 'evidence/ms106'))
 from benchmark_native_overlap import list_balance
+from native_silo import Bucket
 
 from reconcile_lists import archives, explain, replay, wire
 
 
 class ListAccounting(unittest.TestCase):
+    def test_marker_uses_locked_wire_sample(self):
+        with patch.object(Bucket, "control_request", return_value=(200,)), patch.object(Bucket, "start"):
+            bucket = Bucket(1)
+        self.assertNotIn("read_sample_ns", bucket.stats())
+        bucket.read_trace = []
+
+        def clock(_):
+            self.assertTrue(bucket.lock.locked())
+            return 10
+
+        with patch("native_silo.time.clock_gettime_ns", side_effect=clock):
+            sample = bucket.stats()
+        first = ("before", sample["read_sample_ns"], sample["wire_operations"], 0)
+        second = ("steady", 25, {"LIST": {"requests": 1, "request_bytes": 2, "response_bytes": 3}}, 0)
+        spans = [("stats", 11, 14)]
+        proxy = [(11, 13, "LIST", "shared", 200, 2, 3)]
+        rows = list_balance(spans, proxy, [first, second])["phases"]
+        self.assertEqual([(r["crossing_pages"], r["residual_pages"]) for r in rows], [(0, 0), (0, 0)])
+        with self.assertRaisesRegex(AssertionError, "invalid LIST completion"):
+            list_balance(spans, proxy, [("before", 15, {}, 0), second])
+
     def test_phase_models_and_signed_residuals(self):
         def mark(name, end, pages):
             return name, end, {"LIST": {"requests": pages, "request_bytes": 2 * pages,

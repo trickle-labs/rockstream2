@@ -977,6 +977,8 @@ class Bucket:
                           wire_operations=deepcopy(self.wire_operations), wire_handler_iterations=self.wire_handler_iterations,
                           compactions_capture_incomplete=self.compactions_capture_incomplete,
                           operations_inflight=self.operations_inflight)
+            if getattr(self, "read_trace", None) is not None:
+                result["read_sample_ns"] = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
             if self.upstream_sends is not None:
                 result["upstream_sends"] = self.upstream_sends.copy()
         result["request_budget"] = self.request_budget.stats()
