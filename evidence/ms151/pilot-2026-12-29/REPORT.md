@@ -39,6 +39,8 @@ Do not reuse either preserved output directory. The run evidence was copied from
 - After this recorded attempt, the candidate harness was updated to write first-read and delivery-timeout measurements before enforcing deadlines, time source transactions from a psql-observed COMMIT acknowledgement, record the separate post-ACK cut-lookup delay, and compare each actual display bag with the independent expected cut. Focused tests cover the direct-bag mismatch, timeout/marker paths, process cleanup after readiness failure, and application-directory cleanup after partial setup or close failure. These code changes do not recover the missing latency, and no fixture was run again.
 - Cleanup reconciliation found no owned Docker containers or networks and no remaining MS-151 PostgreSQL or application temp directories.
 - The frozen experiment was not retried after the deadline failure.
+- After the pilot, `python3 -B -m unittest discover -s scripts -p 'native_ms151_compare_tests.py'` passed 11 tests on candidate `e94b931`; Python syntax, `bash -n scripts/check-fast.sh`, and `git diff --check` passed. The pinned docs-link suite could not start because Lychee 0.24.2 is absent; the changed local report link was checked directly.
+- Fresh-context independent review covered the implementation at `c9b7f77` and the cleanup correction at `e94b931`. It found and resolved the direct-output exactness, failure-timing, client-ACK boundary and partial-setup cleanup issues; the final review delta had no new blocker. No fixture or full CI lane was run in review.
 
 ## Acceptance matrix
 
@@ -53,8 +55,8 @@ Do not reuse either preserved output directory. The run evidence was copied from
 | Fixture custody and cleanup | Complete for attempted arm | `pilot-reconciliation.json` |
 | All failures and incomplete attempts preserved | Complete for this campaign | Launcher failure, manifest, campaign and attempt log are retained |
 | Comparative analysis and cost characterization | Not possible | No matched data; no economic claim made |
-| Fresh-context independent implementation review | Blocking findings on pre-fix snapshot; corrected candidate review pending | Reviewer identified missing direct-output verification, deadline evidence and client-ACK boundary; the corrected candidate has not yet been reviewed |
-| Applicable CI on exact integration revision | Pending | No implementation PR or integration revision yet |
+| Fresh-context independent implementation review | Complete for the corrected candidate | Reviewed implementation at `c9b7f77` and cleanup correction at `e94b931`; no remaining code blocker |
+| Applicable CI on exact integration revision | Pending | No implementation PR or hosted workflow run yet; local docs-link suite was unavailable because Lychee 0.24.2 is absent |
 | Main integration and post-merge checks | Pending | Not performed |
 | Formal maintainer acceptance | Not requested | Acceptance criteria are not met |
 
