@@ -158,7 +158,7 @@ def exercise(run, proof, directory, launch_ns):
     measurements = {"transactions": []}
     initial_registration_ns = None
     try:
-        with run.process("init", fault="manual", kill=True) as (ask, _):
+        with run.process("init") as (ask, _):
             ready = ask()
             seed = run.snapshot()
             equal(ready, {"ready": seed["cut"]})
@@ -242,7 +242,7 @@ def exercise(run, proof, directory, launch_ns):
         proof.record("ms149_writer_excluded", confirmed_cut=old_slot["confirmed"],
                      active=old_slot["active"], pending_mutations=0, unresolved_mutations=0)
 
-        with run.process(fault="manual") as (ask, _):
+        with run.process() as (ask, _):
             ready = ask()
             writer_ready_ns = time.monotonic_ns()
             equal(ready, {"ready": state3["cut"]})
