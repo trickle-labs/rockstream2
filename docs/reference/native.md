@@ -362,7 +362,12 @@ renewable handles have no active grant after upgrade.
 ## MS-149 regional Sales dashboard
 
 [MS-149](../planning/implementation-plan.md)
-is an authorized local dogfood example tracked in [#858](https://github.com/trickle-labs/rockstream2/issues/858).
+is a [formally accepted local dogfood example](https://github.com/trickle-labs/rockstream2/issues/858#issuecomment-8178826360) tracked in [#858](https://github.com/trickle-labs/rockstream2/issues/858).
+Use a prepared macOS host with Docker Desktop running and its socket accessible
+to the launch process. Confirm access with `docker info` before launching; a
+sandbox that cannot reach the socket will fail preflight before creating a
+fixture. Stop on that failure and use the documented prepared host rather than
+weakening fixture checks or changing socket permissions.
 Build the debug binary with the publication test gate, then launch the disposable
 PostgreSQL 18.7 / pinned Silo demonstration:
 
