@@ -247,8 +247,8 @@ class Ms151OfflineDiagnosticTests(unittest.TestCase):
         import native_ms151_diagnostic as diagnostic
         trace = diagnostic.Trace()
         output = io.StringIO()
-        with patch.object(diagnostic.time, "monotonic_ns", side_effect=iter(range(10, 40))), \
-             redirect_stdout(output):
+        with patch.object(diagnostic.time, "monotonic_ns", side_effect=iter(range(10, 60))), \
+             patch.object(diagnostic.signal, "setitimer"), redirect_stdout(output):
             trace.mark("seed_ack", 1)
             with self.assertRaisesRegex(ValueError, "failed"):
                 with trace.phase("query"):
@@ -257,7 +257,7 @@ class Ms151OfflineDiagnosticTests(unittest.TestCase):
         events = [json.loads(line) for line in output.getvalue().splitlines()]
         self.assertEqual([event.get("phase") for event in events[:3]],
                          ["seed_ack", "query_start", "query_end"])
-        self.assertEqual(events[-1]["ack_to_failure_ns"], 17)
+        self.assertGreater(events[-1]["ack_to_failure_ns"], 0)
         self.assertEqual(events[-1]["overrun_at_failure_ns"], 0)
         with patch.object(diagnostic.time, "monotonic_ns", return_value=3_000_000_001), \
              redirect_stdout(output):
@@ -275,9 +275,15 @@ class Ms151OfflineDiagnosticTests(unittest.TestCase):
         import json
         import native_ms151_diagnostic as diagnostic
 
-        for mode in ("success", "read_failure", "late_wrong"):
+        for mode in ("success", "read_failure", "late_wrong", "expired_before_read"):
             fail = mode == "read_failure"
             calls = []
+            class Clock:
+                value = 1
+                def __call__(self):
+                    self.value += 1_000_000
+                    return self.value
+            clock = Clock()
 
             @contextmanager
             def postgres(*args, **kwargs):
@@ -295,6 +301,8 @@ class Ms151OfflineDiagnosticTests(unittest.TestCase):
                 self.assertEqual(cohort, "small")
                 trace.mark("seed_begin")
                 trace.mark("seed_ack")
+                if mode == "expired_before_read":
+                    clock.value += 3_000_000_000
                 trace.mark("cut_resolved")
                 return {"cut": 7, "commit_ack_ns": trace.marks["seed_ack"]}
 
@@ -311,6 +319,8 @@ class Ms151OfflineDiagnosticTests(unittest.TestCase):
                 calls.append("display")
                 if fail:
                     raise RuntimeError("read failed")
+                if mode == "late_wrong":
+                    clock.value += 3_000_000_000
                 return "display"
 
             with tempfile.TemporaryDirectory() as scratch, ExitStack() as stack:
@@ -332,7 +342,8 @@ class Ms151OfflineDiagnosticTests(unittest.TestCase):
                     patch.object(diagnostic.ms, "row_values", return_value=list(HARDCODED_ROWS[0].values())),
                     patch.object(diagnostic.ms, "native_arm", side_effect=AssertionError("campaign expansion")),
                     patch.object(diagnostic.ms, "fairness_control", side_effect=AssertionError("campaign expansion")),
-                    patch.object(diagnostic.time, "monotonic_ns", side_effect=itertools.count(1, 1_000_000_000 if mode == "late_wrong" else 1_000_000)),
+                    patch.object(diagnostic.time, "monotonic_ns", side_effect=clock),
+                    patch.object(diagnostic.signal, "setitimer"),
                 ]
                 for item in patches:
                     stack.enter_context(item)
@@ -340,15 +351,20 @@ class Ms151OfflineDiagnosticTests(unittest.TestCase):
                 if fail:
                     with self.assertRaisesRegex(RuntimeError, "read failed"):
                         diagnostic.diagnostic(Path("unused"), "", "", "", Path(scratch))
-                elif mode == "late_wrong":
-                    with self.assertRaisesRegex(AssertionError, "two-second deadline"):
+                elif mode in ("late_wrong", "expired_before_read"):
+                    expected_error = AssertionError if mode == "late_wrong" else TimeoutError
+                    with self.assertRaisesRegex(expected_error, "two-second deadline"):
                         diagnostic.diagnostic(Path("unused"), "", "", "", Path(scratch))
                 else:
                     result = diagnostic.diagnostic(Path("unused"), "", "", "", Path(scratch))
                     self.assertEqual(result["completed_reads"], 1)
                 events = [json.loads(line) for line in output.getvalue().splitlines()]
                 phases = [event.get("phase") for event in events if event["event"] == "phase"]
-                self.assertLess(phases.index("seed_ack"), phases.index("display_start"))
+                if mode == "expired_before_read":
+                    self.assertNotIn("display_start", phases)
+                    self.assertNotIn("postgres_observation_start", phases)
+                else:
+                    self.assertLess(phases.index("seed_ack"), phases.index("display_start"))
                 self.assertIn("fixture_reconciled", phases)
                 if mode != "success":
                     self.assertEqual(sum(event["event"] == "first_failure" for event in events), 1)
@@ -359,7 +375,10 @@ class Ms151OfflineDiagnosticTests(unittest.TestCase):
                         self.assertGreater(read["deadline_overrun_ns"], 0)
                 else:
                     self.assertIn("independent_oracle_end", phases)
-            self.assertEqual(calls, ["fixture", "display", "client_cleanup", "postgres_cleanup"])
+            if mode == "expired_before_read":
+                self.assertEqual(calls, ["fixture", "postgres_cleanup"])
+            else:
+                self.assertEqual(calls, ["fixture", "display", "client_cleanup", "postgres_cleanup"])
 
     def test_telemetry_errors_cannot_skip_postgres_teardown(self):
         from contextlib import contextmanager
@@ -372,6 +391,8 @@ class Ms151OfflineDiagnosticTests(unittest.TestCase):
                     if phase == failure_phase:
                         raise RuntimeError("trace failed")
                 def failure(self, error):
+                    pass
+                def disarm(self):
                     pass
             @contextmanager
             def postgres(root, **kwargs):
@@ -390,10 +411,65 @@ class Ms151OfflineDiagnosticTests(unittest.TestCase):
             self.assertTrue(stopped)
             self.assertTrue(state["stopped"])
 
+    def test_blocking_client_timeout_disarms_before_cleanup(self):
+        class Output:
+            def readline(self, size):
+                raise TimeoutError("deadline during read")
+        class Process:
+            stdin = io.StringIO()
+            stdout = Output()
+            def poll(self):
+                return None
+        class Trace:
+            disarmed = False
+            def mark(self, name):
+                pass
+            def disarm(self):
+                self.disarmed = True
+        client = DirectClient.__new__(DirectClient)
+        client.process = Process()
+        client.trace = Trace()
+        with self.assertRaisesRegex(TimeoutError, "deadline during read"):
+            client._query("select", "__MS151_RESULT_END__")
+        self.assertTrue(client.trace.disarmed)
+
+    def test_setup_failure_is_recorded_before_cleanup_failure(self):
+        import native_ms151_diagnostic as diagnostic
+        events = []
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            def run(args, **kwargs):
+                if args[0] == "initdb":
+                    (root / "pg").mkdir()
+                    (root / "pg" / "postgresql.conf").write_text("")
+                elif args[0] == "pg_ctl" and args[-1] == "start":
+                    (root / "pg" / "postmaster.pid").write_text("12345\n")
+                elif args[0] == "psql":
+                    raise RuntimeError("first setup failure")
+                elif args[0] == "pg_ctl" and args[-1] == "stop":
+                    events.append("cleanup")
+                    raise RuntimeError("cleanup failure")
+            with patch.object(diagnostic.ms.BASE.subprocess, "run", side_effect=run):
+                with self.assertRaisesRegex(RuntimeError, "cleanup failure"):
+                    with diagnostic.ms.BASE.postgres(root, on_failure=lambda error: events.append(str(error))):
+                        self.fail("setup must fail")
+        self.assertEqual(events, ["first setup failure", "cleanup"])
+
+    def test_deadline_timer_is_armed_and_cancelled(self):
+        import native_ms151_diagnostic as diagnostic
+        trace = diagnostic.Trace()
+        with patch.object(diagnostic.signal, "setitimer") as timer, \
+             patch.object(diagnostic.time, "monotonic_ns", return_value=100), \
+             redirect_stdout(io.StringIO()):
+            trace.mark("seed_ack", 100)
+            trace.disarm()
+        self.assertEqual(timer.call_args_list[0].args, (diagnostic.signal.ITIMER_REAL, 2.0))
+        self.assertEqual(timer.call_args_list[1].args, (diagnostic.signal.ITIMER_REAL, 0))
+
     def test_uncertain_cleanup_retains_fixture(self):
         import shutil
         import native_ms151_diagnostic as diagnostic
-        state = {"entered": True, "stopped": False}
+        state = {"attempted": True, "stopped": False}
         root = None
         try:
             with self.assertRaisesRegex(RuntimeError, "fixture retained"):

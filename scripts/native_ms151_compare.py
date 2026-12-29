@@ -160,6 +160,10 @@ def source_commit_ack(sql, root, dml, trace=None):
         process.wait(timeout=5)
         if process.returncode != 0:
             raise RuntimeError("source PostgreSQL client failed: " + process.stderr.read(512))
+    except BaseException:
+        if trace is not None:
+            trace.disarm()
+        raise
     finally:
         if process.poll() is None:
             process.kill()
@@ -354,6 +358,8 @@ class DirectClient:
             if trace is not None:
                 trace.mark("client_ready")
         except BaseException as error:
+            if trace is not None:
+                trace.disarm()
             try:
                 self.close()
             except BaseException as cleanup_error:
@@ -370,7 +376,17 @@ class DirectClient:
         rows = []
         last_row_ns = None
         while True:
-            line = BASE.line(self.process.stdout)
+            if self.trace is None:
+                line = BASE.line(self.process.stdout)
+            else:
+                try:
+                    line = self.process.stdout.readline(65536)
+                    if not line.endswith("\n"):
+                        raise RuntimeError("missing or truncated direct client response")
+                    line = line.rstrip("\n")
+                except BaseException:
+                    self.trace.disarm()
+                    raise
             now = time.monotonic_ns() if self.trace is not None and marker == ROW_END else None
             if line == marker:
                 if now is not None:

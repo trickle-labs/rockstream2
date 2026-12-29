@@ -22,23 +22,41 @@ class Trace:
     def __init__(self):
         self.marks = {}
         self.logging_ns = 0
+        self.deadline_ns = None
+
+    def disarm(self):
+        if self.deadline_ns is not None:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            self.deadline_ns = None
 
     def mark(self, name, at=None):
         at = time.monotonic_ns() if at is None else at
+        if name == "seed_ack":
+            self.deadline_ns = at + ms.FIRST_DISPLAY_DEADLINE_NS
+            remaining = self.deadline_ns - time.monotonic_ns()
+            if remaining > 0:
+                signal.setitimer(signal.ITIMER_REAL, remaining / 1e9)
         self.marks[name] = at
         before = time.monotonic_ns()
         print(json.dumps({"event": "phase", "phase": name, "monotonic_ns": at}), flush=True)
         self.logging_ns += time.monotonic_ns() - before
+        if self.deadline_ns is not None and time.monotonic_ns() >= self.deadline_ns:
+            self.disarm()
+            raise TimeoutError("first direct PostgreSQL display exceeded two-second deadline")
 
     @contextmanager
     def phase(self, name):
         self.mark(name + "_start")
         try:
             yield
+        except BaseException:
+            self.disarm()
+            raise
         finally:
             self.mark(name + "_end")
 
     def failure(self, error):
+        self.disarm()
         now = time.monotonic_ns()
         ack = self.marks.get("seed_ack")
         elapsed = None if ack is None else now - ack
@@ -153,7 +171,7 @@ def fixture_directory(state):
     finally:
         pid = state.get("pid")
         if ((root / "pg" / "postmaster.pid").exists() or
-                (state.get("entered") and not state.get("stopped")) or
+                (state.get("attempted") and not state.get("stopped")) or
                 (pid is not None and process_exists(pid))):
             raise RuntimeError(f"PostgreSQL cleanup uncertain; fixture retained at {root}")
         shutil.rmtree(root)
@@ -162,19 +180,31 @@ def fixture_directory(state):
 @contextmanager
 def postgres_fixture(trace, scratch, state):
     trace.mark("fixture_initialization_start")
-    postgres = ms.BASE.postgres(Path(scratch), bounded=True, timestamps=True)
-    connection = postgres.__enter__()
+    def first_failure(error):
+        if not state.get("failure_recorded"):
+            trace.failure(error)
+            state["failure_recorded"] = True
+            state["first_error"] = error
+
+    postgres = ms.BASE.postgres(Path(scratch), bounded=True, timestamps=True, on_failure=first_failure)
+    state["attempted"] = True
+    try:
+        connection = postgres.__enter__()
+    except BaseException as error:
+        if state.get("failure_recorded") and state.get("first_error") is not error:
+            print(json.dumps({"event": "postgres_setup_cleanup_failure", "error_type": type(error).__name__,
+                              "error": str(error)[:512]}), flush=True)
+        raise
     state["entered"] = True
     try:
         state["pid"] = int((Path(scratch) / "pg" / "postmaster.pid").read_text().splitlines()[0])
         trace.mark("fixture_initialization_end")
         yield connection
     except BaseException as error:
-        if not state.get("failure_recorded"):
-            trace.failure(error)
-            state["failure_recorded"] = True
+        first_failure(error)
         raise
     finally:
+        trace.disarm()
         error = sys.exc_info()
         try:
             try:
@@ -232,6 +262,7 @@ def diagnostic(binary, revision, tree_sha256, binary_sha256, output):
                                 trace.mark("display_start")
                                 rendered = ms.display(dashboard, client, (1, source["cut"]))
                                 finished = time.monotonic_ns()
+                                trace.disarm()
                                 trace.mark("first_display", finished)
                                 elapsed = finished - source["commit_ack_ns"]
                                 print(json.dumps({"event": "first_read", "ack_to_display_ns": elapsed,
