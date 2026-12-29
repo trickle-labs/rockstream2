@@ -41,6 +41,13 @@ class Client:
     def cursor(self):
         return self.db.execute('SELECT cursor FROM metadata WHERE id=1').fetchone()[0]
 
+    @property
+    def position(self):
+        sequence, cut = self.db.execute(
+            'SELECT sequence, cut FROM metadata WHERE id=1'
+        ).fetchone()
+        return None if sequence is None else (sequence, cut)
+
     def bag(self, member):
         if member not in self.members:
             raise ValueError('unknown member')

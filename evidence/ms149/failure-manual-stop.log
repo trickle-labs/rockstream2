@@ -1,0 +1,12 @@
+MS-149 live instrumentation attempt — preserved timeout
+
+Command: `python3 -Bu scripts/native_ms149_dashboard.py target/debug/rockstream`
+Source revision: 817d039c2532ad70215c5f05796334c15af56c60
+Source-tree digest at fixture pin: ab06c3f79c6ff2f8f8689b5d0e80bac76ea1aa5136aa34d9189d7351860e8733
+Fixture ID: `62e699f582504944abe94719b7269f10` (container `ms120-silo-62e699f582504944abe94719b7269f10`; network `ms120-fixture-62e699f582504944abe94719b7269f10`)
+Private key directory: `<private-key-directory: manual-stop-timeout>`
+Binary SHA-256: ca9764af13ff22752c8b610c4ca992b9cabe077ebf9091b2def057b977b329af
+
+The seed and first three transactions matched PostgreSQL at [1,25269376], [2,25269672], [3,25269840] and [4,25269976]. On exiting the initial writer process, the existing one-second `stop_at_idle` helper did not observe two idle proxy samples (`handlers=1`, `operations=0`) and raised `manual crash did not reach idle proxy`. No mismatch was reported. The run did not reach explicit reacquisition or step 4, and its normal cleanup was not claimed.
+
+The exact fixture-labeled Silo container/network and the private fixture key directory were reconciled afterward with `native_lifecycle_fixture.cleanup` and `remove_key_material`, including owner, mode, link-count, file-name and inode checks. A retained read-only absence check is in [cleanup-manual-stop-verified.log](cleanup-manual-stop-verified.log). No unrelated resources were touched. The earlier complete pass remains in `live-run.jsonl`; this later timeout is retained and was not retried.

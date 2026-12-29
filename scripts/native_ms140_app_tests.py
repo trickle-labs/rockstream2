@@ -3,6 +3,7 @@ import tempfile
 import unittest
 
 from native_ms140_app import Client
+from native_ms149_dashboard import Dashboard
 
 
 def frame(kind, ordinal, *, member=None, rows=None, last=False, snapshot=True,
@@ -142,6 +143,37 @@ class DurableClientTests(unittest.TestCase):
             self.client.frame(frame('rows', 1, member='orders', rows=[[1, 1]] * 9,
                                     snapshot=False, sequence=2, cut=11))
         self.assertEqual(self.client.bag('orders'), {(1, 7, '100'): 1})
+
+
+class DashboardTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.client = Client(self.directory.name, 'dashboard-binding', ('sales',))
+        self.dashboard = Dashboard()
+
+    def tearDown(self):
+        self.client.close()
+        self.directory.cleanup()
+
+    def test_stale_display_uses_last_complete_client_commit(self):
+        self.assertIsNone(self.client.position)
+        self.assertIn('STALE', self.dashboard.render())
+        for item in (
+            frame('begin', 0, binding='dashboard-binding', sequence=4, cut=40),
+            frame('rows', 1, member='sales', rows=[['West', 2, '2850', 1]], last=True,
+                  binding='dashboard-binding', sequence=4, cut=40),
+            frame('end', 2, binding='dashboard-binding', sequence=4, cut=40),
+        ):
+            self.client.frame(item)
+        self.assertEqual(self.client.position, (4, 40))
+        self.assertIn('Caught up through sequence=4 cut=40', self.dashboard.commit(self.client))
+        self.client.close()
+        stale = self.dashboard.stale('client disconnected; retaining last committed result',
+                                     connected=False)
+        self.assertIn('Connection: DISCONNECTED', stale)
+        self.assertIn('STALE — client disconnected', stale)
+        self.assertIn('West · 2 · 2850 · 1', stale)
+        self.assertNotIn('Caught up through', stale)
 
 
 if __name__ == '__main__':
