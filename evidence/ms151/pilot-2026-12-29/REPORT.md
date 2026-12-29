@@ -40,7 +40,7 @@ Do not reuse either preserved output directory. The run evidence was copied from
 - Cleanup reconciliation found no owned Docker containers or networks and no remaining MS-151 PostgreSQL or application temp directories.
 - The frozen experiment was not retried after the deadline failure.
 - After the pilot, `python3 -B -m unittest discover -s scripts -p 'native_ms151_compare_tests.py'` passed 11 tests on candidate `e94b931`; Python syntax, `bash -n scripts/check-fast.sh`, and `git diff --check` passed. The pinned docs-link suite could not start because Lychee 0.24.2 is absent; the changed local report link was checked directly.
-- Fresh-context independent review covered the implementation at `c9b7f77` and the cleanup correction at `e94b931`. It found and resolved the direct-output exactness, failure-timing, client-ACK boundary and partial-setup cleanup issues; the final review delta had no new blocker. No fixture or full CI lane was run in review.
+- Fresh-context independent review covered the implementation at `c9b7f77` and the cleanup correction at `e94b931`. Review verified the direct-output exactness, failure-timing and client-ACK corrections, identified the partial-setup cleanup gap, and confirmed its fix; the final review delta had no new blocker. No fixture or full CI lane was run in review.
 
 ## Acceptance matrix
 
