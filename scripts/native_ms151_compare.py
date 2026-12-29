@@ -121,7 +121,7 @@ def marker_value(line, marker):
     return line[len(prefix) + 1:]
 
 
-def source_commit_ack(sql, root, dml):
+def source_commit_ack(sql, root, dml, trace=None):
     env = {"PATH": os.environ["PATH"], "LC_ALL": "C", "TZ": "UTC",
            "PGOPTIONS": "-c statement_timeout=10s"}
     process = subprocess.Popen(
@@ -138,6 +138,8 @@ def source_commit_ack(sql, root, dml):
         process.stdin.flush()
         start_lsn = marker_value(BASE.line(process.stdout), "START")
         begin_ns = time.monotonic_ns()
+        if trace is not None:
+            trace.mark("seed_begin", begin_ns)
         process.stdin.write("BEGIN;\n\\echo __MS151_BEGIN__\n")
         process.stdin.flush()
         marker_value(BASE.line(process.stdout), "BEGIN")
@@ -149,6 +151,8 @@ def source_commit_ack(sql, root, dml):
         process.stdin.flush()
         marker_value(BASE.line(process.stdout), "ACK")
         ack_ns = time.monotonic_ns()
+        if trace is not None:
+            trace.mark("seed_ack", ack_ns)
         print(json.dumps({"event": "source_commit_ack", "xid": xid, "begin_ns": begin_ns,
                           "commit_ack_ns": ack_ns, "source_transaction_ns": ack_ns - begin_ns}), flush=True)
         process.stdin.write("\\q\n")
@@ -168,6 +172,8 @@ def source_commit_ack(sql, root, dml):
         WHERE xid='{xid}' AND resource_manager='Transaction' AND record_type='COMMIT'
     """)
     cut_resolved_ns = time.monotonic_ns()
+    if trace is not None:
+        trace.mark("cut_resolved", cut_resolved_ns)
     if not cut.isdigit() or not xid.isdigit():
         raise RuntimeError("source commit WAL record was not identified")
     print(json.dumps({"event": "source_cut_resolved", "cut": int(cut), "xid": int(xid),
@@ -175,8 +181,8 @@ def source_commit_ack(sql, root, dml):
     return int(cut), int(xid), begin_ns, ack_ns, cut_resolved_ns
 
 
-def seed_and_history(sql, cohort, root):
-    cleanup_cut, cleanup_xid, begin_ns, commit_ack_ns, cut_resolved_ns = source_commit_ack(sql, root, CLEANUP_SQL)
+def seed_and_history(sql, cohort, root, trace=None):
+    cleanup_cut, cleanup_xid, begin_ns, commit_ack_ns, cut_resolved_ns = source_commit_ack(sql, root, CLEANUP_SQL, trace)
     cut, xid = cleanup_cut, cleanup_xid
     if cohort == "large":
         statement = seed_unmatched_customers_sql(EXTRA_CUSTOMERS)
@@ -185,6 +191,8 @@ def seed_and_history(sql, cohort, root):
         cut, xid, begin_ns, commit_ack_ns, cut_resolved_ns = source_commit_ack(sql, root, statement)
     elif cohort != "small":
         raise ValueError("invalid cohort")
+    if trace is not None:
+        trace.mark("source_validation_start")
     current = replacement.images(sql)
     counts = {"customers": sum(1 for row in current if "C" in row),
               "orders": sum(1 for row in current if "O" in row), "images": len(current)}
@@ -195,6 +203,8 @@ def seed_and_history(sql, cohort, root):
             "existing source admission limits")
     estimate = estimate_canonical_source_bytes(EXTRA_CUSTOMERS if cohort == "large" else 0)
     require(estimate <= MAX_CANONICAL_BYTES, "existing canonical source byte limit")
+    if trace is not None:
+        trace.mark("source_validation_end")
     return {"cut": cut, "xid": xid, "begin_ns": begin_ns, "commit_ack_ns": commit_ack_ns,
             "cut_resolution_seconds": (cut_resolved_ns - commit_ack_ns) / 1e9,
             "cleanup_cut": cleanup_cut, "cleanup_xid": cleanup_xid,
@@ -304,7 +314,7 @@ def display(dashboard, client, position):
 
 
 def bag_rows(bag):
-    return [list(row) for row in sorted(bag)]
+    return [list(row) for row in sorted(bag) for _ in range(bag[row])]
 
 
 def close_app_resources(sub, app_dir):
@@ -325,7 +335,10 @@ def verify_direct_display(client, cut_index):
 class DirectClient:
     """One persistent psql connection; every bag read fetches the full direct query result."""
 
-    def __init__(self, root):
+    def __init__(self, root, trace=None):
+        self.trace = trace
+        if trace is not None:
+            trace.mark("client_launch")
         env = {"PATH": os.environ["PATH"], "LC_ALL": "C", "TZ": "UTC"}
         self.process = subprocess.Popen(
             ["psql", "-XqAtw", "-v", "ON_ERROR_STOP=1", "-F", "\x1f", "-h", str(root),
@@ -338,6 +351,8 @@ class DirectClient:
         self.last_bag = None
         try:
             self._query("SET statement_timeout='10s'; SELECT '__MS151_READY__';", "__MS151_READY__")
+            if trace is not None:
+                trace.mark("client_ready")
         except BaseException as error:
             try:
                 self.close()
@@ -348,13 +363,25 @@ class DirectClient:
     def _query(self, statement, marker):
         if self.process.poll() is not None:
             raise RuntimeError("direct PostgreSQL client exited")
+        if self.trace is not None and marker == ROW_END:
+            self.trace.mark("query_submit")
         self.process.stdin.write(statement + "\n")
         self.process.stdin.flush()
         rows = []
+        last_row_ns = None
         while True:
             line = BASE.line(self.process.stdout)
+            now = time.monotonic_ns() if self.trace is not None and marker == ROW_END else None
             if line == marker:
+                if now is not None:
+                    if last_row_ns is not None:
+                        self.trace.mark("last_row", last_row_ns)
+                    self.trace.mark("query_complete_marker", now)
                 return rows
+            if now is not None:
+                if not rows:
+                    self.trace.mark("first_row", now)
+                last_row_ns = now
             rows.append(line)
 
     def bag(self, member):
@@ -362,6 +389,8 @@ class DirectClient:
             raise ValueError("direct client can read only its positioned Sales result")
         query = f"SELECT region,n,amount FROM ({RESULTS[0]}) AS complete_sales(region,n,amount) ORDER BY region;"
         rows = self._query(query + f" SELECT '{ROW_END}';", ROW_END)
+        if self.trace is not None:
+            self.trace.mark("decode_start")
         bag = {}
         for row in rows:
             fields = row.split("\x1f")
@@ -371,8 +400,11 @@ class DirectClient:
             cents = Decimal(amount) * 100
             if cents != cents.to_integral_value():
                 raise AssertionError("direct query returned fractional cents")
-            bag[(region, int(count), str(int(cents)))] = 1
+            key = (region, int(count), str(int(cents)))
+            bag[key] = bag.get(key, 0) + 1
         self.last_bag = bag
+        if self.trace is not None:
+            self.trace.mark("decode_complete")
         return bag
 
     def close(self):
