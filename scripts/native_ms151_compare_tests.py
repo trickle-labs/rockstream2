@@ -530,6 +530,26 @@ class Ms151OfflineDiagnosticTests(unittest.TestCase):
                 if root is not None:
                     shutil.rmtree(root)
 
+    def test_interrupted_sql_retains_uncertain_process_custody(self):
+        import shutil
+        import native_ms151_diagnostic as diagnostic
+        trace = diagnostic.Trace()
+        def interrupted(statement):
+            raise TimeoutError("observer interrupted")
+        with self.assertRaisesRegex(TimeoutError, "observer interrupted"):
+            diagnostic.guarded_sql(interrupted, trace)("query")
+        self.assertTrue(trace.launch_uncertain)
+        root = None
+        try:
+            with self.assertRaisesRegex(RuntimeError, "launch uncertain=True"):
+                with diagnostic.fixture_directory({"trace": trace}) as scratch:
+                    root = Path(scratch)
+        finally:
+            if root is not None:
+                shutil.rmtree(root)
+        self.assertEqual(diagnostic.guarded_sql(lambda statement: "ok", trace)("query"), "ok")
+        self.assertFalse(trace.launch_uncertain)
+
     def test_interrupted_client_launch_retains_fixture(self):
         import shutil
         import native_ms151_diagnostic as diagnostic

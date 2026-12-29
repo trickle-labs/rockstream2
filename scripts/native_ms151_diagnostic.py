@@ -242,6 +242,15 @@ def postgres_fixture(trace, scratch, state):
             trace.mark("postgres_cleanup_end")
 
 
+def guarded_sql(sql, trace):
+    def execute(statement):
+        trace.launch_uncertain = True
+        result = sql(statement)
+        trace.launch_uncertain = False
+        return result
+    return execute
+
+
 def diagnostic(binary, revision, tree_sha256, binary_sha256, output):
     trace = Trace()
     failed = False
@@ -261,6 +270,7 @@ def diagnostic(binary, revision, tree_sha256, binary_sha256, output):
                 with temporary as scratch:
                     try:
                         with postgres_fixture(trace, scratch, state) as (sql, _):
+                            sql = guarded_sql(sql, trace)
                             ms.require(postgres_identities() == expected["postgres_executables"],
                                        "PostgreSQL identity changed during fixture initialization")
                             verify_server_executable(scratch, expected["postgres_executables"]["postgres"])
