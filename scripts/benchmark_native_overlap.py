@@ -92,6 +92,33 @@ def snapshot_period(rate):
     return 1 / rate
 
 
+def snapshot_phase(rate, offset_ms, wait_ms):
+    period_ms = round(snapshot_period(rate) * 1000)
+    if type(offset_ms) is not int or not 0 <= offset_ms < period_ms:
+        raise ValueError("snapshot offset must be within one period")
+    if type(wait_ms) is not int or not 0 <= wait_ms <= period_ms:
+        raise ValueError("snapshot wait must be between zero and one period")
+    return offset_ms / 1000
+
+
+def wait_for_publication(process, previous, poll_start, wait_ms):
+    """One reader-side hint per poll. Always issue the ordinary snapshot afterwards."""
+    if not wait_ms:
+        return "disabled"
+    with process.event_lock:
+        if process.event_error:
+            raise AssertionError(process.event_error[0])
+        if process.latest_cut > previous:
+            return "ready"
+        remaining = poll_start + wait_ms / 1000 - monotonic_seconds()
+        if remaining <= 0 or not process.event_lock.wait_for(
+                lambda: process.latest_cut > previous or process.event_error, remaining):
+            return "timeout"
+        if process.event_error:
+            raise AssertionError(process.event_error[0])
+        return "woken"
+
+
 def check_snapshot_lateness(target, now):
     if now - target >= .1:
         raise AssertionError("snapshot read schedule missed")
@@ -347,6 +374,59 @@ def measured_reads(commits, responses, offsets):
     return output
 
 
+def polling_summary(baseline, oracle, events, schedule, responses, dispatches, observed):
+    """Use only first exact matches for freshness. All batches already passed verify_read."""
+    if len(events) != len(oracle) or len(schedule) != len(responses) or len(dispatches) != len(responses):
+        raise AssertionError("incomplete polling evidence")
+    receipts = dict(events)
+    commits = {cut: commit for cut, _, commit, *_ in observed}
+    if len(receipts) != len(events) or len(commits) != len(observed):
+        raise AssertionError("duplicate polling cut")
+    require_event_cuts(receipts, commits)
+    # The fixture starts clear and ends each six-change cycle clear. Derive
+    # openings from PostgreSQL's sales rows, independently of the sampled cuts.
+    active = {cut for (cut, _), (results, _) in zip(events, oracle)
+              if any(region == "West" and int(cents) > 1000 for region, _, cents in results[0])}
+    cuts = [baseline, *receipts]
+    openings = sum(cut in active and prior not in active for prior, cut in zip(cuts, cuts[1:]))
+    seen = set()
+    detected = delayed = 0
+    previous = baseline
+    intervals = {"trace_to_poll": [], "trace_to_dispatch": [], "trace_to_completion": [],
+                 "commit_to_completion": [], "poll_to_dispatch": [], "dispatch_to_completion": []}
+    for i, (cut, wall, end, *_) in enumerate(responses):
+        target, actual = schedule[i]
+        start = round(actual * 1e9)
+        _, dispatch = dispatches[i]
+        if not start <= dispatch <= end:
+            raise AssertionError("invalid polling clocks")
+        delayed += i > 0 and responses[i - 1][2] > round(target * 1e9)
+        intervals["poll_to_dispatch"].append(dispatch - start)
+        intervals["dispatch_to_completion"].append(end - dispatch)
+        if cut == previous:
+            continue
+        if cut < previous or cut not in receipts:
+            raise AssertionError("invalid sampled cut")
+        detected += cut in active and previous not in active
+        previous = cut
+        seen.add(cut)
+        intervals["trace_to_poll"].append(start - receipts[cut])
+        intervals["trace_to_dispatch"].append(dispatch - receipts[cut])
+        intervals["trace_to_completion"].append(end - receipts[cut])
+        intervals["commit_to_completion"].append(wall - commits[cut])
+
+    def summary(samples):
+        return ({"p50": percentile(samples, .5), "p95": percentile(samples, .95),
+                 "p99": percentile(samples, .99), "max": max(samples)} if samples else None)
+
+    return {"published": len(events), "matched": len(seen), "skipped_cut_ids": sorted(receipts.keys() - seen),
+            "west_openings": openings, "missed_west_openings": openings - detected,
+            "polls": len(responses), "prior_response_past_target": delayed,
+            "outcomes": {state: sum(outcome == state for outcome, _ in dispatches)
+                         for state in ("disabled", "ready", "woken", "timeout")},
+            "intervals_ns": {name: summary(values) for name, values in intervals.items()}}
+
+
 def clock_pair():
     first = monotonic_ns()
     wall = time.time_ns()
@@ -415,7 +495,8 @@ def worker(binary, root, bucket, count, mode, profile=False):
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
             process.commit_events = {}
             process.spans = []
-            process.event_lock = threading.Lock()
+            process.event_lock = threading.Condition()
+            process.latest_cut = 0
             process.event_error = []
             process.diagnostics = []
 
@@ -438,9 +519,13 @@ def worker(binary, root, bucket, count, mode, profile=False):
                             if cut in process.commit_events or len(process.commit_events) >= 1024:
                                 raise ValueError("duplicate event or event capacity")
                             process.commit_events[cut] = timestamp
+                            process.latest_cut = max(process.latest_cut, cut)
+                            process.event_lock.notify_all()
                     except ValueError as error:
-                        if not process.event_error:
-                            process.event_error.append(str(error))
+                        with process.event_lock:
+                            if not process.event_error:
+                                process.event_error.append(str(error))
+                            process.event_lock.notify_all()
 
             def read_diagnostics():
                 while line := process.stderr.readline(65537):
@@ -559,7 +644,9 @@ def http_rates(wire, seconds, changes):
 
 def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_root=None,
             decoder_source=None, decoder_build=None, snapshot_rate=10, *, changes=96, rate=5,
-            single=False, reuse_stats=False, profile=False, idle=False):
+            single=False, reuse_stats=False, profile=False, idle=False,
+            snapshot_offset_ms=0, snapshot_wait_ms=0):
+    read_offset = snapshot_phase(snapshot_rate, snapshot_offset_ms, snapshot_wait_ms)
     read_period = snapshot_period(snapshot_rate)
     offer_period = workload(changes, rate)
     if os.environ.get("ROCKSTREAM_NATIVE_RETRY_NOTIFICATIONS") not in (None, "confirmed"):
@@ -653,7 +740,8 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                 seen = set()
                 snapshot_schedule = []
                 batches = []
-                next_read = begin
+                dispatches = []
+                first_read = next_read = begin + read_offset
                 previous_stages = {}
                 with ThreadPoolExecutor(1) as pool:
                     producer = pool.submit(produce)
@@ -682,9 +770,15 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                         if len(snapshot_schedule) == 1024:
                             raise AssertionError("snapshot schedule sample capacity")
                         snapshot_schedule.append((next_read, actual_start))
-                        next_read = begin + len(snapshot_schedule) * read_period
+                        next_read = first_read + len(snapshot_schedule) * read_period
+                        last_cut = read_responses[-1][0] if read_responses else start
+                        outcome = wait_for_publication(process, last_cut, actual_start, snapshot_wait_ms)
                         values, orders, previous_stages = read_snapshot(ask, count, single)
                         response_mono, response_wall, response_bracket = clock_pair()
+                        dispatch = previous_stages["commands_ns"][0][1]
+                        dispatches.append((outcome, dispatch))
+                        previous_stages["poll_outcome"] = outcome
+                        previous_stages["poll_to_dispatch_ns"] = dispatch - round(actual_start * 1e9)
                         if profile:
                             batches.append(previous_stages["commands_ns"])
                         clock_offsets.append(response_wall - response_mono)
@@ -746,7 +840,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                 if len(latencies) != changes:
                     raise AssertionError(f"missing source boundaries: {len(latencies)}/{changes}")
                 require_latency_samples(boundaries, raw_latencies)
-                require_snapshot_schedule(begin, snapshot_rate, snapshot_schedule)
+                require_snapshot_schedule(first_read, snapshot_rate, snapshot_schedule)
                 elapsed, trace_collection_seconds = workload_and_trace_time(begin, workload_finished, monotonic_seconds())
                 postprocess_start = monotonic_seconds()
                 xids = [item[2] for item in boundaries.values()]
@@ -795,6 +889,9 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                                 "sampled_snapshot_cut_ids": sorted(seen),
                                 "snapshot_schedule": snapshot_schedule,
                                 "read_responses": read_responses,
+                                "poll_dispatches_ns": dispatches,
+                                "polling": polling_summary(start, oracle, event_receipts, snapshot_schedule,
+                                                           read_responses, dispatches, read_latencies),
                                 "source_clock_samples": [(cut, item[2], item[3], item[4], item[5])
                                                          for cut, item in boundaries.items()],
                                 "commit_to_observed_read_ns": read_latencies,
@@ -884,6 +981,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
             "results": count, "repetition": repetition, "unrelated_pairs": unrelated,
             "postgresql_server_version": postgresql_server_version,
             "snapshot_rate_per_second": snapshot_rate,
+            "snapshot_offset_ms": snapshot_offset_ms, "snapshot_wait_ms": snapshot_wait_ms,
             "transactions": changes * 3, "windows": windows, "source_rate_per_second": rate,
             "single_request": single, "reuse_stats": reuse_stats, "idle_seconds": 2 if idle else 0,
             "monotonic_clock": "CLOCK_MONOTONIC", "phase_ends": phases, "lifecycle_worker_proxy_http": cold_after["wire_operations"],
@@ -935,6 +1033,8 @@ if __name__ == "__main__":
     parser.add_argument("--source-rate", type=float, choices=(2.5, 5), default=5)
     parser.add_argument("--snapshot-rate", type=int, choices=(5, 10), default=10,
                         help="fixed snapshot batches per second (default 10)")
+    parser.add_argument("--snapshot-offset-ms", type=int, default=0, help="delay the first poll within one period")
+    parser.add_argument("--snapshot-wait-ms", type=int, default=0, help="wait up to one period for a newer trace")
     parser.add_argument("--compaction-decoder", type=Path,
                         help="enable bounded synchronous capture in a separate instrumented run")
     parser.add_argument("--capture-output", type=Path, help="new directory for persistent per-arm captures")
@@ -942,6 +1042,10 @@ if __name__ == "__main__":
     parser.add_argument("--decoder-build-command", help="caller-reported decoder build command, not verified")
     args = parser.parse_args()
     workload(args.changes, args.source_rate)
+    try:
+        snapshot_phase(args.snapshot_rate, args.snapshot_offset_ms, args.snapshot_wait_ms)
+    except ValueError as error:
+        parser.error(str(error))
     arms = [(0, 0, 5)] if args.probe else [
         (rep, extra, count) for rep in range(3) for extra in (0, 8) for count in (1, 2, 5)]
     binary = args.binary.resolve(strict=True)
@@ -961,6 +1065,7 @@ if __name__ == "__main__":
                       "arms": arms, "profile_reads": args.profile_reads, "single_request": args.single_request,
                       "reuse_stats": args.reuse_stats, "idle": args.idle,
                       "snapshot_rate_per_second": args.snapshot_rate,
+                      "snapshot_offset_ms": args.snapshot_offset_ms, "snapshot_wait_ms": args.snapshot_wait_ms,
                       "retry_notifications_enabled": os.environ.get("ROCKSTREAM_NATIVE_RETRY_NOTIFICATIONS") == "confirmed",
                       "compaction_decoder": str(decoder) if decoder else None,
                       "compaction_decoder_sha256": hashlib.sha256(decoder.read_bytes()).hexdigest() if decoder else None,
@@ -978,8 +1083,10 @@ if __name__ == "__main__":
                       "Trace-collection duration starts at the last sampled response and includes subsequent "
                       "oracle checks and one stats call. "
                        f"At {args.snapshot_rate} snapshots/s, each issues five result reads; smaller arms repeat sales. "
-                       "Snapshot and source schedules share the same initial target; starts and targets are "
-                       "retained, each start must be less than 100 ms late. Equal rates may coalesce cuts. "
+                       "Snapshot targets start snapshot_offset_ms after the source target. Each poll must start "
+                       "less than 100 ms late. The schedule and read_summary include any reader-side wait. "
+                       "poll_dispatches_ns records the wait outcome and first command start. Polling freshness "
+                       "uses first exact matches only. Equal rates may coalesce cuts. "
                       "Steady operations include continuous maintenance "
                        "and result reads. Admin phase includes maintenance. Cold recovery phase "
                        "includes one stats request. Counters cover complete "
@@ -1002,11 +1109,12 @@ if __name__ == "__main__":
                        "Counter snapshots are separate relaxed atomic reads while background tasks continue, "
                        "not an atomic cross-counter or exact phase cut. "
                        "A prior initial LIST 503 negative control observed no retry on that path. CPU and RSS cover the "
-                       "entire first worker lifetime, including checks and collection."}))
+                       "entire first worker lifetime, including checks and collection."}), flush=True)
     with silo() as store:
         for repetition, unrelated, count in arms:
             result = run_arm(binary, store, count, repetition, unrelated, decoder, capture_output,
                              args.decoder_source_commit, args.decoder_build_command, args.snapshot_rate,
                              changes=args.changes, rate=args.source_rate, single=args.single_request,
-                             reuse_stats=args.reuse_stats, profile=args.profile_reads, idle=args.idle)
+                             reuse_stats=args.reuse_stats, profile=args.profile_reads, idle=args.idle,
+                             snapshot_offset_ms=args.snapshot_offset_ms, snapshot_wait_ms=args.snapshot_wait_ms)
             print(json.dumps(result), flush=True)
