@@ -7,13 +7,26 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 sys.path.insert(0, str(ROOT / 'evidence/ms106'))
-from benchmark_native_overlap import list_balance
+from benchmark_native_overlap import list_balance, require_cold_spans
 from native_silo import Bucket
 
 from reconcile_lists import archives, explain, replay, wire
 
 
 class ListAccounting(unittest.TestCase):
+    def test_cold_worker_requires_whole_monitor_turns(self):
+        for count in (1, 2, 5):
+            reads = ["read"] * (count + 1)
+            stages = ["stats", *reads, "retention", "collection", "inventory",
+                      "admission", "commit", *reads, "retention", "inventory"]
+            spans = [(name, i, i + 1) for i, name in enumerate(stages)]
+            require_cold_spans(spans, count, False)
+            tail = len(stages)
+            require_cold_spans(spans + [("stats", tail, tail + 1)], count, True)
+            for i, name in enumerate(stages):
+                with self.subTest(count=count, stage=name, index=i), self.assertRaises(AssertionError):
+                    require_cold_spans(spans[:i] + spans[i + 1:], count, False)
+
     def test_marker_uses_locked_wire_sample(self):
         with patch.object(Bucket, "control_request", return_value=(200,)), patch.object(Bucket, "start"):
             bucket = Bucket(1)

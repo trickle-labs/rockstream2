@@ -194,6 +194,23 @@ def require_maintenance(spans, phases, changes, reuse_stats):
         for stage in ("retention", "collection", "inventory"):
             if stage not in during:
                 raise AssertionError(f"missing {stage} span")
+    require_monitor_cycles(stages)
+
+
+def require_cold_spans(spans, count, retry_enabled):
+    stages = [name for name, _, _ in spans]
+    # Ready stats, check recovered results, one new transaction, check
+    # the new results and optionally sample final retry counters.
+    fixed = [name for name in stages if name not in ("retention", "inventory", "collection")]
+    reads = ["read"] * (count + 1)
+    expected = ["stats", *reads, "admission", "commit", *reads]
+    if retry_enabled:
+        expected.append("stats")
+    checks.equal(fixed, expected)
+    require_monitor_cycles(stages)
+
+
+def require_monitor_cycles(stages):
     # Each maintenance turn samples inventory. Pressure can add a second
     # sample around a forced collection. No other command can interleave.
     polls = 0
@@ -912,8 +929,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
             checks.equal(process.wait(timeout=20), 0)
         require_event_cuts({next_cut}, process.commit_events)
         if profile:
-            cold_stages = [name for name, _, _ in process.spans if name in ("admission", "stats", "commit")]
-            checks.equal(cold_stages, ["stats", "admission", "commit"] + (["stats"] if retry_enabled else []))
+            require_cold_spans(process.spans, count, retry_enabled)
         bucket.drain()
         cold_after = bucket.stats()
         mark("cold_update_and_shutdown", cold_after)
