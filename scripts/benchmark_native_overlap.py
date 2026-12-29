@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import time
+from bisect import bisect_left, bisect_right
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
@@ -103,26 +104,153 @@ def diagnostic_result(action):
         return {"diagnostic_error": type(error).__name__}
 
 
+def monotonic_ns():
+    # Match rustix and the proxy explicitly, including on Darwin.
+    return time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+
+
+def monotonic_seconds():
+    return monotonic_ns() / 1_000_000_000
+
+
 def timed_request(ask, command, timings):
-    start = time.monotonic_ns()
+    start = monotonic_ns()
     try:
         return ask(command)
     finally:
-        timings.append((command, start, time.monotonic_ns()))
+        timings.append((command, start, monotonic_ns()))
 
 
-def read_snapshot(ask, count):
+def read_snapshot(ask, count, single=False):
     """Read and validate the same result set used by the scheduled benchmark loop."""
-    started = time.monotonic()
+    started = monotonic_seconds()
     commands = []
-    checks.equal(timed_request(ask, "begin", commands), {"ok": True})
-    values = [timed_request(ask, "sales" if i == 0 else f"r{i + 1}", commands) for i in range(count)]
-    padding = [timed_request(ask, "sales", commands) for _ in range(5 - count)]
-    for value in padding:
+    if single:
+        response = timed_request(ask, "snapshot", commands)
+        if not isinstance(response, list) or len(response) != 6:
+            raise AssertionError(f"incomplete snapshot: {response!r}")
+        values, orders = response[:5], response[5]
+    else:
+        checks.equal(timed_request(ask, "begin", commands), {"ok": True})
+        values = [timed_request(ask, "sales" if i == 0 or i >= count else f"r{i + 1}", commands)
+                  for i in range(5)]
+        orders = timed_request(ask, "orders", commands)
+        checks.equal(timed_request(ask, "end", commands), {"ok": True})
+    for value in values[count:]:
         checks.equal(value, values[0])
-    orders = timed_request(ask, "orders", commands)
-    checks.equal(timed_request(ask, "end", commands), {"ok": True})
-    return values, orders, {"snapshot": time.monotonic() - started, "commands_ns": commands}
+    return values[:count], orders, {"snapshot": monotonic_seconds() - started, "commands_ns": commands}
+
+
+def verify_read(values, orders, published, oracle):
+    rows, order_rows = oracle
+    checks.equal(len(values), len(rows))
+    for i, (value, expected_rows) in enumerate(zip(values, rows)):
+        envelope = checks.active_orders if i == 2 else checks.active_sales
+        checks.equal(value, envelope(published, expected_rows))
+    checks.equal(orders, checks.active_orders(published, order_rows))
+
+
+def read_summary(schedule, responses, events):
+    if not schedule or len(schedule) != len(responses):
+        raise AssertionError("incomplete read schedule")
+    receipts = sorted((stamp, cut) for cut, stamp in events)
+    durations = []
+    overlaps = 0
+    for (_, actual), (cut, _, end, *_) in zip(schedule, responses):
+        start = round(actual * 1e9)
+        if end < start:
+            raise AssertionError("read clock regressed")
+        durations.append(end - start)
+        overlaps += any(start <= stamp < end and newer > cut for stamp, newer in receipts)
+    return {"p95_ns": percentile(durations, .95), "p99_ns": percentile(durations, .99),
+            "over_60ms": sum(d > 60_000_000 for d in durations),
+            "newer_receipt_during_read": overlaps, "samples": len(durations)}
+
+
+def record_span(payload, spans):
+    fields = payload.split()
+    if (len(payload) > 128 or len(fields) != 4 or fields[0] != b"MS106_SPAN"
+            or fields[1] not in (b"retention", b"inventory", b"collection", b"flush", b"admin_flush", b"admin_collection",
+                                 b"admission", b"commit", b"read", b"stats") or len(spans) >= 8192):
+        raise ValueError("invalid or excessive worker spans")
+    start, end = map(int, fields[2:])
+    if start < 0 or end < start or (spans and start < spans[-1][2]):
+        raise ValueError("worker span clock regressed")
+    spans.append((fields[1].decode(), start, end))
+
+
+def require_maintenance(spans, phases, changes, reuse_stats):
+    starts = [stamp for phase, stamp, *_ in phases if phase == "before"]
+    ends = [stamp for phase, stamp, *_ in phases if phase == "workload"]
+    checks.equal((len(starts), len(ends)), (3, 3))
+    stages = [name for name, _, _ in spans]
+    # Baseline plus per-window [before], after, maintain and collect.
+    checks.equal(stages.count("stats"), 10 if reuse_stats else 13)
+    checks.equal(stages.count("admin_flush"), 3)
+    checks.equal(stages.count("admin_collection"), 6)
+    for begin, finish in zip(starts, ends):
+        during = [name for name, start, end in spans if begin <= start <= end <= finish]
+        checks.equal(during.count("flush"), changes // 16)
+        for stage in ("retention", "collection", "inventory"):
+            if stage not in during:
+                raise AssertionError(f"missing {stage} span")
+    # Each maintenance turn samples inventory. Pressure can add a second
+    # sample around a forced collection. No other command can interleave.
+    polls = 0
+    pending = []
+    for stage in [*stages, "end"]:
+        if stage in ("inventory", "collection"):
+            if not pending or len(pending) >= 4:
+                raise AssertionError("orphan maintenance span")
+            pending.append(stage)
+            continue
+        if pending:
+            if polls == 0:
+                checks.equal(pending, ["retention", "collection", "inventory"])
+                polls = 2
+            elif pending == ["retention", "inventory"]:
+                polls -= 1
+            else:
+                checks.equal(pending, ["retention", "inventory", "collection", "inventory"])
+                polls = 2
+        pending = [stage] if stage == "retention" else []
+
+
+def profile_reads(windows, spans, proxy, totals):
+    """Join half-open intervals. A concurrent request is not necessarily caused by the stage."""
+    for method in ("GET", "LIST"):
+        reads = [row for row in proxy if row[2] == method]
+        counts = totals.get(method, {})
+        for field, actual in (("requests", len(reads)), ("request_bytes", sum(r[5] for r in reads)),
+                              ("response_bytes", sum(r[6] for r in reads))):
+            checks.equal(actual, counts.get(field, 0))
+    intervals = {}
+    for name, start, end in spans:
+        intervals.setdefault(name, []).append((start, end))
+    for start, end, method, *_ in proxy:
+        intervals.setdefault(method, []).append((start, end))
+    changes = sum(len(w["event_receipt_monotonic_ns"]) for w in windows)
+    for stage in ("commit", "admission"):
+        checks.equal(len(intervals.get(stage, [])), changes)
+    reads = intervals.get("read", [])
+    starts = [start for start, _ in reads]
+    for window in windows:
+        batches = window["commands_ns"]
+        waits = []
+        for commands in batches:
+            for _, start, end in commands:
+                i = bisect_left(starts, start)
+                if i >= len(reads) or reads[i][1] > end or bisect_right(starts, end) != i + 1:
+                    raise AssertionError("unmatched worker read")
+                waits.append(reads[i][0] - start)
+        window["request_to_dispatch_ns"] = waits
+        window["overlapping_batches"] = {}
+        for name, pairs in intervals.items():
+            left, right = sorted(s for s, _ in pairs), sorted(e for _, e in pairs)
+            window["overlapping_batches"][name] = [
+                i for i, commands in enumerate(batches)
+                if bisect_left(left, commands[-1][2]) > bisect_right(right, commands[0][1])]
+    return {"worker_spans_ns": spans, "proxy_reads_ns": proxy}
 
 
 def process_cpu_diagnostic(pid):
@@ -220,9 +348,9 @@ def measured_reads(commits, responses, offsets):
 
 
 def clock_pair():
-    first = time.monotonic_ns()
+    first = monotonic_ns()
     wall = time.time_ns()
-    last = time.monotonic_ns()
+    last = monotonic_ns()
     if last - first > 10_000_000:
         raise AssertionError("clock sample exceeded 10 ms")
     return (first + last) // 2, wall, last - first
@@ -269,7 +397,7 @@ def access_delta(before, after):
 
 
 @contextmanager
-def worker(binary, root, bucket, count, mode):
+def worker(binary, root, bucket, count, mode, profile=False):
     with tempfile.TemporaryDirectory(dir="/private/tmp") as scratch, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver:
         socket_path = str(Path(scratch) / "trace")
         receiver.bind(socket_path)
@@ -278,12 +406,15 @@ def worker(binary, root, bucket, count, mode):
                        "ROCKSTREAM_NATIVE_EXCLUSIVE": "confirmed",
                        "ROCKSTREAM_NATIVE_TRACE": socket_path,
                        "ROCKSTREAM_NATIVE_RESULTS": str(count)}
+        if profile:
+            environment["ROCKSTREAM_NATIVE_PROFILE"] = "1"
         if os.environ.get("ROCKSTREAM_NATIVE_RETRY_NOTIFICATIONS") == "confirmed":
             environment["ROCKSTREAM_NATIVE_RETRY_NOTIFICATIONS"] = "confirmed"
         with subprocess.Popen([str(binary), "native", mode, str(bucket.port), bucket.name],
                               cwd=scratch, env=environment, text=True, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
             process.commit_events = {}
+            process.spans = []
             process.event_lock = threading.Lock()
             process.event_error = []
             process.diagnostics = []
@@ -295,8 +426,11 @@ def worker(binary, root, bucket, count, mode):
                         if process.poll() is not None:
                             return
                         continue
-                    timestamp = time.monotonic_ns()
+                    timestamp = monotonic_ns()
                     try:
+                        if profile and payload.startswith(b"MS106_SPAN "):
+                            record_span(payload, process.spans)
+                            continue
                         if len(payload) > 128 or not payload.startswith(b"MS106_COMMIT "):
                             raise ValueError("invalid publication event")
                         cut = int(payload.removeprefix(b"MS106_COMMIT ").strip())
@@ -401,12 +535,38 @@ def change(index):
     """
 
 
+def workload(changes, rate):
+    # Hold the maximum window duration and the six-update fixture cycle fixed.
+    if (changes, rate) not in ((48, 2.5), (48, 5), (96, 5)):
+        raise ValueError("unsupported workload or window duration")
+    return 1 / rate
+
+
+def window_baseline(ask, previous, reuse):
+    # Both stats and collect already include access and compaction counters.
+    return previous if reuse else ask("stats")
+
+
+def http_rates(wire, seconds, changes):
+    result = {}
+    for name, counts in wire.items():
+        requests = counts["requests"]
+        size = counts["request_bytes"] + counts["response_bytes"]
+        result[name] = {"requests_per_second": requests / seconds, "bytes_per_second": size / seconds,
+                        "requests_per_change": requests / changes, "bytes_per_change": size / changes}
+    return result
+
+
 def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_root=None,
-            decoder_source=None, decoder_build=None, snapshot_rate=10):
+            decoder_source=None, decoder_build=None, snapshot_rate=10, *, changes=96, rate=5,
+            single=False, reuse_stats=False, profile=False, idle=False):
     read_period = snapshot_period(snapshot_rate)
+    offer_period = workload(changes, rate)
     if os.environ.get("ROCKSTREAM_NATIVE_RETRY_NOTIFICATIONS") not in (None, "confirmed"):
         raise ValueError("invalid retry notification option")
     retry_enabled = os.environ.get("ROCKSTREAM_NATIVE_RETRY_NOTIFICATIONS") == "confirmed"
+    if reuse_stats and retry_enabled:
+        raise ValueError("retry samples need fresh window boundaries")
     with (store.bucket() as bucket, tempfile.TemporaryDirectory(dir="/private/tmp") as name,
           checks.postgres(Path(name)) as (sql, restart)):
         root = Path(name)
@@ -424,7 +584,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
         """
         sql(extras)
         oracle = []
-        for index in range(96):
+        for index in range(changes):
             sql("BEGIN;" + change(index) + "COMMIT;")
             oracle.append(([expected(sql, i) for i in range(count)],
                            checks.oracle(sql, 1)[1]["rows"]))
@@ -435,19 +595,35 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
         """)
         sql(extras)
         expected_event_cuts = set()
-        with worker(binary, root, bucket, count, "init") as (process, ask):
+        initial = ([expected(sql, i) for i in range(count)], checks.oracle(sql, 1)[1]["rows"])
+        if profile:
+            bucket.read_trace = []
+        phases = []
+
+        def mark(phase, stats):
+            phases.append((phase, monotonic_ns(), stats["wire_operations"], stats["operations_inflight"]))
+
+        mark("initial", bucket.stats())
+        with worker(binary, root, bucket, count, "init", profile) as (process, ask):
             start = ask()["ready"]
             verify(sql, ask, count, start)
             baseline = ask("stats")
+            mark("startup", bucket.stats())
+            if idle:
+                time.sleep(2)
+                mark("idle", bucket.stats())
             if retry_enabled:
                 retry_sample(baseline)
             windows = []
+            previous = baseline
+            selected = initial
             for window in range(3):
-                before = ask("stats")
+                before = window_baseline(ask, previous, reuse_stats)
                 prior = bucket.stats()
+                mark("before", prior)
                 latencies = []
                 raw_latencies = []
-                begin = time.monotonic()
+                begin = monotonic_seconds()
                 cut = start
                 lock = threading.Lock()
                 boundaries = {}
@@ -458,15 +634,15 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                 def produce(begin=begin, lock=lock, boundaries=boundaries, clock_offsets=clock_offsets,
                             clock_brackets=clock_brackets):
                     late = []
-                    for index in range(96):
-                        target = begin + index / 5
-                        time.sleep(max(0, target - time.monotonic()))
+                    for index in range(changes):
+                        target = begin + index * offer_period
+                        time.sleep(max(0, target - monotonic_seconds()))
                         start_mono, start_wall, start_bracket = clock_pair()
                         transaction_start = start_mono / 1_000_000_000
                         late.append(transaction_start - target)
                         position, xid = source_commit(sql, change(index))
                         with lock:
-                            producer_metrics["last_commit_and_wal_lookup_seconds"] = time.monotonic() - transaction_start
+                            producer_metrics["last_commit_and_wal_lookup_seconds"] = monotonic_seconds() - transaction_start
                             if position in boundaries or any(item[2] == xid for item in boundaries.values()):
                                 raise AssertionError("duplicate source transaction")
                             boundaries[position] = (index, transaction_start, xid, start_mono, start_wall, start_bracket)
@@ -476,13 +652,14 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
 
                 seen = set()
                 snapshot_schedule = []
+                batches = []
                 next_read = begin
                 previous_stages = {}
                 with ThreadPoolExecutor(1) as pool:
                     producer = pool.submit(produce)
                     while True:
-                        time.sleep(max(0, next_read - time.monotonic()))
-                        actual_start = time.monotonic()
+                        time.sleep(max(0, next_read - monotonic_seconds()))
+                        actual_start = monotonic_seconds()
                         def context():
                             source = {"error": "producer lock deadline"}
                             if lock.acquire(timeout=.25):
@@ -506,8 +683,10 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                             raise AssertionError("snapshot schedule sample capacity")
                         snapshot_schedule.append((next_read, actual_start))
                         next_read = begin + len(snapshot_schedule) * read_period
-                        values, orders, previous_stages = read_snapshot(ask, count)
+                        values, orders, previous_stages = read_snapshot(ask, count, single)
                         response_mono, response_wall, response_bracket = clock_pair()
+                        if profile:
+                            batches.append(previous_stages["commands_ns"])
                         clock_offsets.append(response_wall - response_mono)
                         clock_brackets.append(response_bracket)
                         published = values[0]["cut"]
@@ -515,39 +694,37 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                             raise AssertionError("snapshot cut regressed")
                         read_responses.append((published, response_wall, response_mono, response_bracket))
                         if published != start and published not in seen:
-                            boundary_started = time.monotonic()
-                            deadline = time.monotonic() + 20
+                            boundary_started = monotonic_seconds()
+                            deadline = monotonic_seconds() + 20
                             while True:
                                 with lock:
                                     entry = boundaries.get(published)
                                 if entry is not None:
                                     break
-                                if producer.done() or time.monotonic() > deadline:
+                                if producer.done() or monotonic_seconds() > deadline:
                                     raise AssertionError("no source transaction for cut")
                                 time.sleep(.001)
-                            previous_stages["boundary_wait"] = time.monotonic() - boundary_started
-                            oracle_started = time.monotonic()
+                            previous_stages["boundary_wait"] = monotonic_seconds() - boundary_started
                             index, _, _, _, _, _ = entry
-                            rows, order_rows = oracle[index]
-                            for i, value in enumerate(values):
-                                if value["cut"] != published or value["status"] != "active":
-                                    raise AssertionError("unmatched snapshot")
-                                checks.equal(value["rows"], rows[i])
-                            checks.equal(orders["cut"], published)
-                            checks.equal(orders["rows"], order_rows)
+                            selected = oracle[index]
                             seen.add(published)
-                            previous_stages["oracle"] = time.monotonic() - oracle_started
+                        oracle_started = monotonic_seconds()
+                        verify_read(values, orders, published, selected)
+                        previous_stages["oracle"] = monotonic_seconds() - oracle_started
                         if producer.done():
                             cut, offer_lateness = producer.result()
                             if published == cut:
                                 workload_finished = response_mono / 1_000_000_000
                                 break
-                        if time.monotonic() - begin > 60:
+                        if monotonic_seconds() - begin > 60:
                             raise TimeoutError("producer or publication failed to drain")
                     cut, offer_lateness = producer.result()
+                if profile:
+                    mark("workload", bucket.stats())
                 after = ask("stats")
                 steady = bucket.stats()
-                deadline = time.monotonic() + 20
+                mark("steady", steady)
+                deadline = monotonic_seconds() + 20
                 event_receipts = []
                 for position, (_, _, _, start_mono, _, _) in boundaries.items():
                     while True:
@@ -557,7 +734,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                             raise AssertionError(process.event_error[0])
                         if event_time is not None:
                             break
-                        if time.monotonic() >= deadline:
+                        if monotonic_seconds() >= deadline:
                             raise AssertionError(f"missing durable publication event {position}")
                         time.sleep(.001)
                     if event_time < start_mono:
@@ -566,12 +743,12 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                     latencies.append(duration)
                     raw_latencies.append((position, duration))
                     event_receipts.append((position, event_time))
-                if len(latencies) != 96:
-                    raise AssertionError(f"missing source boundaries: {len(latencies)}/96")
+                if len(latencies) != changes:
+                    raise AssertionError(f"missing source boundaries: {len(latencies)}/{changes}")
                 require_latency_samples(boundaries, raw_latencies)
                 require_snapshot_schedule(begin, snapshot_rate, snapshot_schedule)
-                elapsed, trace_collection_seconds = workload_and_trace_time(begin, workload_finished, time.monotonic())
-                postprocess_start = time.monotonic()
+                elapsed, trace_collection_seconds = workload_and_trace_time(begin, workload_finished, monotonic_seconds())
+                postprocess_start = monotonic_seconds()
                 xids = [item[2] for item in boundaries.values()]
                 xid_values = ",".join(f"('{xid}'::xid)" for xid in xids)
                 timestamp_rows = json.loads(sql(f"""
@@ -581,13 +758,13 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                 """))
                 timestamps = {int(xid): None if micros is None else int(micros) * 1000
                               for xid, micros in timestamp_rows}
-                if len(timestamps) != 96 or set(timestamps) != set(xids):
+                if len(timestamps) != changes or set(timestamps) != set(xids):
                     raise AssertionError("missing or duplicate commit timestamp identity")
                 commits = [(position, item[2], timestamps[item[2]]) for position, item in boundaries.items()]
                 read_latencies = measured_reads(commits, read_responses, clock_offsets)
-                postprocess_seconds = time.monotonic() - postprocess_start
+                postprocess_seconds = monotonic_seconds() - postprocess_start
                 expected_event_cuts.update(boundaries)
-                if offer_lateness >= .2:
+                if offer_lateness >= offer_period:
                     raise AssertionError(f"producer missed offer schedule by {offer_lateness}s")
                 ask("maintain")
                 time.sleep(4)
@@ -597,6 +774,8 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                     delta(before_retry, after_retry)
                     delta(after_retry, settled_retry)
                 collected = bucket.stats()
+                mark("drain", collected)
+                previous = settled
                 if (settled["last_compacted"] == before["last_compacted"]
                         or settled["replay_after"] <= before["replay_after"]
                         or collected["sst_deleted"] <= prior["sst_deleted"]):
@@ -604,7 +783,10 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                 if settled["objects"] > 32 or settled["bytes"] > 256 * 1024:
                     raise AssertionError("post-drain storage budget")
                 windows.append({"window": window, "elapsed_seconds": elapsed,
-                                "transactions_per_second": 96 / elapsed,
+                                "transactions_per_second": changes / elapsed,
+                                "maximum_offer_lateness_seconds": offer_lateness,
+                                "read_summary": read_summary(snapshot_schedule, read_responses, event_receipts),
+                                "commands_ns": batches if profile else None,
                                 "latency_p50": percentile(latencies, .5),
                                 "latency_p99": percentile(latencies, .99),
                                 "latency_max": max(latencies),
@@ -618,6 +800,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                                 "commit_to_observed_read_ns": read_latencies,
                                 "commit_to_observed_read_summary_ns": {
                                     "p50": percentile([row[4] for row in read_latencies], .5),
+                                    "p95": percentile([row[4] for row in read_latencies], .95),
                                     "p99": percentile([row[4] for row in read_latencies], .99),
                                     "max": max(row[4] for row in read_latencies)},
                                 "clock_offset_ns": [min(clock_offsets), max(clock_offsets)],
@@ -642,6 +825,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                                 "http_phase_boundary_handler_iterations": [prior["wire_handler_iterations"], steady["wire_handler_iterations"],
                                                                   collected["wire_handler_iterations"]],
                                 "settled": settled, "peak_queued": after.get("peak_queued")})
+                windows[-1]["worker_proxy_rates"] = http_rates(windows[-1]["worker_proxy_http"], elapsed, changes)
                 start = cut
             for field, allowance in (("objects", 8), ("bytes", 65536)):
                 values = [window["settled"][field] for window in windows]
@@ -652,16 +836,21 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
             process.returncode = os.waitstatus_to_exitcode(status)
             checks.equal(process.returncode, 0)
         require_event_cuts(expected_event_cuts, process.commit_events)
+        spans = process.spans
+        if profile:
+            require_maintenance(spans, phases, changes, reuse_stats)
         bucket.drain()
         cold_before = bucket.stats()
-        cold_start = time.monotonic()
+        mark("shutdown", cold_before)
+        cold_start = monotonic_seconds()
         with worker(binary, root, bucket, count, "resume") as (process, ask):
             checks.equal(ask()["ready"], cut)
-            cold_ready = time.monotonic() - cold_start
+            cold_ready = monotonic_seconds() - cold_start
             cold_stats = ask("stats")
             if retry_enabled:
                 retry_sample(cold_stats)
             cold_recovered = bucket.stats()
+            mark("cold_recovery", cold_recovered)
             verify(sql, ask, count, cut)
             cold_update = measure_first_cold_update(sql, ask, count)
             next_cut = cold_update["cut"]
@@ -671,6 +860,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
         require_event_cuts({next_cut}, process.commit_events)
         bucket.drain()
         cold_after = bucket.stats()
+        mark("cold_update_and_shutdown", cold_after)
         if cold_after["transport_failures"]:
             raise AssertionError(f"incomplete proxy transfer: {cold_after['transport_failures']}")
         if any(value["incomplete"] for value in cold_after["wire_operations"].values()):
@@ -694,9 +884,13 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
             "results": count, "repetition": repetition, "unrelated_pairs": unrelated,
             "postgresql_server_version": postgresql_server_version,
             "snapshot_rate_per_second": snapshot_rate,
-            "transactions": 288, "windows": windows,
-            "final_window_elapsed_seconds": elapsed, "final_window_transactions_per_second": 96 / elapsed,
-            "maximum_offer_lateness_seconds": offer_lateness,
+            "transactions": changes * 3, "windows": windows, "source_rate_per_second": rate,
+            "single_request": single, "reuse_stats": reuse_stats, "idle_seconds": 2 if idle else 0,
+            "monotonic_clock": "CLOCK_MONOTONIC", "phase_ends": phases, "lifecycle_worker_proxy_http": cold_after["wire_operations"],
+            "profile": profile_reads(windows, spans, bucket.read_trace, cold_after["wire_operations"])
+            if profile else None,
+            "final_window_elapsed_seconds": elapsed, "final_window_transactions_per_second": changes / elapsed,
+            "maximum_offer_lateness_seconds": max(w["maximum_offer_lateness_seconds"] for w in windows),
             "event_latency_upper_seconds": {"p50": percentile(latencies, .5), "p99": percentile(latencies, .99),
                                       "max": max(latencies)},
             "worker_cpu_seconds": usage.ru_utime + usage.ru_stime,
@@ -732,6 +926,13 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument("--probe", action="store_true", help="one arm with five results and no unrelated pairs")
+    parser.add_argument("--profile-reads", action="store_true", help="record worker and proxy timing spans")
+    parser.add_argument("--single-request", action="store_true", help="use one bounded request per snapshot")
+    parser.add_argument("--reuse-stats", action="store_true", help="skip redundant pre-window inventories")
+    parser.add_argument("--idle", action="store_true", help="include a two-second idle baseline")
+    parser.add_argument("--changes", type=int, choices=(48, 96), default=96)
+    parser.add_argument("--source-rate", type=float, choices=(2.5, 5), default=5)
     parser.add_argument("--snapshot-rate", type=int, choices=(5, 10), default=10,
                         help="fixed snapshot batches per second (default 10)")
     parser.add_argument("--compaction-decoder", type=Path,
@@ -740,6 +941,9 @@ if __name__ == "__main__":
     parser.add_argument("--decoder-source-commit", help="caller-reported decoder source commit, not verified")
     parser.add_argument("--decoder-build-command", help="caller-reported decoder build command, not verified")
     args = parser.parse_args()
+    workload(args.changes, args.source_rate)
+    arms = [(0, 0, 5)] if args.probe else [
+        (rep, extra, count) for rep in range(3) for extra in (0, 8) for count in (1, 2, 5)]
     binary = args.binary.resolve(strict=True)
     decoder = args.compaction_decoder.resolve(strict=True) if args.compaction_decoder else None
     if bool(decoder) != bool(args.capture_output):
@@ -753,7 +957,9 @@ if __name__ == "__main__":
     print(json.dumps({"binary": str(binary), "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
                       "platform": platform.platform(), "python": platform.python_version(),
                       "postgresql": subprocess.check_output(["pg_config", "--version"], text=True).strip(),
-                      "fixture": "3 repetitions, 0/8 unrelated pairs, 1/2/5 results, 3 windows of 96 at 5/s",
+                      "fixture": f"{len(arms)} arms, 3 windows of {args.changes} at {args.source_rate}/s",
+                      "arms": arms, "profile_reads": args.profile_reads, "single_request": args.single_request,
+                      "reuse_stats": args.reuse_stats, "idle": args.idle,
                       "snapshot_rate_per_second": args.snapshot_rate,
                       "retry_notifications_enabled": os.environ.get("ROCKSTREAM_NATIVE_RETRY_NOTIFICATIONS") == "confirmed",
                       "compaction_decoder": str(decoder) if decoder else None,
@@ -764,7 +970,7 @@ if __name__ == "__main__":
                       "event, an upper bound from source commit to trace receipt after durable commit. "
                       "It is not client read-response latency. "
                       "It includes event queue, datagram, trace and reader scheduling overhead. The producer runs independently at "
-                      "5/s; every cut must have one event. Snapshots independently sample complete cuts. "
+                      f"{args.source_rate}/s; every cut must have one event. Snapshots independently sample complete cuts. "
                       "Commit-to-read uses PostgreSQL track_commit_timestamp and the first completed sampled "
                       "snapshot batch at or beyond each cut. Clock-offset sampling detects observed changes over 10 ms "
                       "but cannot detect a step and reversal between samples. PostgreSQL timestamps have "
@@ -798,9 +1004,9 @@ if __name__ == "__main__":
                        "A prior initial LIST 503 negative control observed no retry on that path. CPU and RSS cover the "
                        "entire first worker lifetime, including checks and collection."}))
     with silo() as store:
-        for repetition in range(3):
-            for unrelated in (0, 8):
-                for count in (1, 2, 5):
-                    print(json.dumps(run_arm(binary, store, count, repetition, unrelated, decoder, capture_output,
-                                             args.decoder_source_commit, args.decoder_build_command,
-                                             args.snapshot_rate)), flush=True)
+        for repetition, unrelated, count in arms:
+            result = run_arm(binary, store, count, repetition, unrelated, decoder, capture_output,
+                             args.decoder_source_commit, args.decoder_build_command, args.snapshot_rate,
+                             changes=args.changes, rate=args.source_rate, single=args.single_request,
+                             reuse_stats=args.reuse_stats, profile=args.profile_reads, idle=args.idle)
+            print(json.dumps(result), flush=True)
