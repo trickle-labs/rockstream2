@@ -298,6 +298,8 @@ class Handler(BaseHTTPRequestHandler):
         incoming, outgoing = CountedStream(original_read), CountedStream(original_write)
         self.rfile, self.wfile = incoming, outgoing
         self.command = None
+        self.read_start = None
+        self.read_status = None
         self.wire_finished = False
         self._product_charged = self.server.bucket.request_budget.product_request()
         with self.server.bucket.lock:
@@ -325,11 +327,22 @@ class Handler(BaseHTTPRequestHandler):
                     counts["requests"] += 1
                     counts["request_bytes"] += incoming.bytes
                     counts["response_bytes"] += outgoing.bytes
+                    if self.read_start is not None:
+                        if len(b.read_trace) >= REQUEST_LIMIT:
+                            b.error = AssertionError("proxy read trace capacity")
+                        else:
+                            key = unquote(urlsplit(self.path).path).lstrip("/").partition("/")[2]
+                            b.read_trace.append((self.read_start, time.clock_gettime_ns(time.CLOCK_MONOTONIC),
+                                                 operation, object_class("GET", key, b""), self.read_status,
+                                                 incoming.bytes, outgoing.bytes))
                     if not self.wire_finished or incoming.failed or outgoing.failed:
                         counts["incomplete"] += 1
 
     def forward(self):
         b = self.server.bucket
+        # Start after request headers so keep-alive waits do not look like reads.
+        if getattr(b, "read_trace", None) is not None and self.command == "GET":
+            self.read_start = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
         tracing = getattr(b, "trace_mutations", False)
 
         def incomplete(body=b""):
@@ -361,6 +374,7 @@ class Handler(BaseHTTPRequestHandler):
         if response is None:
             return
         status, headers, data = response
+        self.read_status = status
         try:
             self.send_response_only(status)
             for name, value in headers:

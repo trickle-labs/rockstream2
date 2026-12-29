@@ -1466,11 +1466,21 @@ impl Authority {
     }
 
     pub async fn monitor(&self, monitor: &mut Maintenance) -> Outcome<()> {
+        self.monitor_traced(monitor, super::Profile(None)).await
+    }
+
+    pub(super) async fn monitor_traced(
+        &self,
+        monitor: &mut Maintenance,
+        profile: super::Profile<'_>,
+    ) -> Outcome<()> {
         // MS105/106: sample every poll, but avoid retrying every denied
         // deletion on every poll. Pressure always forces a sweep and fresh LIST.
         if !self.ms110() && monitor.polls_until_collection > 0 {
             self.check()?;
+            let started = profile.now();
             let sample = inventory(self.store.as_ref(), &self.path).await?;
+            profile.finish("inventory", started)?;
             self.check()?;
             monitor.observe(self.db.manifest(), sample.compactions)?;
             if !sample.cost.pressure() {
@@ -1478,9 +1488,13 @@ impl Authority {
                 return Ok(());
             }
         }
+        let started = profile.now();
         self.collect().await?;
+        profile.finish("collection", started)?;
         let before = self.budget.as_ref().map(Budget::before_list).transpose()?;
+        let started = profile.now();
         let total = inventory(self.store.as_ref(), &self.path).await?;
+        profile.finish("inventory", started)?;
         if let (Some(b), Some(start)) = (&self.budget, before) {
             b.refresh(start, total.cost, None)?;
         }

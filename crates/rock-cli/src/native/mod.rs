@@ -320,6 +320,49 @@ fn measured_read(
     Ok(value)
 }
 
+// MS-106 only. Run the same logical reads and charge the same copies as
+// the eight-command client. Never end a pin owned by an earlier request.
+fn overlap_snapshot(
+    reader: &mut Pin,
+    state: &State,
+    count: u8,
+    counters: &mut counters::Counters,
+) -> Outcome<Value> {
+    let begin = measured_read(reader, state, "begin", counters)?;
+    if begin.get("ok") != Some(&Value::Bool(true)) {
+        return Ok(begin);
+    }
+    let mut values = Vec::with_capacity(6);
+    let mut bytes = 7usize; // two brackets and five commas
+    let commands = ["sales", "r2", "r3", "r4", "r5", "orders"];
+    for (i, name) in commands.into_iter().enumerate() {
+        let cmd = if i < usize::from(count) || i == 5 {
+            name
+        } else {
+            "sales"
+        };
+        let value = measured_read(reader, state, cmd, counters)?;
+        if value.get("error").is_some() {
+            measured_read(reader, state, "end", counters)?;
+            return Ok(value);
+        }
+        // The line reader also needs space for the final newline.
+        bytes = bytes
+            .checked_add(serde_json::to_vec(&value)?.len())
+            .ok_or("snapshot size")?;
+        if bytes >= 65536 {
+            measured_read(reader, state, "end", counters)?;
+            return Ok(json!({"error":"snapshot capacity"}));
+        }
+        values.push(value);
+    }
+    let end = measured_read(reader, state, "end", counters)?;
+    if end.get("ok") != Some(&Value::Bool(true)) {
+        return Ok(end);
+    }
+    Ok(Value::Array(values))
+}
+
 fn inspection_result(
     state: &State,
     command: &str,
@@ -968,6 +1011,29 @@ async fn expire_before_ready(authority: &Authority, state: &mut State) -> Outcom
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct Profile<'a>(Option<&'a std::os::unix::net::UnixDatagram>);
+
+impl Profile<'_> {
+    fn now(self) -> i128 {
+        if self.0.is_none() {
+            return 0;
+        }
+        let ts = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+        i128::from(ts.tv_sec) * 1_000_000_000 + i128::from(ts.tv_nsec)
+    }
+
+    fn finish(self, stage: &'static str, start: i128) -> Outcome<()> {
+        if let Some(socket) = self.0 {
+            let message = format!("MS106_SPAN {stage} {start} {}", self.now());
+            if socket.send(message.as_bytes())? != message.len() {
+                return Err("incomplete MS106 span".into());
+            }
+        }
+        Ok(())
+    }
+}
+
 async fn serve(
     authority: &Authority,
     mut source: Option<Source>,
@@ -989,6 +1055,12 @@ async fn serve(
                 .map_err(|_| "publication trace unavailable")?;
             Some(socket)
         }
+    };
+    let diagnostic = trace.is_some() && !authority.ms110() && !state.online() && _overlap.is_some();
+    let profile = if diagnostic && env::var("ROCKSTREAM_NATIVE_PROFILE").as_deref() == Ok("1") {
+        Profile(trace.as_ref())
+    } else {
+        Profile(None)
     };
     let mut reader = Pin::None;
     let mut waiting = None;
@@ -1147,10 +1219,13 @@ async fn serve(
         }
         if monitored.elapsed() >= Duration::from_secs(1) && !turns.responding(Instant::now()) {
             if let Some(source) = &mut source {
+                let started = profile.now();
                 lag = source.retention()?;
+                profile.finish("retention", started)?;
             }
             if !state.pending() {
-                bounded("maintenance", authority.monitor(&mut maintenance)).await?;
+                let monitor = authority.monitor_traced(&mut maintenance, profile);
+                bounded("maintenance", monitor).await?;
             }
             monitored = Instant::now();
         }
@@ -1270,7 +1345,9 @@ async fn serve(
                     }
                 }
                 let started = Instant::now();
+                let sampling = profile.now();
                 let mut reply = bounded("authority.stats", authority.stats(state)).await?;
+                profile.finish("stats", sampling)?;
                 if state.delivering() {
                     turns.exclude_blocking_turn(started, Instant::now())?;
                     subscription::sample_grants(authority, state);
@@ -1291,12 +1368,17 @@ async fn serve(
                 }
                 outbox.try_send(reply)?;
             }
-            Ok(cmd) => outbox.try_send(measured_read(
-                &mut reader,
-                state,
-                &cmd,
-                &mut engine.counters,
-            )?)?,
+            Ok(cmd) => {
+                let started = profile.now();
+                let reply = if diagnostic && cmd == "snapshot" {
+                    let count = _overlap.ok_or("missing overlap count")?;
+                    overlap_snapshot(&mut reader, state, count, &mut engine.counters)?
+                } else {
+                    measured_read(&mut reader, state, &cmd, &mut engine.counters)?
+                };
+                profile.finish("read", started)?;
+                outbox.try_send(reply)?;
+            }
             Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
             Err(mpsc::TryRecvError::Empty) => {}
         }
@@ -1358,7 +1440,9 @@ async fn serve(
                 if state.delivering() {
                     bounded("source admission", subscription::barrier(authority)).await?;
                 } else {
+                    let started = profile.now();
                     bounded("authority.admit", authority.admit()).await?;
+                    profile.finish("admission", started)?;
                 }
             }
             let prior = state.cut;
@@ -1380,11 +1464,13 @@ async fn serve(
             // No selection or feedback between private evaluation and durable commit.
             let batch_rows = state.batch_rows();
             let wal_rows = state.wal_rows();
+            let publishing = profile.now();
             bounded(
                 "authority.commit",
                 authority.commit_with_wal_rows(batch, BatchKind::Data, batch_rows, wal_rows),
             )
             .await?;
+            profile.finish("commit", publishing)?;
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
             hit("after")?;
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
@@ -1399,7 +1485,9 @@ async fn serve(
                 && state.sequence.0.is_multiple_of(16)
                 && !hold_checkpoints
             {
+                let started = profile.now();
                 bounded("authority.flush", authority.flush()).await?;
+                profile.finish("flush", started)?;
             }
             if prior != state.cut {
                 reader.after_publication(state, r3_failed);
