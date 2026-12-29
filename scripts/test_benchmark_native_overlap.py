@@ -25,6 +25,7 @@ from benchmark_native_overlap import (
     receive_datagram,
     record_span,
     require_commit_bracket,
+    require_cold_spans,
     require_event_cuts,
     require_latency_samples,
     require_maintenance,
@@ -41,6 +42,16 @@ from benchmark_native_overlap import (
 
 
 class MeasurementTests(unittest.TestCase):
+    def test_cold_profile_needs_both_result_checks_and_complete_monitor_turns(self):
+        stages = ["stats", "read", "read", "retention", "collection", "inventory",
+                  "admission", "commit", "read", "read"]
+        spans = [(stage, i, i + 1) for i, stage in enumerate(stages)]
+        require_cold_spans(spans, 1, False)
+        require_cold_spans(spans + [("stats", 10, 11)], 1, True)
+        for i in range(len(stages)):
+            with self.subTest(stage=stages[i]), self.assertRaises(AssertionError):
+                require_cold_spans(spans[:i] + spans[i+1:], 1, False)
+
     def test_each_window_requires_monitor_inventory_collection_and_periodic_flush(self):
         phases, spans = [], [("stats", 0, 0)]
         for i in range(3):
@@ -128,7 +139,8 @@ class MeasurementTests(unittest.TestCase):
         for event in (b"read 23 22", b"retention 20 22", b"unknown 23 24"):
             with self.assertRaises(ValueError):
                 record_span(b"MS106_SPAN " + event, spans)
-        window = {"commands_ns": [[("snapshot", 10, 19)]], "event_receipt_monotonic_ns": [(1, 14)]}
+        window = {"commands_ns": [[("snapshot", 10, 19)]], "event_receipt_monotonic_ns": [(1, 14)],
+                  "snapshot_schedule": [(1e-8, 1e-8)], "read_responses": [(1, 0, 19)]}
         proxy = [(4, 10, "GET", "other/mixed", 304, 4, 5), (18, 23, "LIST", "shared", 200, 6, 7)]
         totals = {m: {"requests": 1, "request_bytes": a, "response_bytes": b} for _, _, m, _, _, a, b in proxy}
         profile_reads([window], spans, proxy, totals)

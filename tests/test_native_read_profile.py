@@ -103,9 +103,21 @@ class ReadProfileTests(unittest.TestCase):
             ledger.finish_worker()
         with self.assertRaisesRegex(AssertionError, "ambiguous"):
             ledger.observe(LIST, {}, 200, reply("hidden+token"))
-        for body in (b"bad", b"<ListBucketResult/>", reply().replace(b"false", b"true")):
-            with self.assertRaises(AssertionError):
+        for body in (b"bad", b"<ListBucketResult/>", reply().replace(b"false", b"true"),
+                     reply().replace(b"ListBucketResult", b"Other"),
+                     reply().replace(b"</ListBucketResult>", b"<IsTruncated>true</IsTruncated></ListBucketResult>"),
+                     b'<?xml version="1.0" encoding="synthetic-marker"?>' + reply()):
+            with self.assertRaises(AssertionError) as failed:
                 ledger.observe(LIST, {}, 200, body)
+            self.assertNotIn("synthetic-marker", str(failed.exception))
+
+    def test_terminal_page_cannot_disappear_even_if_wire_sample_is_recomputed(self):
+        ledger = ReadLedger(4)
+        ledger.details.append(ledger.observe(LIST, {}, 200, reply("hidden+token")))
+        ledger.observe(NEXT, {}, 200, reply())
+        rows = [(1, 3, "LIST", "shared", 200, 10, 20)]
+        with self.assertRaisesRegex(AssertionError, "missing LIST page"):
+            report(ledger, rows, [], [mark("startup", 5, rows)], classes(rows), [])
 
     def test_completion_phase_crossings_and_reconciliation_controls(self):
         rows = [(1, 5, "GET", "manifest", 404, 10, 20), (6, 12, "GET", "other/mixed", 304, 11, 12)]
@@ -118,6 +130,10 @@ class ReadProfileTests(unittest.TestCase):
         self.assertEqual(out["groups"][1][5], "crossing")
         with self.assertRaisesRegex(AssertionError, "class/status"):
             report(ledger, rows, spans, marks, {}, [])
+        ledger.details.reverse()
+        with self.assertRaisesRegex(AssertionError, "GET class"):
+            report(ledger, rows, spans, marks, classes(rows), [])
+        ledger.details.reverse()
         marks[0][2]["GET"]["response_bytes"] += 1
         with self.assertRaisesRegex(AssertionError, "wire mismatch"):
             report(ledger, rows, spans, marks, classes(rows), [])
@@ -135,12 +151,17 @@ class ReadProfileTests(unittest.TestCase):
         rows = [(t * unit, (t + 1) * unit, "LIST", "shared", 200, 15, 20) for t in starts]
         ledger = ReadLedger(10)
         ledger.details = [ledger.observe(LIST, {}, 200, reply()) for _ in starts]
-        windows = [{"commands_ns": [[("snapshot", 0, 9 * unit)], [("snapshot", 14 * unit, 15 * unit)]],
+        # The first command finishes before 60 ms but sampling is 1 ns over.
+        # The second read hits exactly 60 ms and its command starts after the tick.
+        windows = [{"commands_ns": [[("snapshot", 0, 5 * unit)], [("snapshot", 16 * unit, 17 * unit)]],
+                    "snapshot_schedule": [(0, 0), (.12, .12)],
+                    "read_responses": [(1, 0, 6 * unit + 1), (2, 0, 18 * unit)],
                     "elapsed_seconds": .4, "event_receipt_monotonic_ns": [(1, 1), (2, 2)]}]
         phases = [mark("before", 0, []), mark("workload", 40 * unit, rows)]
         report(ledger, rows, [(k, a * unit, b * unit) for k, a, b in spans], phases, classes(rows), windows)
         activity = windows[0]["read_activity"]
         self.assertEqual(activity["list_pages_outside_single_owner_span"], 1)
+        self.assertEqual(activity["monitor_turns"][1]["overlapping_batches"], [1])
         self.assertEqual(activity["rates"]["LIST_requests"]["per_change"], 3.5)
         self.assertEqual([(t["kind"], t["contained_list_pages"], t["over_60ms"]) for t in activity["monitor_turns"]],
                          [("collection", 2, [0]), ("inventory_only", 1, []), ("pressure_collection", 3, [])])

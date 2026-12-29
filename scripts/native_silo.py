@@ -382,9 +382,9 @@ class Handler(BaseHTTPRequestHandler):
             if getattr(b, "read_ledger", None) is not None and self.read_start is not None:
                 try:
                     self.read_detail = b.read_ledger.observe(self.path, self.headers, status, data)
-                except Exception as error:
+                except Exception:
                     # Finish the original response, but invalidate the diagnostic.
-                    b.error = error
+                    b.error = AssertionError("incomplete proxy read detail")
             self.send_response_only(status)
             for name, value in headers:
                 if name.lower() not in ("connection", "transfer-encoding"):

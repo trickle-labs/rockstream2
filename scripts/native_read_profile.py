@@ -29,11 +29,14 @@ def _page(data):
         raise AssertionError("LIST response exceeds diagnostic limit")
     try:
         root = ET.fromstring(data)
-    except ET.ParseError:
+    except (ET.ParseError, LookupError, ValueError):
         raise AssertionError("invalid LIST response") from None
+    if root.tag.split("}")[-1] != "ListBucketResult" or len(root.findall("{*}IsTruncated")) != 1:
+        raise AssertionError("invalid LIST response")
     truncated = root.findtext("{*}IsTruncated")
     token = root.findtext("{*}NextContinuationToken")
-    if truncated not in ("true", "false") or bool(token) != (truncated == "true"):
+    if (truncated not in ("true", "false") or bool(token) != (truncated == "true")
+            or len(root.findall("{*}NextContinuationToken")) != int(truncated == "true")):
         raise AssertionError("incomplete LIST pagination evidence")
     return token
 
@@ -45,6 +48,7 @@ class ReadLedger:
         self.limit = limit
         self.details = []
         self.pending = {}
+        self.completed = {}
         self.lock = threading.Lock()
         self.traversals = 0
 
@@ -83,12 +87,14 @@ class ReadLedger:
                 if following == token or ident in self.pending or page >= self.limit:
                     raise AssertionError("ambiguous or excessive LIST continuation")
                 self.pending[ident] = (traversal, page + 1)
+            else:
+                self.completed[traversal] = page
             return (list_class(prefix), False, traversal, page)
 
     def finish_worker(self):
         # Called after the listener has drained. A cold worker cannot finish
         # an earlier worker's traversal.
-        if self.pending:
+        if self.pending or len(self.completed) != self.traversals:
             raise AssertionError("missing LIST continuation page")
 
 
@@ -125,6 +131,15 @@ def _check_wire(counts, wire):
             raise AssertionError("phase GET/LIST wire mismatch")
 
 
+GET_CLASSES = {
+    "manifest_version": ("manifest",),
+    "compactions_version": ("compaction_metadata",),
+    "manifest_boundary": ("other/mixed",),
+    "compactions_boundary": ("other/mixed",),
+    "other": ("other/mixed", "wal", "sst"),
+}
+
+
 def report(ledger, reads, spans, phases, classes, windows):
     """Validate the whole lifetime. Charge wire bytes on completion under bucket.lock."""
     ledger.finish_worker()
@@ -157,12 +172,16 @@ def report(ledger, reads, spans, phases, classes, windows):
             if not (0 <= start <= stop <= end and begin <= stop) or not status:
                 raise AssertionError("invalid proxy interval or status")
             if method == "LIST":
+                if category != "shared" or kind not in ("root", "wal", "manifest", "compactions", "sst", "unknown"):
+                    raise AssertionError("LIST class mismatch")
                 if not traversal or not page or (traversal, page) in page_numbers:
                     raise AssertionError("invalid or repeated LIST page")
                 page_numbers.add((traversal, page))
                 traversal_sizes[traversal] += 1
             elif method != "GET" or traversal is not None or page is not None:
                 raise AssertionError("invalid read method")
+            elif category not in GET_CLASSES.get(kind, ()):
+                raise AssertionError("GET class mismatch")
             stage, index = _context(stages, starts, start, stop)
             group = (phase_index, method, kind, conditional, status, stage, start < begin)
             item = groups.setdefault(group, [0, 0, 0])
@@ -185,7 +204,7 @@ def report(ledger, reads, spans, phases, classes, windows):
             window_index += 1
     if cursor != len(reads) or len(traversal_sizes) != ledger.traversals:
         raise AssertionError("unreconciled reads or traversals")
-    if any(p > traversal_sizes[t] for t, p in page_numbers):
+    if dict(traversal_sizes) != ledger.completed or any(p > traversal_sizes[t] for t, p in page_numbers):
         raise AssertionError("missing LIST page")
     expected = Counter()
     for category, methods in classes.items():
@@ -207,6 +226,16 @@ def report(ledger, reads, spans, phases, classes, windows):
         "scope": "Indices refer to phase_ends and owner_spans_ns. Owner overlap does not prove caller identity. "
                  "Version 404s are candidate probes. No refresh pairs are inferred from HTTP order.",
     }
+
+
+def snapshot_intervals(schedule, responses):
+    """Use actual wakeup through response sampling, including client overhead."""
+    if not schedule or len(schedule) != len(responses):
+        raise AssertionError("incomplete read schedule")
+    intervals = [(round(actual * 1e9), row[2]) for (_, actual), row in zip(schedule, responses)]
+    if any(end < start for start, end in intervals):
+        raise AssertionError("read clock regressed")
+    return intervals
 
 
 def _window_summary(window, stages, reads, details, begin, finish):
@@ -236,6 +265,7 @@ def _window_summary(window, stages, reads, details, begin, finish):
     # Include turns crossing a window boundary but exclude partials from
     # comparisons of per-turn totals.
     turns = []
+    batches = snapshot_intervals(window["snapshot_schedule"], window["read_responses"])
     for i, (name, start, end) in enumerate(stages):
         if name != "retention":
             continue
@@ -249,10 +279,8 @@ def _window_summary(window, stages, reads, details, begin, finish):
         kind = stages[i + 1][0]
         if kind == "pressure_sample":
             kind = "pressure_collection"
-        overlaps = [j for j, batch in enumerate(window["commands_ns"])
-                    if start < batch[-1][2] and batch[0][1] < end]
-        slow = [j for j in overlaps if window["commands_ns"][j][-1][2]
-                - window["commands_ns"][j][0][1] > 60_000_000]
+        overlaps = [j for j, (left, right) in enumerate(batches) if start < right and left < end]
+        slow = [j for j in overlaps if batches[j][1] - batches[j][0] > 60_000_000]
         turns.append({"kind": kind, "first_span": i, "last_span": last,
                       "partial": start < begin or end > finish,
                       "contained_list_pages": sum(by_stage[j] for j in range(i, last + 1)),

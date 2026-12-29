@@ -53,9 +53,15 @@ impl ObjectStore for Meter {
         tokio::task::yield_now().await;
         let conditional = opts.if_none_match.is_some();
         let result = self.inner.get_opts(path, opts).await;
+        // Only distinguish the fixed synthetic versions used below.
+        let file = path.filename().unwrap_or_default();
         let class = match path.extension() {
             Some("boundary") => "boundary",
-            Some("manifest" | "compactions") => "version",
+            Some("manifest" | "compactions") => match file.split('.').next() {
+                Some("00000000000000000002") => "v2",
+                Some("00000000000000000003") => "v3",
+                _ => "version",
+            },
             _ => "other",
         };
         let status = match &result {
@@ -159,7 +165,7 @@ async fn refreshes_probe_the_successor_and_revalidate_the_boundary() -> Outcome<
         let (l, r) = tokio::join!(left.try_read_latest(), right.try_read_latest());
         assert_eq!(l?.unwrap().0, first);
         assert_eq!(r?.unwrap().0, first);
-        let miss = ("version", false, 404);
+        let miss = ("v2", false, 404);
         let unchanged = ("boundary", true, 304);
         for meter in [&a, &b] {
             assert_eq!(meter.take_gets(), [miss, unchanged]);
@@ -167,7 +173,8 @@ async fn refreshes_probe_the_successor_and_revalidate_the_boundary() -> Outcome<
         let value = Bytes::from_static(b"two");
         let second = writer.write(Some(first), &value).await?;
         assert_eq!(left.try_read_latest().await?.unwrap().0, second);
-        let hit = ("version", false, 200);
+        let hit = ("v2", false, 200);
+        let miss = ("v3", false, 404);
         assert_eq!(a.take_gets(), [hit, miss, unchanged]);
         store.put(&boundary, vec![b'1'].into()).await?;
         assert_eq!(left.try_read_latest().await?.unwrap().0, second);

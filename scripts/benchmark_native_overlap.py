@@ -19,7 +19,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from compactions_capture import CompactionsCapture
-from native_read_profile import ReadLedger, report
+from native_read_profile import ReadLedger, report, snapshot_intervals
 from native_silo import REQUEST_LIMIT, silo
 
 MODULE = importlib.util.spec_from_file_location("native_checks", Path(__file__).with_name("check-native.py"))
@@ -152,15 +152,11 @@ def verify_read(values, orders, published, oracle):
 
 
 def read_summary(schedule, responses, events):
-    if not schedule or len(schedule) != len(responses):
-        raise AssertionError("incomplete read schedule")
+    intervals = snapshot_intervals(schedule, responses)
     receipts = sorted((stamp, cut) for cut, stamp in events)
     durations = []
     overlaps = 0
-    for (_, actual), (cut, _, end, *_) in zip(schedule, responses):
-        start = round(actual * 1e9)
-        if end < start:
-            raise AssertionError("read clock regressed")
+    for (start, end), (cut, *_) in zip(intervals, responses):
         durations.append(end - start)
         overlaps += any(start <= stamp < end and newer > cut for stamp, newer in receipts)
     return {"p95_ns": percentile(durations, .95), "p99_ns": percentile(durations, .99),
@@ -195,6 +191,23 @@ def require_maintenance(spans, phases, changes, reuse_stats):
         for stage in ("retention", "collection", "inventory"):
             if stage not in during:
                 raise AssertionError(f"missing {stage} span")
+    require_monitor_cycles(stages)
+
+
+def require_cold_spans(spans, count, retry_enabled):
+    stages = [name for name, _, _ in spans]
+    # Ready stats, check recovered results, one new transaction, check
+    # the new results and optionally sample final retry counters.
+    fixed = [name for name in stages if name not in ("retention", "inventory", "collection")]
+    reads = ["read"] * (count + 1)
+    expected = ["stats", *reads, "admission", "commit", *reads]
+    if retry_enabled:
+        expected.append("stats")
+    checks.equal(fixed, expected)
+    require_monitor_cycles(stages)
+
+
+def require_monitor_cycles(stages):
     # Each maintenance turn samples inventory. Pressure can add a second
     # sample around a forced collection. No other command can interleave.
     polls = 0
@@ -237,6 +250,8 @@ def profile_reads(windows, spans, proxy, totals):
     starts = [start for start, _ in reads]
     for window in windows:
         batches = window["commands_ns"]
+        bounds = snapshot_intervals(window["snapshot_schedule"], window["read_responses"])
+        checks.equal(len(batches), len(bounds))
         waits = []
         for commands in batches:
             for _, start, end in commands:
@@ -249,8 +264,8 @@ def profile_reads(windows, spans, proxy, totals):
         for name, pairs in intervals.items():
             left, right = sorted(s for s, _ in pairs), sorted(e for _, e in pairs)
             window["overlapping_batches"][name] = [
-                i for i, commands in enumerate(batches)
-                if bisect_left(left, commands[-1][2]) > bisect_right(right, commands[0][1])]
+                i for i, (start, end) in enumerate(bounds)
+                if bisect_left(left, end) > bisect_right(right, start)]
     return {"worker_spans_ns": spans, "proxy_reads_ns": proxy}
 
 
@@ -879,6 +894,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
             raise AssertionError(f"incomplete worker-proxy HTTP: {cold_after['wire_operations']}")
         read_profile = None
         if profile:
+            require_cold_spans(process.spans, count, retry_enabled)
             read_profile = profile_reads(windows, spans, bucket.read_trace, cold_after["wire_operations"])
             read_profile["ledger"] = report(bucket.read_ledger, bucket.read_trace, spans + process.spans,
                                             phases, cold_after["operations_by_class"], windows)
