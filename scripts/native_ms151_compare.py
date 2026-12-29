@@ -1,0 +1,917 @@
+"""Frozen, bounded MS-151 comparison of direct PostgreSQL and native Sales reads."""
+import argparse
+from contextlib import redirect_stdout
+from decimal import Decimal
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import resource
+import signal
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from types import SimpleNamespace
+
+sys.dont_write_bytecode = True
+
+from benchmark_native_overlap import RESULTS, expected_snapshot, source_commit
+from native_lifecycle_fixture import DEFAULT_DAEMON, fixture, ids, local_endpoint, lock_fixture, replacement
+from native_ms140_faults import Subscription
+from native_ms147_diagnostic import estimate_canonical_source_bytes, seed_unmatched_customers_sql
+from native_ms149_dashboard import CLEANUP_SQL, Dashboard, SEED, TRANSACTIONS, commit_mono_ns, q4_check, verify_application_state, wire_totals
+from native_ms145_diagnostic import Q4_SQL
+
+
+ROOT = Path(__file__).resolve().parents[1]
+BASE = replacement.base
+PAIR_ORDER_SEED = "ms151-2026-01"
+EXTRA_CUSTOMERS = 1_019
+MAX_SOURCE_IMAGES = 1_024
+MAX_ORDERS = 32
+MAX_CANONICAL_BYTES = 65_536
+READ_OFFSETS_NS = tuple(int(value * 1_000_000_000) for value in (2.00, 2.15, 2.30, 2.45, 2.60, 2.75, 2.90))
+READ_WINDOW_NS = 3_000_000_000
+TX_SPACING_NS = 4_000_000_000
+FIRST_DISPLAY_DEADLINE_NS = 2_000_000_000
+IDLE_NS = 5_000_000_000
+ROW_END = "__MS151_RESULT_END__"
+
+
+class TimedContext:
+    def __init__(self, context):
+        self.context = context
+        self.result = None
+
+    def __enter__(self):
+        return self.context.__enter__()
+
+    def __exit__(self, kind, error, trace):
+        started = time.monotonic_ns()
+        try:
+            return self.context.__exit__(kind, error, trace)
+        finally:
+            if self.result is not None:
+                self.result["cleanup_seconds"] = self.result.get("cleanup_seconds", 0.0) + (time.monotonic_ns() - started) / 1e9
+
+NAMES = ("sales", "r2", "r3", "r4", "r5")
+HARDCODED_ROWS = (
+    {
+        "sales": [["North", 1, "1000"]], "r2": [["North", 1]],
+        "r3": [["North", "1000"]], "r4": [["North", 1]], "r5": [["North", "1000"]],
+    },
+    {
+        "sales": [["West", 2, "3000"]], "r2": [["West", 2]],
+        "r3": [["West", "3000"]], "r4": [["West", 2]], "r5": [["West", "3000"]],
+    },
+    {
+        "sales": [["West", 2, "2850"]], "r2": [["West", 2]],
+        "r3": [["West", "2850"]], "r4": [["West", 2]], "r5": [["West", "2850"]],
+    },
+    {
+        "sales": [["West", 1, "1850"]], "r2": [["West", 1]],
+        "r3": [["West", "1850"]], "r4": [["West", 1]], "r5": [["West", "1850"]],
+    },
+    {
+        "sales": [["West", 2, "2350"]], "r2": [["West", 2]],
+        "r3": [["West", "2350"]], "r4": [["West", 2]], "r5": [["West", "2350"]],
+    },
+)
+
+
+def require(condition, message):
+    if not condition:
+        raise AssertionError(message)
+
+
+def assert_rows(actual, expected, label):
+    if actual != expected:
+        raise AssertionError(f"{label}: complete result differs from independent expected rows")
+
+
+def self_check():
+    """Exercise the exact comparator with wrong-cents, stale and partial controls."""
+    actual = {name: rows[:] for name, rows in HARDCODED_ROWS[1].items()}
+    assert_rows(actual, HARDCODED_ROWS[1], "positive control")
+    wrong_cents = {name: rows[:] for name, rows in actual.items()}
+    wrong_cents["sales"] = [["West", 2, "3001"]]
+    stale = {name: rows[:] for name, rows in HARDCODED_ROWS[0].items()}
+    partial = {name: rows[:] for name, rows in actual.items()}
+    partial["sales"] = []
+    rejected = {}
+    for label, candidate in (("wrong_cents", wrong_cents), ("stale", stale), ("partial", partial)):
+        try:
+            assert_rows(candidate, HARDCODED_ROWS[1], label)
+        except AssertionError:
+            rejected[label] = True
+        else:
+            raise AssertionError(f"negative control escaped comparator: {label}")
+    require(all(rejected.values()), "negative control failed")
+    return {"positive_exact_cut": True, "rejected": rejected}
+
+
+def seed_and_history(sql, cohort):
+    cleanup_cut, cleanup_xid = source_commit(sql, CLEANUP_SQL)
+    commit_ack_ns, clock_bracket_ns = commit_mono_ns(SimpleNamespace(sql=sql), cleanup_xid)
+    cut, xid = cleanup_cut, cleanup_xid
+    if cohort == "large":
+        statement = seed_unmatched_customers_sql(EXTRA_CUSTOMERS)
+        require(statement.count("West-CH-Region-Unmatched-") == EXTRA_CUSTOMERS,
+                "large cohort customer count")
+        cut, xid = source_commit(sql, statement)
+        commit_ack_ns, clock_bracket_ns = commit_mono_ns(SimpleNamespace(sql=sql), xid)
+    elif cohort != "small":
+        raise ValueError("invalid cohort")
+    current = replacement.images(sql)
+    counts = {"customers": sum(1 for row in current if "C" in row),
+              "orders": sum(1 for row in current if "O" in row), "images": len(current)}
+    expected_images = 2 if cohort == "small" else 2 + EXTRA_CUSTOMERS
+    require(counts == {"customers": expected_images - 1, "orders": 1, "images": expected_images},
+            "source fixture did not match the exact cohort")
+    require(counts["images"] <= MAX_SOURCE_IMAGES and counts["orders"] <= MAX_ORDERS,
+            "existing source admission limits")
+    estimate = estimate_canonical_source_bytes(EXTRA_CUSTOMERS if cohort == "large" else 0)
+    require(estimate <= MAX_CANONICAL_BYTES, "existing canonical source byte limit")
+    return {"cut": cut, "xid": xid, "commit_ack_ns": commit_ack_ns,
+            "clock_bracket_ns": clock_bracket_ns,
+            "cleanup_cut": cleanup_cut, "cleanup_xid": cleanup_xid,
+            "counts": counts, "canonical_source_bytes_upper_bound": estimate}
+
+
+def row_values(sql):
+    return expected_snapshot(sql, 5)
+
+
+def verify_hardcoded(actual, cut_index, cohort):
+    expected = HARDCODED_ROWS[cut_index]
+    rows = {name: actual[index] for index, name in enumerate(NAMES)}
+    if cohort == "large":
+        # The extra 32-byte customers have no orders and must not affect any configured result.
+        pass
+    assert_rows(rows, expected, f"cut {cut_index} ({cohort})")
+    return rows
+
+
+def pg_snapshot(sql, root, include_plans=False):
+    setting_names = (
+        "autovacuum", "listen_addresses", "log_temp_files", "max_connections",
+        "max_parallel_workers", "max_replication_slots", "max_wal_senders", "max_wal_size",
+        "max_worker_processes", "max_slot_wal_keep_size", "port", "shared_buffers",
+        "temp_file_limit", "unix_socket_directories", "unix_socket_permissions", "wal_level",
+        "wal_sender_timeout",
+    )
+    settings = {name: sql("SHOW " + name) for name in setting_names}
+    require(settings["unix_socket_directories"] == str(root), "PostgreSQL fixture socket path changed")
+    settings["unix_socket_directories"] = "<fixture-root>"
+    settings_sha256 = hashlib.sha256(json.dumps(settings, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    require(settings_sha256 == replacement.PG_SETTINGS, "PostgreSQL settings differ from the accepted fixture")
+    wal = json.loads(sql("SELECT to_jsonb(s) FROM pg_stat_wal AS s"))
+    database = json.loads(sql("SELECT to_jsonb(s) FROM pg_stat_database AS s WHERE datname=current_database()"))
+    io = json.loads(sql("SELECT coalesce(json_agg(to_jsonb(s) ORDER BY backend_type,object,context),'[]') FROM pg_stat_io AS s"))
+    plans = ([sql("EXPLAIN (COSTS TRUE, FORMAT TEXT) " + query).splitlines() for query in RESULTS]
+             if include_plans else None)
+    files = [path for path in (Path(root) / "pg").rglob("*") if path.is_file()]
+    wal_files = [path for path in (Path(root) / "pg" / "pg_wal").rglob("*") if path.is_file()]
+    data_bytes = sum(path.stat().st_size for path in files)
+    wal_bytes = sum(path.stat().st_size for path in wal_files)
+    largest_file = max((path.stat().st_size for path in files), default=0)
+    require(data_bytes <= 512 << 20 and largest_file <= 64 << 20,
+            "existing PostgreSQL fixture disk limits")
+    server_version_num = sql("SHOW server_version_num")
+    require(server_version_num == "180007", "PostgreSQL 18.7 is required")
+    return {
+        "server_version_num": server_version_num,
+        "wal_level": sql("SHOW wal_level"),
+        "track_commit_timestamp": sql("SHOW track_commit_timestamp"),
+        "settings": settings,
+        "settings_sha256": settings_sha256,
+        "wal": wal,
+        "database": database,
+        "io": io,
+        "database_bytes": int(sql("SELECT pg_database_size(current_database())")),
+        "pg_data_bytes": data_bytes,
+        "pg_wal_bytes": wal_bytes,
+        "largest_file_bytes": largest_file,
+        "plans": plans,
+    }
+
+
+def process_sample(run):
+    from native_ms140_costs import process_sample as sample
+    value = sample(run)
+    try:
+        pg_pid = int((Path(run.root) / "pg" / "postmaster.pid").read_text().splitlines()[0])
+        rows = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,time=,rss="],
+                              capture_output=True, text=True, timeout=2, check=True).stdout.splitlines()
+        processes = {}
+        for line in rows:
+            parts = line.split()
+            if len(parts) == 4:
+                pid, ppid, cpu_time, rss_kib = parts
+                processes[int(pid)] = {"pid": int(pid), "ppid": int(ppid),
+                                       "cpu_time": cpu_time, "rss_kib": int(rss_kib)}
+        owned = {pg_pid}
+        while True:
+            children = {pid for pid, item in processes.items() if item["ppid"] in owned}
+            if children <= owned:
+                break
+            owned.update(children)
+        value["postgres_processes"] = [processes[pid] for pid in sorted(owned) if pid in processes]
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        value["postgres_processes"] = None
+    own = resource.getrusage(resource.RUSAGE_SELF)
+    child = resource.getrusage(resource.RUSAGE_CHILDREN)
+    value["supervisor"] = {"cpu_seconds": own.ru_utime + own.ru_stime, "max_rss_platform_units": own.ru_maxrss}
+    value["reaped_children"] = {"cpu_seconds": child.ru_utime + child.ru_stime,
+                                "max_rss_platform_units": child.ru_maxrss}
+    return value
+
+
+def wait_until(target_ns):
+    while True:
+        remaining = target_ns - time.monotonic_ns()
+        if remaining <= 0:
+            return
+        time.sleep(min(remaining / 1_000_000_000, 0.25))
+
+
+def display(dashboard, client, position):
+    client.position = position
+    return dashboard.commit(client)
+
+
+class DirectClient:
+    """One persistent psql connection; every bag read fetches the full direct query result."""
+
+    def __init__(self, root):
+        env = {"PATH": os.environ["PATH"], "LC_ALL": "C", "TZ": "UTC"}
+        self.process = subprocess.Popen(
+            ["psql", "-XqAtw", "-v", "ON_ERROR_STOP=1", "-F", "\x1f", "-h", str(root),
+             "-p", "5432", "-U", "postgres", "-d", "postgres"],
+            cwd="/private/tmp", env=env, text=True, stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=1, start_new_session=True,
+        )
+        self.position = None
+        self.cursor = "direct-postgresql-session"
+        self._query("SET statement_timeout='10s'; SELECT '__MS151_READY__';", "__MS151_READY__")
+
+    def _query(self, statement, marker):
+        if self.process.poll() is not None:
+            raise RuntimeError("direct PostgreSQL client exited")
+        self.process.stdin.write(statement + "\n")
+        self.process.stdin.flush()
+        rows = []
+        while True:
+            line = BASE.line(self.process.stdout)
+            if line == marker:
+                return rows
+            rows.append(line)
+
+    def bag(self, member):
+        if member != "sales" or self.position is None:
+            raise ValueError("direct client can read only its positioned Sales result")
+        query = f"SELECT region,n,amount FROM ({RESULTS[0]}) AS complete_sales(region,n,amount) ORDER BY region;"
+        rows = self._query(query + f" SELECT '{ROW_END}';", ROW_END)
+        bag = {}
+        for row in rows:
+            fields = row.split("\x1f")
+            if len(fields) != 3:
+                raise AssertionError("direct query returned a partial Sales row")
+            region, count, amount = fields
+            cents = Decimal(amount) * 100
+            if cents != cents.to_integral_value():
+                raise AssertionError("direct query returned fractional cents")
+            bag[(region, int(count), str(int(cents)))] = 1
+        return bag
+
+    def close(self):
+        if self.process.poll() is None:
+            self.process.stdin.write("\\q\n")
+            self.process.stdin.flush()
+        try:
+            self.process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait(timeout=5)
+            raise RuntimeError("direct PostgreSQL client did not stop")
+        if self.process.returncode != 0:
+            diagnostic = self.process.stderr.read(4096)
+            raise RuntimeError("direct PostgreSQL client failed: " + diagnostic[:512])
+
+
+def unit_without_oracle(sub, ask, sequence, cut, xid, snapshot=False, deadline_ns=None):
+    """Apply a complete signed unit without passing PostgreSQL result rows to the client."""
+    token = sub.token
+    identity = (sequence, cut, xid)
+    row_pages = 0
+    frames = 0
+    polls = 0
+    started = time.monotonic_ns()
+    deadline_ns = time.monotonic_ns() + FIRST_DISPLAY_DEADLINE_NS if deadline_ns is None else deadline_ns
+    while frames < 12:
+        frame = sub.pull(ask, token)
+        polls += 1
+        if frame == {"status": "current"}:
+            if time.monotonic_ns() >= deadline_ns:
+                raise TimeoutError("native delivery did not reach the requested cut within two seconds")
+            time.sleep(0.002)
+            continue
+        if (type(frame) is not dict or "error" in frame
+                or (frame.get("sequence"), frame.get("cut"), frame.get("xid")) != identity
+                or frame.get("snapshot") is not snapshot):
+            raise AssertionError("native delivery was wrong-cut, stale, partial or refused")
+        frames += 1
+        if frame["kind"] == "rows":
+            row_pages += 1
+            if frame["ordinal"] != 1 or frame["member"] != "sales":
+                raise AssertionError("native Sales delivery page mismatch")
+        end = sub.client.frame(frame)
+        token = frame["token"]
+        if end is not None:
+            if row_pages != 1:
+                raise AssertionError("native delivery did not contain exactly one complete Sales page")
+            sub.token = sub.applied_token = end
+            elapsed = time.monotonic_ns() - started
+            print(json.dumps({"event": "delivery_unit", "sequence": sequence, "cut": cut,
+                              "snapshot": snapshot, "pull_requests": polls,
+                              "elapsed_ns": elapsed}), flush=True)
+            return end
+    raise AssertionError("native complete delivery unit exceeded the existing frame bound")
+
+
+def read_window(demand, ack_ns, dashboard, client, position):
+    samples = []
+    offsets = (0,) if demand == 1 else (0, *READ_OFFSETS_NS)
+    for index, offset in enumerate(offsets, start=1):
+        target = ack_ns + offset
+        if offset:
+            wait_until(target)
+        started = time.monotonic_ns()
+        rendered = display(dashboard, client, position)
+        finished = time.monotonic_ns()
+        sample = {
+            "read": index,
+            "scheduled_offset_ns": offset,
+            "actual_start_offset_ns": started - ack_ns,
+            "schedule_lateness_ns": max(0, started - target),
+            "duration_ns": finished - started,
+            "display_sha256": hashlib.sha256(rendered.encode()).hexdigest(),
+            "display": rendered,
+            "complete": True,
+        }
+        samples.append(sample)
+        print(json.dumps({"event": "read", **sample}), flush=True)
+        if index == 1 and finished - ack_ns > FIRST_DISPLAY_DEADLINE_NS:
+            raise TimeoutError("first PostgreSQL display exceeded two-second deadline")
+    wait_until(ack_ns + READ_WINDOW_NS)
+    return samples
+
+
+def direct_arm(arm_id, cohort, demand, binary):
+    started = time.monotonic_ns()
+    with lock_fixture(), local_endpoint(expected_daemon=DEFAULT_DAEMON):
+        if ids("container") or ids("network"):
+            raise RuntimeError("another owned PostgreSQL/Silo fixture is active")
+        temporary = TimedContext(tempfile.TemporaryDirectory(dir="/private/tmp", prefix="ms151-pg-"))
+        with temporary as scratch:
+            postgres = TimedContext(BASE.postgres(Path(scratch), bounded=True, timestamps=True))
+            with postgres as (sql, _restart):
+                source = seed_and_history(sql, cohort)
+                setup_done = time.monotonic_ns()
+                snapshot_before = pg_snapshot(sql, scratch, include_plans=True)
+                launch_ns = time.monotonic_ns()
+                client = DirectClient(scratch)
+                dashboard = Dashboard()
+                process_run = type("Run", (), {"root": Path(scratch), "worker_pid": client.process.pid, "silo_id": None})()
+                process_samples = {"client_ready": process_sample(process_run)}
+                try:
+                    position = (1, source["cut"])
+                    initial_ack_ns = source["commit_ack_ns"]
+                    first_start = time.monotonic_ns()
+                    initial_display = display(dashboard, client, position)
+                    first_display_ns = time.monotonic_ns()
+                    require(first_display_ns - initial_ack_ns <= FIRST_DISPLAY_DEADLINE_NS,
+                            "first direct PostgreSQL display exceeded two-second deadline")
+                    initial_reads = [{
+                        "read": 1, "scheduled_offset_ns": 0,
+                        "actual_start_offset_ns": first_start - initial_ack_ns,
+                        "schedule_lateness_ns": 0,
+                        "duration_ns": first_display_ns - first_start,
+                        "display_sha256": hashlib.sha256(initial_display.encode()).hexdigest(),
+                        "display": initial_display, "complete": True,
+                    }]
+                    if demand == 8:
+                        for index, offset in enumerate(READ_OFFSETS_NS, start=2):
+                            target = initial_ack_ns + offset
+                            wait_until(target)
+                            read_start = time.monotonic_ns()
+                            rendered = display(dashboard, client, position)
+                            read_end = time.monotonic_ns()
+                            initial_reads.append({
+                                "read": index, "scheduled_offset_ns": offset,
+                                "actual_start_offset_ns": read_start - initial_ack_ns,
+                                "schedule_lateness_ns": max(0, read_start - target),
+                                "duration_ns": read_end - read_start,
+                                "display_sha256": hashlib.sha256(rendered.encode()).hexdigest(),
+                                "display": rendered, "complete": True,
+                            })
+                    wait_until(initial_ack_ns + READ_WINDOW_NS)
+                    process_samples["after_seed"] = process_sample(process_run)
+                    verify_hardcoded(row_values(sql), 0, cohort)
+                    after_seed = pg_snapshot(sql, scratch)
+                    tx = []
+                    offer_origin = initial_ack_ns + TX_SPACING_NS
+                    previous_offer_ns = None
+                    for step, (_label, statement, _keys, expected) in enumerate(TRANSACTIONS, start=1):
+                        target_offer = offer_origin + (step - 1) * TX_SPACING_NS
+                        if previous_offer_ns is not None:
+                            target_offer = max(target_offer, previous_offer_ns + TX_SPACING_NS)
+                        wait_until(target_offer)
+                        offer_ns = time.monotonic_ns()
+                        cut, xid = source_commit(sql, statement)
+                        commit_ack_ns, clock_bracket_ns = commit_mono_ns(SimpleNamespace(sql=sql), xid)
+                        position = (step + 1, cut)
+                        reads = read_window(demand, commit_ack_ns, dashboard, client, position)
+                        require(reads[0]["actual_start_offset_ns"] + reads[0]["duration_ns"] <= FIRST_DISPLAY_DEADLINE_NS,
+                                "first direct PostgreSQL display exceeded two-second deadline")
+                        verify_hardcoded(row_values(sql), step, cohort)
+                        previous_offer_ns = offer_ns
+                        process_samples[f"after_cut_{step}"] = process_sample(process_run)
+                        tx.append({
+                            "step": step, "cut": cut, "xid": xid,
+                            "offer_target_ns": target_offer, "offer_ns": offer_ns,
+                            "offer_lateness_ns": max(0, offer_ns - target_offer),
+                            "source_offer_to_commit_seconds": (commit_ack_ns - offer_ns) / 1e9,
+                            "commit_ack_ns": commit_ack_ns,
+                            "commit_clock_bracket_ns": clock_bracket_ns,
+                            "commit_to_first_display_seconds": (reads[0]["actual_start_offset_ns"] + reads[0]["duration_ns"]) / 1e9,
+                            "reads": reads, "correct_transactions": 1,
+                            "logical_changes": (2, 1, 1, 1)[step - 1],
+                        })
+                    idle_before = pg_snapshot(sql, scratch)
+                    process_samples["before_idle"] = process_sample(process_run)
+                    idle_start = time.monotonic_ns()
+                    time.sleep(IDLE_NS / 1_000_000_000)
+                    idle_end = time.monotonic_ns()
+                    idle_after = pg_snapshot(sql, scratch)
+                    final = pg_snapshot(sql, scratch)
+                    process_samples["idle_end"] = process_sample(process_run)
+                    client_close_start = time.monotonic_ns()
+                    client.close()
+                    client_close_seconds = (time.monotonic_ns() - client_close_start) / 1e9
+                    measurements = {
+                        "arm": "A", "arm_id": arm_id, "cohort": cohort, "read_demand": demand,
+                        "fixture_setup_seconds": (setup_done - started) / 1e9,
+                        "launch_to_first_correct_display_seconds": (first_display_ns - launch_ns) / 1e9,
+                        "seed_commit_to_first_display_seconds": (first_display_ns - initial_ack_ns) / 1e9,
+                        "seed": {"cut": source["cut"], "counts": source["counts"], "reads": initial_reads},
+                        "seed_clock_bracket_ns": source["clock_bracket_ns"],
+                        "transactions": tx,
+                        "source_transactions_completed": len(tx),
+                        "correct_transactions": len(tx),
+                        "logical_changes": sum(item["logical_changes"] for item in tx),
+                        "completed_reads": len(initial_reads) + sum(len(item["reads"]) for item in tx),
+                        "untimed_oracle_query_sets": len(NAMES) * (1 + len(tx)),
+                        "resource_sample_scope": "direct reads and independent post-display PostgreSQL oracle combined",
+                        "idle_seconds": (idle_end - idle_start) / 1e9,
+                        "setup_postgres": snapshot_before,
+                        "after_seed_postgres": after_seed,
+                        "before_idle_postgres": idle_before,
+                        "after_idle_postgres": idle_after,
+                        "final_postgres": final,
+                        "process_samples": process_samples,
+                        "drain_seconds": 0.0,
+                        "cleanup_seconds": client_close_seconds,
+                        "silo": None,
+                        "slot_count": sql("SELECT count(*) FROM pg_replication_slots"),
+                    }
+                    postgres.result = measurements
+                    temporary.result = measurements
+                    print(json.dumps({"event": "arm_complete", **measurements}), flush=True)
+                    return measurements
+                finally:
+                    try:
+                        client.close()
+                    except BaseException:
+                        pass
+
+
+def native_arm(arm_id, cohort, demand, binary):
+    fixture_start = time.monotonic_ns()
+    timed_fixture = TimedContext(fixture(*replacement.source_pin(ROOT), binary=binary,
+                                         binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
+                                         count=5, case="ms140", profile="ms148-extended",
+                                         expected_daemon=DEFAULT_DAEMON))
+    with timed_fixture as (run, _base, _replacement):
+        run.ms140_sql = Q4_SQL
+        run.ms147 = True
+        source = seed_and_history(run.sql, cohort)
+        run.bucket.trace_mutations = True
+        store_start = run.bucket.stats()
+        postgres_start = pg_snapshot(run.sql, run.root, include_plans=True)
+        app_dir = Path(tempfile.mkdtemp(dir="/private/tmp", prefix="ms151-app-"))
+        app_dir.chmod(0o700)
+        sub_dir = app_dir / "slot-0"
+        sub_dir.mkdir(mode=0o700)
+        sub = Subscription(0, run.ms140_credentials[0], str(sub_dir), replacement.record)
+        dashboard = Dashboard()
+        launch_ns = time.monotonic_ns()
+        try:
+            with run.process("init") as (ask, _child):
+                ready = ask()
+                process_samples = {"worker_ready": process_sample(run)}
+                BASE.equal(ready, {"ready": source["cut"]})
+                initial_ack_ns = source["commit_ack_ns"]
+                BASE.equal(ask("grant 0 1 1"), {"status": "granted", "revision": 1})
+                sub.register(ask)
+                unit_without_oracle(sub, ask, 1, source["cut"], source["xid"], snapshot=True,
+                                    deadline_ns=initial_ack_ns + FIRST_DISPLAY_DEADLINE_NS)
+                position = sub.client.position
+                first_start = time.monotonic_ns()
+                rendered = display(dashboard, sub.client, position)
+                first_display_ns = time.monotonic_ns()
+                require(first_display_ns - initial_ack_ns <= FIRST_DISPLAY_DEADLINE_NS,
+                        "first native display exceeded two-second deadline")
+                sub.ack(ask)
+                initial_reads = [{
+                    "read": 1, "scheduled_offset_ns": 0,
+                    "actual_start_offset_ns": first_start - source["commit_ack_ns"],
+                    "schedule_lateness_ns": 0,
+                    "duration_ns": first_display_ns - first_start,
+                    "display_sha256": hashlib.sha256(rendered.encode()).hexdigest(),
+                    "display": rendered, "complete": True,
+                }]
+                if demand == 8:
+                    for index, offset in enumerate(READ_OFFSETS_NS, start=2):
+                        target = initial_ack_ns + offset
+                        wait_until(target)
+                        read_start = time.monotonic_ns()
+                        rendered = display(dashboard, sub.client, position)
+                        read_end = time.monotonic_ns()
+                        initial_reads.append({
+                            "read": index, "scheduled_offset_ns": offset,
+                            "actual_start_offset_ns": read_start - initial_ack_ns,
+                            "schedule_lateness_ns": max(0, read_start - target),
+                            "duration_ns": read_end - read_start,
+                            "display_sha256": hashlib.sha256(rendered.encode()).hexdigest(),
+                            "display": rendered, "complete": True,
+                        })
+                wait_until(initial_ack_ns + READ_WINDOW_NS)
+                seed_state = run.snapshot()
+                q4_check(seed_state, replacement)
+                verify_application_state(sub, seed_state, SEED, "seed")
+                run.observe(ask, seed_state)
+                verify_hardcoded([seed_state[name]["rows"] for name in NAMES], 0, cohort)
+                post_seed_stats = run.bucket.stats()
+                postgres_after_seed = pg_snapshot(run.sql, run.root)
+                process_samples["after_seed"] = process_sample(run)
+                tx = []
+                offer_origin = initial_ack_ns + TX_SPACING_NS
+                previous_offer_ns = None
+                prior = seed_state
+                for step, (_label, statement, keys, expected) in enumerate(TRANSACTIONS, start=1):
+                    target_offer = offer_origin + (step - 1) * TX_SPACING_NS
+                    if previous_offer_ns is not None:
+                        target_offer = max(target_offer, previous_offer_ns + TX_SPACING_NS)
+                    wait_until(target_offer)
+                    offer_ns = time.monotonic_ns()
+                    cut, xid = source_commit(run.sql, statement)
+                    commit_ack_ns, clock_bracket_ns = commit_mono_ns(run, xid)
+                    unit_without_oracle(sub, ask, step + 1, cut, xid,
+                                        deadline_ns=commit_ack_ns + FIRST_DISPLAY_DEADLINE_NS)
+                    position = sub.client.position
+                    read_start = time.monotonic_ns()
+                    rendered = display(dashboard, sub.client, position)
+                    first_end = time.monotonic_ns()
+                    require(first_end - commit_ack_ns <= FIRST_DISPLAY_DEADLINE_NS,
+                            "first native display exceeded two-second deadline")
+                    sub.ack(ask)
+                    first_read = {
+                        "read": 1, "scheduled_offset_ns": 0,
+                        "actual_start_offset_ns": read_start - commit_ack_ns,
+                        "schedule_lateness_ns": max(0, read_start - commit_ack_ns),
+                        "duration_ns": first_end - read_start,
+                        "display_sha256": hashlib.sha256(rendered.encode()).hexdigest(),
+                        "display": rendered, "complete": True,
+                    }
+                    reads = [first_read]
+                    if demand == 8:
+                        for index, offset in enumerate(READ_OFFSETS_NS, start=2):
+                            target = commit_ack_ns + offset
+                            wait_until(target)
+                            read_start = time.monotonic_ns()
+                            rendered = display(dashboard, sub.client, position)
+                            read_end = time.monotonic_ns()
+                            reads.append({
+                                "read": index, "scheduled_offset_ns": offset,
+                                "actual_start_offset_ns": read_start - commit_ack_ns,
+                                "schedule_lateness_ns": max(0, read_start - target),
+                                "duration_ns": read_end - read_start,
+                                "display_sha256": hashlib.sha256(rendered.encode()).hexdigest(),
+                                "display": rendered, "complete": True,
+                            })
+                    wait_until(commit_ack_ns + READ_WINDOW_NS)
+                    state = run.capture(cut, prior["source"], prior["sequence"] + 1,
+                                        prior["lineage"]["gap"], prior, xid, keys)
+                    q4_check(state, replacement)
+                    verify_application_state(sub, state, expected, f"step {step}")
+                    run.observe(ask, state)
+                    verify_hardcoded([state[name]["rows"] for name in NAMES], step, cohort)
+                    previous_offer_ns = offer_ns
+                    process_samples[f"after_cut_{step}"] = process_sample(run)
+                    tx.append({
+                        "step": step, "cut": cut, "xid": xid,
+                        "offer_target_ns": target_offer, "offer_ns": offer_ns,
+                        "offer_lateness_ns": max(0, offer_ns - target_offer),
+                        "source_offer_to_commit_seconds": (commit_ack_ns - offer_ns) / 1e9,
+                        "commit_ack_ns": commit_ack_ns,
+                        "commit_clock_bracket_ns": clock_bracket_ns,
+                        "commit_to_first_display_seconds": (first_end - commit_ack_ns) / 1e9,
+                        "reads": reads, "correct_transactions": 1,
+                        "logical_changes": (2, 1, 1, 1)[step - 1],
+                        "native_results_verified": list(NAMES),
+                    })
+                    prior = state
+                before_idle = run.bucket.stats()
+                postgres_before_idle = pg_snapshot(run.sql, run.root)
+                process_samples["before_idle"] = process_sample(run)
+                idle_start = time.monotonic_ns()
+                time.sleep(IDLE_NS / 1_000_000_000)
+                idle_end = time.monotonic_ns()
+                after_idle = run.bucket.stats()
+                process_samples["idle_end"] = process_sample(run)
+                postgres_after_idle = pg_snapshot(run.sql, run.root)
+                require(run.bucket.active() == 0 and after_idle["transport_failure_total"] == 0,
+                        "idle fixture had in-flight or failed Silo requests")
+                pre_drain = run.bucket.stats()
+                final_cut = prior["cut"]
+                process_exit_start = time.monotonic_ns()
+            drain_end = time.monotonic_ns()
+            run.drop(final_cut)
+            run.check_budget()
+            final_stats = run.bucket.stats()
+            process_samples["after_drain"] = process_sample(run)
+            measurements = {
+                "arm": "B", "arm_id": arm_id, "cohort": cohort, "read_demand": demand,
+                "fixture_setup_seconds": (launch_ns - fixture_start) / 1e9,
+                "launch_to_first_correct_display_seconds": (first_display_ns - launch_ns) / 1e9,
+                "seed_commit_to_first_display_seconds": (first_display_ns - initial_ack_ns) / 1e9,
+                "seed": {"cut": source["cut"], "counts": source["counts"], "reads": initial_reads},
+                "seed_clock_bracket_ns": source["clock_bracket_ns"],
+                "transactions": tx,
+                "source_transactions_completed": len(tx),
+                "correct_transactions": len(tx),
+                "logical_changes": sum(item["logical_changes"] for item in tx),
+                "completed_reads": len(initial_reads) + sum(len(item["reads"]) for item in tx),
+                "untimed_application_verification_reads": 2 * (1 + len(tx)),
+                "resource_sample_scope": "fixture application and independent post-display verification combined",
+                "idle_seconds": (idle_end - idle_start) / 1e9,
+                "idle_bucket_delta": replacement.base.delta(before_idle["operations"], after_idle["operations"]),
+                "postgres_start": postgres_start,
+                "postgres_after_seed": postgres_after_seed,
+                "postgres_before_idle": postgres_before_idle,
+                "postgres_after_idle": postgres_after_idle,
+                "postgres_final": pg_snapshot(run.sql, run.root),
+                "process_samples": process_samples,
+                "drain_seconds": (drain_end - process_exit_start) / 1e9,
+                "cleanup_seconds": 0.0,
+                "silo": {
+                    "start": store_start,
+                    "after_seed": post_seed_stats,
+                    "before_drain": pre_drain,
+                    "after_drain_and_slot_drop": final_stats,
+                    "wire_totals": wire_totals(final_stats),
+                    "peak_objects": final_stats["peak_count"],
+                    "peak_object_bytes": final_stats["peak_bytes"],
+                    "live_objects": final_stats["live_count"],
+                    "live_object_bytes": final_stats["live_bytes"],
+                },
+                "slot_count": run.sql("SELECT count(*) FROM pg_replication_slots"),
+            }
+            timed_fixture.result = measurements
+            print(json.dumps({"event": "arm_complete", **measurements}), flush=True)
+            return measurements
+        finally:
+            app_cleanup_start = time.monotonic_ns()
+            try:
+                sub.close()
+            finally:
+                try:
+                    shutil.rmtree(app_dir)
+                finally:
+                    if "measurements" in locals():
+                        measurements["cleanup_seconds"] += (time.monotonic_ns() - app_cleanup_start) / 1e9
+
+
+def fairness_control(control_id, binary):
+    """Three PG-only all-five-query runs are called only after the primary matrix passes."""
+    started = time.monotonic_ns()
+    with lock_fixture(), local_endpoint(expected_daemon=DEFAULT_DAEMON):
+        if ids("container") or ids("network"):
+            raise RuntimeError("another owned PostgreSQL/Silo fixture is active")
+        with tempfile.TemporaryDirectory(dir="/private/tmp", prefix="ms151-fairness-") as scratch:
+            with BASE.postgres(Path(scratch), bounded=True, timestamps=True) as (sql, _restart):
+                source = seed_and_history(sql, "large")
+                cut_rows = []
+                query_measurements = []
+                query_started = time.monotonic_ns()
+                actual = verify_hardcoded(row_values(sql), 0, "large")
+                query_measurements.append({"cut": source["cut"], "query_sets": len(NAMES),
+                                           "duration_seconds": (time.monotonic_ns() - query_started) / 1e9})
+                cut_rows.append({"cut": source["cut"], "rows": actual})
+                for index, (_label, statement, _keys, _expected) in enumerate(TRANSACTIONS, start=1):
+                    cut, _xid = source_commit(sql, statement)
+                    query_started = time.monotonic_ns()
+                    actual = verify_hardcoded(row_values(sql), index, "large")
+                    query_measurements.append({"cut": cut, "query_sets": len(NAMES),
+                                               "duration_seconds": (time.monotonic_ns() - query_started) / 1e9})
+                    cut_rows.append({"cut": cut, "rows": actual})
+                report = {"id": control_id, "setup_seconds": (time.monotonic_ns() - started) / 1e9,
+                          "cohort": "large", "read_demand": 8, "query_sets": 5,
+                          "query_sets_per_cut": [len(NAMES)] * 5, "cuts": cut_rows,
+                          "all_five_query_measurements": query_measurements,
+                          "source_transactions": 4, "logical_changes": 5,
+                          "final_pg": pg_snapshot(sql, scratch),
+                          "slot_count": sql("SELECT count(*) FROM pg_replication_slots")}
+                print(json.dumps({"event": "fairness_complete", **report}), flush=True)
+                return report
+
+
+def campaign_manifest(binary, negative_controls):
+    revision, tree = replacement.source_pin(ROOT)
+    return {
+        "protocol": "MS-151 frozen 2026-12-29",
+        "source_revision": revision,
+        "source_tree_sha256": tree,
+        "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+        "host": {"system": platform.platform(), "machine": platform.machine(),
+                 "python": sys.version, "postgres_client": subprocess.check_output(["psql", "--version"], text=True).strip()},
+        "postgres_server_version_num": "180007",
+        "postgres_settings_sha256": replacement.PG_SETTINGS,
+        "slatedb_version": "0.18.1",
+        "silo_image": replacement.SILO_IMAGE,
+        "docker_daemon": DEFAULT_DAEMON,
+        "source_cohorts": {"small_images": 2, "large_extra_customers": EXTRA_CUSTOMERS,
+                            "large_seed_images": 2 + EXTRA_CUSTOMERS, "large_peak_images": 3 + EXTRA_CUSTOMERS},
+        "read_demands": [1, 8],
+        "confirmatory_repetitions_per_cell": 3,
+        "primary_pairs": 12,
+        "measured_arms": 24,
+        "pilot": {"cohort": "small", "read_demand": 1, "matched_pairs": 1},
+        "fairness_control": {"runs": 3, "cohort": "large", "read_demand": 8,
+                             "queries": list(RESULTS)},
+        "transactions": [statement for _label, statement, _keys, _expected in TRANSACTIONS],
+        "query_definitions": list(RESULTS),
+        "query_plans": "retained in each PostgreSQL fixture snapshot",
+        "commit_clock": "pg_xact_commit_timestamp mapped to host monotonic with a <=10 ms clock-pair bracket",
+        "schedule": {"reads_at_ack_seconds": [0, 2.00, 2.15, 2.30, 2.45, 2.60, 2.75, 2.90],
+                     "one_read_window_seconds": 3, "transaction_offer_spacing_seconds": 4,
+                     "first_display_deadline_seconds": 2, "final_idle_seconds": 5},
+        "limits": {"source_images": MAX_SOURCE_IMAGES, "orders": MAX_ORDERS,
+                   "canonical_bytes": MAX_CANONICAL_BYTES, "native_fixture_seconds": 300,
+                   "postgres_file_bytes": 64 << 20, "postgres_tree_bytes": 512 << 20},
+        "positive_and_negative_controls": negative_controls,
+        "cost_rates": "symbolic only; no provider price or commercial claim",
+        "attempt_policy": "append-only attempt files; no retry or selective replacement",
+        "counterbalance_seed": PAIR_ORDER_SEED,
+    }
+
+
+def paired_order(cohort, demand, repetition, cell_index):
+    bit = sum(PAIR_ORDER_SEED.encode("ascii")) + sum(cohort.encode("ascii")) + demand + cell_index + repetition - 1
+    first = "A" if bit % 2 == 0 else "B"
+    return (first, "B" if first == "A" else "A")
+
+
+def run_attempt(output, attempt_id, function, *args):
+    path = output / f"{attempt_id}.jsonl"
+    if path.exists():
+        raise FileExistsError(path)
+    with path.open("x", encoding="utf-8") as log, redirect_stdout(log):
+        print(json.dumps({"event": "attempt_start", "id": attempt_id, "started_ns": time.monotonic_ns()}), flush=True)
+        try:
+            result = function(*args)
+            print(json.dumps({"event": "attempt_measurement_summary", "id": attempt_id,
+                              "cleanup_seconds": result.get("cleanup_seconds"),
+                              "drain_seconds": result.get("drain_seconds"),
+                              "source_transactions_completed": result.get("source_transactions_completed"),
+                              "completed_reads": result.get("completed_reads")}), flush=True)
+            print(json.dumps({"event": "attempt_end", "id": attempt_id, "status": "complete"}), flush=True)
+            return {"id": attempt_id, "status": "complete", "result": result, "raw_file": path.name}
+        except BaseException as error:
+            print(json.dumps({"event": "attempt_end", "id": attempt_id, "status": "incomplete",
+                              "error_type": type(error).__name__, "error": str(error)[:512]}), flush=True)
+            return {"id": attempt_id, "status": "incomplete", "error_type": type(error).__name__,
+                    "error": str(error)[:512], "raw_file": path.name}
+
+
+def verify_pilot(pilot):
+    require(len(pilot) == 2 and all(item["status"] == "complete" for item in pilot),
+            "pilot pair is incomplete")
+    arms = {item["result"]["arm"]: item["result"] for item in pilot}
+    require(set(arms) == {"A", "B"}, "pilot pair is missing an arm")
+    for arm, result in arms.items():
+        require(result["correct_transactions"] == 4 and result["completed_reads"] == 5,
+                f"pilot {arm} did not complete the exact one-read history")
+        require(result["logical_changes"] == 5 and result["slot_count"] == 0,
+                f"pilot {arm} left incorrect changes or an active logical slot")
+        require(result["cleanup_seconds"] > 0, f"pilot {arm} cleanup was not measured")
+        require(result["process_samples"], f"pilot {arm} has no process attribution samples")
+        for sample in result["process_samples"].values():
+            require(isinstance(sample.get("postgres_processes"), list)
+                    and sample["postgres_processes"],
+                    f"pilot {arm} PostgreSQL process attribution is missing")
+        if arm == "B":
+            require(result["silo"]["wire_totals"] is not None
+                    and result["silo"]["wire_totals"]["requests"] > 0
+                    and result["silo"]["wire_totals"]["request_bytes"] > 0
+                    and result["silo"]["wire_totals"]["response_bytes"] > 0,
+                    "pilot B Silo request and byte attribution is incomplete")
+            require(result["silo"]["after_drain_and_slot_drop"]["transport_failure_total"] == 0,
+                    "pilot B has a failed Silo request")
+            require(all(sample.get("silo_cgroup") for sample in result["process_samples"].values()),
+                    "pilot B Silo cgroup attribution is incomplete")
+    return {"passed": True, "arms": ["A", "B"], "correct_transactions_per_arm": 4,
+            "display_reads_per_arm": 5, "postgres_process_samples": "present",
+            "silo_cgroup_and_wire_samples": "present", "cleanup": "completed"}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--output", type=Path, required=True,
+                        help="new directory outside the checkout; raw attempts are never overwritten")
+    args = parser.parse_args()
+    binary = args.binary.resolve(strict=True)
+    output = args.output.resolve()
+    if output == ROOT or ROOT in output.parents:
+        raise ValueError("live output must be outside the checkout so source pins stay frozen")
+    output.mkdir(mode=0o700, parents=True, exist_ok=False)
+    signal.signal(signal.SIGALRM, BASE.timeout)
+    negative_controls = self_check()
+    manifest = campaign_manifest(binary, negative_controls)
+    (output / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    results = {"manifest": manifest, "pilot": None, "pairs": [], "fairness_controls": [], "status": "incomplete"}
+    print(json.dumps({"event": "manifest", "path": str(output / "manifest.json"), **manifest}, sort_keys=True))
+    pilot = []
+    for arm in ("A", "B"):
+        fn = direct_arm if arm == "A" else native_arm
+        pilot.append(run_attempt(output, f"pilot-small-1-{arm}", fn, f"pilot-small-1-{arm}", "small", 1, binary))
+        if pilot[-1]["status"] != "complete":
+            results["pilot"] = pilot
+            results["status"] = "pilot_failed"
+            break
+    else:
+        results["pilot"] = pilot
+        try:
+            results["pilot_gate"] = verify_pilot(pilot)
+        except Exception as error:
+            results["pilot_gate"] = {"passed": False, "error_type": type(error).__name__,
+                                      "error": str(error)[:512]}
+            results["status"] = "pilot_measurement_failed"
+        else:
+            results["status"] = "pilot_passed"
+            for cohort in ("small", "large"):
+                for demand in (1, 8):
+                    for repetition in range(1, 4):
+                        pair_id = f"{cohort}-{demand}read-rep{repetition}"
+                        order = paired_order(cohort, demand, repetition, len(results["pairs"]) // 3)
+                        arms = []
+                        for arm in order:
+                            fn = direct_arm if arm == "A" else native_arm
+                            arms.append(run_attempt(output, f"{pair_id}-{arm}", fn,
+                                                    f"{pair_id}-{arm}", cohort, demand, binary))
+                            if arms[-1]["status"] != "complete":
+                                break
+                        pair = {"pair_id": pair_id, "cohort": cohort, "read_demand": demand,
+                                "order": list(order), "arms": arms}
+                        results["pairs"].append(pair)
+                        if any(item["status"] != "complete" for item in arms):
+                            results["status"] = "primary_incomplete"
+                            break
+                    if results["status"] == "primary_incomplete":
+                        break
+                if results["status"] == "primary_incomplete":
+                    break
+            if results["status"] == "pilot_passed" and len(results["pairs"]) == 12:
+                for repetition in range(1, 4):
+                    result = run_attempt(output, f"fairness-large-8read-rep{repetition}",
+                                         fairness_control, f"fairness-large-8read-rep{repetition}", binary)
+                    results["fairness_controls"].append(result)
+                    if result["status"] != "complete":
+                        results["status"] = "fairness_incomplete"
+                        break
+                else:
+                    results["status"] = "complete"
+    (output / "campaign.json").write_text(json.dumps(results, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    print(json.dumps({"event": "campaign_end", "status": results["status"],
+                      "pairs": len(results["pairs"]), "fairness_controls": len(results["fairness_controls"]),
+                      "output": str(output)}, sort_keys=True))
+    return 0 if results["status"] == "complete" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
