@@ -1,0 +1,14 @@
+$ python3 -B -m unittest discover -s tests -p 'docs_links_test.py'
+E
+======================================================================
+ERROR: setUpClass (docs_links_test.DocLinks)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tests/docs_links_test.py", line 22, in setUpClass
+    BINARY = doc_links.verified_tool(BINARY)
+  File "scripts/check_doc_links.py", line 27, in verified_tool
+    raise ValueError(f'install the official Lychee {VERSION} binary on PATH')
+ValueError: install the official Lychee 0.24.2 binary on PATH
+
+Ran 0 tests in 0.001s
+FAILED (errors=1)
