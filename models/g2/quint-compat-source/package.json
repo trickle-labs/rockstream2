@@ -52,7 +52,7 @@
     "@sweet-monads/either": "~3.2.0",
     "@sweet-monads/maybe": "~3.2.0",
     "@types/line-column": "^1.0.0",
-    "@types/lodash.clonedeep": "4.5.0",
+    "@types/lodash.clonedeep": "4.5.9",
     "@types/seedrandom": "^3.0.4",
     "adm-zip": "^0.6.1",
     "antlr4ts": "^0.5.0-alpha.4",
