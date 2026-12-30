@@ -6,7 +6,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-arrow-buffer = "=60.2.0"
+arrow-buffer = "=60.3.0"
 
 [lints.rust]
 unsafe_code = "forbid"
