@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 from types import SimpleNamespace
 import tempfile
 import tarfile
@@ -38,70 +39,118 @@ def warning(advisory='RUSTSEC-2026-0543', name='chrono', version='0.4.45'):
                         'source': 'registry+https://github.com/rust-lang/crates.io-index'}}
 
 
-def npm_report():
-    via = [{'name': 'tar', 'url': f'https://github.com/advisories/{ghsa}',
-            'severity': severity, 'range': affected}
-           for ghsa, (severity, affected) in audit.NPM_TAR_ADVISORIES.items()]
-    return {'vulnerabilities': {'tar': {
-        'severity': 'high', 'range': '<=8.0.1', 'nodes': ['node_modules/tar'],
-        'fixAvailable': True, 'via': via,
-    }}}
+def npm_lock(root):
+    for lock in audit.NPM_LOCKS:
+        destination = root / Path(lock).parent
+        destination.mkdir(parents=True, exist_ok=True)
+        for name in ('package.json', 'package-lock.json'):
+            shutil.copyfile(ROOT / Path(lock).parent / name, destination / name)
+    artifact = root / 'models/g2' / audit.NPM_ARTIFACT
+    shutil.copyfile(ROOT / 'models/g2' / audit.NPM_ARTIFACT, artifact)
+    return root / audit.NPM_LOCK
 
 
-def npm_lock(root, version=audit.NPM_TAR_VERSION):
-    lockfile = root / audit.NPM_LOCK
-    lockfile.parent.mkdir(parents=True, exist_ok=True)
-    lockfile.write_text(json.dumps({'packages': {'node_modules/tar': {'version': version}}}))
-    return lockfile
+def npm_report(root, npm_lock=audit.NPM_LOCK):
+    packages = json.loads((root / npm_lock).read_text())['packages']
+    count = len(packages) - 1
+    return {
+        'auditReportVersion': 2,
+        'vulnerabilities': {},
+        'metadata': {
+            'vulnerabilities': {'info': 0, 'low': 0, 'moderate': 0,
+                                'high': 0, 'critical': 0, 'total': 0},
+            'dependencies': {'prod': count, 'dev': 0, 'optional': 0,
+                             'peer': 0, 'peerOptional': 0, 'total': count},
+        },
+    }
 
 
 class AdvisoryWorkflow(unittest.TestCase):
-    def test_exact_npm_tar_disposition_is_reported_and_fail_closed(self):
+    def test_npm_audit_requires_complete_clean_report_and_verified_graph(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             npm_lock(root)
-            expected = npm_report()
-            output = io.StringIO()
-            with contextlib.redirect_stdout(output):
-                audit.validate_npm(expected, root, 1, datetime.date(2026, 12, 16))
-            self.assertEqual(output.getvalue().count('excepted advisory'), 22)
-            for ghsa in audit.NPM_TAR_ADVISORIES:
-                self.assertIn(ghsa, output.getvalue())
-
-            changes = []
-            extra_package = npm_report()
-            extra_package['vulnerabilities']['other'] = {'severity': 'high', 'range': '*'}
-            changes.append(('new package', extra_package, 1, datetime.date(2026, 12, 16)))
-            extra_advisory = npm_report()
-            extra_advisory['vulnerabilities']['tar']['via'].append(
-                {'name': 'tar', 'url': 'https://github.com/advisories/GHSA-new',
-                 'severity': 'high', 'range': '<8.0.0'})
-            changes.append(('new advisory', extra_advisory, 1, datetime.date(2026, 12, 16)))
-            changed_range = npm_report()
-            changed_range['vulnerabilities']['tar']['via'][0]['range'] = '<8.0.1'
-            changes.append(('changed range', changed_range, 1, datetime.date(2026, 12, 16)))
-            changed_severity = npm_report()
-            changed_severity['vulnerabilities']['tar']['via'][0]['severity'] = 'moderate'
-            changes.append(('changed severity', changed_severity, 1, datetime.date(2026, 12, 16)))
-            changed_host = npm_report()
-            changed_host['vulnerabilities']['tar']['via'][0]['url'] = (
-                'https://github.com.attacker.example/advisories/GHSA-25mm-r35j-6hgm'
-            )
-            changes.append(('changed URL host', changed_host, 1, datetime.date(2026, 12, 16)))
-            changes.extend((
-                ('expired', npm_report(), 1, audit.NPM_TAR_EXPIRY + datetime.timedelta(days=1)),
-                ('status', npm_report(), 0, datetime.date(2026, 12, 16)),
-            ))
-            for name, report_data, status, today in changes:
+            expected = npm_report(root)
+            source_expected = npm_report(root, audit.NPM_SOURCE_LOCK)
+            for npm_lock_path, clean_report in (
+                (audit.NPM_LOCK, expected),
+                (audit.NPM_SOURCE_LOCK, source_expected),
+            ):
                 output = io.StringIO()
-                with self.subTest(name=name), contextlib.redirect_stdout(output), \
-                        self.assertRaises(ValueError):
-                    audit.validate_npm(report_data, root, status, today)
-                self.assertNotIn('excepted advisory', output.getvalue())
+                with contextlib.redirect_stdout(output):
+                    audit.validate_npm(clean_report, root, 0, npm_lock_path)
+                self.assertIn('clean npm audit', output.getvalue())
+                if npm_lock_path == audit.NPM_LOCK:
+                    self.assertIn(audit.NPM_ARTIFACT_SHA256, output.getvalue())
 
-            npm_lock(root, version='8.0.2')
-            with self.assertRaisesRegex(ValueError, 'tar exception is obsolete'):
-                audit.validate_npm(npm_report(), root, 1, datetime.date(2026, 12, 16))
+            malformed = json.loads(json.dumps(expected))
+            malformed.pop('auditReportVersion')
+            incomplete_counts = json.loads(json.dumps(expected))
+            incomplete_counts['metadata']['vulnerabilities'].pop('low')
+            nonzero_counts = json.loads(json.dumps(expected))
+            nonzero_counts['metadata']['vulnerabilities']['high'] = 1
+            incomplete_scan = json.loads(json.dumps(expected))
+            incomplete_scan['metadata']['dependencies']['total'] -= 1
+            for name, report_data, status in (
+                ('malformed', malformed, 0),
+                ('incomplete vulnerability counts', incomplete_counts, 0),
+                ('nonzero vulnerability count', nonzero_counts, 0),
+                ('incomplete dependency scan', incomplete_scan, 0),
+                ('nonzero audit exit', expected, 1),
+            ):
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    audit.validate_npm(report_data, root, status)
+
+            for package, severity in (
+                ('tar', 'moderate'),
+                ('new-package', 'low'),
+                ('unknown-package', 'critical'),
+                ('another-package', 'high'),
+                ('info-package', 'info'),
+            ):
+                changed_report = json.loads(json.dumps(expected))
+                changed_report['vulnerabilities'][package] = {'severity': severity}
+                with self.subTest(package=package, severity=severity), self.assertRaises(ValueError):
+                    audit.validate_npm(changed_report, root, 0)
+
+            lock_path = root / audit.NPM_LOCK
+            original_lock = json.loads(lock_path.read_text())
+            for name, mutate in (
+                ('vulnerable tar version', lambda lock: lock['packages'][
+                    'node_modules/@rockstream/quint-compat/node_modules/tar'].__setitem__('version', '7.5.24')),
+                ('missing tar node', lambda lock: lock['packages'].pop(
+                    'node_modules/@rockstream/quint-compat/node_modules/tar')),
+                ('wrong artifact identity', lambda lock: lock['packages'][
+                    'node_modules/@rockstream/quint-compat'].__setitem__('version', '0.35.1')),
+            ):
+                altered = json.loads(json.dumps(original_lock))
+                mutate(altered)
+                lock_path.write_text(json.dumps(altered))
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    audit.validate_npm(expected, root, 0)
+            lock_path.write_text(json.dumps(original_lock))
+
+            source_lock_path = root / audit.NPM_SOURCE_LOCK
+            source_lock = json.loads(source_lock_path.read_text())
+            source_lock['packages']['']['dependencies']['tar'] = '^7.5.13'
+            source_lock_path.write_text(json.dumps(source_lock))
+            with self.assertRaisesRegex(ValueError, 'disagree'):
+                audit.validate_npm(source_expected, root, 0, audit.NPM_SOURCE_LOCK)
+            source_lock_path.unlink()
+            with self.assertRaises(FileNotFoundError):
+                audit.validate_npm(source_expected, root, 0, audit.NPM_SOURCE_LOCK)
+
+            artifact = root / 'models/g2' / audit.NPM_ARTIFACT
+            artifact.unlink()
+            with self.assertRaises(FileNotFoundError):
+                audit.validate_npm(expected, root, 0)
+            shutil.copyfile(ROOT / 'models/g2' / audit.NPM_ARTIFACT, artifact)
+            artifact.write_bytes(artifact.read_bytes() + b'changed')
+            with self.assertRaisesRegex(ValueError, 'SHA-256 mismatch'):
+                audit.validate_npm(expected, root, 0)
+
+        with tempfile.TemporaryDirectory() as directory, self.assertRaises(FileNotFoundError):
+            audit.validate_npm(npm_report(ROOT), Path(directory), 0)
 
     def test_exact_scope_and_expiry_fail_closed(self):
         current = datetime.date(2026, 11, 30)
@@ -207,14 +256,16 @@ class AdvisoryWorkflow(unittest.TestCase):
 
     def test_unavailable_yanked_index_fails_closed_even_with_zero_exit(self):
         roots = sorted(audit.EXCEPTIONS)
+        roots.extend(sorted(audit.NPM_LOCKS))
         git_index = SimpleNamespace(returncode=0, stdout=b'\0'.join(map(os.fsencode, roots)) + b'\0')
         scanner = SimpleNamespace(
             returncode=0,
             stdout=json.dumps(report()),
             stderr="error: couldn't check if the package is yanked: no index entry\n",
         )
-        npm = SimpleNamespace(returncode=1, stdout=json.dumps(npm_report()), stderr='')
-        with patch.object(audit.subprocess, 'run', side_effect=[git_index, scanner, scanner, scanner, npm]), \
+        npm = [SimpleNamespace(returncode=0, stdout=json.dumps(npm_report(ROOT, lock)), stderr='')
+               for lock in sorted(audit.NPM_LOCKS)]
+        with patch.object(audit.subprocess, 'run', side_effect=[git_index, scanner, scanner, scanner, *npm]), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(audit.main('/scanner'), 1)
 
@@ -252,7 +303,7 @@ class AdvisoryWorkflow(unittest.TestCase):
                 path.write_text('version = 4\n')
             npm_lock(project)
             subprocess.run(['git', 'init', '--quiet'], cwd=project, check=True)
-            subprocess.run(['git', 'add', *audit.EXCEPTIONS], cwd=project, check=True)
+            subprocess.run(['git', 'add', *audit.EXCEPTIONS, *audit.NPM_LOCKS], cwd=project, check=True)
             user_cargo = Path(directory) / 'user-cargo'
             user_cargo.mkdir()
             (user_cargo / 'audit.toml').write_text('[database]\nfetch = false\nstale = true\n')
@@ -263,7 +314,14 @@ class AdvisoryWorkflow(unittest.TestCase):
                                "printf '%s' '" + json.dumps(report()) + "'\n")
             scanner.chmod(0o755)
             npm = Path(directory) / 'npm'
-            npm.write_text("#!/bin/sh\nprintf '%s' '" + json.dumps(npm_report()) + "'\nexit 1\n")
+            npm_g2 = json.dumps(npm_report(project, audit.NPM_LOCK))
+            npm_source = json.dumps(npm_report(project, audit.NPM_SOURCE_LOCK))
+            npm.write_text("#!/bin/sh\n"
+                           'if [ "${PWD##*/}" = quint-compat-source ]; then\n'
+                           "  printf '%s' '" + npm_source + "'\n"
+                           'else\n'
+                           "  printf '%s' '" + npm_g2 + "'\n"
+                           'fi\nexit 0\n')
             npm.chmod(0o755)
             original = Path.cwd()
             try:
@@ -282,12 +340,16 @@ class AdvisoryWorkflow(unittest.TestCase):
                 stdout=b'\0'.join(os.fsencode(path) for path in paths) + b'\0',
             )
 
-        roots = sorted(audit.EXCEPTIONS)
+        roots = sorted([*audit.EXCEPTIONS, *audit.NPM_LOCKS])
         with patch.object(audit.subprocess, 'run', return_value=git_index(roots)):
             audit.validate_tracked_lockfiles(ROOT)
         with patch.object(audit.subprocess, 'run', return_value=git_index(
                 [*roots, 'probes/future/Cargo.lock'])):
             with self.assertRaisesRegex(ValueError, 'unscanned=.*probes/future/Cargo.lock'):
+                audit.validate_tracked_lockfiles(ROOT)
+        with patch.object(audit.subprocess, 'run', return_value=git_index(
+                [path for path in roots if path != audit.NPM_SOURCE_LOCK])):
+            with self.assertRaisesRegex(ValueError, 'missing=.*models/g2/quint-compat-source/package-lock.json'):
                 audit.validate_tracked_lockfiles(ROOT)
 
     def test_dependabot_covers_active_roots_and_keeps_frozen_p55a_audit_only(self):
@@ -296,6 +358,7 @@ class AdvisoryWorkflow(unittest.TestCase):
             ('cargo', '/'),
             ('cargo', '/probes/g0-2/slate'),
             ('npm', '/models/g2'),
+            ('npm', '/models/g2/quint-compat-source'),
         ):
             entry = re.compile(
                 rf'package-ecosystem: {ecosystem}\n\s+directory: {re.escape(directory)}\n'
@@ -308,15 +371,17 @@ class AdvisoryWorkflow(unittest.TestCase):
     def test_all_scans_run_after_first_failure(self):
         failed = SimpleNamespace(returncode=1, stdout='failure', stderr='')
         passed = SimpleNamespace(returncode=0, stdout=json.dumps(report()), stderr='')
+        tracked_roots = [*audit.EXCEPTIONS, *audit.NPM_LOCKS]
         tracked = SimpleNamespace(
             returncode=0,
-            stdout=b'\0'.join(os.fsencode(path) for path in audit.EXCEPTIONS) + b'\0',
+            stdout=b'\0'.join(os.fsencode(path) for path in tracked_roots) + b'\0',
         )
-        npm_passed = SimpleNamespace(returncode=1, stdout=json.dumps(npm_report()), stderr='')
-        with patch.object(audit.subprocess, 'run', side_effect=[tracked, failed, passed, passed, npm_passed]) as run, \
+        npm_passed = [SimpleNamespace(returncode=0, stdout=json.dumps(npm_report(ROOT, lock)), stderr='')
+                      for lock in sorted(audit.NPM_LOCKS)]
+        with patch.object(audit.subprocess, 'run', side_effect=[tracked, failed, passed, passed, *npm_passed]) as run, \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(audit.main('/verified/cargo-audit'), 1)
-        self.assertEqual(run.call_count, 5)
+        self.assertEqual(run.call_count, 6)
         commands = [call.args[0] for call in run.call_args_list[1:4]]
         self.assertEqual(commands[0][-1], str(ROOT / 'Cargo.lock'))
         self.assertEqual(commands[1][-1], str(ROOT / 'probes/g0-2/slate/Cargo.lock'))
@@ -324,22 +389,23 @@ class AdvisoryWorkflow(unittest.TestCase):
         self.assertTrue(all('--no-yanked' not in command and '--json' in command and
                             '--deny' in command and 'yanked' in command and
                             'https://github.com/RustSec/advisory-db' in command for command in commands))
-        npm_call = run.call_args_list[-1]
-        self.assertEqual(npm_call.args[0], [
-            'npm', 'audit', '--package-lock-only', '--ignore-scripts', '--no-fund', '--json',
-        ])
-        self.assertEqual(npm_call.kwargs['cwd'], ROOT / 'models/g2')
-        for call in run.call_args_list[1:-1]:
+        npm_calls = run.call_args_list[-2:]
+        for npm_call, npm_lock_path in zip(npm_calls, sorted(audit.NPM_LOCKS)):
+            self.assertEqual(npm_call.args[0], [
+                'npm', 'audit', '--package-lock-only', '--ignore-scripts', '--no-fund', '--json',
+            ])
+            self.assertEqual(npm_call.kwargs['cwd'], ROOT / Path(npm_lock_path).parent)
+        for call in run.call_args_list[1:-2]:
             self.assertEqual(call.kwargs['cwd'], call.kwargs['env']['CARGO_HOME'])
             self.assertNotEqual(Path(call.kwargs['cwd']), ROOT)
         workflow = (ROOT / '.github/workflows/advisories.yml').read_text()
-        self.assertIn('name: Audit all Cargo and G2 npm lockfiles', workflow)
+        self.assertIn('name: Audit all Cargo and npm lockfiles', workflow)
         self.assertIn('run: python3 scripts/audit-dependencies.py', workflow)
 
     def test_scanner_download_and_digest_must_pass_before_extraction(self):
         workflow = (ROOT / '.github/workflows/advisories.yml').read_text()
         step = workflow.split('      - name: Install pinned advisory scanner\n', 1)[1]
-        step = step.split('      - name: Audit all Cargo and G2 npm lockfiles\n', 1)[0]
+        step = step.split('      - name: Audit all Cargo and npm lockfiles\n', 1)[0]
         command = textwrap.dedent(step.split('        run: |\n', 1)[1])
         pin = re.search(r'\b[0-9a-f]{64}\b', command)
         self.assertIsNotNone(pin)

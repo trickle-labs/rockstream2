@@ -194,7 +194,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-''' + scope + '''      - name: Install locked Quint
+''' + scope + '''      - name: Install Node 22.24.0
+        if: ${{ steps.scope.outputs.mode != 'docs' }}
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22.24.0
+          check-latest: false
+      - name: Install locked Quint
         if: ${{ steps.scope.outputs.mode != 'docs' }}
         working-directory: models/g2
         run: npm ci --ignore-scripts --no-audit --no-fund
@@ -239,7 +245,7 @@ jobs:
           mkdir "$RUNNER_TEMP/audit-tool"
           tar -xzf "$archive" -C "$RUNNER_TEMP/audit-tool" --strip-components=1 "$release/cargo-audit"
           test -x "$RUNNER_TEMP/audit-tool/cargo-audit"
-      - name: Audit all Cargo and G2 npm lockfiles
+      - name: Audit all Cargo and npm lockfiles
         if: ${{ steps.scope.outputs.mode != 'docs' }}
         run: python3 scripts/audit-dependencies.py "$RUNNER_TEMP/audit-tool/cargo-audit"
 ''',

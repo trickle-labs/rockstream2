@@ -1,1 +1,1 @@
-{"name":"rockstream-g2-proofs","private":true,"dependencies":{"@informalsystems/quint":"0.35.0"}}
+{"name":"rockstream-g2-proofs","private":true,"dependencies":{"@rockstream/quint-compat":"file:./rockstream-quint-compat-0.35.1-rockstream.1.tgz"}}
