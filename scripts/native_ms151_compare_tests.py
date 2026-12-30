@@ -335,12 +335,18 @@ class Ms151OfflineDiagnosticTests(unittest.TestCase):
                     diagnostic.verify_server_executable(root, expected, sql)
             with patch.object(diagnostic, "process_identity", side_effect=[(path, (1700000000, 42)),
                                                                             (path, (1700000001, 7))]) as identity:
-                def verify_sql(statement):
-                    self.assertEqual(statement, "SHOW data_directory")
+                def hash_after_first_sample(executable):
                     self.assertEqual(identity.call_count, 1)
-                    return sql(statement)
-                with self.assertRaisesRegex(AssertionError, "changed during verification"):
-                    diagnostic.verify_server_executable(root, expected, verify_sql)
+                    return expected["sha256"]
+                with patch.object(diagnostic, "digest", side_effect=hash_after_first_sample) as hashed:
+                    def verify_sql(statement):
+                        self.assertEqual(statement, "SHOW data_directory")
+                        self.assertEqual(identity.call_count, 1)
+                        return sql(statement)
+                    with self.assertRaisesRegex(AssertionError, "changed during verification"):
+                        diagnostic.verify_server_executable(root, expected, verify_sql)
+                hashed.assert_called_once_with(path)
+                self.assertEqual(identity.call_count, 2)
             for malformed in ({}, {"path": "postgres", "sha256": "a" * 64},
                               {"path": str(path), "sha256": "bad"}):
                 with self.assertRaises(AssertionError):
