@@ -21,6 +21,20 @@ import time
 import native_ms151_compare as ms
 
 
+class ProcessBsdInfo(ctypes.Structure):
+    _fields_ = (("pbi_flags", ctypes.c_uint32), ("pbi_status", ctypes.c_uint32),
+                ("pbi_xstatus", ctypes.c_uint32), ("pbi_pid", ctypes.c_uint32),
+                ("pbi_ppid", ctypes.c_uint32), ("pbi_uid", ctypes.c_uint32),
+                ("pbi_gid", ctypes.c_uint32), ("pbi_ruid", ctypes.c_uint32),
+                ("pbi_rgid", ctypes.c_uint32), ("pbi_svuid", ctypes.c_uint32),
+                ("pbi_svgid", ctypes.c_uint32), ("rfu_1", ctypes.c_uint32),
+                ("pbi_comm", ctypes.c_char * 16), ("pbi_name", ctypes.c_char * 32),
+                ("pbi_nfiles", ctypes.c_uint32), ("pbi_pgid", ctypes.c_uint32),
+                ("pbi_pjobc", ctypes.c_uint32), ("e_tdev", ctypes.c_uint32),
+                ("e_tpgid", ctypes.c_uint32), ("pbi_nice", ctypes.c_int32),
+                ("pbi_start_tvsec", ctypes.c_uint64), ("pbi_start_tvusec", ctypes.c_uint64))
+
+
 class Trace:
     def __init__(self):
         self.marks = {}
@@ -149,17 +163,26 @@ def preflight(expected):
     ms.require(digest(Path(expected["cli_path"])) == expected["cli_sha256"], "CLI identity changed")
     ms.require(ms.replacement.source_pin(ms.ROOT) == (expected["source_revision"], expected["source_tree_sha256"]),
                "source identity changed")
-    process_executable_path(os.getpid())
+    process_identity(os.getpid())
     subprocess.run(["ps", "-A", "-o", "pid=,ppid=,time=,rss="], check=True,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
     if ms.ids("container") or ms.ids("network"):
         raise RuntimeError("another owned PostgreSQL/Silo fixture is active")
 
 
-def process_executable_path(pid):
+def process_identity(pid):
     ms.require(sys.platform == "darwin", "Darwin proc_pidpath is required")
     ms.require(type(pid) is int and 0 < pid <= 2**31 - 1, "invalid process PID")
     libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    proc_pidinfo = libproc.proc_pidinfo
+    proc_pidinfo.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int)
+    proc_pidinfo.restype = ctypes.c_int
+    info = ProcessBsdInfo()
+    info_size = ctypes.sizeof(info)
+    result = proc_pidinfo(pid, 3, 0, ctypes.byref(info), info_size)
+    error_number = ctypes.get_errno()
+    if result != info_size:
+        raise OSError(error_number or errno.EIO, f"proc_pidinfo failed for PID {pid}")
     proc_pidpath = libproc.proc_pidpath
     proc_pidpath.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
     proc_pidpath.restype = ctypes.c_int
@@ -179,10 +202,10 @@ def process_executable_path(pid):
     ms.require(path.is_absolute(), "proc_pidpath returned a non-absolute executable path")
     actual = path.resolve(strict=True)
     ms.require(actual.is_file() and os.access(actual, os.X_OK), "process executable is unavailable")
-    return actual
+    return actual, (info.pbi_start_tvsec, info.pbi_start_tvusec)
 
 
-def verify_server_executable(root, expected):
+def verify_server_executable(root, expected, sql):
     ms.require(isinstance(expected, dict), "PostgreSQL executable identity is malformed")
     expected_text = expected.get("path")
     expected_sha256 = expected.get("sha256")
@@ -210,17 +233,22 @@ def verify_server_executable(root, expected):
                "PostgreSQL PID file is missing or malformed")
     pid = int(lines[0])
     ms.require(pid <= 2**31 - 1 and pid != os.getpid(), "PostgreSQL PID ownership is uncertain")
-    ms.require(Path(lines[1]).resolve(strict=True) == (Path(root) / "pg").resolve(strict=True),
+    data_directory = (Path(root) / "pg").resolve(strict=True)
+    ms.require(Path(lines[1]).resolve(strict=True) == data_directory,
                "PostgreSQL PID file names a different data directory")
 
-    actual = process_executable_path(pid)
+    ms.require(Path(sql("SHOW data_directory")).resolve(strict=True) == data_directory,
+               "live SQL server does not use the owned PostgreSQL data directory")
+
+    actual, incarnation = process_identity(pid)
     actual_sha256 = digest(actual)
-    ms.require(process_executable_path(pid) == actual and file_identity(pid_file.lstat()) == file_identity(after),
+    ms.require(process_identity(pid) == (actual, incarnation)
+               and file_identity(pid_file.lstat()) == file_identity(after),
                "PostgreSQL process identity changed during verification")
     ms.require(actual == expected_path and actual_sha256 == expected_sha256,
                "running PostgreSQL server identity mismatch")
     print(json.dumps({"event": "postgres_server_identity", "pid": pid, "path": str(actual),
-                      "sha256": actual_sha256}), flush=True)
+                      "sha256": actual_sha256, "process_start": list(incarnation)}), flush=True)
 
 
 def process_exists(pid):
@@ -334,7 +362,7 @@ def diagnostic(binary, revision, tree_sha256, binary_sha256, output):
                             sql = guarded_sql(sql, trace)
                             ms.require(postgres_identities() == expected["postgres_executables"],
                                        "PostgreSQL identity changed during fixture initialization")
-                            verify_server_executable(scratch, expected["postgres_executables"]["postgres"])
+                            verify_server_executable(scratch, expected["postgres_executables"]["postgres"], sql)
                             source = ms.seed_and_history(sql, "small", scratch, trace)
                             with trace.phase("postgres_observation"):
                                 snapshot = ms.pg_snapshot(sql, scratch, include_plans=True)

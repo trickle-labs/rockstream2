@@ -254,7 +254,7 @@ class Ms151OfflineDiagnosticTests(unittest.TestCase):
                         "source_revision": "b" * 40, "source_tree_sha256": "c" * 64}
             with patch.object(diagnostic, "postgres_identities", return_value=identity), \
                  patch.object(diagnostic.ms.replacement, "source_pin", return_value=("b" * 40, "c" * 64)), \
-                 patch.object(diagnostic, "process_executable_path",
+                 patch.object(diagnostic, "process_identity",
                               side_effect=RuntimeError("Darwin proc_pidpath unavailable")), \
                  patch.object(diagnostic.subprocess, "run") as process_list, \
                  patch.object(diagnostic.ms, "ids") as fixture_ids:
@@ -280,52 +280,60 @@ class Ms151OfflineDiagnosticTests(unittest.TestCase):
             other.write_bytes(b"other executable")
             other.chmod(0o700)
             pid_file = data / "postmaster.pid"
-            pid_file.write_text(f"12345\n{data}\n")
+            pid_file.write_text(f"12345\n{data}\n1700000000\n")
             path = executable.resolve()
             expected = {"path": str(path), "sha256": hashlib.sha256(executable.read_bytes()).hexdigest()}
+            sql = lambda statement: str(data)
 
-            with patch.object(diagnostic, "process_executable_path", return_value=path), \
+            with patch.object(diagnostic, "process_identity", return_value=(path, (1700000000, 42))), \
                  redirect_stdout(io.StringIO()) as output:
-                diagnostic.verify_server_executable(root, expected)
+                diagnostic.verify_server_executable(root, expected, sql)
             event = json.loads(output.getvalue())
             self.assertEqual(event["path"], str(path))
             self.assertEqual(event["sha256"], expected["sha256"])
+            self.assertEqual(event["process_start"], [1700000000, 42])
 
-            with patch.object(diagnostic, "process_executable_path", return_value=other.resolve()):
+            with patch.object(diagnostic, "process_identity") as process_path:
+                with self.assertRaisesRegex(AssertionError, "live SQL server"):
+                    diagnostic.verify_server_executable(root, expected, lambda statement: str(root))
+            process_path.assert_not_called()
+
+            with patch.object(diagnostic, "process_identity", return_value=(other.resolve(), (1700000000, 42))):
                 with self.assertRaisesRegex(AssertionError, "identity mismatch"):
-                    diagnostic.verify_server_executable(root, expected)
-            with patch.object(diagnostic, "process_executable_path", return_value=path):
+                    diagnostic.verify_server_executable(root, expected, sql)
+            with patch.object(diagnostic, "process_identity", return_value=(path, (1700000000, 42))):
                 with self.assertRaisesRegex(AssertionError, "identity mismatch"):
-                    diagnostic.verify_server_executable(root, {**expected, "sha256": "0" * 64})
-            with patch.object(diagnostic, "process_executable_path", side_effect=PermissionError("denied")):
+                    diagnostic.verify_server_executable(root, {**expected, "sha256": "0" * 64}, sql)
+            with patch.object(diagnostic, "process_identity", side_effect=PermissionError("denied")):
                 with self.assertRaisesRegex(PermissionError, "denied"):
-                    diagnostic.verify_server_executable(root, expected)
-            with patch.object(diagnostic, "process_executable_path", side_effect=ProcessLookupError("gone")):
+                    diagnostic.verify_server_executable(root, expected, sql)
+            with patch.object(diagnostic, "process_identity", side_effect=ProcessLookupError("gone")):
                 with self.assertRaisesRegex(ProcessLookupError, "gone"):
-                    diagnostic.verify_server_executable(root, expected)
-            with patch.object(diagnostic, "process_executable_path", side_effect=[path, other.resolve()]):
+                    diagnostic.verify_server_executable(root, expected, sql)
+            with patch.object(diagnostic, "process_identity", side_effect=[(path, (1700000000, 42)),
+                                                                            (path, (1700000001, 7))]):
                 with self.assertRaisesRegex(AssertionError, "changed during verification"):
-                    diagnostic.verify_server_executable(root, expected)
+                    diagnostic.verify_server_executable(root, expected, sql)
             for malformed in ({}, {"path": "postgres", "sha256": "a" * 64},
                               {"path": str(path), "sha256": "bad"}):
                 with self.assertRaises(AssertionError):
-                    diagnostic.verify_server_executable(root, malformed)
+                    diagnostic.verify_server_executable(root, malformed, sql)
 
             pid_file.write_text("not-a-pid\n")
             with self.assertRaisesRegex(AssertionError, "PID file is missing or malformed"):
-                diagnostic.verify_server_executable(root, expected)
-            pid_file.write_text(f"12345\n{root}\n")
+                diagnostic.verify_server_executable(root, expected, sql)
+            pid_file.write_text(f"12345\n{root}\n1700000000\n")
             with self.assertRaisesRegex(AssertionError, "different data directory"):
-                diagnostic.verify_server_executable(root, expected)
-            pid_file.write_text(f"12345\n{data}\n")
+                diagnostic.verify_server_executable(root, expected, sql)
+            pid_file.write_text(f"12345\n{data}\n1700000000\n")
             with patch.object(diagnostic.os, "geteuid", return_value=os.geteuid() + 1), \
-                 patch.object(diagnostic, "process_executable_path") as process_path:
+                 patch.object(diagnostic, "process_identity") as process_path:
                 with self.assertRaisesRegex(AssertionError, "PID ownership is uncertain"):
-                    diagnostic.verify_server_executable(root, expected)
+                    diagnostic.verify_server_executable(root, expected, sql)
             process_path.assert_not_called()
             pid_file.unlink()
             with self.assertRaisesRegex(RuntimeError, "PID ownership is unavailable"):
-                diagnostic.verify_server_executable(root, expected)
+                diagnostic.verify_server_executable(root, expected, sql)
 
     def test_fresh_output_is_never_overwritten(self):
         import native_ms151_diagnostic as diagnostic
