@@ -20,6 +20,8 @@ import time
 
 import native_ms151_compare as ms
 
+PROC_PIDTBSDINFO = 3
+
 
 class ProcessBsdInfo(ctypes.Structure):
     _fields_ = (("pbi_flags", ctypes.c_uint32), ("pbi_status", ctypes.c_uint32),
@@ -179,10 +181,12 @@ def process_identity(pid):
     proc_pidinfo.restype = ctypes.c_int
     info = ProcessBsdInfo()
     info_size = ctypes.sizeof(info)
-    result = proc_pidinfo(pid, 3, 0, ctypes.byref(info), info_size)
+    result = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, ctypes.byref(info), info_size)
     error_number = ctypes.get_errno()
     if result != info_size:
         raise OSError(error_number or errno.EIO, f"proc_pidinfo failed for PID {pid}")
+    ms.require(info.pbi_pid == pid and info.pbi_start_tvsec > 0 and info.pbi_start_tvusec < 1_000_000,
+               "proc_pidinfo returned a malformed or ambiguous process identity")
     proc_pidpath = libproc.proc_pidpath
     proc_pidpath.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
     proc_pidpath.restype = ctypes.c_int

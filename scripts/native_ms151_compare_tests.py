@@ -263,6 +263,29 @@ class Ms151OfflineDiagnosticTests(unittest.TestCase):
             process_list.assert_not_called()
             fixture_ids.assert_not_called()
 
+    def test_process_identity_rejects_malformed_darwin_record(self):
+        import ctypes
+        from unittest.mock import Mock
+        import native_ms151_diagnostic as diagnostic
+
+        record = [12346, 1700000000, 42]
+        def process_info(pid, flavor, extra, buffer, size):
+            info = ctypes.cast(buffer, ctypes.POINTER(diagnostic.ProcessBsdInfo)).contents
+            info.pbi_pid, info.pbi_start_tvsec, info.pbi_start_tvusec = record
+            return size
+        def process_path(*args):
+            self.fail("malformed process record must fail before path lookup")
+        libproc = Mock()
+        libproc.proc_pidinfo.side_effect = process_info
+        libproc.proc_pidpath.side_effect = process_path
+        with patch.object(diagnostic.sys, "platform", "darwin"), \
+             patch.object(diagnostic.ctypes, "CDLL", return_value=libproc):
+            for malformed_record in ((12346, 1700000000, 42), (12345, 0, 0),
+                                     (12345, 1700000000, 1_000_000)):
+                record[:] = malformed_record
+                with self.assertRaisesRegex(AssertionError, "malformed or ambiguous"):
+                    diagnostic.process_identity(12345)
+
     def test_server_identity_uses_owned_pid_actual_path_and_hash(self):
         import hashlib
         import json
@@ -280,7 +303,7 @@ class Ms151OfflineDiagnosticTests(unittest.TestCase):
             other.write_bytes(b"other executable")
             other.chmod(0o700)
             pid_file = data / "postmaster.pid"
-            pid_file.write_text(f"12345\n{data}\n1700000000\n")
+            pid_file.write_text(f"12345\n{data}\n")
             path = executable.resolve()
             expected = {"path": str(path), "sha256": hashlib.sha256(executable.read_bytes()).hexdigest()}
             sql = lambda statement: str(data)
@@ -322,10 +345,10 @@ class Ms151OfflineDiagnosticTests(unittest.TestCase):
             pid_file.write_text("not-a-pid\n")
             with self.assertRaisesRegex(AssertionError, "PID file is missing or malformed"):
                 diagnostic.verify_server_executable(root, expected, sql)
-            pid_file.write_text(f"12345\n{root}\n1700000000\n")
+            pid_file.write_text(f"12345\n{root}\n")
             with self.assertRaisesRegex(AssertionError, "different data directory"):
                 diagnostic.verify_server_executable(root, expected, sql)
-            pid_file.write_text(f"12345\n{data}\n1700000000\n")
+            pid_file.write_text(f"12345\n{data}\n")
             with patch.object(diagnostic.os, "geteuid", return_value=os.geteuid() + 1), \
                  patch.object(diagnostic, "process_identity") as process_path:
                 with self.assertRaisesRegex(AssertionError, "PID ownership is uncertain"):
