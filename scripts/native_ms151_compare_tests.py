@@ -83,6 +83,8 @@ class Ms151ComparisonTests(unittest.TestCase):
                                                    "response_bytes": 10},
                                   "after_drain_and_slot_drop": {"transport_failure_total": 0}}
                 result["process_samples"]["ready"]["silo_cgroup"] = "cpu 1"
+                result["process_samples"]["after_drain"] = {
+                    "worker": None, "postgres_processes": [{"pid": 456}], "silo_cgroup": "cpu 2"}
             return {"status": "complete", "result": result}
         return [arm("A"), arm("B")]
 
@@ -94,6 +96,13 @@ class Ms151ComparisonTests(unittest.TestCase):
         del missing_worker[0]["result"]["process_samples"]["ready"]["worker"]
         with self.assertRaisesRegex(AssertionError, "worker process attribution"):
             verify_pilot(missing_worker)
+
+        changed_worker = self.complete_pilot()
+        changed_worker[0]["result"]["process_samples"]["later"] = {
+            "worker": {"pid": 124, "cpu_time": "00:00:01", "rss_kib": 2048},
+            "postgres_processes": [{"pid": 456}]}
+        with self.assertRaisesRegex(AssertionError, "worker process identity changed"):
+            verify_pilot(changed_worker)
 
         changed_plan = self.complete_pilot()
         changed_plan[1]["result"]["postgres_start"]["plans"][0] = ["Unexpected plan"]

@@ -1078,12 +1078,18 @@ def verify_pilot(pilot):
                 f"pilot {arm} left incorrect changes or an active logical slot")
         require(result["cleanup_seconds"] > 0, f"pilot {arm} cleanup was not measured")
         require(result["process_samples"], f"pilot {arm} has no process attribution samples")
+        if arm == "B":
+            require("after_drain" in result["process_samples"],
+                    "pilot B post-drain attribution sample is missing")
         worker_pids = set()
-        for sample in result["process_samples"].values():
+        for sample_name, sample in result["process_samples"].items():
             require(isinstance(sample.get("postgres_processes"), list)
                     and sample["postgres_processes"],
                     f"pilot {arm} PostgreSQL process attribution is missing")
             worker = sample.get("worker")
+            if arm == "B" and sample_name == "after_drain":
+                require(worker is None, "pilot B worker remained attributed after normal drain")
+                continue
             require(isinstance(worker, dict) and type(worker.get("pid")) is int and worker["pid"] > 0
                     and isinstance(worker.get("cpu_time"), str)
                     and type(worker.get("rss_kib")) is int and worker["rss_kib"] >= 0,
@@ -1122,7 +1128,7 @@ def verify_pilot(pilot):
             "pilot PostgreSQL query plans differ between arms")
     return {"passed": True, "arms": ["A", "B"], "correct_transactions_per_arm": 4,
             "display_reads_per_arm": 5, "postgres_process_samples": "present",
-            "worker_process_identity": "present and stable per arm",
+            "worker_process_identity": "present and stable during active samples; absent after B drain",
             "postgres_setup_indexes_and_plans": "frozen identities verified; A/B definitions and plans match",
             "silo_cgroup_and_wire_samples": "present", "cleanup": "completed"}
 
