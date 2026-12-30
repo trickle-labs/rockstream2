@@ -936,7 +936,7 @@ def fairness_control(control_id, binary):
                 return report
 
 
-def campaign_manifest(binary, negative_controls, output, pilot_only):
+def campaign_manifest(binary, negative_controls, output, pilot_only, expected_cli_sha256=None):
     revision, tree = replacement.source_pin(ROOT)
     require(re.fullmatch(r"[0-9a-f]{40}", revision) is not None, "invalid source revision")
     require(re.fullmatch(r"[0-9a-f]{64}", tree) is not None, "invalid source tree digest")
@@ -947,6 +947,10 @@ def campaign_manifest(binary, negative_controls, output, pilot_only):
     require(binary == ROOT / "target" / "debug" / "rockstream", "CLI must be the reviewed debug build")
     require(binary.is_file() and os.access(binary, os.X_OK), "CLI binary unavailable")
     binary_sha256 = hashlib.sha256(binary.read_bytes()).hexdigest()
+    if pilot_only:
+        require(re.fullmatch(r"[0-9a-f]{64}", expected_cli_sha256 or "") is not None,
+                "pilot-only mode requires the reviewed CLI SHA-256")
+        require(binary_sha256 == expected_cli_sha256, "CLI binary differs from the reviewed build record")
     import native_ms151_diagnostic as diagnostic
     postgres = diagnostic.postgres_identities()
     supervisor_path, supervisor_start = diagnostic.process_identity(os.getpid())
@@ -974,6 +978,7 @@ def campaign_manifest(binary, negative_controls, output, pilot_only):
         "source_revision": revision,
         "source_tree_sha256": tree,
         "cli": {"path": str(binary), "sha256": binary_sha256,
+                "reviewed_sha256": expected_cli_sha256,
                 "build_provenance": {"command": "rustup run 1.100.1 cargo build --package rock-cli --locked --offline --features test-publication-gate",
                                      "toolchain_file_sha256": hashlib.sha256((ROOT / "rust-toolchain.toml").read_bytes()).hexdigest(),
                                      "cargo_lock_sha256": hashlib.sha256((ROOT / "Cargo.lock").read_bytes()).hexdigest(),
@@ -1015,7 +1020,7 @@ def campaign_manifest(binary, negative_controls, output, pilot_only):
                              "queries": list(RESULTS)},
         "transactions": [statement for _label, statement, _keys, _expected in TRANSACTIONS],
         "query_definitions": list(RESULTS),
-        "query_plans": "retained in each PostgreSQL fixture snapshot",
+        "query_plans": "retained in each PostgreSQL fixture snapshot; pilot gate requires matching A/B setup plans and expected index identities",
         "commit_clock": "host monotonic time when psql receives its post-COMMIT marker; post-ACK cut lookup delay is recorded separately",
         "schedule": {"reads_at_ack_seconds": [0, 2.00, 2.15, 2.30, 2.45, 2.60, 2.75, 2.90],
                      "one_read_window_seconds": 3, "transaction_offer_spacing_seconds": 4,
@@ -1063,6 +1068,9 @@ def verify_pilot(pilot):
             "pilot pair is incomplete")
     arms = {item["result"]["arm"]: item["result"] for item in pilot}
     require(set(arms) == {"A", "B"}, "pilot pair is missing an arm")
+    expected_indexes = {("public", "customers", "customers_pkey"),
+                        ("public", "orders", "orders_pkey")}
+    setup_snapshots = {}
     for arm, result in arms.items():
         require(result["correct_transactions"] == 4 and result["completed_reads"] == 5,
                 f"pilot {arm} did not complete the exact one-read history")
@@ -1070,10 +1078,34 @@ def verify_pilot(pilot):
                 f"pilot {arm} left incorrect changes or an active logical slot")
         require(result["cleanup_seconds"] > 0, f"pilot {arm} cleanup was not measured")
         require(result["process_samples"], f"pilot {arm} has no process attribution samples")
+        worker_pids = set()
         for sample in result["process_samples"].values():
             require(isinstance(sample.get("postgres_processes"), list)
                     and sample["postgres_processes"],
                     f"pilot {arm} PostgreSQL process attribution is missing")
+            worker = sample.get("worker")
+            require(isinstance(worker, dict) and type(worker.get("pid")) is int and worker["pid"] > 0
+                    and isinstance(worker.get("cpu_time"), str)
+                    and type(worker.get("rss_kib")) is int and worker["rss_kib"] >= 0,
+                    f"pilot {arm} worker process attribution is missing or invalid")
+            worker_pids.add(worker["pid"])
+        require(len(worker_pids) == 1, f"pilot {arm} worker process identity changed during measurement")
+        snapshot_key = "setup_postgres" if arm == "A" else "postgres_start"
+        snapshot = result.get(snapshot_key)
+        require(isinstance(snapshot, dict), f"pilot {arm} PostgreSQL setup snapshot is missing")
+        indexes = snapshot.get("indexes")
+        require(isinstance(indexes, list)
+                and all(isinstance(index, dict) for index in indexes),
+                f"pilot {arm} PostgreSQL setup indexes are missing")
+        index_ids = {(index.get("schema"), index.get("table"), index.get("name")) for index in indexes}
+        require(index_ids == expected_indexes,
+                f"pilot {arm} PostgreSQL setup index identities differ from the frozen fixture")
+        plans = snapshot.get("plans")
+        require(isinstance(plans, list) and len(plans) == len(RESULTS)
+                and all(isinstance(plan, list) and plan and all(isinstance(line, str) for line in plan)
+                        for plan in plans),
+                f"pilot {arm} PostgreSQL setup query plans are missing")
+        setup_snapshots[arm] = snapshot
         if arm == "B":
             require(result["silo"]["wire_totals"] is not None
                     and result["silo"]["wire_totals"]["requests"] > 0
@@ -1084,8 +1116,14 @@ def verify_pilot(pilot):
                     "pilot B has a failed Silo request")
             require(all(sample.get("silo_cgroup") for sample in result["process_samples"].values()),
                     "pilot B Silo cgroup attribution is incomplete")
+    require(setup_snapshots["A"]["indexes"] == setup_snapshots["B"]["indexes"],
+            "pilot PostgreSQL index definitions differ between arms")
+    require(setup_snapshots["A"]["plans"] == setup_snapshots["B"]["plans"],
+            "pilot PostgreSQL query plans differ between arms")
     return {"passed": True, "arms": ["A", "B"], "correct_transactions_per_arm": 4,
             "display_reads_per_arm": 5, "postgres_process_samples": "present",
+            "worker_process_identity": "present and stable per arm",
+            "postgres_setup_indexes_and_plans": "frozen identities verified; A/B definitions and plans match",
             "silo_cgroup_and_wire_samples": "present", "cleanup": "completed"}
 
 
@@ -1096,8 +1134,9 @@ def main(argv=None):
                         help="new directory outside the checkout; raw attempts are never overwritten")
     parser.add_argument("--pilot-only", action="store_true",
                         help="stop after the single gated small-fixture A/B pilot pair")
+    parser.add_argument("--expected-cli-sha256",
+                        help="reviewed CLI SHA-256 from the pinned build record; required for pilot-only mode")
     args = parser.parse_args(argv)
-    binary = args.binary.resolve(strict=True)
     output = args.output.resolve()
     if output == ROOT or ROOT in output.parents:
         raise ValueError("live output must be outside the checkout so source pins stay frozen")
@@ -1106,7 +1145,9 @@ def main(argv=None):
     results = {"manifest": None, "pilot": None, "pairs": [], "fairness_controls": [], "status": "incomplete"}
     try:
         negative_controls = self_check()
-        manifest = campaign_manifest(binary, negative_controls, output, args.pilot_only)
+        binary = args.binary.resolve(strict=True)
+        manifest = campaign_manifest(binary, negative_controls, output, args.pilot_only,
+                                     args.expected_cli_sha256)
         results["manifest"] = manifest
         (output / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     except BaseException as error:

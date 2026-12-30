@@ -59,6 +59,66 @@ class Ms151ComparisonTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "pilot pair is incomplete"):
             verify_pilot([{"status": "incomplete"}])
 
+    @staticmethod
+    def complete_pilot():
+        indexes = [
+            {"schema": "public", "table": "customers", "name": "customers_pkey",
+             "definition": "CREATE UNIQUE INDEX customers_pkey"},
+            {"schema": "public", "table": "orders", "name": "orders_pkey",
+             "definition": "CREATE UNIQUE INDEX orders_pkey"},
+        ]
+        plans = [[f"Seq Scan on table {index}"] for index in range(5)]
+        worker = {"pid": 123, "cpu_time": "00:00:01", "rss_kib": 2048}
+        def arm(name):
+            snapshot = {"indexes": [dict(index) for index in indexes],
+                        "plans": [list(plan) for plan in plans]}
+            result = {"arm": name, "correct_transactions": 4, "completed_reads": 5,
+                      "logical_changes": 5, "slot_count": 0, "cleanup_seconds": 0.1,
+                      "process_samples": {"ready": {"worker": worker,
+                                                      "postgres_processes": [{"pid": 456}]}},
+                      "silo": None}
+            result["setup_postgres" if name == "A" else "postgres_start"] = snapshot
+            if name == "B":
+                result["silo"] = {"wire_totals": {"requests": 1, "request_bytes": 10,
+                                                   "response_bytes": 10},
+                                  "after_drain_and_slot_drop": {"transport_failure_total": 0}}
+                result["process_samples"]["ready"]["silo_cgroup"] = "cpu 1"
+            return {"status": "complete", "result": result}
+        return [arm("A"), arm("B")]
+
+    def test_pilot_gate_requires_stable_worker_identity_and_matching_setup_plans(self):
+        pilot = self.complete_pilot()
+        self.assertTrue(verify_pilot(pilot)["passed"])
+
+        missing_worker = self.complete_pilot()
+        del missing_worker[0]["result"]["process_samples"]["ready"]["worker"]
+        with self.assertRaisesRegex(AssertionError, "worker process attribution"):
+            verify_pilot(missing_worker)
+
+        changed_plan = self.complete_pilot()
+        changed_plan[1]["result"]["postgres_start"]["plans"][0] = ["Unexpected plan"]
+        with self.assertRaisesRegex(AssertionError, "query plans differ"):
+            verify_pilot(changed_plan)
+
+        changed_indexes = self.complete_pilot()
+        changed_indexes[1]["result"]["postgres_start"]["indexes"] = []
+        with self.assertRaisesRegex(AssertionError, "index identities"):
+            verify_pilot(changed_indexes)
+
+    def test_missing_binary_is_retained_as_a_preflight_failure(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            binary = Path(scratch) / "missing-rockstream"
+            output = Path(scratch) / "pilot"
+            with patch("native_ms151_compare.self_check", return_value={}), \
+                 patch("native_ms151_compare.replacement.source_pin", return_value=("b" * 40, "c" * 64)), \
+                 patch("native_ms151_compare.subprocess.run", return_value=type("Result", (), {"stdout": ""})()), \
+                 patch("native_ms151_compare.signal.signal"):
+                self.assertEqual(main([str(binary), "--pilot-only", "--output", str(output),
+                                       "--expected-cli-sha256", "a" * 64]), 1)
+            campaign = json.loads((output / "campaign.json").read_text())
+            self.assertEqual(campaign["status"], "preflight_failed")
+            self.assertIn("missing-rockstream", campaign["preflight_error"]["error"])
+
     def test_pilot_only_success_records_exactly_one_gated_pair(self):
         with tempfile.TemporaryDirectory() as scratch:
             binary = Path(scratch) / "rockstream"
@@ -178,17 +238,21 @@ class Ms151ComparisonTests(unittest.TestCase):
                  patch("native_ms151_compare.platform.machine", return_value="arm64"), \
                  patch.object(diagnostic, "postgres_identities", return_value=pg), \
                  patch.object(diagnostic, "process_identity", return_value=("/python", (1, 2))):
-                manifest = campaign_manifest(binary, {}, output, True)
+                expected_sha256 = hashlib.sha256(b"reviewed cli").hexdigest()
+                manifest = campaign_manifest(binary, {}, output, True, expected_sha256)
                 self.assertEqual(manifest["execution_scope"], "one gated small A/B pilot pair only")
                 self.assertEqual(manifest["postgres"]["executables"], pg)
+                self.assertEqual(manifest["cli"]["reviewed_sha256"], expected_sha256)
                 self.assertEqual(manifest["cli"]["build_provenance"]["cargo_lock_sha256"],
                                  hashlib.sha256(b"lock").hexdigest())
                 self.assertEqual(manifest["cache"]["os_cache_state"], "unknown")
+                with self.assertRaisesRegex(AssertionError, "reviewed build record"):
+                    campaign_manifest(binary, {}, output, True, "d" * 64)
                 with patch("native_ms151_compare.subprocess.run", side_effect=lambda args, **kwargs:
                            type("Result", (), {"stdout": "rustc 1.99.0\nrelease: 1.99.0\n"})()
                            if args[0:4] == ["rustup", "run", "1.100.1", "rustc"] else command(args, **kwargs)):
                     with self.assertRaisesRegex(AssertionError, "pinned Rust 1.100.1"):
-                        campaign_manifest(binary, {}, output, True)
+                        campaign_manifest(binary, {}, output, True, expected_sha256)
 
     def test_setup_snapshot_records_actual_indexes_without_adding_later_probes(self):
         from native_ms151_compare import RESULTS

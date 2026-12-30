@@ -50,15 +50,23 @@ At that historical observation, #899 Formal passed on merged main ([run 52845864
 
 ## Fresh comparative pilot candidate (not executed)
 
-The exact prospective command is:
+The prospective prepared-host build and execution commands are:
 
 ```sh
+set -eu
 rustup run 1.100.1 cargo build --package rock-cli --locked --offline --features test-publication-gate
+shasum -a 256 target/debug/rockstream
+```
+
+Retain and independently review a build record containing the exact source revision/tree digest, toolchain identities, lock/toolchain hashes and CLI SHA-256. After that review and separate maintainer execution authorization, run:
+
+```sh
 python3 -B scripts/native_ms151_compare.py target/debug/rockstream \
   --pilot-only \
+  --expected-cli-sha256 REVIEWED_64_HEX_CLI_DIGEST \
   --output /private/tmp/ms151-pilot-NEW
 ```
 
-The pilot-only flag stops after the one gated A/B pair on success. A failed first arm, failed pilot gate, identity/custody failure, or preflight failure stops with the available campaign and attempt records retained. The default command still dispatches the complete frozen campaign. Deterministic offline tests passed on this local candidate: 40 comparison/diagnostic tests, including pilot-only success, arm failure with retained cleanup error, gate failure, preflight identity failure, manifest identity checks, setup index snapshot recording, and unchanged default expansion. No live comparator, arm, experimental fixture, matched pair, or fairness control was run.
+The pilot-only flag stops after the one gated A/B pair on success and requires the reviewed CLI SHA-256 from the build record. A failed first arm, failed pilot gate, identity/custody failure, or preflight failure stops with the available campaign and attempt records retained. The gate rejects missing or changing worker attribution, unexpected setup index identities, or A/B plan/index differences. The default command still dispatches the complete frozen campaign. Deterministic offline tests passed on this local candidate: 42 comparison/diagnostic tests, including pilot-only success, arm failure with retained cleanup error, gate failure, missing-binary preflight retention, worker-attribution rejection, plan/index mismatch rejection, manifest identity checks, setup index snapshot recording, and unchanged default expansion. No live comparator, arm, experimental fixture, matched pair, or fairness control was run.
 
 The preparation source candidate is based on main `2e5cf4ef6e51ec8fb824aaa4cb3dc103922be166`; it is not integrated. Its current local code and documentation still require exact-candidate independent review and a separate PR after the #907 policy issue is resolved. The actual five-moderate npm source-build audit failure through `glob@14.0.9` blocks that integration; #617 has the advisory record. The Apalache protobuf warning is out of path for this comparator command, but remains open for separate dependency assessment. This command is not execution authorization. Do not fill an output directory or invoke it until source/audit integration, build provenance, prepared-host identities and custody are independently reviewed and the maintainer separately authorizes the live pilot.
