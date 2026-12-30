@@ -27,6 +27,12 @@ jobs:
           case "$mode" in docs|full) ;; *) mode=full ;; esac
           echo "Verification scope: $mode"
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
+      - name: Install Node 22.24.0
+        if: ${{ steps.scope.outputs.mode != 'docs' }}
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22.24.0
+          check-latest: false
       - name: Install locked Quint
         if: ${{ steps.scope.outputs.mode != 'docs' }}
         working-directory: models/g2
