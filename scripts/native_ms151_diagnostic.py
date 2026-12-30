@@ -241,10 +241,10 @@ def verify_server_executable(root, expected, sql):
     ms.require(Path(lines[1]).resolve(strict=True) == data_directory,
                "PostgreSQL PID file names a different data directory")
 
+    actual, incarnation = process_identity(pid)
     ms.require(Path(sql("SHOW data_directory")).resolve(strict=True) == data_directory,
                "live SQL server does not use the owned PostgreSQL data directory")
 
-    actual, incarnation = process_identity(pid)
     actual_sha256 = digest(actual)
     ms.require(process_identity(pid) == (actual, incarnation)
                and file_identity(pid_file.lstat()) == file_identity(after),

@@ -316,10 +316,10 @@ class Ms151OfflineDiagnosticTests(unittest.TestCase):
             self.assertEqual(event["sha256"], expected["sha256"])
             self.assertEqual(event["process_start"], [1700000000, 42])
 
-            with patch.object(diagnostic, "process_identity") as process_path:
+            with patch.object(diagnostic, "process_identity", return_value=(path, (1700000000, 42))) as process_path:
                 with self.assertRaisesRegex(AssertionError, "live SQL server"):
                     diagnostic.verify_server_executable(root, expected, lambda statement: str(root))
-            process_path.assert_not_called()
+            process_path.assert_called_once_with(12345)
 
             with patch.object(diagnostic, "process_identity", return_value=(other.resolve(), (1700000000, 42))):
                 with self.assertRaisesRegex(AssertionError, "identity mismatch"):
@@ -334,9 +334,13 @@ class Ms151OfflineDiagnosticTests(unittest.TestCase):
                 with self.assertRaisesRegex(ProcessLookupError, "gone"):
                     diagnostic.verify_server_executable(root, expected, sql)
             with patch.object(diagnostic, "process_identity", side_effect=[(path, (1700000000, 42)),
-                                                                            (path, (1700000001, 7))]):
+                                                                            (path, (1700000001, 7))]) as identity:
+                def verify_sql(statement):
+                    self.assertEqual(statement, "SHOW data_directory")
+                    self.assertEqual(identity.call_count, 1)
+                    return sql(statement)
                 with self.assertRaisesRegex(AssertionError, "changed during verification"):
-                    diagnostic.verify_server_executable(root, expected, sql)
+                    diagnostic.verify_server_executable(root, expected, verify_sql)
             for malformed in ({}, {"path": "postgres", "sha256": "a" * 64},
                               {"path": str(path), "sha256": "bad"}):
                 with self.assertRaises(AssertionError):
