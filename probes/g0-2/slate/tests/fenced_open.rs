@@ -7,7 +7,7 @@ async fn stale_expected_epoch_cannot_open_after_takeover() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let store = Arc::new(InMemory::new());
         let first = Db::builder("fenced-open", store.clone())
-            .with_expected_epoch(0)
+            .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(0))
             .build()
             .await
             .unwrap();
@@ -20,12 +20,12 @@ async fn stale_expected_epoch_cannot_open_after_takeover() {
             .unwrap();
 
         let successor = Db::builder("fenced-open", store.clone())
-            .with_expected_epoch(1)
+            .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(1))
             .build()
             .await
             .unwrap();
         let stale = Db::builder("fenced-open", store)
-            .with_expected_epoch(1)
+            .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(1))
             .build()
             .await;
         assert!(

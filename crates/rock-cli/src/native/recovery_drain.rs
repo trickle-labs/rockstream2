@@ -66,7 +66,7 @@ impl WriterInit for Replay {
     }
 }
 
-// With wal_enabled=false SlateDB 0.18.1 closes this writer before replay
+// With wal_enabled=false SlateDB 0.19.0 closes this writer before replay
 // and stamps the final memtable with its last durable WAL file ID.
 #[derive(Clone, Copy)]
 struct Closed(u64);
@@ -167,7 +167,7 @@ pub(super) async fn drain(
     let db = Db::builder(path, store.clone())
         .with_settings(settings)
         .with_db_cache_disabled()
-        .with_expected_epoch(expected)
+        .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(expected))
         .with_wal_writer(Box::new(Replay {
             reader,
             after,
@@ -418,7 +418,9 @@ pub(super) mod tests {
         assert!(
             Db::builder(PATH, store.clone())
                 .with_settings(settings())
-                .with_expected_epoch(prior.writer_epoch())
+                .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(
+                    prior.writer_epoch()
+                ))
                 .with_wal_writer(Box::new(InterruptedAfterManifest))
                 .build()
                 .await
@@ -502,7 +504,9 @@ pub(super) mod tests {
         assert!(
             Db::builder(PATH, store.clone())
                 .with_settings(settings())
-                .with_expected_epoch(prior.writer_epoch())
+                .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(
+                    prior.writer_epoch()
+                ))
                 .with_wal_writer(Box::new(InterruptedAfterManifest))
                 .build()
                 .await
@@ -526,7 +530,9 @@ pub(super) mod tests {
         assert!(
             Db::builder(PATH, store.clone())
                 .with_settings(settings())
-                .with_expected_epoch(once.writer_epoch())
+                .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(
+                    once.writer_epoch()
+                ))
                 .with_wal_writer(Box::new(InterruptedAfterManifest))
                 .build()
                 .await
@@ -571,7 +577,9 @@ pub(super) mod tests {
         let ready_tail = budget.ready_tail()?;
         let retry = Db::builder(PATH, store.clone())
             .with_settings(settings())
-            .with_expected_epoch(interrupted.writer_epoch())
+            .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(
+                interrupted.writer_epoch(),
+            ))
             .build()
             .await?;
         let mut batch = recovery_tail::tests::batches(2, "S")?.remove(1);
@@ -615,7 +623,9 @@ pub(super) mod tests {
         let next_tail = cold_budget.ready_tail()?;
         let reopened = Db::builder(PATH, store.clone())
             .with_settings(settings())
-            .with_expected_epoch(recovered.writer_epoch())
+            .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(
+                recovered.writer_epoch(),
+            ))
             .build()
             .await?;
         let mut update = slatedb::WriteBatch::new();
@@ -666,7 +676,7 @@ pub(super) mod tests {
         let db = Db::builder(PATH, store.clone())
             .with_db_cache_disabled()
             .with_settings(settings())
-            .with_expected_epoch(seed_epoch)
+            .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(seed_epoch))
             .build()
             .await?;
         let owner_epoch = db.manifest().writer_epoch();
@@ -696,7 +706,9 @@ pub(super) mod tests {
             assert!(
                 Db::builder(PATH, store.clone())
                     .with_settings(settings())
-                    .with_expected_epoch(manifest.writer_epoch())
+                    .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(
+                        manifest.writer_epoch()
+                    ))
                     .with_wal_writer(Box::new(InterruptedAfterManifest))
                     .build()
                     .await
@@ -737,7 +749,9 @@ pub(super) mod tests {
         let ready_tail = budget.ready_tail()?;
         let retry = Db::builder(PATH, store.clone())
             .with_settings(settings())
-            .with_expected_epoch(manifest.writer_epoch())
+            .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(
+                manifest.writer_epoch(),
+            ))
             .build()
             .await?;
         let mut batch = recovery_tail::tests::batches(2, "R")?.remove(1);
@@ -775,7 +789,9 @@ pub(super) mod tests {
         let next_tail = cold_budget.ready_tail()?;
         let reopened = Db::builder(PATH, store.clone())
             .with_settings(settings())
-            .with_expected_epoch(recovered.writer_epoch())
+            .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(
+                recovered.writer_epoch(),
+            ))
             .build()
             .await?;
         let mut update = slatedb::WriteBatch::new();
@@ -1090,7 +1106,7 @@ pub(super) mod tests {
             for _ in 0..fences {
                 let fenced = Db::builder(PATH, store.clone())
                     .with_settings(settings())
-                    .with_expected_epoch(expected_epoch)
+                    .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(expected_epoch))
                     .build()
                     .await?;
                 expected_epoch = fenced.manifest().writer_epoch();
@@ -1101,7 +1117,7 @@ pub(super) mod tests {
             for _ in 0..gaps {
                 let interrupted = Db::builder(PATH, store.clone())
                     .with_settings(settings())
-                    .with_expected_epoch(expected_epoch)
+                    .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(expected_epoch))
                     .with_wal_writer(Box::new(InterruptedAfterManifest))
                     .build()
                     .await;
@@ -1477,7 +1493,9 @@ pub(super) mod tests {
             let recovered_db = Db::builder(POSITIVE_PATH, positive_store)
                 .with_db_cache_disabled()
                 .with_settings(no_compactor(crate::native::db::settings(true)))
-                .with_expected_epoch(recovered_manifest.writer_epoch())
+                .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(
+                    recovered_manifest.writer_epoch(),
+                ))
                 .build()
                 .await?;
             let owner = recovered_db

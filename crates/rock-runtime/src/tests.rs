@@ -1315,7 +1315,7 @@ async fn writer_epoch_probe_limit_fails_closed_and_raised_bound_recovers() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     for expected_epoch in 0..=4 {
         Db::builder(path.clone(), store.clone())
-            .with_expected_epoch(expected_epoch)
+            .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(expected_epoch))
             .build()
             .await
             .unwrap()
@@ -5970,7 +5970,7 @@ async fn sigkill_child_mode(mode: String) {
             slate_db_path(scope(), &object_store::path::Path::from("metadata/root")),
             store,
         )
-        .with_expected_epoch(1)
+        .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(1))
         .build()
         .await
         .unwrap();

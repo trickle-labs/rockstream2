@@ -1695,7 +1695,8 @@ async fn verify_inner(
         }
         last = id;
     }
-    // 0.18.1 probes offsets 1 through 128 in parallel, even for an empty suffix.
+    // Retain the conservative WAL ID headroom: 0.19.0 probes powers of two
+    // up through 128 in its initial round, including for an empty suffix.
     last.checked_add(2 + 128).ok_or("WAL id exhausted")?;
     if manifest.next_wal_sst_id() > last + 1 {
         return Err("missing WAL".into());

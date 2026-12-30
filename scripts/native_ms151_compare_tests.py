@@ -16,6 +16,7 @@ from native_ms151_compare import (
     marker_value,
     estimate_canonical_source_bytes,
     paired_order,
+    require_frozen_storage_pin,
     seed_unmatched_customers_sql,
     self_check,
     unit_without_oracle,
@@ -25,7 +26,31 @@ from native_ms151_compare import (
 )
 
 
+def frozen_lock(version="0.18.1"):
+    return "\n".join(
+        f'[[package]]\nname = "{name}"\nversion = "{version}"\n'
+        'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+        for name in ("slatedb", "slatedb-common", "slatedb-mirror", "slatedb-txn-obj")
+    )
+
+
 class Ms151ComparisonTests(unittest.TestCase):
+    def test_frozen_storage_pin_rejects_candidate_and_mixed_versions(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            lock = root / "Cargo.lock"
+            lock.write_text(frozen_lock(), encoding="utf-8")
+            require_frozen_storage_pin(root)
+            for disallowed in (frozen_lock("0.19.0"),
+                               frozen_lock().replace('version = "0.18.1"', 'version = "0.19.0"', 1),
+                               frozen_lock().replace('registry+https://github.com/rust-lang/crates.io-index',
+                                                     'git+https://github.com/slatedb/slatedb', 1),
+                               frozen_lock() + frozen_lock("0.19.0"),
+                               frozen_lock().rsplit("[[package]]", 1)[0]):
+                lock.write_text(disallowed, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    require_frozen_storage_pin(root)
+
     def test_exact_result_and_negative_controls(self):
         self.assertEqual(self_check(), {
             "positive_exact_cut": True,
@@ -193,7 +218,11 @@ class Ms151OfflineDiagnosticTests(unittest.TestCase):
             sha = hashlib.sha256(b"cli").hexdigest()
             identity = {name: {"path": "/p/" + name, "version": "18.7", "sha256": "a" * 64}
                         for name in ("psql", "initdb", "pg_ctl", "postgres")}
-            with patch.object(diagnostic.ms.replacement, "source_pin", return_value=("b" * 40, "c" * 64)), \
+            root = Path(scratch)
+            (root / "Cargo.lock").write_text(frozen_lock(), encoding="utf-8")
+            (root / "rust-toolchain.toml").write_text('channel = "test"\n', encoding="utf-8")
+            with patch.object(diagnostic.ms, "ROOT", root), \
+                 patch.object(diagnostic.ms.replacement, "source_pin", return_value=("b" * 40, "c" * 64)), \
                  patch.object(diagnostic, "postgres_identities", return_value=identity):
                 manifest = diagnostic.manifest(binary, "b" * 40, "c" * 64, sha)
                 self.assertEqual(manifest["cache"]["os_cache_state"], "unknown")

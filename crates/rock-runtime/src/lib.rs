@@ -3053,7 +3053,7 @@ async fn open_fenced_db(
             .checked_add(u64::try_from(attempt).map_err(|_| RuntimeError::ResourceLimit)?)
             .ok_or(RuntimeError::ResourceLimit)?;
         match Db::builder(path.clone(), store.clone())
-            .with_expected_epoch(expected)
+            .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(expected))
             .with_settings(settings.clone())
             .with_db_cache_disabled()
             .build()

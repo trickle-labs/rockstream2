@@ -1158,7 +1158,7 @@ impl Authority {
         }
         let db = builder
             .with_db_cache_disabled()
-            .with_expected_epoch(expected)
+            .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(expected))
             .build()
             .await?;
         let this = Self {
@@ -1774,7 +1774,7 @@ pub(super) async fn interrupt_ms148_open(engine: &mut super::Engine<'_>) -> Outc
     assert!(
         writer_builder(p.path, p.writer, p.budget.as_ref())?
             .with_db_cache_disabled()
-            .with_expected_epoch(p.expected)
+            .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(p.expected))
             .with_wal_writer(Box::new(
                 super::recovery_drain::tests::InterruptedAfterManifest
             ))
@@ -1810,7 +1810,7 @@ impl Authority {
         };
         let db = builder
             .with_db_cache_disabled()
-            .with_expected_epoch(0)
+            .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(0))
             .build()
             .await?;
         let versions =
