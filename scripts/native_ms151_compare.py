@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import resource
 import signal
 import shutil
@@ -18,7 +19,7 @@ import time
 sys.dont_write_bytecode = True
 
 from benchmark_native_overlap import RESULTS, expected_snapshot, source_commit
-from native_lifecycle_fixture import DEFAULT_DAEMON, PG_SETTINGS, fixture, ids, local_endpoint, lock_fixture, replacement
+from native_lifecycle_fixture import DEFAULT_DAEMON, PG_SETTINGS, docker, fixture, ids, local_endpoint, lock_fixture, replacement
 from native_ms140_faults import Subscription
 from native_ms147_diagnostic import estimate_canonical_source_bytes, seed_unmatched_customers_sql
 from native_ms149_dashboard import CLEANUP_SQL, Dashboard, SEED, TRANSACTIONS, q4_check, verify_application_state, wire_totals
@@ -258,6 +259,8 @@ def pg_snapshot(sql, root, include_plans=False):
     io = json.loads(sql("SELECT coalesce(json_agg(to_jsonb(s) ORDER BY backend_type,object,context),'[]') FROM pg_stat_io AS s"))
     plans = ([sql("EXPLAIN (COSTS TRUE, FORMAT TEXT) " + query).splitlines() for query in RESULTS]
              if include_plans else None)
+    indexes = (json.loads(sql("SELECT coalesce(json_agg(json_build_object('schema',schemaname,'table',tablename,'name',indexname,'definition',indexdef) ORDER BY schemaname,tablename,indexname),'[]') FROM pg_indexes WHERE schemaname NOT IN ('pg_catalog','information_schema')"))
+               if include_plans else None)
     files = [path for path in (Path(root) / "pg").rglob("*") if path.is_file()]
     wal_files = [path for path in (Path(root) / "pg" / "pg_wal").rglob("*") if path.is_file()]
     data_bytes = sum(path.stat().st_size for path in files)
@@ -276,6 +279,7 @@ def pg_snapshot(sql, root, include_plans=False):
         "wal": wal,
         "database": database,
         "io": io,
+        "indexes": indexes,
         "database_bytes": int(sql("SELECT pg_database_size(current_database())")),
         "pg_data_bytes": data_bytes,
         "pg_wal_bytes": wal_bytes,
@@ -932,20 +936,74 @@ def fairness_control(control_id, binary):
                 return report
 
 
-def campaign_manifest(binary, negative_controls):
+def campaign_manifest(binary, negative_controls, output, pilot_only):
     revision, tree = replacement.source_pin(ROOT)
+    require(re.fullmatch(r"[0-9a-f]{40}", revision) is not None, "invalid source revision")
+    require(re.fullmatch(r"[0-9a-f]{64}", tree) is not None, "invalid source tree digest")
+    status = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"], cwd=ROOT,
+                            check=True, capture_output=True, text=True, timeout=10).stdout
+    require(not status, "source checkout must be clean")
+    binary = binary.resolve(strict=True)
+    require(binary == ROOT / "target" / "debug" / "rockstream", "CLI must be the reviewed debug build")
+    require(binary.is_file() and os.access(binary, os.X_OK), "CLI binary unavailable")
+    binary_sha256 = hashlib.sha256(binary.read_bytes()).hexdigest()
+    import native_ms151_diagnostic as diagnostic
+    postgres = diagnostic.postgres_identities()
+    supervisor_path, supervisor_start = diagnostic.process_identity(os.getpid())
+    with local_endpoint(expected_daemon=DEFAULT_DAEMON):
+        daemon = docker("info", "--format", "{{.ID}} {{.OperatingSystem}} {{.ServerVersion}}")
+    require(daemon == DEFAULT_DAEMON, "Docker daemon identity changed")
+    rustup = subprocess.run(["rustup", "--version"], cwd=ROOT, check=True,
+                            capture_output=True, text=True, timeout=10).stdout.strip()
+    rustc = subprocess.run(["rustup", "run", "1.100.1", "rustc", "--version", "--verbose"], cwd=ROOT, check=True,
+                           capture_output=True, text=True, timeout=10).stdout.strip()
+    cargo = subprocess.run(["rustup", "run", "1.100.1", "cargo", "--version", "--verbose"], cwd=ROOT, check=True,
+                           capture_output=True, text=True, timeout=10).stdout.strip()
+    require("release: 1.100.1" in rustc, "pinned Rust 1.100.1 toolchain required")
+    require(re.search(r"^cargo 1\.100\.1(?:\s|$)", cargo, re.MULTILINE) is not None,
+            "pinned Cargo 1.100.1 required")
+    output_info = output.stat()
+    require(output_info.st_uid == os.getuid() and output_info.st_mode & 0o777 == 0o700,
+            "output directory must be private and owned by this user")
+    require(re.fullmatch(r".*@sha256:[0-9a-f]{64}", replacement.SILO_IMAGE) is not None,
+            "Silo image must be pinned by digest")
+    clock = time.get_clock_info("monotonic")
     return {
         "protocol": "MS-151 frozen 2026-12-29",
+        "execution_scope": "one gated small A/B pilot pair only" if pilot_only else "full frozen campaign",
         "source_revision": revision,
         "source_tree_sha256": tree,
-        "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+        "cli": {"path": str(binary), "sha256": binary_sha256,
+                "build_provenance": {"command": "rustup run 1.100.1 cargo build --package rock-cli --locked --offline --features test-publication-gate",
+                                     "toolchain_file_sha256": hashlib.sha256((ROOT / "rust-toolchain.toml").read_bytes()).hexdigest(),
+                                     "cargo_lock_sha256": hashlib.sha256((ROOT / "Cargo.lock").read_bytes()).hexdigest(),
+                                     "rustup": rustup, "rustc": rustc, "cargo": cargo,
+                                     "note": "reviewed build record is required; the binary digest alone does not attest its build inputs"}},
         "host": {"system": platform.platform(), "machine": platform.machine(),
-                 "python": sys.version, "postgres_client": subprocess.check_output(["psql", "--version"], text=True).strip()},
-        "postgres_server_version_num": "180007",
-        "postgres_settings_sha256": PG_SETTINGS,
+                 "python": sys.version, "locale": os.environ.get("LC_ALL") or os.environ.get("LANG"),
+                 "timezone": list(time.tzname),
+                 "clock": {"name": "monotonic", "implementation": clock.implementation,
+                           "resolution_seconds": clock.resolution, "monotonic": clock.monotonic,
+                           "adjustable": clock.adjustable},
+                 "cpu_count": os.cpu_count(), "load_average": list(os.getloadavg()),
+                 "private_tmp_free_bytes": shutil.disk_usage("/private/tmp").free},
+        "supervisor_process_identity": {"path": supervisor_path, "start_time": list(supervisor_start)},
+        "postgres": {"executables": postgres, "server_version_num_expected": "180007",
+                     "settings_sha256": PG_SETTINGS,
+                     "server_identity_settings_indexes_and_query_plans": "captured in each arm's setup fixture snapshot"},
         "slatedb_version": "0.18.1",
         "silo_image": replacement.SILO_IMAGE,
-        "docker_daemon": DEFAULT_DAEMON,
+        "docker_daemon": {"identity": daemon, "verified": True},
+        "fixture_custody": {"owner_uid": output_info.st_uid, "output_directory": str(output),
+                            "output_mode": oct(output_info.st_mode & 0o777),
+                            "fixture_lock": "/private/tmp/ms110-single-runner.lock",
+                            "docker_label": "rockstream.ms110.fixture",
+                            "owned_resource_ids": "recorded by each arm; cleanup and drain gates remain mandatory"},
+        "host_resource_limits": {name: list(resource.getrlimit(getattr(resource, name)))
+                                 for name in ("RLIMIT_FSIZE", "RLIMIT_NOFILE", "RLIMIT_CPU", "RLIMIT_AS")},
+        "process_attribution": "per-arm PostgreSQL process tree, worker samples and Silo cgroup counters; missing samples fail the pilot gate",
+        "cache": {"procedure": "fresh isolated fixture; no cache flush", "os_cache_state": "unknown",
+                  "postgres_cache_state": "unknown unless directly observed"},
         "source_cohorts": {"small_images": 2, "large_extra_customers": EXTRA_CUSTOMERS,
                             "large_seed_images": 2 + EXTRA_CUSTOMERS, "large_peak_images": 3 + EXTRA_CUSTOMERS},
         "read_demands": [1, 8],
@@ -1031,22 +1089,32 @@ def verify_pilot(pilot):
             "silo_cgroup_and_wire_samples": "present", "cleanup": "completed"}
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--output", type=Path, required=True,
                         help="new directory outside the checkout; raw attempts are never overwritten")
-    args = parser.parse_args()
+    parser.add_argument("--pilot-only", action="store_true",
+                        help="stop after the single gated small-fixture A/B pilot pair")
+    args = parser.parse_args(argv)
     binary = args.binary.resolve(strict=True)
     output = args.output.resolve()
     if output == ROOT or ROOT in output.parents:
         raise ValueError("live output must be outside the checkout so source pins stay frozen")
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     signal.signal(signal.SIGALRM, BASE.timeout)
-    negative_controls = self_check()
-    manifest = campaign_manifest(binary, negative_controls)
-    (output / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    results = {"manifest": manifest, "pilot": None, "pairs": [], "fairness_controls": [], "status": "incomplete"}
+    results = {"manifest": None, "pilot": None, "pairs": [], "fairness_controls": [], "status": "incomplete"}
+    try:
+        negative_controls = self_check()
+        manifest = campaign_manifest(binary, negative_controls, output, args.pilot_only)
+        results["manifest"] = manifest
+        (output / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    except BaseException as error:
+        results.update(status="preflight_failed", preflight_error={"type": type(error).__name__,
+                                                                   "error": str(error)[:512]})
+        (output / "campaign.json").write_text(json.dumps(results, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        print(json.dumps({"event": "campaign_end", "status": results["status"], "output": str(output)}, sort_keys=True))
+        return 1
     print(json.dumps({"event": "manifest", "path": str(output / "manifest.json"), **manifest}, sort_keys=True))
     pilot = []
     for arm in ("A", "B"):
@@ -1065,6 +1133,12 @@ def main():
                                       "error": str(error)[:512]}
             results["status"] = "pilot_measurement_failed"
         else:
+            if args.pilot_only:
+                results["status"] = "pilot_only_passed"
+                (output / "campaign.json").write_text(json.dumps(results, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                print(json.dumps({"event": "campaign_end", "status": results["status"],
+                                  "pairs": 0, "fairness_controls": 0, "output": str(output)}, sort_keys=True))
+                return 0
             results["status"] = "pilot_passed"
             for cohort in ("small", "large"):
                 for demand in (1, 8):
@@ -1102,7 +1176,7 @@ def main():
     print(json.dumps({"event": "campaign_end", "status": results["status"],
                       "pairs": len(results["pairs"]), "fairness_controls": len(results["fairness_controls"]),
                       "output": str(output)}, sort_keys=True))
-    return 0 if results["status"] == "complete" else 1
+    return 0 if results["status"] in ("complete", "pilot_only_passed") else 1
 
 
 if __name__ == "__main__":
