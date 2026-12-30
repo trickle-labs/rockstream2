@@ -241,6 +241,92 @@ class Ms151OfflineDiagnosticTests(unittest.TestCase):
         postgres.assert_not_called()
         self.assertIn('"event": "first_failure"', output.getvalue())
 
+    def test_preflight_rejects_unsupported_process_identity_before_fixture(self):
+        import hashlib
+        import native_ms151_diagnostic as diagnostic
+
+        with tempfile.TemporaryDirectory() as scratch:
+            binary = Path(scratch) / "rockstream"
+            binary.write_bytes(b"cli")
+            identity = {"postgres": {"path": "/postgres", "sha256": "a" * 64}}
+            expected = {"postgres_executables": identity, "cli_path": str(binary),
+                        "cli_sha256": hashlib.sha256(b"cli").hexdigest(),
+                        "source_revision": "b" * 40, "source_tree_sha256": "c" * 64}
+            with patch.object(diagnostic, "postgres_identities", return_value=identity), \
+                 patch.object(diagnostic.ms.replacement, "source_pin", return_value=("b" * 40, "c" * 64)), \
+                 patch.object(diagnostic, "process_executable_path",
+                              side_effect=RuntimeError("Darwin proc_pidpath unavailable")), \
+                 patch.object(diagnostic.subprocess, "run") as process_list, \
+                 patch.object(diagnostic.ms, "ids") as fixture_ids:
+                with self.assertRaisesRegex(RuntimeError, "proc_pidpath unavailable"):
+                    diagnostic.preflight(expected)
+            process_list.assert_not_called()
+            fixture_ids.assert_not_called()
+
+    def test_server_identity_uses_owned_pid_actual_path_and_hash(self):
+        import hashlib
+        import json
+        import os
+        import native_ms151_diagnostic as diagnostic
+
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            data = root / "pg"
+            data.mkdir()
+            executable = root / "postgres"
+            executable.write_bytes(b"known PostgreSQL executable bytes")
+            executable.chmod(0o700)
+            other = root / "other"
+            other.write_bytes(b"other executable")
+            other.chmod(0o700)
+            pid_file = data / "postmaster.pid"
+            pid_file.write_text(f"12345\n{data}\n")
+            path = executable.resolve()
+            expected = {"path": str(path), "sha256": hashlib.sha256(executable.read_bytes()).hexdigest()}
+
+            with patch.object(diagnostic, "process_executable_path", return_value=path), \
+                 redirect_stdout(io.StringIO()) as output:
+                diagnostic.verify_server_executable(root, expected)
+            event = json.loads(output.getvalue())
+            self.assertEqual(event["path"], str(path))
+            self.assertEqual(event["sha256"], expected["sha256"])
+
+            with patch.object(diagnostic, "process_executable_path", return_value=other.resolve()):
+                with self.assertRaisesRegex(AssertionError, "identity mismatch"):
+                    diagnostic.verify_server_executable(root, expected)
+            with patch.object(diagnostic, "process_executable_path", return_value=path):
+                with self.assertRaisesRegex(AssertionError, "identity mismatch"):
+                    diagnostic.verify_server_executable(root, {**expected, "sha256": "0" * 64})
+            with patch.object(diagnostic, "process_executable_path", side_effect=PermissionError("denied")):
+                with self.assertRaisesRegex(PermissionError, "denied"):
+                    diagnostic.verify_server_executable(root, expected)
+            with patch.object(diagnostic, "process_executable_path", side_effect=ProcessLookupError("gone")):
+                with self.assertRaisesRegex(ProcessLookupError, "gone"):
+                    diagnostic.verify_server_executable(root, expected)
+            with patch.object(diagnostic, "process_executable_path", side_effect=[path, other.resolve()]):
+                with self.assertRaisesRegex(AssertionError, "changed during verification"):
+                    diagnostic.verify_server_executable(root, expected)
+            for malformed in ({}, {"path": "postgres", "sha256": "a" * 64},
+                              {"path": str(path), "sha256": "bad"}):
+                with self.assertRaises(AssertionError):
+                    diagnostic.verify_server_executable(root, malformed)
+
+            pid_file.write_text("not-a-pid\n")
+            with self.assertRaisesRegex(AssertionError, "PID file is missing or malformed"):
+                diagnostic.verify_server_executable(root, expected)
+            pid_file.write_text(f"12345\n{root}\n")
+            with self.assertRaisesRegex(AssertionError, "different data directory"):
+                diagnostic.verify_server_executable(root, expected)
+            pid_file.write_text(f"12345\n{data}\n")
+            with patch.object(diagnostic.os, "geteuid", return_value=os.geteuid() + 1), \
+                 patch.object(diagnostic, "process_executable_path") as process_path:
+                with self.assertRaisesRegex(AssertionError, "PID ownership is uncertain"):
+                    diagnostic.verify_server_executable(root, expected)
+            process_path.assert_not_called()
+            pid_file.unlink()
+            with self.assertRaisesRegex(RuntimeError, "PID ownership is unavailable"):
+                diagnostic.verify_server_executable(root, expected)
+
     def test_fresh_output_is_never_overwritten(self):
         import native_ms151_diagnostic as diagnostic
         with tempfile.TemporaryDirectory() as scratch:
@@ -275,6 +361,56 @@ class Ms151OfflineDiagnosticTests(unittest.TestCase):
              redirect_stdout(output):
             second.failure(TimeoutError("deadline"))
         self.assertIn('"overrun_at_failure_ns": 1000000000', output.getvalue())
+
+    def test_temporary_directory_phase_times_mkdtemp_and_cleans_after_trace_error(self):
+        import shutil
+        import native_ms151_diagnostic as diagnostic
+
+        with tempfile.TemporaryDirectory() as scratch:
+            trace = diagnostic.Trace()
+            clock = [100]
+            created = []
+            def create_directory(*, dir, prefix):
+                self.assertEqual(dir, "/private/tmp")
+                self.assertTrue(prefix.startswith("ms151-pg-"))
+                self.assertIn("temporary_directory_start", trace.marks)
+                self.assertNotIn("temporary_directory_end", trace.marks)
+                clock[0] += 37
+                path = Path(scratch) / "created"
+                path.mkdir()
+                created.append(path)
+                return str(path)
+
+            with patch.object(diagnostic.time, "monotonic_ns", side_effect=lambda: clock[0]), \
+                 patch.object(diagnostic.tempfile, "mkdtemp", side_effect=create_directory), \
+                 redirect_stdout(io.StringIO()):
+                with diagnostic.fixture_directory(trace, {"stopped": True}) as actual:
+                    self.assertEqual(Path(actual), created[0])
+                    self.assertEqual(trace.marks["temporary_directory_end"] -
+                                     trace.marks["temporary_directory_start"], 37)
+            self.assertFalse(created[0].exists())
+
+            class TraceEndFailure(diagnostic.Trace):
+                def mark(self, name, at=None):
+                    if name == "temporary_directory_end":
+                        raise RuntimeError("trace recording failed")
+                    super().mark(name, at)
+
+            failing_trace = TraceEndFailure()
+            failure_created = []
+            def create_for_failure(*, dir, prefix):
+                path = Path(scratch) / "created-on-failure"
+                path.mkdir()
+                failure_created.append(path)
+                return str(path)
+            with patch.object(diagnostic.tempfile, "mkdtemp", side_effect=create_for_failure), \
+                 patch.object(diagnostic.time, "monotonic_ns", return_value=100), \
+                 redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(RuntimeError, "trace recording failed"):
+                    with diagnostic.fixture_directory(failing_trace, {"stopped": True}):
+                        self.fail("fixture directory must not be yielded after a trace failure")
+            self.assertEqual(len(failure_created), 1)
+            self.assertFalse(failure_created[0].exists())
 
     def test_direct_result_preserves_duplicate_multiplicity(self):
         from native_ms151_compare import bag_rows
@@ -531,9 +667,11 @@ class Ms151OfflineDiagnosticTests(unittest.TestCase):
                 return None
         for unknown in (False, True):
             root = None
+            trace = diagnostic.Trace()
             try:
                 with self.assertRaisesRegex(RuntimeError, "12345"):
-                    with diagnostic.fixture_directory({"stopped": True}, [Client(unknown)]) as scratch:
+                    with redirect_stdout(io.StringIO()), \
+                         diagnostic.fixture_directory(trace, {"stopped": True}, [Client(unknown)]) as scratch:
                         root = Path(scratch)
                 self.assertTrue(root.exists())
             finally:
@@ -552,7 +690,7 @@ class Ms151OfflineDiagnosticTests(unittest.TestCase):
         root = None
         try:
             with self.assertRaisesRegex(RuntimeError, "launch uncertain=True"):
-                with diagnostic.fixture_directory({"trace": trace}) as scratch:
+                with redirect_stdout(io.StringIO()), diagnostic.fixture_directory(trace, {"trace": trace}) as scratch:
                     root = Path(scratch)
         finally:
             if root is not None:
@@ -568,7 +706,7 @@ class Ms151OfflineDiagnosticTests(unittest.TestCase):
         root = None
         try:
             with self.assertRaisesRegex(RuntimeError, "launch uncertain=True"):
-                with diagnostic.fixture_directory({"trace": trace}) as scratch:
+                with redirect_stdout(io.StringIO()), diagnostic.fixture_directory(trace, {"trace": trace}) as scratch:
                     root = Path(scratch)
             self.assertTrue(root.exists())
         finally:
@@ -579,10 +717,11 @@ class Ms151OfflineDiagnosticTests(unittest.TestCase):
         import shutil
         import native_ms151_diagnostic as diagnostic
         state = {"attempted": True, "stopped": False}
+        trace = diagnostic.Trace()
         root = None
         try:
             with self.assertRaisesRegex(RuntimeError, "fixture retained"):
-                with diagnostic.fixture_directory(state) as scratch:
+                with redirect_stdout(io.StringIO()), diagnostic.fixture_directory(trace, state) as scratch:
                     root = Path(scratch)
             self.assertTrue(root.exists())
         finally:
