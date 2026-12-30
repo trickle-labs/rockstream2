@@ -1,6 +1,8 @@
 """One seed-only MS-151 direct PostgreSQL diagnostic; never starts the campaign."""
 import argparse
 from contextlib import contextmanager
+import ctypes
+import errno
 import hashlib
 import json
 import os
@@ -10,12 +12,29 @@ import re
 import resource
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 
 import native_ms151_compare as ms
+
+PROC_PIDTBSDINFO = 3
+
+
+class ProcessBsdInfo(ctypes.Structure):
+    _fields_ = (("pbi_flags", ctypes.c_uint32), ("pbi_status", ctypes.c_uint32),
+                ("pbi_xstatus", ctypes.c_uint32), ("pbi_pid", ctypes.c_uint32),
+                ("pbi_ppid", ctypes.c_uint32), ("pbi_uid", ctypes.c_uint32),
+                ("pbi_gid", ctypes.c_uint32), ("pbi_ruid", ctypes.c_uint32),
+                ("pbi_rgid", ctypes.c_uint32), ("pbi_svuid", ctypes.c_uint32),
+                ("pbi_svgid", ctypes.c_uint32), ("rfu_1", ctypes.c_uint32),
+                ("pbi_comm", ctypes.c_char * 16), ("pbi_name", ctypes.c_char * 32),
+                ("pbi_nfiles", ctypes.c_uint32), ("pbi_pgid", ctypes.c_uint32),
+                ("pbi_pjobc", ctypes.c_uint32), ("e_tdev", ctypes.c_uint32),
+                ("e_tpgid", ctypes.c_uint32), ("pbi_nice", ctypes.c_int32),
+                ("pbi_start_tvsec", ctypes.c_uint64), ("pbi_start_tvusec", ctypes.c_uint64))
 
 
 class Trace:
@@ -146,21 +165,94 @@ def preflight(expected):
     ms.require(digest(Path(expected["cli_path"])) == expected["cli_sha256"], "CLI identity changed")
     ms.require(ms.replacement.source_pin(ms.ROOT) == (expected["source_revision"], expected["source_tree_sha256"]),
                "source identity changed")
+    process_identity(os.getpid())
     subprocess.run(["ps", "-A", "-o", "pid=,ppid=,time=,rss="], check=True,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
     if ms.ids("container") or ms.ids("network"):
         raise RuntimeError("another owned PostgreSQL/Silo fixture is active")
 
 
-def verify_server_executable(root, expected):
-    pid = int((Path(root) / "pg" / "postmaster.pid").read_text().splitlines()[0])
-    result = subprocess.run(["ps", "-p", str(pid), "-o", "comm="], check=True,
-                            capture_output=True, text=True, timeout=2).stdout.strip()
-    actual = Path(result).resolve(strict=True)
-    ms.require(str(actual) == expected["path"] and digest(actual) == expected["sha256"],
+def process_identity(pid):
+    ms.require(sys.platform == "darwin", "Darwin proc_pidpath is required")
+    ms.require(type(pid) is int and 0 < pid <= 2**31 - 1, "invalid process PID")
+    libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    proc_pidinfo = libproc.proc_pidinfo
+    proc_pidinfo.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int)
+    proc_pidinfo.restype = ctypes.c_int
+    info = ProcessBsdInfo()
+    info_size = ctypes.sizeof(info)
+    result = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, ctypes.byref(info), info_size)
+    error_number = ctypes.get_errno()
+    if result != info_size:
+        raise OSError(error_number or errno.EIO, f"proc_pidinfo failed for PID {pid}")
+    ms.require(info.pbi_pid == pid and info.pbi_start_tvsec > 0 and info.pbi_start_tvusec < 1_000_000,
+               "proc_pidinfo returned a malformed or ambiguous process identity")
+    proc_pidpath = libproc.proc_pidpath
+    proc_pidpath.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
+    proc_pidpath.restype = ctypes.c_int
+    buffer = ctypes.create_string_buffer(4096)
+    length = proc_pidpath(pid, buffer, len(buffer))
+    error_number = ctypes.get_errno()
+    if length <= 0:
+        raise OSError(error_number or errno.EIO, f"proc_pidpath failed for PID {pid}")
+    ms.require(length < len(buffer), "malformed or truncated proc_pidpath result")
+    raw = buffer.raw[:length]
+    ms.require(raw and b"\0" not in raw, "malformed proc_pidpath result")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise RuntimeError("malformed proc_pidpath result") from error
+    path = Path(text)
+    ms.require(path.is_absolute(), "proc_pidpath returned a non-absolute executable path")
+    actual = path.resolve(strict=True)
+    ms.require(actual.is_file() and os.access(actual, os.X_OK), "process executable is unavailable")
+    return actual, (info.pbi_start_tvsec, info.pbi_start_tvusec)
+
+
+def verify_server_executable(root, expected, sql):
+    ms.require(isinstance(expected, dict), "PostgreSQL executable identity is malformed")
+    expected_text = expected.get("path")
+    expected_sha256 = expected.get("sha256")
+    ms.require(isinstance(expected_text, str) and Path(expected_text).is_absolute(),
+               "PostgreSQL executable path is missing or malformed")
+    ms.require(isinstance(expected_sha256, str) and re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is not None,
+               "PostgreSQL executable hash is missing or malformed")
+    expected_path = Path(expected_text).resolve(strict=True)
+    ms.require(str(expected_path) == expected_text, "PostgreSQL executable path is not canonical")
+
+    pid_file = Path(root) / "pg" / "postmaster.pid"
+    try:
+        before = pid_file.lstat()
+        contents = pid_file.read_text(encoding="utf-8")
+        after = pid_file.lstat()
+    except OSError as error:
+        raise RuntimeError("PostgreSQL PID ownership is unavailable") from error
+    file_identity = lambda value: (value.st_dev, value.st_ino, value.st_uid, value.st_size, value.st_mtime_ns)
+    ms.require(stat.S_ISREG(before.st_mode) and before.st_uid == os.geteuid()
+               and file_identity(before) == file_identity(after),
+               "PostgreSQL PID ownership is uncertain")
+    lines = contents.splitlines()
+    ms.require(len(lines) >= 2 and re.fullmatch(r"[1-9][0-9]*", lines[0]) is not None
+               and lines[1] and Path(lines[1]).is_absolute(),
+               "PostgreSQL PID file is missing or malformed")
+    pid = int(lines[0])
+    ms.require(pid <= 2**31 - 1 and pid != os.getpid(), "PostgreSQL PID ownership is uncertain")
+    data_directory = (Path(root) / "pg").resolve(strict=True)
+    ms.require(Path(lines[1]).resolve(strict=True) == data_directory,
+               "PostgreSQL PID file names a different data directory")
+
+    actual, incarnation = process_identity(pid)
+    ms.require(Path(sql("SHOW data_directory")).resolve(strict=True) == data_directory,
+               "live SQL server does not use the owned PostgreSQL data directory")
+
+    actual_sha256 = digest(actual)
+    ms.require(process_identity(pid) == (actual, incarnation)
+               and file_identity(pid_file.lstat()) == file_identity(after),
+               "PostgreSQL process identity changed during verification")
+    ms.require(actual == expected_path and actual_sha256 == expected_sha256,
                "running PostgreSQL server identity mismatch")
     print(json.dumps({"event": "postgres_server_identity", "pid": pid, "path": str(actual),
-                      "sha256": expected["sha256"]}), flush=True)
+                      "sha256": actual_sha256, "process_start": list(incarnation)}), flush=True)
 
 
 def process_exists(pid):
@@ -174,28 +266,31 @@ def process_exists(pid):
 
 
 @contextmanager
-def fixture_directory(state, clients=()):
-    root = Path(tempfile.mkdtemp(dir="/private/tmp", prefix="ms151-pg-"))
+def fixture_directory(trace, state, clients=()):
+    root = None
     try:
+        with trace.phase("temporary_directory"):
+            root = Path(tempfile.mkdtemp(dir="/private/tmp", prefix="ms151-pg-"))
         yield str(root)
     finally:
-        pid = state.get("pid")
-        unresolved_clients = []
-        for client in clients:
-            try:
-                stopped = client.poll() is not None
-            except BaseException:
-                stopped = False
-            if not stopped:
-                unresolved_clients.append(getattr(client, "pid", None))
-        if (unresolved_clients or (state.get("trace") and state["trace"].launch_uncertain) or
-                (root / "pg" / "postmaster.pid").exists() or
-                (state.get("attempted") and not state.get("stopped")) or
-                (pid is not None and process_exists(pid))):
-            raise RuntimeError(f"fixture process cleanup uncertain; fixture retained at {root}; "
-                               f"unresolved client pids={unresolved_clients}; "
-                               f"launch uncertain={bool(state.get('trace') and state['trace'].launch_uncertain)}")
-        shutil.rmtree(root)
+        if root is not None:
+            pid = state.get("pid")
+            unresolved_clients = []
+            for client in clients:
+                try:
+                    stopped = client.poll() is not None
+                except BaseException:
+                    stopped = False
+                if not stopped:
+                    unresolved_clients.append(getattr(client, "pid", None))
+            if (unresolved_clients or (state.get("trace") and state["trace"].launch_uncertain) or
+                    (root / "pg" / "postmaster.pid").exists() or
+                    (state.get("attempted") and not state.get("stopped")) or
+                    (pid is not None and process_exists(pid))):
+                raise RuntimeError(f"fixture process cleanup uncertain; fixture retained at {root}; "
+                                   f"unresolved client pids={unresolved_clients}; "
+                                   f"launch uncertain={bool(state.get('trace') and state['trace'].launch_uncertain)}")
+            shutil.rmtree(root)
 
 
 @contextmanager
@@ -265,15 +360,13 @@ def diagnostic(binary, revision, tree_sha256, binary_sha256, output):
             scratch = None
             state = {"trace": trace}
             try:
-                with trace.phase("temporary_directory"):
-                    temporary = fixture_directory(state, trace.clients)
-                with temporary as scratch:
+                with fixture_directory(trace, state, trace.clients) as scratch:
                     try:
                         with postgres_fixture(trace, scratch, state) as (sql, _):
                             sql = guarded_sql(sql, trace)
                             ms.require(postgres_identities() == expected["postgres_executables"],
                                        "PostgreSQL identity changed during fixture initialization")
-                            verify_server_executable(scratch, expected["postgres_executables"]["postgres"])
+                            verify_server_executable(scratch, expected["postgres_executables"]["postgres"], sql)
                             source = ms.seed_and_history(sql, "small", scratch, trace)
                             with trace.phase("postgres_observation"):
                                 snapshot = ms.pg_snapshot(sql, scratch, include_plans=True)
