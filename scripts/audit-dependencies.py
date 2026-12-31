@@ -18,9 +18,9 @@ NPM_LOCK = 'models/g2/package-lock.json'
 NPM_SOURCE_LOCK = 'models/g2/quint-compat-source/package-lock.json'
 NPM_LOCKS = {NPM_LOCK, NPM_SOURCE_LOCK}
 NPM_PACKAGE = '@rockstream/quint-compat'
-NPM_PACKAGE_VERSION = '0.35.1-rockstream.1'
-NPM_ARTIFACT = 'rockstream-quint-compat-0.35.1-rockstream.1.tgz'
-NPM_ARTIFACT_SHA256 = '03050349b50e6fbe6840499ed12f7a39c6d78310bd1e111f243062889746afb1'
+NPM_PACKAGE_VERSION = '0.35.1-rockstream.2'
+NPM_ARTIFACT = 'rockstream-quint-compat-0.35.1-rockstream.2.tgz'
+NPM_ARTIFACT_SHA256 = '1cbcd384c0f282405fa8b21beae981f0be844388f8a008137e37aa818e5bb581'
 NPM_TAR_VERSION = '8.2.3'
 EXCEPTIONS = {
     'Cargo.lock': {

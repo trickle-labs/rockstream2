@@ -4,7 +4,7 @@ index 6c07287..ab0d15c 100644
 +++ b/quint/README.md
 @@ -42,0 +43,5 @@
 +> Rockstream's temporary compatibility build is the local package
-+> `@rockstream/quint-compat@0.35.1-rockstream.1`, distributed only by the
++> `@rockstream/quint-compat@0.35.1-rockstream.2`, distributed only by the
 +> checked-in G2 tarball; it is not published to npm. Installation instructions
 +> below describe the official `@informalsystems/quint` package.
 +
@@ -21,7 +21,7 @@ index dba7a65..99899d1 100644
 +++ b/quint/src/version.ts
 @@ -2 +2 @@
 -export const version = '0.35.1'
-+export const version = '0.35.1-rockstream.1'
++export const version = '0.35.1-rockstream.2'
 diff --git a/quint/test/download.test.ts b/quint/test/download.test.ts
 index 850ba93..fdd8a14 100644
 --- a/quint/test/download.test.ts
