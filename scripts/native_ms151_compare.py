@@ -223,6 +223,20 @@ def verify_cadence(arms, bounds):
         oracle_complete = result.get("seed_oracle_complete_ns")
         require(type(oracle_complete) is int and type(seed_ack) is int,
                 f"comparison {arm} seed oracle completion is missing")
+        seed_evidence = result.get("seed")
+        seed_reads = seed_evidence.get("reads") if isinstance(seed_evidence, dict) else None
+        require(isinstance(seed_reads, list) and seed_reads and isinstance(seed_reads[0], dict),
+                f"comparison {arm} seed display evidence is missing")
+        seed_display_start = seed_reads[0].get("display_start_ns")
+        seed_display_end = seed_reads[0].get("display_end_ns")
+        seed_oracle_start = result.get("seed_oracle_start_ns")
+        require(type(seed_display_start) is int and type(seed_display_end) is int
+                and type(seed_oracle_start) is int
+                and seed_ack <= seed_display_start <= seed_display_end <= seed_oracle_start <= oracle_complete,
+                f"comparison {arm} seed ACK, display or independent oracle timestamps are missing or out of order")
+        seed_deadline_met = seed_display_end - seed_ack <= FIRST_DISPLAY_DEADLINE_NS
+        require(seed_reads[0].get("display_deadline_met") is seed_deadline_met and seed_deadline_met,
+                f"comparison {arm} missed the seed display deadline")
         transactions = result.get("transactions")
         require(isinstance(transactions, list) and len(transactions) == len(TRANSACTIONS)
                 and [item.get("step") for item in transactions if isinstance(item, dict)] == [1, 2, 3, 4],
@@ -844,6 +858,7 @@ def direct_arm(arm_id, cohort, demand, binary, expected_cli_sha256):
                             verify_direct_display(client, 0)
                     wait_until(initial_ack_ns + READ_WINDOW_NS)
                     process_samples["after_seed"] = process_sample(process_run)
+                    seed_oracle_start_ns = time.monotonic_ns()
                     seed_oracle = row_values(sql)
                     verify_hardcoded(seed_oracle, 0, cohort)
                     for sample in initial_reads:
@@ -913,6 +928,7 @@ def direct_arm(arm_id, cohort, demand, binary, expected_cli_sha256):
                         "seed": {"cut": source["cut"], "counts": source["counts"], "reads": initial_reads},
                         "seed_begin_ns": source["begin_ns"],
                         "seed_commit_ack_ns": source["commit_ack_ns"],
+                        "seed_oracle_start_ns": seed_oracle_start_ns,
                         "seed_oracle_complete_ns": seed_oracle_complete_ns,
                         "seed_source_transaction_seconds": (source["commit_ack_ns"] - source["begin_ns"]) / 1e9,
                         "seed_ack_to_cut_resolution_seconds": source["cut_resolution_seconds"],
@@ -1039,6 +1055,7 @@ def native_arm(arm_id, cohort, demand, binary, expected_cli_sha256):
                         initial_reads.append(sample)
                         print(json.dumps({"event": "read", "cut": source["cut"], **sample}), flush=True)
                 wait_until(initial_ack_ns + READ_WINDOW_NS)
+                seed_oracle_start_ns = time.monotonic_ns()
                 seed_state = run.snapshot()
                 q4_check(seed_state, replacement)
                 verify_application_state(sub, seed_state, SEED, "seed")
@@ -1166,6 +1183,7 @@ def native_arm(arm_id, cohort, demand, binary, expected_cli_sha256):
                 "seed": {"cut": source["cut"], "counts": source["counts"], "reads": initial_reads},
                 "seed_begin_ns": source["begin_ns"],
                 "seed_commit_ack_ns": source["commit_ack_ns"],
+                "seed_oracle_start_ns": seed_oracle_start_ns,
                 "seed_oracle_complete_ns": seed_oracle_complete_ns,
                 "seed_source_transaction_seconds": (source["commit_ack_ns"] - source["begin_ns"]) / 1e9,
                 "seed_ack_to_cut_resolution_seconds": source["cut_resolution_seconds"],

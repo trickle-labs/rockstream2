@@ -348,13 +348,32 @@ class Run(base.Run):
             ) as child:
                 if self.case == "ms140":
                     self.worker_pid = child.pid
+
+                def sample_child_poll():
+                    try:
+                        return child.poll(), None
+                    except Exception as error:
+                        return None, error
+
                 if getattr(self, "ms151_observability", False):
+                    poll_state, poll_error = sample_child_poll()
                     record("child_started", mode=mode, pid=child.pid,
-                           poll_state="running" if child.poll() is None else "exited",
-                           returncode=child.poll())
+                           poll_state="unavailable" if poll_error else
+                           "running" if poll_state is None else "exited",
+                           returncode=poll_state,
+                           poll_error_type=type(poll_error).__name__ if poll_error else None)
                 deadline_hit = threading.Event()
                 failure_lock = threading.Lock()
                 first_failure = [None]
+                watchdog_telemetry_failures = []
+
+                def record_watchdog(event, **fields):
+                    try:
+                        record(event, **fields)
+                    except Exception as error:
+                        watchdog_telemetry_failures.append({
+                            "event": event, "error_type": type(error).__name__
+                        })
 
                 def record_failure(phase, error_type, poll_state):
                     with failure_lock:
@@ -364,7 +383,10 @@ class Run(base.Run):
                     record(event, phase=phase, error_type=error_type, poll_state=poll_state)
 
                 def kill_group(reason):
-                    poll_before = child.poll()
+                    if getattr(self, "ms151_observability", False):
+                        poll_before, poll_before_error = sample_child_poll()
+                    else:
+                        poll_before, poll_before_error = child.poll(), None
                     outcome = "not_attempted"
                     try:
                         os.killpg(child.pid, signal.SIGKILL)
@@ -385,26 +407,50 @@ class Run(base.Run):
                         raise
                     finally:
                         if getattr(self, "ms151_observability", False):
-                            record("signal_attempt", phase=reason, signal="SIGKILL", pid=child.pid,
-                                   poll_before=poll_before, outcome=outcome, poll_after=child.poll())
+                            poll_after, poll_after_error = sample_child_poll()
+                            fields = {"phase": reason, "signal": "SIGKILL", "pid": child.pid,
+                                      "poll_before": poll_before, "poll_before_error_type":
+                                      type(poll_before_error).__name__ if poll_before_error else None,
+                                      "poll_before_state": "unavailable" if poll_before_error else
+                                      "running" if poll_before is None else "exited",
+                                      "outcome": outcome, "poll_after": poll_after,
+                                      "poll_after_error_type": type(poll_after_error).__name__
+                                      if poll_after_error else None,
+                                      "poll_after_state": "unavailable" if poll_after_error else
+                                      "running" if poll_after is None else "exited"}
+                            if reason == "watchdog":
+                                record_watchdog("signal_attempt", **fields)
+                            else:
+                                record("signal_attempt", **fields)
                     return outcome
 
                 def expire_group():
                     deadline_hit.set()
                     if getattr(self, "ms151_observability", False):
-                        poll_state = child.poll()
-                        record("watchdog_expired", mode=mode, pid=child.pid,
-                               poll_state="running" if poll_state is None else "exited",
-                               returncode=poll_state,
-                               deadline_ns=int(self.deadline * 1_000_000_000))
-                        record_failure("watchdog", "TimeoutError",
-                                       "running" if poll_state is None else poll_state)
+                        poll_state, poll_error = sample_child_poll()
+                        record_watchdog("watchdog_expired", mode=mode, pid=child.pid,
+                                        poll_state="unavailable" if poll_error else
+                                        "running" if poll_state is None else "exited",
+                                        returncode=poll_state,
+                                        poll_error_type=type(poll_error).__name__ if poll_error else None,
+                                        deadline_ns=int(self.deadline * 1_000_000_000))
+                        try:
+                            record_failure("watchdog", "TimeoutError",
+                                           "unavailable" if poll_error else
+                                           "running" if poll_state is None else poll_state)
+                        except Exception as error:
+                            watchdog_telemetry_failures.append({
+                                "event": "watchdog_failure", "error_type": type(error).__name__
+                            })
                     try:
                         kill_group("watchdog")
                     except BaseException as error:
                         if getattr(self, "ms151_observability", False):
-                            record("cleanup_failure", phase="watchdog_signal",
-                                   error_type=type(error).__name__)
+                            record_watchdog("cleanup_failure", phase="watchdog_signal",
+                                            error_type=type(error).__name__)
+                    if getattr(self, "ms151_observability", False) and watchdog_telemetry_failures:
+                        record_watchdog("watchdog_telemetry_failure",
+                                        failures=list(watchdog_telemetry_failures))
 
                 timer = threading.Timer(max(0, self.deadline - time.monotonic()), expire_group)
                 timer.daemon = True

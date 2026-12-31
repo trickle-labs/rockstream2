@@ -131,8 +131,13 @@ class Ms151ComparisonTests(unittest.TestCase):
     @staticmethod
     def cadence_arm(arm, offsets=(0, 0, 0, 0), ack=1_000_000_000):
         from native_ms151_compare import TX_SPACING_NS
-        result = {"arm": arm, "seed_commit_ack_ns": ack, "seed_oracle_complete_ns": ack + 1,
-                  "transactions": []}
+        result = {
+            "arm": arm, "seed_commit_ack_ns": ack,
+            "seed": {"reads": [{"display_start_ns": ack + 1, "display_end_ns": ack + 2,
+                                  "display_deadline_met": True}]},
+            "seed_oracle_start_ns": ack + 3, "seed_oracle_complete_ns": ack + 4,
+            "transactions": [],
+        }
         previous_offer = None
         for step, offset in enumerate(offsets, start=1):
             target = ack + step * TX_SPACING_NS
@@ -200,6 +205,10 @@ class Ms151ComparisonTests(unittest.TestCase):
 
     def test_missing_duplicate_offers_deadline_overrun_and_oracle_order_fail(self):
         arms = [self.cadence_arm("A"), self.cadence_arm("B")]
+        arms[0]["seed_oracle_complete_ns"] = arms[0]["seed_commit_ack_ns"] - 1
+        with self.assertRaisesRegex(AssertionError, "seed ACK, display or independent oracle"):
+            verify_cadence(arms, TEST_BOUNDS)
+        arms = [self.cadence_arm("A"), self.cadence_arm("B")]
         arms[0]["transactions"].pop()
         with self.assertRaisesRegex(AssertionError, "incomplete or duplicated"):
             verify_cadence(arms, TEST_BOUNDS)
@@ -262,7 +271,7 @@ class Ms151ComparisonTests(unittest.TestCase):
     def test_cleanup_signal_and_watchdog_events_retain_outcomes_without_cause_inference(self):
         usage = SimpleNamespace(ru_maxrss=1024, ru_utime=0.0, ru_stime=0.0)
         with tempfile.TemporaryDirectory() as scratch:
-            run, child = self.mock_ms151_worker(scratch, [None] * 5 + [-9] * 8)
+            run, child = self.mock_ms151_worker(scratch, [None] * 4 + [-9] * 8)
             with patch.object(replacement_harness.subprocess, "Popen") as popen, \
                  patch.object(replacement_harness, "record") as record, \
                  patch.object(replacement_harness.os, "killpg") as killpg, \
@@ -312,6 +321,50 @@ class Ms151ComparisonTests(unittest.TestCase):
                                                ("subsequent_failure", "worker")])
             self.assertLess([call.args[0] for call in record.call_args_list].index("first_failure"),
                             [call.args[0] for call in record.call_args_list].index("signal_attempt"))
+
+        with tempfile.TemporaryDirectory() as scratch:
+            run, child = self.mock_ms151_worker(scratch, [None] * 5 + [-9] * 8)
+            def fail_watchdog_event(event, **_fields):
+                if event == "watchdog_expired":
+                    raise OSError("trace write failed")
+
+            with patch.object(replacement_harness.subprocess, "Popen") as popen, \
+                 patch.object(replacement_harness.threading, "Timer", ImmediateTimer), \
+                 patch.object(replacement_harness, "record", side_effect=fail_watchdog_event) as record, \
+                 patch.object(replacement_harness.os, "killpg") as killpg, \
+                 patch.object(replacement_harness.resource, "getrusage", return_value=usage):
+                popen.return_value.__enter__.return_value = child
+                with self.assertRaisesRegex(RuntimeError, "readiness failed"):
+                    with run.worker("init"):
+                        raise RuntimeError("readiness failed")
+            killpg.assert_called_once()
+            watchdog_signal = next(call.kwargs for call in record.call_args_list
+                                   if call.args[0] == "signal_attempt")
+            self.assertEqual(watchdog_signal["phase"], "watchdog")
+            telemetry_failure = next(call.kwargs for call in record.call_args_list
+                                     if call.args[0] == "watchdog_telemetry_failure")
+            self.assertEqual(telemetry_failure["failures"],
+                             [{"event": "watchdog_expired", "error_type": "OSError"}])
+
+        with tempfile.TemporaryDirectory() as scratch:
+            run, child = self.mock_ms151_worker(scratch, [None, OSError("poll failed"), None, None] + [-9] * 20)
+            with patch.object(replacement_harness.subprocess, "Popen") as popen, \
+                 patch.object(replacement_harness.threading, "Timer", ImmediateTimer), \
+                 patch.object(replacement_harness, "record") as record, \
+                 patch.object(replacement_harness.os, "killpg") as killpg, \
+                 patch.object(replacement_harness.resource, "getrusage", return_value=usage):
+                popen.return_value.__enter__.return_value = child
+                with self.assertRaisesRegex(RuntimeError, "readiness failed"):
+                    with run.worker("init"):
+                        raise RuntimeError("readiness failed")
+            killpg.assert_called_once()
+            watchdog_event = next(call.kwargs for call in record.call_args_list
+                                  if call.args[0] == "watchdog_expired")
+            self.assertEqual((watchdog_event["poll_state"], watchdog_event["poll_error_type"]),
+                             ("unavailable", "OSError"))
+            watchdog_signal = next(call.kwargs for call in record.call_args_list
+                                   if call.args[0] == "signal_attempt")
+            self.assertEqual(watchdog_signal["phase"], "watchdog")
 
         with tempfile.TemporaryDirectory() as scratch:
             run, child = self.mock_ms151_worker(scratch, [None] * 8 + [-9] * 8)
@@ -457,7 +510,6 @@ class Ms151ComparisonTests(unittest.TestCase):
                                         for item in cadence["transactions"]]
             result = {**cadence, "correct_transactions": 4, "completed_reads": 5,
                       "logical_changes": 5, "slot_count": 0, "cleanup_seconds": 0.1,
-                      "seed": {"reads": [{"display_deadline_met": True}]},
                       "process_samples": {"ready": {"worker": worker,
                                                       "postgres_processes": [{"pid": 456}]}},
                       "silo": None}
