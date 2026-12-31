@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import resource
 import signal
 import shutil
@@ -18,7 +19,7 @@ import time
 sys.dont_write_bytecode = True
 
 from benchmark_native_overlap import RESULTS, expected_snapshot, source_commit
-from native_lifecycle_fixture import DEFAULT_DAEMON, PG_SETTINGS, fixture, ids, local_endpoint, lock_fixture, replacement
+from native_lifecycle_fixture import DEFAULT_DAEMON, PG_SETTINGS, docker, fixture, ids, local_endpoint, lock_fixture, replacement
 from native_ms140_faults import Subscription
 from native_ms147_diagnostic import estimate_canonical_source_bytes, seed_unmatched_customers_sql
 from native_ms149_dashboard import CLEANUP_SQL, Dashboard, SEED, TRANSACTIONS, q4_check, verify_application_state, wire_totals
@@ -89,6 +90,22 @@ def require(condition, message):
 def assert_rows(actual, expected, label):
     if actual != expected:
         raise AssertionError(f"{label}: complete result differs from independent expected rows")
+
+
+def verify_cli_identity(binary, expected_sha256):
+    require(re.fullmatch(r"[0-9a-f]{64}", expected_sha256 or "") is not None,
+            "invalid reviewed CLI SHA-256")
+    actual_sha256 = hashlib.sha256(binary.read_bytes()).hexdigest()
+    require(actual_sha256 == expected_sha256, "CLI binary differs from reviewed build record")
+
+
+def offer_timing_fields(step, seed_commit_ack_ns, adjusted_target_ns, offer_ns):
+    original_grid_target_ns = seed_commit_ack_ns + step * TX_SPACING_NS
+    return {
+        "offer_original_grid_target_ns": original_grid_target_ns,
+        "offer_original_grid_offset_ns": offer_ns - original_grid_target_ns,
+        "offer_lateness_ns": max(0, offer_ns - adjusted_target_ns),
+    }
 
 
 def self_check():
@@ -258,6 +275,8 @@ def pg_snapshot(sql, root, include_plans=False):
     io = json.loads(sql("SELECT coalesce(json_agg(to_jsonb(s) ORDER BY backend_type,object,context),'[]') FROM pg_stat_io AS s"))
     plans = ([sql("EXPLAIN (COSTS TRUE, FORMAT TEXT) " + query).splitlines() for query in RESULTS]
              if include_plans else None)
+    indexes = (json.loads(sql("SELECT coalesce(json_agg(json_build_object('schema',schemaname,'table',tablename,'name',indexname,'definition',indexdef) ORDER BY schemaname,tablename,indexname),'[]') FROM pg_indexes WHERE schemaname NOT IN ('pg_catalog','information_schema')"))
+               if include_plans else None)
     files = [path for path in (Path(root) / "pg").rglob("*") if path.is_file()]
     wal_files = [path for path in (Path(root) / "pg" / "pg_wal").rglob("*") if path.is_file()]
     data_bytes = sum(path.stat().st_size for path in files)
@@ -276,6 +295,7 @@ def pg_snapshot(sql, root, include_plans=False):
         "wal": wal,
         "database": database,
         "io": io,
+        "indexes": indexes,
         "database_bytes": int(sql("SELECT pg_database_size(current_database())")),
         "pg_data_bytes": data_bytes,
         "pg_wal_bytes": wal_bytes,
@@ -531,7 +551,8 @@ def read_window(demand, ack_ns, dashboard, client, position):
     return samples
 
 
-def direct_arm(arm_id, cohort, demand, binary):
+def direct_arm(arm_id, cohort, demand, binary, expected_cli_sha256):
+    verify_cli_identity(binary, expected_cli_sha256)
     started = time.monotonic_ns()
     with lock_fixture(), local_endpoint(expected_daemon=DEFAULT_DAEMON):
         if ids("container") or ids("network"):
@@ -599,7 +620,8 @@ def direct_arm(arm_id, cohort, demand, binary):
                     offer_origin = initial_ack_ns + TX_SPACING_NS
                     previous_offer_ns = None
                     for step, (_label, statement, _keys, expected) in enumerate(TRANSACTIONS, start=1):
-                        target_offer = offer_origin + (step - 1) * TX_SPACING_NS
+                        original_grid_target = offer_origin + (step - 1) * TX_SPACING_NS
+                        target_offer = original_grid_target
                         if previous_offer_ns is not None:
                             target_offer = max(target_offer, previous_offer_ns + TX_SPACING_NS)
                         wait_until(target_offer)
@@ -620,7 +642,7 @@ def direct_arm(arm_id, cohort, demand, binary):
                         tx.append({
                             "step": step, "cut": cut, "xid": xid,
                             "offer_target_ns": target_offer, "offer_ns": offer_ns,
-                            "offer_lateness_ns": max(0, offer_ns - target_offer),
+                            **offer_timing_fields(step, initial_ack_ns, target_offer, offer_ns),
                             "source_offer_to_begin_seconds": (begin_ns - offer_ns) / 1e9,
                             "source_transaction_seconds": (commit_ack_ns - begin_ns) / 1e9,
                             "source_ack_to_cut_resolution_seconds": (cut_resolved_ns - commit_ack_ns) / 1e9,
@@ -642,7 +664,8 @@ def direct_arm(arm_id, cohort, demand, binary):
                     client_close_seconds = (time.monotonic_ns() - client_close_start) / 1e9
                     measurements = {
                         "arm": "A", "arm_id": arm_id, "cohort": cohort, "read_demand": demand,
-                        "fixture_setup_seconds": (setup_done - started) / 1e9,
+                        "postgres_fixture_seed_setup_seconds": (setup_done - started) / 1e9,
+                        "postgres_setup_snapshot_seconds": (launch_ns - setup_done) / 1e9,
                         "launch_to_first_correct_display_seconds": (first_display_ns - launch_ns) / 1e9,
                         "seed_commit_to_first_display_seconds": (first_display_ns - initial_ack_ns) / 1e9,
                         "seed": {"cut": source["cut"], "counts": source["counts"], "reads": initial_reads},
@@ -677,10 +700,11 @@ def direct_arm(arm_id, cohort, demand, binary):
                     client.close()
 
 
-def native_arm(arm_id, cohort, demand, binary):
+def native_arm(arm_id, cohort, demand, binary, expected_cli_sha256):
+    verify_cli_identity(binary, expected_cli_sha256)
     fixture_start = time.monotonic_ns()
     timed_fixture = TimedContext(fixture(*replacement.source_pin(ROOT), binary=binary,
-                                         binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
+                                         binary_sha256=expected_cli_sha256,
                                          count=5, case="ms140", profile="ms148-extended",
                                          expected_daemon=DEFAULT_DAEMON))
     with timed_fixture as (run, _base, _replacement):
@@ -758,7 +782,8 @@ def native_arm(arm_id, cohort, demand, binary):
                 previous_offer_ns = None
                 prior = seed_state
                 for step, (_label, statement, keys, expected) in enumerate(TRANSACTIONS, start=1):
-                    target_offer = offer_origin + (step - 1) * TX_SPACING_NS
+                    original_grid_target = offer_origin + (step - 1) * TX_SPACING_NS
+                    target_offer = original_grid_target
                     if previous_offer_ns is not None:
                         target_offer = max(target_offer, previous_offer_ns + TX_SPACING_NS)
                     wait_until(target_offer)
@@ -816,7 +841,7 @@ def native_arm(arm_id, cohort, demand, binary):
                     tx.append({
                         "step": step, "cut": cut, "xid": xid,
                         "offer_target_ns": target_offer, "offer_ns": offer_ns,
-                        "offer_lateness_ns": max(0, offer_ns - target_offer),
+                        **offer_timing_fields(step, initial_ack_ns, target_offer, offer_ns),
                         "source_offer_to_begin_seconds": (begin_ns - offer_ns) / 1e9,
                         "source_transaction_seconds": (commit_ack_ns - begin_ns) / 1e9,
                         "source_ack_to_cut_resolution_seconds": (cut_resolved_ns - commit_ack_ns) / 1e9,
@@ -848,7 +873,7 @@ def native_arm(arm_id, cohort, demand, binary):
             process_samples["after_drain"] = process_sample(run)
             measurements = {
                 "arm": "B", "arm_id": arm_id, "cohort": cohort, "read_demand": demand,
-                "fixture_setup_seconds": (launch_ns - fixture_start) / 1e9,
+                "postgres_silo_native_prelaunch_setup_seconds": (launch_ns - fixture_start) / 1e9,
                 "launch_to_first_correct_display_seconds": (first_display_ns - launch_ns) / 1e9,
                 "seed_commit_to_first_display_seconds": (first_display_ns - initial_ack_ns) / 1e9,
                 "seed": {"cut": source["cut"], "counts": source["counts"], "reads": initial_reads},
@@ -932,20 +957,79 @@ def fairness_control(control_id, binary):
                 return report
 
 
-def campaign_manifest(binary, negative_controls):
+def campaign_manifest(binary, negative_controls, output, pilot_only, expected_cli_sha256=None):
     revision, tree = replacement.source_pin(ROOT)
+    require(re.fullmatch(r"[0-9a-f]{40}", revision) is not None, "invalid source revision")
+    require(re.fullmatch(r"[0-9a-f]{64}", tree) is not None, "invalid source tree digest")
+    status = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"], cwd=ROOT,
+                            check=True, capture_output=True, text=True, timeout=10).stdout
+    require(not status, "source checkout must be clean")
+    binary = binary.resolve(strict=True)
+    require(binary == ROOT / "target" / "debug" / "rockstream", "CLI must be the reviewed debug build")
+    require(binary.is_file() and os.access(binary, os.X_OK), "CLI binary unavailable")
+    binary_sha256 = hashlib.sha256(binary.read_bytes()).hexdigest()
+    if pilot_only:
+        require(re.fullmatch(r"[0-9a-f]{64}", expected_cli_sha256 or "") is not None,
+                "pilot-only mode requires the reviewed CLI SHA-256")
+        require(binary_sha256 == expected_cli_sha256, "CLI binary differs from the reviewed build record")
+    import native_ms151_diagnostic as diagnostic
+    postgres = diagnostic.postgres_identities()
+    supervisor_path, supervisor_start = diagnostic.process_identity(os.getpid())
+    with local_endpoint(expected_daemon=DEFAULT_DAEMON):
+        daemon = docker("info", "--format", "{{.ID}} {{.OperatingSystem}} {{.ServerVersion}}")
+    require(daemon == DEFAULT_DAEMON, "Docker daemon identity changed")
+    rustup = subprocess.run(["rustup", "--version"], cwd=ROOT, check=True,
+                            capture_output=True, text=True, timeout=10).stdout.strip()
+    rustc = subprocess.run(["rustup", "run", "1.100.1", "rustc", "--version", "--verbose"], cwd=ROOT, check=True,
+                           capture_output=True, text=True, timeout=10).stdout.strip()
+    cargo = subprocess.run(["rustup", "run", "1.100.1", "cargo", "--version", "--verbose"], cwd=ROOT, check=True,
+                           capture_output=True, text=True, timeout=10).stdout.strip()
+    require("release: 1.100.1" in rustc, "pinned Rust 1.100.1 toolchain required")
+    require(re.search(r"^cargo 1\.100\.1(?:\s|$)", cargo, re.MULTILINE) is not None,
+            "pinned Cargo 1.100.1 required")
+    output_info = output.stat()
+    require(output_info.st_uid == os.getuid() and output_info.st_mode & 0o777 == 0o700,
+            "output directory must be private and owned by this user")
+    require(re.fullmatch(r".*@sha256:[0-9a-f]{64}", replacement.SILO_IMAGE) is not None,
+            "Silo image must be pinned by digest")
+    clock = time.get_clock_info("monotonic")
     return {
         "protocol": "MS-151 frozen 2026-12-29",
+        "execution_scope": "one gated small A/B pilot pair only" if pilot_only else "full frozen campaign",
         "source_revision": revision,
         "source_tree_sha256": tree,
-        "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+        "cli": {"path": str(binary), "sha256": binary_sha256,
+                "reviewed_sha256": expected_cli_sha256,
+                "build_provenance": {"command": "rustup run 1.100.1 cargo build --package rock-cli --locked --offline --features test-publication-gate",
+                                     "toolchain_file_sha256": hashlib.sha256((ROOT / "rust-toolchain.toml").read_bytes()).hexdigest(),
+                                     "cargo_lock_sha256": hashlib.sha256((ROOT / "Cargo.lock").read_bytes()).hexdigest(),
+                                     "rustup": rustup, "rustc": rustc, "cargo": cargo,
+                                     "note": "reviewed build record is required; the binary digest alone does not attest its build inputs"}},
         "host": {"system": platform.platform(), "machine": platform.machine(),
-                 "python": sys.version, "postgres_client": subprocess.check_output(["psql", "--version"], text=True).strip()},
-        "postgres_server_version_num": "180007",
-        "postgres_settings_sha256": PG_SETTINGS,
+                 "python": sys.version, "locale": os.environ.get("LC_ALL") or os.environ.get("LANG"),
+                 "timezone": list(time.tzname),
+                 "clock": {"name": "monotonic", "implementation": clock.implementation,
+                           "resolution_seconds": clock.resolution, "monotonic": clock.monotonic,
+                           "adjustable": clock.adjustable},
+                 "cpu_count": os.cpu_count(), "load_average": list(os.getloadavg()),
+                 "private_tmp_free_bytes": shutil.disk_usage("/private/tmp").free},
+        "supervisor_process_identity": {"path": str(supervisor_path), "start_time": list(supervisor_start)},
+        "postgres": {"executables": postgres, "server_version_num_expected": "180007",
+                     "settings_sha256": PG_SETTINGS,
+                     "server_identity_settings_indexes_and_query_plans": "captured in each arm's setup fixture snapshot"},
         "slatedb_version": "0.18.1",
         "silo_image": replacement.SILO_IMAGE,
-        "docker_daemon": DEFAULT_DAEMON,
+        "docker_daemon": {"identity": daemon, "verified": True},
+        "fixture_custody": {"owner_uid": output_info.st_uid, "output_directory": str(output),
+                            "output_mode": oct(output_info.st_mode & 0o777),
+                            "fixture_lock": "/private/tmp/ms110-single-runner.lock",
+                            "docker_label": "rockstream.ms110.fixture",
+                            "owned_resource_ids": "recorded by each arm; cleanup and drain gates remain mandatory"},
+        "host_resource_limits": {name: list(resource.getrlimit(getattr(resource, name)))
+                                 for name in ("RLIMIT_FSIZE", "RLIMIT_NOFILE", "RLIMIT_CPU", "RLIMIT_AS")},
+        "process_attribution": "per-arm PostgreSQL process tree, worker samples and Silo cgroup counters; missing samples fail the pilot gate",
+        "cache": {"procedure": "fresh isolated fixture; no cache flush", "os_cache_state": "unknown",
+                  "postgres_cache_state": "unknown unless directly observed"},
         "source_cohorts": {"small_images": 2, "large_extra_customers": EXTRA_CUSTOMERS,
                             "large_seed_images": 2 + EXTRA_CUSTOMERS, "large_peak_images": 3 + EXTRA_CUSTOMERS},
         "read_demands": [1, 8],
@@ -957,7 +1041,7 @@ def campaign_manifest(binary, negative_controls):
                              "queries": list(RESULTS)},
         "transactions": [statement for _label, statement, _keys, _expected in TRANSACTIONS],
         "query_definitions": list(RESULTS),
-        "query_plans": "retained in each PostgreSQL fixture snapshot",
+        "query_plans": "retained in each PostgreSQL fixture snapshot; pilot gate requires matching A/B setup plans and expected index identities",
         "commit_clock": "host monotonic time when psql receives its post-COMMIT marker; post-ACK cut lookup delay is recorded separately",
         "schedule": {"reads_at_ack_seconds": [0, 2.00, 2.15, 2.30, 2.45, 2.60, 2.75, 2.90],
                      "one_read_window_seconds": 3, "transaction_offer_spacing_seconds": 4,
@@ -1000,11 +1084,35 @@ def run_attempt(output, attempt_id, function, *args):
                     "error": str(error)[:512], "raw_file": path.name}
 
 
+def verify_original_grid(arms):
+    require(len(arms) == 2, "fixed-cadence comparison requires both arms")
+    by_arm = {result["arm"]: result for result in arms}
+    require(set(by_arm) == {"A", "B"}, "fixed-cadence comparison is missing an arm")
+    for arm, result in by_arm.items():
+        transactions = result.get("transactions")
+        require(isinstance(transactions, list) and len(transactions) == 4
+                and all(isinstance(item, dict) for item in transactions)
+                and [item.get("step") for item in transactions] == [1, 2, 3, 4],
+                f"comparison {arm} transaction offer schedule is incomplete")
+        for transaction in transactions:
+            offset_ns = transaction.get("offer_original_grid_offset_ns")
+            require(type(offset_ns) is int,
+                    f"comparison {arm} step {transaction['step']} original-grid offset is missing")
+            require(offset_ns == 0,
+                    f"comparison {arm} step {transaction['step']} missed the original four-second grid; "
+                    f"offset_ns={offset_ns}; fixed-cadence comparison is inconclusive")
+    return {"passed": True}
+
+
 def verify_pilot(pilot):
     require(len(pilot) == 2 and all(item["status"] == "complete" for item in pilot),
             "pilot pair is incomplete")
     arms = {item["result"]["arm"]: item["result"] for item in pilot}
     require(set(arms) == {"A", "B"}, "pilot pair is missing an arm")
+    verify_original_grid(list(arms.values()))
+    expected_indexes = {("public", "customers", "customers_pkey"),
+                        ("public", "orders", "orders_pkey")}
+    setup_snapshots = {}
     for arm, result in arms.items():
         require(result["correct_transactions"] == 4 and result["completed_reads"] == 5,
                 f"pilot {arm} did not complete the exact one-read history")
@@ -1012,10 +1120,40 @@ def verify_pilot(pilot):
                 f"pilot {arm} left incorrect changes or an active logical slot")
         require(result["cleanup_seconds"] > 0, f"pilot {arm} cleanup was not measured")
         require(result["process_samples"], f"pilot {arm} has no process attribution samples")
-        for sample in result["process_samples"].values():
+        if arm == "B":
+            require("after_drain" in result["process_samples"],
+                    "pilot B post-drain attribution sample is missing")
+        worker_pids = set()
+        for sample_name, sample in result["process_samples"].items():
             require(isinstance(sample.get("postgres_processes"), list)
                     and sample["postgres_processes"],
                     f"pilot {arm} PostgreSQL process attribution is missing")
+            worker = sample.get("worker")
+            if arm == "B" and sample_name == "after_drain":
+                require(worker is None, "pilot B worker remained attributed after normal drain")
+                continue
+            require(isinstance(worker, dict) and type(worker.get("pid")) is int and worker["pid"] > 0
+                    and isinstance(worker.get("cpu_time"), str)
+                    and type(worker.get("rss_kib")) is int and worker["rss_kib"] >= 0,
+                    f"pilot {arm} worker process attribution is missing or invalid")
+            worker_pids.add(worker["pid"])
+        require(len(worker_pids) == 1, f"pilot {arm} worker process identity changed during measurement")
+        snapshot_key = "setup_postgres" if arm == "A" else "postgres_start"
+        snapshot = result.get(snapshot_key)
+        require(isinstance(snapshot, dict), f"pilot {arm} PostgreSQL setup snapshot is missing")
+        indexes = snapshot.get("indexes")
+        require(isinstance(indexes, list)
+                and all(isinstance(index, dict) for index in indexes),
+                f"pilot {arm} PostgreSQL setup indexes are missing")
+        index_ids = {(index.get("schema"), index.get("table"), index.get("name")) for index in indexes}
+        require(index_ids == expected_indexes,
+                f"pilot {arm} PostgreSQL setup index identities differ from the frozen fixture")
+        plans = snapshot.get("plans")
+        require(isinstance(plans, list) and len(plans) == len(RESULTS)
+                and all(isinstance(plan, list) and plan and all(isinstance(line, str) for line in plan)
+                        for plan in plans),
+                f"pilot {arm} PostgreSQL setup query plans are missing")
+        setup_snapshots[arm] = snapshot
         if arm == "B":
             require(result["silo"]["wire_totals"] is not None
                     and result["silo"]["wire_totals"]["requests"] > 0
@@ -1026,32 +1164,52 @@ def verify_pilot(pilot):
                     "pilot B has a failed Silo request")
             require(all(sample.get("silo_cgroup") for sample in result["process_samples"].values()),
                     "pilot B Silo cgroup attribution is incomplete")
+    require(setup_snapshots["A"]["indexes"] == setup_snapshots["B"]["indexes"],
+            "pilot PostgreSQL index definitions differ between arms")
+    require(setup_snapshots["A"]["plans"] == setup_snapshots["B"]["plans"],
+            "pilot PostgreSQL query plans differ between arms")
     return {"passed": True, "arms": ["A", "B"], "correct_transactions_per_arm": 4,
             "display_reads_per_arm": 5, "postgres_process_samples": "present",
+            "worker_process_identity": "present and stable during active samples; absent after B drain",
+            "postgres_setup_indexes_and_plans": "frozen identities verified; A/B definitions and plans match",
             "silo_cgroup_and_wire_samples": "present", "cleanup": "completed"}
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--output", type=Path, required=True,
                         help="new directory outside the checkout; raw attempts are never overwritten")
-    args = parser.parse_args()
-    binary = args.binary.resolve(strict=True)
+    parser.add_argument("--pilot-only", action="store_true",
+                        help="stop after the single gated small-fixture A/B pilot pair")
+    parser.add_argument("--expected-cli-sha256",
+                        help="reviewed CLI SHA-256 from the pinned build record; required for pilot-only mode")
+    args = parser.parse_args(argv)
     output = args.output.resolve()
     if output == ROOT or ROOT in output.parents:
         raise ValueError("live output must be outside the checkout so source pins stay frozen")
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     signal.signal(signal.SIGALRM, BASE.timeout)
-    negative_controls = self_check()
-    manifest = campaign_manifest(binary, negative_controls)
-    (output / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    results = {"manifest": manifest, "pilot": None, "pairs": [], "fairness_controls": [], "status": "incomplete"}
+    results = {"manifest": None, "pilot": None, "pairs": [], "fairness_controls": [], "status": "incomplete"}
+    try:
+        negative_controls = self_check()
+        binary = args.binary.resolve(strict=True)
+        manifest = campaign_manifest(binary, negative_controls, output, args.pilot_only,
+                                     args.expected_cli_sha256)
+        results["manifest"] = manifest
+        (output / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    except BaseException as error:
+        results.update(status="preflight_failed", preflight_error={"type": type(error).__name__,
+                                                                   "error": str(error)[:512]})
+        (output / "campaign.json").write_text(json.dumps(results, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        print(json.dumps({"event": "campaign_end", "status": results["status"], "output": str(output)}, sort_keys=True))
+        return 1
     print(json.dumps({"event": "manifest", "path": str(output / "manifest.json"), **manifest}, sort_keys=True))
     pilot = []
     for arm in ("A", "B"):
         fn = direct_arm if arm == "A" else native_arm
-        pilot.append(run_attempt(output, f"pilot-small-1-{arm}", fn, f"pilot-small-1-{arm}", "small", 1, binary))
+        pilot.append(run_attempt(output, f"pilot-small-1-{arm}", fn, f"pilot-small-1-{arm}", "small", 1,
+                                 binary, manifest["cli"]["sha256"]))
         if pilot[-1]["status"] != "complete":
             results["pilot"] = pilot
             results["status"] = "pilot_failed"
@@ -1065,6 +1223,12 @@ def main():
                                       "error": str(error)[:512]}
             results["status"] = "pilot_measurement_failed"
         else:
+            if args.pilot_only:
+                results["status"] = "pilot_only_passed"
+                (output / "campaign.json").write_text(json.dumps(results, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                print(json.dumps({"event": "campaign_end", "status": results["status"],
+                                  "pairs": 0, "fairness_controls": 0, "output": str(output)}, sort_keys=True))
+                return 0
             results["status"] = "pilot_passed"
             for cohort in ("small", "large"):
                 for demand in (1, 8):
@@ -1075,7 +1239,8 @@ def main():
                         for arm in order:
                             fn = direct_arm if arm == "A" else native_arm
                             arms.append(run_attempt(output, f"{pair_id}-{arm}", fn,
-                                                    f"{pair_id}-{arm}", cohort, demand, binary))
+                                                    f"{pair_id}-{arm}", cohort, demand, binary,
+                                                    manifest["cli"]["sha256"]))
                             if arms[-1]["status"] != "complete":
                                 break
                         pair = {"pair_id": pair_id, "cohort": cohort, "read_demand": demand,
@@ -1084,9 +1249,16 @@ def main():
                         if any(item["status"] != "complete" for item in arms):
                             results["status"] = "primary_incomplete"
                             break
-                    if results["status"] == "primary_incomplete":
+                        try:
+                            pair["cadence_gate"] = verify_original_grid([item["result"] for item in arms])
+                        except Exception as error:
+                            pair["cadence_gate"] = {"passed": False, "error_type": type(error).__name__,
+                                                     "error": str(error)[:512]}
+                            results["status"] = "primary_inconclusive"
+                            break
+                    if results["status"] in ("primary_incomplete", "primary_inconclusive"):
                         break
-                if results["status"] == "primary_incomplete":
+                if results["status"] in ("primary_incomplete", "primary_inconclusive"):
                     break
             if results["status"] == "pilot_passed" and len(results["pairs"]) == 12:
                 for repetition in range(1, 4):
@@ -1102,7 +1274,7 @@ def main():
     print(json.dumps({"event": "campaign_end", "status": results["status"],
                       "pairs": len(results["pairs"]), "fairness_controls": len(results["fairness_controls"]),
                       "output": str(output)}, sort_keys=True))
-    return 0 if results["status"] == "complete" else 1
+    return 0 if results["status"] in ("complete", "pilot_only_passed") else 1
 
 
 if __name__ == "__main__":
