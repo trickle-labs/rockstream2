@@ -8,8 +8,8 @@ repo=$(CDPATH= cd -- "$models/../.." && pwd)
 QUINT_HOME=${QUINT_HOME:-${XDG_CACHE_HOME:-${HOME:?}/.cache}/rockstream/quint}
 export QUINT_HOME
 APALACHE_VERSION=0.63.0 "$repo/scripts/ensure-apalache-cache.sh"
-test "$("$quint" --version)" = "0.35.1-rockstream.1" || {
-    echo "expected Quint 0.35.1-rockstream.1" >&2
+test "$("$quint" --version)" = "0.35.1-rockstream.2" || {
+    echo "expected Quint 0.35.1-rockstream.2" >&2
     exit 1
 }
 work=$(mktemp -d)
