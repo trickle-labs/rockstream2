@@ -24,6 +24,7 @@ from native_ms151_compare import (
     verify_pilot,
     verify_direct_display,
     verify_hardcoded,
+    native_arm,
     main,
     campaign_manifest,
     pg_snapshot,
@@ -88,6 +89,8 @@ class Ms151ComparisonTests(unittest.TestCase):
                         "plans": [list(plan) for plan in plans]}
             result = {"arm": name, "correct_transactions": 4, "completed_reads": 5,
                       "logical_changes": 5, "slot_count": 0, "cleanup_seconds": 0.1,
+                      "transactions": [{"step": step, "offer_original_grid_offset_ns": 0}
+                                      for step in range(1, 5)],
                       "process_samples": {"ready": {"worker": worker,
                                                       "postgres_processes": [{"pid": 456}]}},
                       "silo": None}
@@ -101,6 +104,12 @@ class Ms151ComparisonTests(unittest.TestCase):
                     "worker": None, "postgres_processes": [{"pid": 456}], "silo_cgroup": "cpu 2"}
             return {"status": "complete", "result": result}
         return [arm("A"), arm("B")]
+
+    def test_pilot_gate_rejects_original_grid_drift_before_expansion(self):
+        pilot = self.complete_pilot()
+        pilot[0]["result"]["transactions"][2]["offer_original_grid_offset_ns"] = 1
+        with self.assertRaisesRegex(AssertionError, "fixed-cadence comparison is inconclusive"):
+            verify_pilot(pilot)
 
     def test_pilot_gate_requires_stable_worker_identity_and_matching_setup_plans(self):
         pilot = self.complete_pilot()
@@ -128,6 +137,17 @@ class Ms151ComparisonTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "index identities"):
             verify_pilot(changed_indexes)
 
+    def test_native_arm_rechecks_the_reviewed_cli_digest_before_fixture(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            binary = Path(scratch) / "rockstream"
+            binary.write_bytes(b"reviewed cli")
+            expected_sha256 = hashlib.sha256(binary.read_bytes()).hexdigest()
+            binary.write_bytes(b"replaced cli")
+            with patch("native_ms151_compare.fixture") as fixture:
+                with self.assertRaisesRegex(AssertionError, "CLI binary differs from reviewed build record"):
+                    native_arm("pilot-small-1-B", "small", 1, binary, expected_sha256)
+                fixture.assert_not_called()
+
     def test_missing_binary_is_retained_as_a_preflight_failure(self):
         with tempfile.TemporaryDirectory() as scratch:
             binary = Path(scratch) / "missing-rockstream"
@@ -146,9 +166,11 @@ class Ms151ComparisonTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             binary = Path(scratch) / "rockstream"
             binary.write_bytes(b"cli")
+            manifest = {"execution_scope": "pilot-only",
+                        "cli": {"sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}}
             output = Path(scratch) / "pilot"
             with patch("native_ms151_compare.self_check", return_value={}), \
-                 patch("native_ms151_compare.campaign_manifest", return_value={"execution_scope": "pilot-only"}), \
+                 patch("native_ms151_compare.campaign_manifest", return_value=manifest), \
                  patch("native_ms151_compare.verify_pilot", return_value={"passed": True}), \
                  patch("native_ms151_compare.direct_arm", return_value={"arm": "A"}) as direct, \
                  patch("native_ms151_compare.native_arm", return_value={"arm": "B"}) as native, \
@@ -171,9 +193,10 @@ class Ms151ComparisonTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             binary = Path(scratch) / "rockstream"
             binary.write_bytes(b"cli")
+            manifest = {"cli": {"sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}}
             output = Path(scratch) / "pilot"
             with patch("native_ms151_compare.self_check", return_value={}), \
-                 patch("native_ms151_compare.campaign_manifest", return_value={}), \
+                 patch("native_ms151_compare.campaign_manifest", return_value=manifest), \
                  patch("native_ms151_compare.direct_arm", side_effect=RuntimeError("cleanup failed")) as direct, \
                  patch("native_ms151_compare.native_arm") as native, \
                  patch("native_ms151_compare.verify_pilot") as gate, \
@@ -192,9 +215,10 @@ class Ms151ComparisonTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             binary = Path(scratch) / "rockstream"
             binary.write_bytes(b"cli")
+            manifest = {"cli": {"sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}}
             output = Path(scratch) / "pilot"
             with patch("native_ms151_compare.self_check", return_value={}), \
-                 patch("native_ms151_compare.campaign_manifest", return_value={}), \
+                 patch("native_ms151_compare.campaign_manifest", return_value=manifest), \
                  patch("native_ms151_compare.direct_arm", return_value={"arm": "A"}), \
                  patch("native_ms151_compare.native_arm", return_value={"arm": "B"}), \
                  patch("native_ms151_compare.verify_pilot", side_effect=AssertionError("deadline failed")), \
@@ -326,6 +350,7 @@ class Ms151ComparisonTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             binary = Path(scratch) / "rockstream"
             binary.write_bytes(b"cli")
+            manifest = {"cli": {"sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}}
             output = Path(scratch) / "campaign"
             calls = []
 
@@ -335,7 +360,7 @@ class Ms151ComparisonTests(unittest.TestCase):
                         "raw_file": attempt_id + ".jsonl"}
 
             with patch("native_ms151_compare.self_check", return_value={}), \
-                 patch("native_ms151_compare.campaign_manifest", return_value={}), \
+                 patch("native_ms151_compare.campaign_manifest", return_value=manifest), \
                  patch("native_ms151_compare.run_attempt", side_effect=complete), \
                  patch("native_ms151_compare.verify_pilot", return_value={"passed": True}), \
                  patch("native_ms151_compare.signal.signal"):

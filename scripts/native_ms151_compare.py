@@ -92,6 +92,13 @@ def assert_rows(actual, expected, label):
         raise AssertionError(f"{label}: complete result differs from independent expected rows")
 
 
+def verify_cli_identity(binary, expected_sha256):
+    require(re.fullmatch(r"[0-9a-f]{64}", expected_sha256 or "") is not None,
+            "invalid reviewed CLI SHA-256")
+    actual_sha256 = hashlib.sha256(binary.read_bytes()).hexdigest()
+    require(actual_sha256 == expected_sha256, "CLI binary differs from reviewed build record")
+
+
 def offer_timing_fields(step, seed_commit_ack_ns, adjusted_target_ns, offer_ns):
     original_grid_target_ns = seed_commit_ack_ns + step * TX_SPACING_NS
     return {
@@ -544,7 +551,8 @@ def read_window(demand, ack_ns, dashboard, client, position):
     return samples
 
 
-def direct_arm(arm_id, cohort, demand, binary):
+def direct_arm(arm_id, cohort, demand, binary, expected_cli_sha256):
+    verify_cli_identity(binary, expected_cli_sha256)
     started = time.monotonic_ns()
     with lock_fixture(), local_endpoint(expected_daemon=DEFAULT_DAEMON):
         if ids("container") or ids("network"):
@@ -692,10 +700,11 @@ def direct_arm(arm_id, cohort, demand, binary):
                     client.close()
 
 
-def native_arm(arm_id, cohort, demand, binary):
+def native_arm(arm_id, cohort, demand, binary, expected_cli_sha256):
+    verify_cli_identity(binary, expected_cli_sha256)
     fixture_start = time.monotonic_ns()
     timed_fixture = TimedContext(fixture(*replacement.source_pin(ROOT), binary=binary,
-                                         binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
+                                         binary_sha256=expected_cli_sha256,
                                          count=5, case="ms140", profile="ms148-extended",
                                          expected_daemon=DEFAULT_DAEMON))
     with timed_fixture as (run, _base, _replacement):
@@ -1086,6 +1095,18 @@ def verify_pilot(pilot):
     for arm, result in arms.items():
         require(result["correct_transactions"] == 4 and result["completed_reads"] == 5,
                 f"pilot {arm} did not complete the exact one-read history")
+        transactions = result.get("transactions")
+        require(isinstance(transactions, list) and len(transactions) == 4
+                and all(isinstance(item, dict) for item in transactions)
+                and [item.get("step") for item in transactions] == [1, 2, 3, 4],
+                f"pilot {arm} transaction offer schedule is incomplete")
+        for transaction in transactions:
+            offset_ns = transaction.get("offer_original_grid_offset_ns")
+            require(type(offset_ns) is int,
+                    f"pilot {arm} step {transaction['step']} original-grid offset is missing")
+            require(offset_ns == 0,
+                    f"pilot {arm} step {transaction['step']} missed the original four-second grid; "
+                    f"offset_ns={offset_ns}; fixed-cadence comparison is inconclusive")
         require(result["logical_changes"] == 5 and result["slot_count"] == 0,
                 f"pilot {arm} left incorrect changes or an active logical slot")
         require(result["cleanup_seconds"] > 0, f"pilot {arm} cleanup was not measured")
@@ -1178,7 +1199,8 @@ def main(argv=None):
     pilot = []
     for arm in ("A", "B"):
         fn = direct_arm if arm == "A" else native_arm
-        pilot.append(run_attempt(output, f"pilot-small-1-{arm}", fn, f"pilot-small-1-{arm}", "small", 1, binary))
+        pilot.append(run_attempt(output, f"pilot-small-1-{arm}", fn, f"pilot-small-1-{arm}", "small", 1,
+                                 binary, manifest["cli"]["sha256"]))
         if pilot[-1]["status"] != "complete":
             results["pilot"] = pilot
             results["status"] = "pilot_failed"
@@ -1208,7 +1230,8 @@ def main(argv=None):
                         for arm in order:
                             fn = direct_arm if arm == "A" else native_arm
                             arms.append(run_attempt(output, f"{pair_id}-{arm}", fn,
-                                                    f"{pair_id}-{arm}", cohort, demand, binary))
+                                                    f"{pair_id}-{arm}", cohort, demand, binary,
+                                                    manifest["cli"]["sha256"]))
                             if arms[-1]["status"] != "complete":
                                 break
                         pair = {"pair_id": pair_id, "cohort": cohort, "read_demand": demand,
