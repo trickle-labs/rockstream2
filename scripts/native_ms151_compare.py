@@ -1084,29 +1084,38 @@ def run_attempt(output, attempt_id, function, *args):
                     "error": str(error)[:512], "raw_file": path.name}
 
 
+def verify_original_grid(arms):
+    require(len(arms) == 2, "fixed-cadence comparison requires both arms")
+    by_arm = {result["arm"]: result for result in arms}
+    require(set(by_arm) == {"A", "B"}, "fixed-cadence comparison is missing an arm")
+    for arm, result in by_arm.items():
+        transactions = result.get("transactions")
+        require(isinstance(transactions, list) and len(transactions) == 4
+                and all(isinstance(item, dict) for item in transactions)
+                and [item.get("step") for item in transactions] == [1, 2, 3, 4],
+                f"comparison {arm} transaction offer schedule is incomplete")
+        for transaction in transactions:
+            offset_ns = transaction.get("offer_original_grid_offset_ns")
+            require(type(offset_ns) is int,
+                    f"comparison {arm} step {transaction['step']} original-grid offset is missing")
+            require(offset_ns == 0,
+                    f"comparison {arm} step {transaction['step']} missed the original four-second grid; "
+                    f"offset_ns={offset_ns}; fixed-cadence comparison is inconclusive")
+    return {"passed": True}
+
+
 def verify_pilot(pilot):
     require(len(pilot) == 2 and all(item["status"] == "complete" for item in pilot),
             "pilot pair is incomplete")
     arms = {item["result"]["arm"]: item["result"] for item in pilot}
     require(set(arms) == {"A", "B"}, "pilot pair is missing an arm")
+    verify_original_grid(list(arms.values()))
     expected_indexes = {("public", "customers", "customers_pkey"),
                         ("public", "orders", "orders_pkey")}
     setup_snapshots = {}
     for arm, result in arms.items():
         require(result["correct_transactions"] == 4 and result["completed_reads"] == 5,
                 f"pilot {arm} did not complete the exact one-read history")
-        transactions = result.get("transactions")
-        require(isinstance(transactions, list) and len(transactions) == 4
-                and all(isinstance(item, dict) for item in transactions)
-                and [item.get("step") for item in transactions] == [1, 2, 3, 4],
-                f"pilot {arm} transaction offer schedule is incomplete")
-        for transaction in transactions:
-            offset_ns = transaction.get("offer_original_grid_offset_ns")
-            require(type(offset_ns) is int,
-                    f"pilot {arm} step {transaction['step']} original-grid offset is missing")
-            require(offset_ns == 0,
-                    f"pilot {arm} step {transaction['step']} missed the original four-second grid; "
-                    f"offset_ns={offset_ns}; fixed-cadence comparison is inconclusive")
         require(result["logical_changes"] == 5 and result["slot_count"] == 0,
                 f"pilot {arm} left incorrect changes or an active logical slot")
         require(result["cleanup_seconds"] > 0, f"pilot {arm} cleanup was not measured")
@@ -1240,9 +1249,16 @@ def main(argv=None):
                         if any(item["status"] != "complete" for item in arms):
                             results["status"] = "primary_incomplete"
                             break
-                    if results["status"] == "primary_incomplete":
+                        try:
+                            pair["cadence_gate"] = verify_original_grid([item["result"] for item in arms])
+                        except Exception as error:
+                            pair["cadence_gate"] = {"passed": False, "error_type": type(error).__name__,
+                                                     "error": str(error)[:512]}
+                            results["status"] = "primary_inconclusive"
+                            break
+                    if results["status"] in ("primary_incomplete", "primary_inconclusive"):
                         break
-                if results["status"] == "primary_incomplete":
+                if results["status"] in ("primary_incomplete", "primary_inconclusive"):
                     break
             if results["status"] == "pilot_passed" and len(results["pairs"]) == 12:
                 for repetition in range(1, 4):

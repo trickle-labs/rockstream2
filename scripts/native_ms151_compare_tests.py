@@ -29,6 +29,7 @@ from native_ms151_compare import (
     campaign_manifest,
     pg_snapshot,
     offer_timing_fields,
+    verify_original_grid,
 )
 
 
@@ -110,6 +111,13 @@ class Ms151ComparisonTests(unittest.TestCase):
         pilot[0]["result"]["transactions"][2]["offer_original_grid_offset_ns"] = 1
         with self.assertRaisesRegex(AssertionError, "fixed-cadence comparison is inconclusive"):
             verify_pilot(pilot)
+
+    def test_every_confirmatory_pair_requires_original_grid_alignment(self):
+        arms = [item["result"] for item in self.complete_pilot()]
+        self.assertTrue(verify_original_grid(arms)["passed"])
+        arms[1]["transactions"][0]["offer_original_grid_offset_ns"] = -1
+        with self.assertRaisesRegex(AssertionError, "fixed-cadence comparison is inconclusive"):
+            verify_original_grid(arms)
 
     def test_pilot_gate_requires_stable_worker_identity_and_matching_setup_plans(self):
         pilot = self.complete_pilot()
@@ -356,7 +364,10 @@ class Ms151ComparisonTests(unittest.TestCase):
 
             def complete(_output, attempt_id, _function, *_args):
                 calls.append(attempt_id)
-                return {"id": attempt_id, "status": "complete", "result": {"arm": attempt_id[-1]},
+                return {"id": attempt_id, "status": "complete", "result": {
+                            "arm": attempt_id[-1],
+                            "transactions": [{"step": step, "offer_original_grid_offset_ns": 0}
+                                             for step in range(1, 5)]},
                         "raw_file": attempt_id + ".jsonl"}
 
             with patch("native_ms151_compare.self_check", return_value={}), \
@@ -370,6 +381,32 @@ class Ms151ComparisonTests(unittest.TestCase):
             self.assertEqual(campaign["status"], "complete")
             self.assertEqual(len(campaign["pairs"]), 12)
             self.assertEqual(len(campaign["fairness_controls"]), 3)
+            self.assertTrue(all(pair["cadence_gate"]["passed"] for pair in campaign["pairs"]))
+
+    def test_default_mode_stops_on_drifted_confirmatory_pair(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            binary = Path(scratch) / "rockstream"
+            binary.write_bytes(b"cli")
+            manifest = {"cli": {"sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}}
+            output = Path(scratch) / "campaign"
+            def complete(_output, attempt_id, _function, *_args):
+                result = {"arm": attempt_id[-1],
+                          "transactions": [{"step": step, "offer_original_grid_offset_ns":
+                                            (1 if attempt_id.endswith("-B") else 0)}
+                                           for step in range(1, 5)]}
+                return {"id": attempt_id, "status": "complete", "result": result,
+                        "raw_file": attempt_id + ".jsonl"}
+            with patch("native_ms151_compare.self_check", return_value={}), \
+                 patch("native_ms151_compare.campaign_manifest", return_value=manifest), \
+                 patch("native_ms151_compare.run_attempt", side_effect=complete), \
+                 patch("native_ms151_compare.verify_pilot", return_value={"passed": True}), \
+                 patch("native_ms151_compare.signal.signal"):
+                self.assertEqual(main([str(binary), "--output", str(output)]), 1)
+            campaign = json.loads((output / "campaign.json").read_text())
+            self.assertEqual(campaign["status"], "primary_inconclusive")
+            self.assertEqual(len(campaign["pairs"]), 1)
+            self.assertFalse(campaign["pairs"][0]["cadence_gate"]["passed"])
+            self.assertEqual(campaign["fairness_controls"], [])
 
     def test_delivery_timeout_keeps_elapsed_time(self):
         class Client:
