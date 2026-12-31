@@ -56,6 +56,7 @@ class FixtureTests(unittest.TestCase):
                         patch.object(fixture, 'check_daemon'),
                     ):
                         stack.enter_context(mock)
+                    custody_record = stack.enter_context(patch.object(fixture.replacement, 'record'))
                     cleanup = stack.enter_context(patch.object(fixture, 'cleanup'))
                     docker_run = stack.enter_context(patch.object(fixture.subprocess, 'run', return_value=SimpleNamespace(returncode=0)))
                     try:
@@ -82,6 +83,12 @@ class FixtureTests(unittest.TestCase):
                         if fail is not ValueError:
                             raise
                         self.assertIn('raw diagnostics suppressed', str(error))
+                    metadata = next(call.kwargs for call in custody_record.call_args_list
+                                    if call.args[0] == 'key_custody_metadata')
+                    self.assertEqual(len(metadata['files']), 4)
+                    self.assertEqual({item['name'] for item in metadata['files']},
+                                     {'key', 'principal-0', 'principal-1', 'principal-2'})
+                    self.assertNotIn(run.ms140_credentials[0], repr(metadata))
                     if fail:
                         self.assertTrue(key.is_file())
                         cleanup.assert_not_called()

@@ -79,6 +79,28 @@ def record(event, **values):
     print(json.dumps(dict(event=event, ns=time.monotonic_ns(), **values)), flush=True)
 
 
+MS140_EXIT_GUARDS = (
+    "verified WAL or writer epoch requires exclusive native drain",
+    "invalid online compaction", "invalid online binding", "delivery clock uncertain",
+    "publication coverage", "activation deadline", "delivery image capacity",
+    "snapshot count", "snapshot order count", "MS-147 recovery version reserve",
+    "MS-147 WAL identifier reserve", "MS-147 sequence identifier reserve",
+    "storage pressure", "identifier reserve", "compaction stalled", "replay reserve",
+    "postgres row count", "sales output capacity", "source capacity",
+    "MS-147 seed row capacity", "MS-147 order capacity", "wrong store identity",
+    "discontinuous selected head",
+)
+
+
+def ms151_stderr_classification(data):
+    raw = data if isinstance(data, bytes) else data.encode("utf-8", "replace")
+    sample = raw[:4096]
+    text = sample.decode("utf-8", "replace")
+    guard = next((name for name in MS140_EXIT_GUARDS if name in text), None)
+    return {"classification": "empty" if not data else "recognized" if guard else "unknown",
+            "guard": guard, "captured_bytes": len(sample), "truncated": len(raw) > len(sample)}
+
+
 def require(condition, message):
     if not condition:
         raise AssertionError(message)
@@ -326,55 +348,114 @@ class Run(base.Run):
             ) as child:
                 if self.case == "ms140":
                     self.worker_pid = child.pid
+                if getattr(self, "ms151_observability", False):
+                    record("child_started", mode=mode, pid=child.pid,
+                           poll_state="running" if child.poll() is None else "exited",
+                           returncode=child.poll())
                 deadline_hit = threading.Event()
+                failure_lock = threading.Lock()
+                first_failure = [None]
 
-                def kill_group():
+                def record_failure(phase, error_type, poll_state):
+                    with failure_lock:
+                        event = "first_failure" if first_failure[0] is None else "subsequent_failure"
+                        if first_failure[0] is None:
+                            first_failure[0] = (phase, error_type)
+                    record(event, phase=phase, error_type=error_type, poll_state=poll_state)
+
+                def kill_group(reason):
+                    poll_before = child.poll()
+                    outcome = "not_attempted"
                     try:
                         os.killpg(child.pid, signal.SIGKILL)
+                        outcome = "sent"
                     except ProcessLookupError:
-                        pass
+                        outcome = "process_group_absent"
                     except PermissionError:
                         # macOS returns EPERM when signaling a process group whose
                         # leader has already entered zombie/exit before wait() reaps it.
+                        outcome = "permission_denied"
                         try:
                             child.wait(timeout=1)
                         except subprocess.TimeoutExpired:
                             raise
+                        outcome = "already_exited"
+                    except OSError as error:
+                        outcome = f"error_{error.errno}"
+                        raise
+                    finally:
+                        if getattr(self, "ms151_observability", False):
+                            record("signal_attempt", phase=reason, signal="SIGKILL", pid=child.pid,
+                                   poll_before=poll_before, outcome=outcome, poll_after=child.poll())
+                    return outcome
 
                 def expire_group():
                     deadline_hit.set()
-                    kill_group()
+                    if getattr(self, "ms151_observability", False):
+                        poll_state = child.poll()
+                        record("watchdog_expired", mode=mode, pid=child.pid,
+                               poll_state="running" if poll_state is None else "exited",
+                               returncode=poll_state,
+                               deadline_ns=int(self.deadline * 1_000_000_000))
+                        record_failure("watchdog", "TimeoutError",
+                                       "running" if poll_state is None else poll_state)
+                    try:
+                        kill_group("watchdog")
+                    except BaseException as error:
+                        if getattr(self, "ms151_observability", False):
+                            record("cleanup_failure", phase="watchdog_signal",
+                                   error_type=type(error).__name__)
 
                 timer = threading.Timer(max(0, self.deadline - time.monotonic()), expire_group)
                 timer.daemon = True
                 timer.start()
+                primary_failure = None
                 try:
                     yield child
+                except BaseException as error:
+                    primary_failure = error
+                    if getattr(self, "ms151_observability", False):
+                        record_failure("worker", type(error).__name__, child.poll())
+                    raise
                 finally:
                     timer.cancel()
                     if self.case == "ms140":
                         self.worker_pid = None
-                    if child.poll() is None:
-                        kill_group()
-                    child.wait(timeout=5)
-                    if self.case == "ms140" and child.returncode and child.stderr and not child.stderr.closed:
-                        diagnostic = child.stderr.read(4096)
-                        guard = next((name for name in (
-                            "verified WAL or writer epoch requires exclusive native drain",
-                            "invalid online compaction", "invalid online binding",
-                            "delivery clock uncertain", "publication coverage",
-                            "activation deadline", "delivery image capacity",
-                            "snapshot count", "snapshot order count",
-                            "MS-147 recovery version reserve", "MS-147 WAL identifier reserve",
-                            "MS-147 sequence identifier reserve", "storage pressure",
-                            "identifier reserve", "compaction stalled", "replay reserve",
-                            "postgres row count", "sales output capacity",
-                            "source capacity", "MS-147 seed row capacity",
-                            "MS-147 order capacity",
-                            "wrong store identity", "discontinuous selected head",
-                        ) if name in diagnostic), None)
-                        self.last_exit_guard = guard
-                        record("ms140_exit", mode=mode, worker=self.workers, code=child.returncode, guard=guard)
+                    cleanup_error = None
+                    try:
+                        if child.poll() is None:
+                            kill_group("cleanup")
+                        elif getattr(self, "ms151_observability", False):
+                            record("cleanup_signal_skipped", mode=mode, pid=child.pid,
+                                   poll_state="exited", returncode=child.poll())
+                        child.wait(timeout=5)
+                    except BaseException as error:
+                        cleanup_error = error
+                        if getattr(self, "ms151_observability", False):
+                            record("cleanup_failure", phase="worker_wait", error_type=type(error).__name__,
+                                   poll_state=child.poll(), returncode=child.returncode)
+                        else:
+                            raise
+                    if (self.case == "ms140" and child.poll() is not None
+                            and (child.returncode or getattr(self, "ms151_observability", False))
+                            and child.stderr and not child.stderr.closed):
+                        if getattr(self, "ms151_observability", False):
+                            try:
+                                diagnostic = child.stderr.read(4097)
+                                record("stderr_classification", returncode=child.returncode,
+                                       **ms151_stderr_classification(diagnostic))
+                            except Exception as error:
+                                record("stderr_classification", classification="unavailable",
+                                       error_type=type(error).__name__)
+                        elif child.returncode:
+                            diagnostic = child.stderr.read(4096)
+                            guard = next((name for name in MS140_EXIT_GUARDS if name in diagnostic), None)
+                            self.last_exit_guard = guard
+                            record("ms140_exit", mode=mode, worker=self.workers,
+                                   code=child.returncode, guard=guard)
+                    if getattr(self, "ms151_observability", False):
+                        record("child_exit", mode=mode, pid=child.pid, poll_state=child.poll(),
+                               returncode=child.returncode, watchdog_fired=deadline_hit.is_set())
                     if self.case != "ms140" and child.returncode and child.stderr and not child.stderr.closed:
                         try:
                             text = child.stderr.read(4096)
@@ -384,17 +465,33 @@ class Run(base.Run):
                             pass
                     # Darwin reports bytes; Linux reports KiB. This cumulative maximum
                     # conservatively includes workers that exited before this context.
-                    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
-                    peak = usage.ru_maxrss
-                    if os.uname().sysname == "Linux":
-                        peak *= 1024
-                    record("child_high_water", cumulative_peak_rss_bytes=peak,
-                           cumulative_child_cpu_seconds=usage.ru_utime + usage.ru_stime)
-                    require(0 < peak <= 384 << 20, "child RSS over recovery limit")
-                    require(
-                        not deadline_hit.is_set() and time.monotonic() < self.deadline,
-                        "fixture wall-clock deadline",
-                    )
+                    try:
+                        usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+                        peak = usage.ru_maxrss
+                        if os.uname().sysname == "Linux":
+                            peak *= 1024
+                        if getattr(self, "ms151_observability", False):
+                            record("supervisor_reaped_children_cumulative",
+                                   rss_high_water_bytes=peak,
+                                   cpu_seconds=usage.ru_utime + usage.ru_stime,
+                                   scope="all reaped supervisor children since start; includes unrelated children")
+                        else:
+                            record("child_high_water", cumulative_peak_rss_bytes=peak,
+                                   cumulative_child_cpu_seconds=usage.ru_utime + usage.ru_stime)
+                        require(0 < peak <= 384 << 20, "child RSS over recovery limit")
+                        require(
+                            not deadline_hit.is_set() and time.monotonic() < self.deadline,
+                            "fixture wall-clock deadline",
+                        )
+                    except BaseException as error:
+                        if getattr(self, "ms151_observability", False):
+                            record("post_cleanup_failure", error_type=type(error).__name__)
+                        if (primary_failure is None and cleanup_error is None) or not getattr(
+                                self, "ms151_observability", False):
+                            raise
+                    if cleanup_error is not None and (primary_failure is None or not getattr(
+                            self, "ms151_observability", False)):
+                        raise cleanup_error
 
     @contextmanager
     def process(self, *args, **kwargs):

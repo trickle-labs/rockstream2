@@ -178,13 +178,17 @@ def drain(sql, cut):
         time.sleep(0.01)
 
 
-def line(pipe):
+def line(pipe, on_response=None):
     signal.alarm(20)
     try:
         message = pipe.readline(65536)
     finally:
         signal.alarm(0)
+    if on_response is not None:
+        on_response(message)
     if not message.endswith("\n"):
+        if on_response is not None:
+            raise RuntimeError("missing or truncated response")
         raise RuntimeError(f"missing or truncated response {message!r}")
     return message.rstrip("\n")
 
@@ -304,7 +308,7 @@ class Run:
             def ask(command=None):
                 if command:
                     print(command, file=child.stdin, flush=True)
-                body=line(child.stdout)
+                body=line(child.stdout, getattr(self, "ms151_response_observer", None))
                 if getattr(self,"case",None)=="ms140":
                     self.wire_bytes=(len(command.encode())+1 if command else 0,len(body.encode())+1)
                 return json.loads(body)
