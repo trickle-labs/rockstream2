@@ -1,0 +1,74 @@
+diff --git a/quint/README.md b/quint/README.md
+index 6c07287..ab0d15c 100644
+--- a/quint/README.md
++++ b/quint/README.md
+@@ -42,0 +43,5 @@
++> Rockstream's temporary compatibility build is the local package
++> `@rockstream/quint-compat@0.35.1-rockstream.2`, distributed only by the
++> checked-in G2 tarball; it is not published to npm. Installation instructions
++> below describe the official `@informalsystems/quint` package.
++
+diff --git a/quint/src/download.ts b/quint/src/download.ts
+index 5f8b011..c91f917 100644
+--- a/quint/src/download.ts
++++ b/quint/src/download.ts
+@@ -95 +95 @@ export async function downloadAndUnpack(
+-      await pipeline(fs.createReadStream(archive), tar.extract({ cwd: unpackDir, strict: true }))
++      await tar.extract({ file: archive, cwd: unpackDir, strict: true })
+diff --git a/quint/src/version.ts b/quint/src/version.ts
+index dba7a65..99899d1 100644
+--- a/quint/src/version.ts
++++ b/quint/src/version.ts
+@@ -2 +2 @@
+-export const version = '0.35.1'
++export const version = '0.35.1-rockstream.2'
+diff --git a/quint/test/download.test.ts b/quint/test/download.test.ts
+index 850ba93..fdd8a14 100644
+--- a/quint/test/download.test.ts
++++ b/quint/test/download.test.ts
+@@ -4 +4 @@ import { createHash } from 'crypto'
+-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
++import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs'
+@@ -6,0 +7 @@ import { join } from 'path'
++import { right } from '@sweet-monads/either'
+@@ -8 +9 @@ import * as tar from 'tar'
+-import { downloadAndUnpack, releaseTarget } from '../src/download'
++import { downloadAndUnpack, installAtomically, releaseTarget } from '../src/download'
+@@ -26,0 +28 @@ describe('downloading a release archive', () => {
++      assert.deepEqual(readdirSync(join(tmp, 'dist')), ['tool'])
+@@ -47,0 +50,35 @@ describe('downloading a release archive', () => {
++      assert.deepEqual(readdirSync(join(tmp, 'dist')), [])
++    } finally {
++      rmSync(tmp, { recursive: true, force: true })
++    }
++  })
++
++  it('rejects a corrupt archive and removes its installation directory', async () => {
++    const tmp = mkdtempSync(join(tmpdir(), 'quint-download-'))
++    try {
++      const bytes = Buffer.from('not a tar archive')
++      const url = `data:application/gzip;base64,${bytes.toString('base64')}`
++      const checksum = createHash('sha256').update(bytes).digest('hex')
++      const dist = join(tmp, 'dist')
++
++      const installed = await downloadAndUnpack(url, dist, 'tool', checksum)
++
++      assert.isTrue(installed.isLeft())
++      assert.include(installed.value, 'Error unpacking')
++      assert.deepEqual(readdirSync(dist), [])
++    } finally {
++      rmSync(tmp, { recursive: true, force: true })
++    }
++  })
++
++  it('removes the staging directory after an atomic install failure', async () => {
++    const tmp = mkdtempSync(join(tmpdir(), 'quint-install-'))
++    try {
++      const dist = join(tmp, 'dist')
++      const installed = await installAtomically(join(dist, 'tool'), async staging =>
++        right(join(staging, 'missing'))
++      )
++
++      assert.isTrue(installed.isLeft())
++      assert.include(installed.value, 'Error installing')
++      assert.deepEqual(readdirSync(dist), [])

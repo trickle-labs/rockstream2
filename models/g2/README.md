@@ -1,5 +1,16 @@
 # G2 publication and join checks
 
+G2 pins the temporary package `@rockstream/quint-compat` 0.35.1-rockstream.2,
+built from official Quint v0.35.1 source commit
+`c61f2fe6b42eec930d917571e38c8efed1e55250`. Its only runtime compatibility
+changes use the tar 8 extraction API and pin tar 8.2.3; the upstream strict
+archive extraction, SHA-256 verification, atomic installation, errors and
+cleanup remain in place. The source patch, reproducible build inputs and
+artifact checksum are recorded in
+[dependency maintenance](../../docs/development/dependency-maintenance.md).
+Use Node 22.24.0 or later. The package retains Quint's Apache 2.0 license,
+upstream attribution and license file.
+
 The [formal workflow](../../.github/workflows/formal.yml) runs the proof
 and fixture checks on full-scope PRs, pushes to main, manual dispatch and
 reruns. An initial PR attempt may omit them only under the reviewed
@@ -27,8 +38,9 @@ this version explicitly because Quint's default remains 0.62.4. This release
 corrects TLA+ pretty-printer precedence for `SUBSET`, `UNION` and `DOMAIN`.
 G0 Quint entrypoints retain their 0.62.4 default; the shared cache installer
 accepts only these two checksum-pinned versions. The check stops before Quint
-runs if the download or hash check fails. It does not use Quint's vulnerable
-cold-cache extraction. The verified cache is under `QUINT_HOME` (defaulting to
+runs if the download or hash check fails. The compatibility package also tests
+valid cold-cache extraction, corrupt archives, checksum rejection and cleanup.
+The verified cache is under `QUINT_HOME` (defaulting to
 the user cache). Use a clean local endpoint (port 8822) and check the reported
 backend version.
 

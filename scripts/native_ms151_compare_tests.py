@@ -1,6 +1,8 @@
 import unittest
 from contextlib import redirect_stdout
 import io
+import hashlib
+import json
 from pathlib import Path
 import tempfile
 import time
@@ -23,6 +25,12 @@ from native_ms151_compare import (
     verify_pilot,
     verify_direct_display,
     verify_hardcoded,
+    native_arm,
+    main,
+    campaign_manifest,
+    pg_snapshot,
+    offer_timing_fields,
+    verify_original_grid,
 )
 
 
@@ -51,6 +59,19 @@ class Ms151ComparisonTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     require_frozen_storage_pin(root)
 
+    def test_offer_timing_separates_original_grid_offset_from_adjusted_lateness(self):
+        from native_ms151_compare import TX_SPACING_NS
+
+        seed_ack_ns = 1_000_000_000
+        original_grid_target_ns = seed_ack_ns + 2 * TX_SPACING_NS
+        adjusted_target_ns = original_grid_target_ns + 500_000_000
+        offer_ns = adjusted_target_ns + 250_000_000
+        self.assertEqual(offer_timing_fields(2, seed_ack_ns, adjusted_target_ns, offer_ns), {
+            "offer_original_grid_target_ns": original_grid_target_ns,
+            "offer_original_grid_offset_ns": 750_000_000,
+            "offer_lateness_ns": 250_000_000,
+        })
+
     def test_exact_result_and_negative_controls(self):
         self.assertEqual(self_check(), {
             "positive_exact_cut": True,
@@ -78,6 +99,341 @@ class Ms151ComparisonTests(unittest.TestCase):
     def test_pilot_gate_stops_on_an_incomplete_arm(self):
         with self.assertRaisesRegex(AssertionError, "pilot pair is incomplete"):
             verify_pilot([{"status": "incomplete"}])
+
+    @staticmethod
+    def complete_pilot():
+        indexes = [
+            {"schema": "public", "table": "customers", "name": "customers_pkey",
+             "definition": "CREATE UNIQUE INDEX customers_pkey"},
+            {"schema": "public", "table": "orders", "name": "orders_pkey",
+             "definition": "CREATE UNIQUE INDEX orders_pkey"},
+        ]
+        plans = [[f"Seq Scan on table {index}"] for index in range(5)]
+        worker = {"pid": 123, "cpu_time": "00:00:01", "rss_kib": 2048}
+        def arm(name):
+            snapshot = {"indexes": [dict(index) for index in indexes],
+                        "plans": [list(plan) for plan in plans]}
+            result = {"arm": name, "correct_transactions": 4, "completed_reads": 5,
+                      "logical_changes": 5, "slot_count": 0, "cleanup_seconds": 0.1,
+                      "transactions": [{"step": step, "offer_original_grid_offset_ns": 0}
+                                      for step in range(1, 5)],
+                      "process_samples": {"ready": {"worker": worker,
+                                                      "postgres_processes": [{"pid": 456}]}},
+                      "silo": None}
+            result["setup_postgres" if name == "A" else "postgres_start"] = snapshot
+            if name == "B":
+                result["silo"] = {"wire_totals": {"requests": 1, "request_bytes": 10,
+                                                   "response_bytes": 10},
+                                  "after_drain_and_slot_drop": {"transport_failure_total": 0}}
+                result["process_samples"]["ready"]["silo_cgroup"] = "cpu 1"
+                result["process_samples"]["after_drain"] = {
+                    "worker": None, "postgres_processes": [{"pid": 456}], "silo_cgroup": "cpu 2"}
+            return {"status": "complete", "result": result}
+        return [arm("A"), arm("B")]
+
+    def test_pilot_gate_rejects_original_grid_drift_before_expansion(self):
+        pilot = self.complete_pilot()
+        pilot[0]["result"]["transactions"][2]["offer_original_grid_offset_ns"] = 1
+        with self.assertRaisesRegex(AssertionError, "fixed-cadence comparison is inconclusive"):
+            verify_pilot(pilot)
+
+    def test_every_confirmatory_pair_requires_original_grid_alignment(self):
+        arms = [item["result"] for item in self.complete_pilot()]
+        self.assertTrue(verify_original_grid(arms)["passed"])
+        arms[1]["transactions"][0]["offer_original_grid_offset_ns"] = -1
+        with self.assertRaisesRegex(AssertionError, "fixed-cadence comparison is inconclusive"):
+            verify_original_grid(arms)
+
+    def test_pilot_gate_requires_stable_worker_identity_and_matching_setup_plans(self):
+        pilot = self.complete_pilot()
+        self.assertTrue(verify_pilot(pilot)["passed"])
+
+        missing_worker = self.complete_pilot()
+        del missing_worker[0]["result"]["process_samples"]["ready"]["worker"]
+        with self.assertRaisesRegex(AssertionError, "worker process attribution"):
+            verify_pilot(missing_worker)
+
+        changed_worker = self.complete_pilot()
+        changed_worker[0]["result"]["process_samples"]["later"] = {
+            "worker": {"pid": 124, "cpu_time": "00:00:01", "rss_kib": 2048},
+            "postgres_processes": [{"pid": 456}]}
+        with self.assertRaisesRegex(AssertionError, "worker process identity changed"):
+            verify_pilot(changed_worker)
+
+        changed_plan = self.complete_pilot()
+        changed_plan[1]["result"]["postgres_start"]["plans"][0] = ["Unexpected plan"]
+        with self.assertRaisesRegex(AssertionError, "query plans differ"):
+            verify_pilot(changed_plan)
+
+        changed_indexes = self.complete_pilot()
+        changed_indexes[1]["result"]["postgres_start"]["indexes"] = []
+        with self.assertRaisesRegex(AssertionError, "index identities"):
+            verify_pilot(changed_indexes)
+
+    def test_native_arm_rechecks_the_reviewed_cli_digest_before_fixture(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            binary = Path(scratch) / "rockstream"
+            binary.write_bytes(b"reviewed cli")
+            expected_sha256 = hashlib.sha256(binary.read_bytes()).hexdigest()
+            binary.write_bytes(b"replaced cli")
+            with patch("native_ms151_compare.fixture") as fixture:
+                with self.assertRaisesRegex(AssertionError, "CLI binary differs from reviewed build record"):
+                    native_arm("pilot-small-1-B", "small", 1, binary, expected_sha256)
+                fixture.assert_not_called()
+
+    def test_missing_binary_is_retained_as_a_preflight_failure(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            binary = Path(scratch) / "missing-rockstream"
+            output = Path(scratch) / "pilot"
+            with patch("native_ms151_compare.self_check", return_value={}), \
+                 patch("native_ms151_compare.replacement.source_pin", return_value=("b" * 40, "c" * 64)), \
+                 patch("native_ms151_compare.subprocess.run", return_value=type("Result", (), {"stdout": ""})()), \
+                 patch("native_ms151_compare.signal.signal"):
+                self.assertEqual(main([str(binary), "--pilot-only", "--output", str(output),
+                                       "--expected-cli-sha256", "a" * 64]), 1)
+            campaign = json.loads((output / "campaign.json").read_text())
+            self.assertEqual(campaign["status"], "preflight_failed")
+            self.assertIn("missing-rockstream", campaign["preflight_error"]["error"])
+
+    def test_pilot_only_success_records_exactly_one_gated_pair(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            binary = Path(scratch) / "rockstream"
+            binary.write_bytes(b"cli")
+            manifest = {"execution_scope": "pilot-only",
+                        "cli": {"sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}}
+            output = Path(scratch) / "pilot"
+            with patch("native_ms151_compare.self_check", return_value={}), \
+                 patch("native_ms151_compare.campaign_manifest", return_value=manifest), \
+                 patch("native_ms151_compare.verify_pilot", return_value={"passed": True}), \
+                 patch("native_ms151_compare.direct_arm", return_value={"arm": "A"}) as direct, \
+                 patch("native_ms151_compare.native_arm", return_value={"arm": "B"}) as native, \
+                 patch("native_ms151_compare.signal.signal"):
+                self.assertEqual(main([str(binary), "--pilot-only", "--output", str(output)]), 0)
+            direct.assert_called_once()
+            native.assert_called_once()
+            self.assertEqual(direct.call_args.args[1:3], ("small", 1))
+            self.assertEqual(native.call_args.args[1:3], ("small", 1))
+            campaign = json.loads((output / "campaign.json").read_text())
+            self.assertEqual(campaign["status"], "pilot_only_passed")
+            self.assertEqual([item["id"] for item in campaign["pilot"]],
+                             ["pilot-small-1-A", "pilot-small-1-B"])
+            self.assertEqual(campaign["pairs"], [])
+            self.assertEqual(campaign["fairness_controls"], [])
+            self.assertEqual(sorted(path.name for path in output.glob("*.jsonl")),
+                             ["pilot-small-1-A.jsonl", "pilot-small-1-B.jsonl"])
+
+    def test_pilot_only_failure_stops_and_preserves_cleanup_error(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            binary = Path(scratch) / "rockstream"
+            binary.write_bytes(b"cli")
+            manifest = {"cli": {"sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}}
+            output = Path(scratch) / "pilot"
+            with patch("native_ms151_compare.self_check", return_value={}), \
+                 patch("native_ms151_compare.campaign_manifest", return_value=manifest), \
+                 patch("native_ms151_compare.direct_arm", side_effect=RuntimeError("cleanup failed")) as direct, \
+                 patch("native_ms151_compare.native_arm") as native, \
+                 patch("native_ms151_compare.verify_pilot") as gate, \
+                 patch("native_ms151_compare.signal.signal"):
+                self.assertEqual(main([str(binary), "--pilot-only", "--output", str(output)]), 1)
+            direct.assert_called_once()
+            native.assert_not_called()
+            gate.assert_not_called()
+            campaign = json.loads((output / "campaign.json").read_text())
+            self.assertEqual(campaign["status"], "pilot_failed")
+            self.assertEqual(len(campaign["pilot"]), 1)
+            raw = (output / campaign["pilot"][0]["raw_file"]).read_text()
+            self.assertIn("cleanup failed", raw)
+
+    def test_pilot_only_gate_failure_does_not_expand(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            binary = Path(scratch) / "rockstream"
+            binary.write_bytes(b"cli")
+            manifest = {"cli": {"sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}}
+            output = Path(scratch) / "pilot"
+            with patch("native_ms151_compare.self_check", return_value={}), \
+                 patch("native_ms151_compare.campaign_manifest", return_value=manifest), \
+                 patch("native_ms151_compare.direct_arm", return_value={"arm": "A"}), \
+                 patch("native_ms151_compare.native_arm", return_value={"arm": "B"}), \
+                 patch("native_ms151_compare.verify_pilot", side_effect=AssertionError("deadline failed")), \
+                 patch("native_ms151_compare.signal.signal"):
+                self.assertEqual(main([str(binary), "--pilot-only", "--output", str(output)]), 1)
+            campaign = json.loads((output / "campaign.json").read_text())
+            self.assertEqual(campaign["status"], "pilot_measurement_failed")
+            self.assertFalse(campaign["pilot_gate"]["passed"])
+            self.assertEqual(campaign["pairs"], [])
+            self.assertEqual(campaign["fairness_controls"], [])
+            self.assertEqual(len(list(output.glob("pilot-*.jsonl"))), 2)
+
+    def test_pilot_only_preflight_failure_is_retained_before_any_arm(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            binary = Path(scratch) / "rockstream"
+            binary.write_bytes(b"cli")
+            output = Path(scratch) / "pilot"
+            with patch("native_ms151_compare.self_check", return_value={}), \
+                 patch("native_ms151_compare.campaign_manifest", side_effect=RuntimeError("identity mismatch")), \
+                 patch("native_ms151_compare.direct_arm") as direct, \
+                 patch("native_ms151_compare.native_arm") as native, \
+                 patch("native_ms151_compare.signal.signal"):
+                self.assertEqual(main([str(binary), "--pilot-only", "--output", str(output)]), 1)
+            direct.assert_not_called()
+            native.assert_not_called()
+            campaign = json.loads((output / "campaign.json").read_text())
+            self.assertEqual(campaign["status"], "preflight_failed")
+            self.assertEqual(campaign["preflight_error"]["error"], "identity mismatch")
+            self.assertFalse((output / "manifest.json").exists())
+
+    def test_campaign_manifest_records_and_rejects_identity_inputs(self):
+        from contextlib import nullcontext
+        import native_ms151_diagnostic as diagnostic
+        from native_ms151_compare import DEFAULT_DAEMON
+
+        with tempfile.TemporaryDirectory() as scratch:
+            root = (Path(scratch) / "repo").resolve()
+            binary = root / "target" / "debug" / "rockstream"
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b"reviewed cli")
+            binary.chmod(0o700)
+            (root / "Cargo.lock").write_text("lock")
+            (root / "rust-toolchain.toml").write_text("toolchain")
+            output = Path(scratch) / "pilot"
+            output.mkdir(mode=0o700)
+            output.chmod(0o700)
+            pg = {name: {"path": "/p/" + name, "version": "PostgreSQL 18.7", "sha256": "a" * 64}
+                  for name in ("psql", "initdb", "pg_ctl", "postgres")}
+            def command(args, **_kwargs):
+                if args[:2] == ["git", "status"]:
+                    return type("Result", (), {"stdout": ""})()
+                if args == ["rustup", "--version"]:
+                    return type("Result", (), {"stdout": "rustup 1.28.2\n"})()
+                if args[0:4] == ["rustup", "run", "1.100.1", "rustc"]:
+                    return type("Result", (), {"stdout": "rustc 1.100.1\nrelease: 1.100.1\n"})()
+                return type("Result", (), {"stdout": "cargo 1.100.1 (abc 2026-01-01)\n"})()
+
+            with patch("native_ms151_compare.ROOT", root), \
+                 patch("native_ms151_compare.replacement.source_pin", return_value=("b" * 40, "c" * 64)), \
+                 patch("native_ms151_compare.subprocess.run", side_effect=command), \
+                 patch("native_ms151_compare.local_endpoint", return_value=nullcontext()), \
+                 patch("native_ms151_compare.docker", return_value=DEFAULT_DAEMON), \
+                 patch("native_ms151_compare.shutil.disk_usage",
+                       return_value=type("DiskUsage", (), {"free": 1 << 30})()), \
+                 patch("native_ms151_compare.platform.platform", return_value="Darwin"), \
+                 patch("native_ms151_compare.platform.machine", return_value="arm64"), \
+                 patch.object(diagnostic, "postgres_identities", return_value=pg), \
+                 patch.object(diagnostic, "process_identity", return_value=(Path("/python"), (1, 2))):
+                expected_sha256 = hashlib.sha256(b"reviewed cli").hexdigest()
+                manifest = campaign_manifest(binary, {}, output, True, expected_sha256)
+                self.assertEqual(json.loads(json.dumps(manifest))["supervisor_process_identity"]["path"],
+                                 "/python")
+                self.assertEqual(manifest["execution_scope"], "one gated small A/B pilot pair only")
+                self.assertEqual(manifest["postgres"]["executables"], pg)
+                self.assertEqual(manifest["cli"]["reviewed_sha256"], expected_sha256)
+                self.assertEqual(manifest["cli"]["build_provenance"]["cargo_lock_sha256"],
+                                 hashlib.sha256(b"lock").hexdigest())
+                self.assertEqual(manifest["cache"]["os_cache_state"], "unknown")
+                with self.assertRaisesRegex(AssertionError, "reviewed build record"):
+                    campaign_manifest(binary, {}, output, True, "d" * 64)
+                with patch("native_ms151_compare.subprocess.run", side_effect=lambda args, **kwargs:
+                           type("Result", (), {"stdout": "rustc 1.99.0\nrelease: 1.99.0\n"})()
+                           if args[0:4] == ["rustup", "run", "1.100.1", "rustc"] else command(args, **kwargs)):
+                    with self.assertRaisesRegex(AssertionError, "pinned Rust 1.100.1"):
+                        campaign_manifest(binary, {}, output, True, expected_sha256)
+
+    def test_setup_snapshot_records_actual_indexes_without_adding_later_probes(self):
+        from native_ms151_compare import RESULTS
+
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            (root / "pg" / "pg_wal").mkdir(parents=True)
+            names = ("autovacuum", "listen_addresses", "log_temp_files", "max_connections",
+                     "max_parallel_workers", "max_replication_slots", "max_wal_senders", "max_wal_size",
+                     "max_worker_processes", "max_slot_wal_keep_size", "port", "shared_buffers",
+                     "temp_file_limit", "unix_socket_directories", "unix_socket_permissions", "wal_level",
+                     "wal_sender_timeout")
+            settings = {name: "value" for name in names}
+            settings["unix_socket_directories"] = "<fixture-root>"
+            settings_digest = hashlib.sha256(json.dumps(settings, sort_keys=True,
+                                                         separators=(",", ":")).encode()).hexdigest()
+            indexes = [{"schema": "public", "table": "orders", "name": "orders_customer_idx",
+                        "definition": "CREATE INDEX orders_customer_idx ON public.orders USING btree (customer_id)"}]
+
+            def sql(statement):
+                if statement.startswith("SHOW "):
+                    name = statement.removeprefix("SHOW ")
+                    return str(root) if name == "unix_socket_directories" else "180007" if name == "server_version_num" else "value"
+                if "FROM pg_indexes" in statement:
+                    return json.dumps(indexes)
+                if statement.startswith("EXPLAIN "):
+                    return "Index Scan"
+                if "pg_stat_wal" in statement or "pg_stat_database" in statement:
+                    return "{}"
+                if "pg_stat_io" in statement:
+                    return "[]"
+                if "pg_database_size" in statement:
+                    return "7"
+                raise AssertionError(statement)
+
+            with patch("native_ms151_compare.PG_SETTINGS", settings_digest):
+                setup = pg_snapshot(sql, root, include_plans=True)
+                later = pg_snapshot(sql, root)
+            self.assertEqual(setup["indexes"], indexes)
+            self.assertEqual(setup["server_version_num"], "180007")
+            self.assertEqual(len(setup["plans"]), len(RESULTS))
+            self.assertIsNone(later["indexes"])
+            self.assertIsNone(later["plans"])
+
+    def test_default_mode_still_dispatches_frozen_campaign_after_pilot(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            binary = Path(scratch) / "rockstream"
+            binary.write_bytes(b"cli")
+            manifest = {"cli": {"sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}}
+            output = Path(scratch) / "campaign"
+            calls = []
+
+            def complete(_output, attempt_id, _function, *_args):
+                calls.append(attempt_id)
+                return {"id": attempt_id, "status": "complete", "result": {
+                            "arm": attempt_id[-1],
+                            "transactions": [{"step": step, "offer_original_grid_offset_ns": 0}
+                                             for step in range(1, 5)]},
+                        "raw_file": attempt_id + ".jsonl"}
+
+            with patch("native_ms151_compare.self_check", return_value={}), \
+                 patch("native_ms151_compare.campaign_manifest", return_value=manifest), \
+                 patch("native_ms151_compare.run_attempt", side_effect=complete), \
+                 patch("native_ms151_compare.verify_pilot", return_value={"passed": True}), \
+                 patch("native_ms151_compare.signal.signal"):
+                self.assertEqual(main([str(binary), "--output", str(output)]), 0)
+            self.assertEqual(len(calls), 29)
+            campaign = json.loads((output / "campaign.json").read_text())
+            self.assertEqual(campaign["status"], "complete")
+            self.assertEqual(len(campaign["pairs"]), 12)
+            self.assertEqual(len(campaign["fairness_controls"]), 3)
+            self.assertTrue(all(pair["cadence_gate"]["passed"] for pair in campaign["pairs"]))
+
+    def test_default_mode_stops_on_drifted_confirmatory_pair(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            binary = Path(scratch) / "rockstream"
+            binary.write_bytes(b"cli")
+            manifest = {"cli": {"sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}}
+            output = Path(scratch) / "campaign"
+            def complete(_output, attempt_id, _function, *_args):
+                result = {"arm": attempt_id[-1],
+                          "transactions": [{"step": step, "offer_original_grid_offset_ns":
+                                            (1 if attempt_id.endswith("-B") else 0)}
+                                           for step in range(1, 5)]}
+                return {"id": attempt_id, "status": "complete", "result": result,
+                        "raw_file": attempt_id + ".jsonl"}
+            with patch("native_ms151_compare.self_check", return_value={}), \
+                 patch("native_ms151_compare.campaign_manifest", return_value=manifest), \
+                 patch("native_ms151_compare.run_attempt", side_effect=complete), \
+                 patch("native_ms151_compare.verify_pilot", return_value={"passed": True}), \
+                 patch("native_ms151_compare.signal.signal"):
+                self.assertEqual(main([str(binary), "--output", str(output)]), 1)
+            campaign = json.loads((output / "campaign.json").read_text())
+            self.assertEqual(campaign["status"], "primary_inconclusive")
+            self.assertEqual(len(campaign["pairs"]), 1)
+            self.assertFalse(campaign["pairs"][0]["cadence_gate"]["passed"])
+            self.assertEqual(campaign["fairness_controls"], [])
 
     def test_delivery_timeout_keeps_elapsed_time(self):
         class Client:
@@ -270,6 +626,133 @@ class Ms151OfflineDiagnosticTests(unittest.TestCase):
         postgres.assert_not_called()
         self.assertIn('"event": "first_failure"', output.getvalue())
 
+    def test_preflight_rejects_unsupported_process_identity_before_fixture(self):
+        import hashlib
+        import native_ms151_diagnostic as diagnostic
+
+        with tempfile.TemporaryDirectory() as scratch:
+            binary = Path(scratch) / "rockstream"
+            binary.write_bytes(b"cli")
+            identity = {"postgres": {"path": "/postgres", "sha256": "a" * 64}}
+            expected = {"postgres_executables": identity, "cli_path": str(binary),
+                        "cli_sha256": hashlib.sha256(b"cli").hexdigest(),
+                        "source_revision": "b" * 40, "source_tree_sha256": "c" * 64}
+            with patch.object(diagnostic, "postgres_identities", return_value=identity), \
+                 patch.object(diagnostic.ms.replacement, "source_pin", return_value=("b" * 40, "c" * 64)), \
+                 patch.object(diagnostic, "process_identity",
+                              side_effect=RuntimeError("Darwin proc_pidpath unavailable")), \
+                 patch.object(diagnostic.subprocess, "run") as process_list, \
+                 patch.object(diagnostic.ms, "ids") as fixture_ids:
+                with self.assertRaisesRegex(RuntimeError, "proc_pidpath unavailable"):
+                    diagnostic.preflight(expected)
+            process_list.assert_not_called()
+            fixture_ids.assert_not_called()
+
+    def test_process_identity_rejects_malformed_darwin_record(self):
+        import ctypes
+        from unittest.mock import Mock
+        import native_ms151_diagnostic as diagnostic
+
+        record = [12346, 1700000000, 42]
+        def process_info(pid, flavor, extra, buffer, size):
+            info = ctypes.cast(buffer, ctypes.POINTER(diagnostic.ProcessBsdInfo)).contents
+            info.pbi_pid, info.pbi_start_tvsec, info.pbi_start_tvusec = record
+            return size
+        def process_path(*args):
+            self.fail("malformed process record must fail before path lookup")
+        libproc = Mock()
+        libproc.proc_pidinfo.side_effect = process_info
+        libproc.proc_pidpath.side_effect = process_path
+        with patch.object(diagnostic.sys, "platform", "darwin"), \
+             patch.object(diagnostic.ctypes, "CDLL", return_value=libproc):
+            for malformed_record in ((12346, 1700000000, 42), (12345, 0, 0),
+                                     (12345, 1700000000, 1_000_000)):
+                record[:] = malformed_record
+                with self.assertRaisesRegex(AssertionError, "malformed or ambiguous"):
+                    diagnostic.process_identity(12345)
+
+    def test_server_identity_uses_owned_pid_actual_path_and_hash(self):
+        import hashlib
+        import json
+        import os
+        import native_ms151_diagnostic as diagnostic
+
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            data = root / "pg"
+            data.mkdir()
+            executable = root / "postgres"
+            executable.write_bytes(b"known PostgreSQL executable bytes")
+            executable.chmod(0o700)
+            other = root / "other"
+            other.write_bytes(b"other executable")
+            other.chmod(0o700)
+            pid_file = data / "postmaster.pid"
+            pid_file.write_text(f"12345\n{data}\n")
+            path = executable.resolve()
+            expected = {"path": str(path), "sha256": hashlib.sha256(executable.read_bytes()).hexdigest()}
+            sql = lambda statement: str(data)
+
+            with patch.object(diagnostic, "process_identity", return_value=(path, (1700000000, 42))), \
+                 redirect_stdout(io.StringIO()) as output:
+                diagnostic.verify_server_executable(root, expected, sql)
+            event = json.loads(output.getvalue())
+            self.assertEqual(event["path"], str(path))
+            self.assertEqual(event["sha256"], expected["sha256"])
+            self.assertEqual(event["process_start"], [1700000000, 42])
+
+            with patch.object(diagnostic, "process_identity", return_value=(path, (1700000000, 42))) as process_path:
+                with self.assertRaisesRegex(AssertionError, "live SQL server"):
+                    diagnostic.verify_server_executable(root, expected, lambda statement: str(root))
+            process_path.assert_called_once_with(12345)
+
+            with patch.object(diagnostic, "process_identity", return_value=(other.resolve(), (1700000000, 42))):
+                with self.assertRaisesRegex(AssertionError, "identity mismatch"):
+                    diagnostic.verify_server_executable(root, expected, sql)
+            with patch.object(diagnostic, "process_identity", return_value=(path, (1700000000, 42))):
+                with self.assertRaisesRegex(AssertionError, "identity mismatch"):
+                    diagnostic.verify_server_executable(root, {**expected, "sha256": "0" * 64}, sql)
+            with patch.object(diagnostic, "process_identity", side_effect=PermissionError("denied")):
+                with self.assertRaisesRegex(PermissionError, "denied"):
+                    diagnostic.verify_server_executable(root, expected, sql)
+            with patch.object(diagnostic, "process_identity", side_effect=ProcessLookupError("gone")):
+                with self.assertRaisesRegex(ProcessLookupError, "gone"):
+                    diagnostic.verify_server_executable(root, expected, sql)
+            with patch.object(diagnostic, "process_identity", side_effect=[(path, (1700000000, 42)),
+                                                                            (path, (1700000001, 7))]) as identity:
+                def hash_after_first_sample(executable):
+                    self.assertEqual(identity.call_count, 1)
+                    return expected["sha256"]
+                with patch.object(diagnostic, "digest", side_effect=hash_after_first_sample) as hashed:
+                    def verify_sql(statement):
+                        self.assertEqual(statement, "SHOW data_directory")
+                        self.assertEqual(identity.call_count, 1)
+                        return sql(statement)
+                    with self.assertRaisesRegex(AssertionError, "changed during verification"):
+                        diagnostic.verify_server_executable(root, expected, verify_sql)
+                hashed.assert_called_once_with(path)
+                self.assertEqual(identity.call_count, 2)
+            for malformed in ({}, {"path": "postgres", "sha256": "a" * 64},
+                              {"path": str(path), "sha256": "bad"}):
+                with self.assertRaises(AssertionError):
+                    diagnostic.verify_server_executable(root, malformed, sql)
+
+            pid_file.write_text("not-a-pid\n")
+            with self.assertRaisesRegex(AssertionError, "PID file is missing or malformed"):
+                diagnostic.verify_server_executable(root, expected, sql)
+            pid_file.write_text(f"12345\n{root}\n")
+            with self.assertRaisesRegex(AssertionError, "different data directory"):
+                diagnostic.verify_server_executable(root, expected, sql)
+            pid_file.write_text(f"12345\n{data}\n")
+            with patch.object(diagnostic.os, "geteuid", return_value=os.geteuid() + 1), \
+                 patch.object(diagnostic, "process_identity") as process_path:
+                with self.assertRaisesRegex(AssertionError, "PID ownership is uncertain"):
+                    diagnostic.verify_server_executable(root, expected, sql)
+            process_path.assert_not_called()
+            pid_file.unlink()
+            with self.assertRaisesRegex(RuntimeError, "PID ownership is unavailable"):
+                diagnostic.verify_server_executable(root, expected, sql)
+
     def test_fresh_output_is_never_overwritten(self):
         import native_ms151_diagnostic as diagnostic
         with tempfile.TemporaryDirectory() as scratch:
@@ -304,6 +787,56 @@ class Ms151OfflineDiagnosticTests(unittest.TestCase):
              redirect_stdout(output):
             second.failure(TimeoutError("deadline"))
         self.assertIn('"overrun_at_failure_ns": 1000000000', output.getvalue())
+
+    def test_temporary_directory_phase_times_mkdtemp_and_cleans_after_trace_error(self):
+        import shutil
+        import native_ms151_diagnostic as diagnostic
+
+        with tempfile.TemporaryDirectory() as scratch:
+            trace = diagnostic.Trace()
+            clock = [100]
+            created = []
+            def create_directory(*, dir, prefix):
+                self.assertEqual(dir, "/private/tmp")
+                self.assertTrue(prefix.startswith("ms151-pg-"))
+                self.assertIn("temporary_directory_start", trace.marks)
+                self.assertNotIn("temporary_directory_end", trace.marks)
+                clock[0] += 37
+                path = Path(scratch) / "created"
+                path.mkdir()
+                created.append(path)
+                return str(path)
+
+            with patch.object(diagnostic.time, "monotonic_ns", side_effect=lambda: clock[0]), \
+                 patch.object(diagnostic.tempfile, "mkdtemp", side_effect=create_directory), \
+                 redirect_stdout(io.StringIO()):
+                with diagnostic.fixture_directory(trace, {"stopped": True}) as actual:
+                    self.assertEqual(Path(actual), created[0])
+                    self.assertEqual(trace.marks["temporary_directory_end"] -
+                                     trace.marks["temporary_directory_start"], 37)
+            self.assertFalse(created[0].exists())
+
+            class TraceEndFailure(diagnostic.Trace):
+                def mark(self, name, at=None):
+                    if name == "temporary_directory_end":
+                        raise RuntimeError("trace recording failed")
+                    super().mark(name, at)
+
+            failing_trace = TraceEndFailure()
+            failure_created = []
+            def create_for_failure(*, dir, prefix):
+                path = Path(scratch) / "created-on-failure"
+                path.mkdir()
+                failure_created.append(path)
+                return str(path)
+            with patch.object(diagnostic.tempfile, "mkdtemp", side_effect=create_for_failure), \
+                 patch.object(diagnostic.time, "monotonic_ns", return_value=100), \
+                 redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(RuntimeError, "trace recording failed"):
+                    with diagnostic.fixture_directory(failing_trace, {"stopped": True}):
+                        self.fail("fixture directory must not be yielded after a trace failure")
+            self.assertEqual(len(failure_created), 1)
+            self.assertFalse(failure_created[0].exists())
 
     def test_direct_result_preserves_duplicate_multiplicity(self):
         from native_ms151_compare import bag_rows
@@ -560,9 +1093,11 @@ class Ms151OfflineDiagnosticTests(unittest.TestCase):
                 return None
         for unknown in (False, True):
             root = None
+            trace = diagnostic.Trace()
             try:
                 with self.assertRaisesRegex(RuntimeError, "12345"):
-                    with diagnostic.fixture_directory({"stopped": True}, [Client(unknown)]) as scratch:
+                    with redirect_stdout(io.StringIO()), \
+                         diagnostic.fixture_directory(trace, {"stopped": True}, [Client(unknown)]) as scratch:
                         root = Path(scratch)
                 self.assertTrue(root.exists())
             finally:
@@ -581,7 +1116,7 @@ class Ms151OfflineDiagnosticTests(unittest.TestCase):
         root = None
         try:
             with self.assertRaisesRegex(RuntimeError, "launch uncertain=True"):
-                with diagnostic.fixture_directory({"trace": trace}) as scratch:
+                with redirect_stdout(io.StringIO()), diagnostic.fixture_directory(trace, {"trace": trace}) as scratch:
                     root = Path(scratch)
         finally:
             if root is not None:
@@ -597,7 +1132,7 @@ class Ms151OfflineDiagnosticTests(unittest.TestCase):
         root = None
         try:
             with self.assertRaisesRegex(RuntimeError, "launch uncertain=True"):
-                with diagnostic.fixture_directory({"trace": trace}) as scratch:
+                with redirect_stdout(io.StringIO()), diagnostic.fixture_directory(trace, {"trace": trace}) as scratch:
                     root = Path(scratch)
             self.assertTrue(root.exists())
         finally:
@@ -608,10 +1143,11 @@ class Ms151OfflineDiagnosticTests(unittest.TestCase):
         import shutil
         import native_ms151_diagnostic as diagnostic
         state = {"attempted": True, "stopped": False}
+        trace = diagnostic.Trace()
         root = None
         try:
             with self.assertRaisesRegex(RuntimeError, "fixture retained"):
-                with diagnostic.fixture_directory(state) as scratch:
+                with redirect_stdout(io.StringIO()), diagnostic.fixture_directory(trace, state) as scratch:
                     root = Path(scratch)
             self.assertTrue(root.exists())
         finally:
