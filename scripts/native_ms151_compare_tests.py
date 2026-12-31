@@ -1,14 +1,17 @@
 import unittest
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 import io
 import hashlib
 import json
+import subprocess
 from pathlib import Path
 import tempfile
 import time
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 from native_ms151_compare import (
+    CADENCE_APPROVAL_REF,
     EXTRA_CUSTOMERS,
     DirectClient,
     HARDCODED_ROWS,
@@ -29,23 +32,484 @@ from native_ms151_compare import (
     campaign_manifest,
     pg_snapshot,
     offer_timing_fields,
+    validate_cadence_bounds,
+    approved_cadence_bounds,
+    cadence_protocol_record,
+    offer_target_ns,
+    validate_offer_time,
+    verify_cadence,
+    readiness_response,
+    readiness_event,
+    readiness_failure_events,
+    TimedContext,
+    child_poll_state,
+    process_sample,
+    run_attempt,
     verify_original_grid,
 )
+from native_lifecycle_fixture import replacement as replacement_harness
+
+
+TEST_BOUNDS = {"max_lateness_ns": 100, "max_paired_offset_difference_ns": 40,
+               "approval": {"decision_ref": "synthetic-test-only", "approved_by": "test"}}
+APPROVED_BOUNDS = {"max_lateness_ns": 100_000_000,
+                   "max_paired_offset_difference_ns": 50_000_000,
+                   "approval": {"decision_ref": CADENCE_APPROVAL_REF, "approved_by": "Grove"}}
 
 
 class Ms151ComparisonTests(unittest.TestCase):
-    def test_offer_timing_separates_original_grid_offset_from_adjusted_lateness(self):
+    @staticmethod
+    @contextmanager
+    def worker_temp_directory(scratch):
+        temporary_directory = tempfile.TemporaryDirectory
+        with patch.object(replacement_harness.tempfile, "TemporaryDirectory",
+                          side_effect=lambda **_kwargs: temporary_directory(dir=scratch)):
+            yield
+
+    @staticmethod
+    def mock_ms151_worker(scratch, poll_states):
+        run = replacement_harness.Run.__new__(replacement_harness.Run)
+        run.case, run.count, run.root = "ms140", 0, Path(scratch)
+        run.workers, run.max_workers = 0, 1
+        run.deadline = time.monotonic() + 30
+        run.binary = "reviewed-binary"
+        run.bucket = SimpleNamespace(port=9000, name="fixture")
+        run.ms151_observability = True
+        key = Path(scratch) / "key"
+        principals = [Path(scratch) / f"principal-{index}" for index in range(3)]
+        for path in [key, *principals]:
+            path.write_bytes(b"x" * 32)
+            path.chmod(0o600)
+        run.ms140_key = key
+        run.ms140_key_identity = (key.stat().st_dev, key.stat().st_ino)
+        run.ms140_principal_files = principals
+        run.ms140_principal_identities = [(path.stat().st_dev, path.stat().st_ino) for path in principals]
+        run.ms140_credentials = ["x" * 32 for _ in principals]
+        run.ms140_origin = (time.time_ns() - time.clock_gettime_ns(time.CLOCK_MONOTONIC)) // 1_000_000
+        run.ms140_sql, run.ms140_target, run.ms140_direct = "SELECT 1", "sales", False
+        child = MagicMock()
+        child.pid = 12345
+        child.poll.side_effect = poll_states
+        child.returncode = -9
+        child.stderr = io.BytesIO(b"private-secret-material")
+        return run, child
+
+    def test_offer_timing_uses_immutable_absolute_grid_and_actual_spacing(self):
         from native_ms151_compare import TX_SPACING_NS
 
         seed_ack_ns = 1_000_000_000
-        original_grid_target_ns = seed_ack_ns + 2 * TX_SPACING_NS
-        adjusted_target_ns = original_grid_target_ns + 500_000_000
-        offer_ns = adjusted_target_ns + 250_000_000
-        self.assertEqual(offer_timing_fields(2, seed_ack_ns, adjusted_target_ns, offer_ns), {
-            "offer_original_grid_target_ns": original_grid_target_ns,
-            "offer_original_grid_offset_ns": 750_000_000,
-            "offer_lateness_ns": 250_000_000,
+        previous_offer_ns = seed_ack_ns + TX_SPACING_NS + 100
+        offer_ns = seed_ack_ns + 2 * TX_SPACING_NS + 750_000_000
+        self.assertEqual(offer_timing_fields(2, seed_ack_ns, offer_ns, previous_offer_ns), {
+            "offer_id": 2,
+            "offer_target_ns": seed_ack_ns + 2 * TX_SPACING_NS,
+            "offer_actual_ns": offer_ns,
+            "offer_offset_ns": 750_000_000,
+            "actual_offer_spacing_ns": offer_ns - previous_offer_ns,
+            "offer_spacing_basis": "previous_offer",
         })
+        self.assertEqual(offer_target_ns(seed_ack_ns, 3), seed_ack_ns + 3 * TX_SPACING_NS)
+
+    def test_bounds_fail_closed_and_synthetic_parameters_validate(self):
+        self.assertEqual(approved_cadence_bounds(), APPROVED_BOUNDS)
+        record = cadence_protocol_record()
+        self.assertTrue(record["bounds_approved"])
+        self.assertEqual(record["max_lateness_ns"], 100_000_000)
+        self.assertEqual(validate_cadence_bounds(TEST_BOUNDS), TEST_BOUNDS)
+        synthetic_record = cadence_protocol_record(TEST_BOUNDS)
+        self.assertFalse(synthetic_record["bounds_approved"])
+        self.assertIsNone(synthetic_record["max_lateness_ns"])
+        with patch("native_ms151_compare.CADENCE_BOUNDS", TEST_BOUNDS), \
+             self.assertRaisesRegex(AssertionError, "approved #863 decision"):
+            approved_cadence_bounds()
+        with patch("native_ms151_compare.CADENCE_BOUNDS", {**APPROVED_BOUNDS, "max_lateness_ns": 200_000_000}), \
+             self.assertRaisesRegex(AssertionError, "approved #863 decision"):
+            approved_cadence_bounds()
+        for invalid in (
+            None,
+            {**TEST_BOUNDS, "max_lateness_ns": True},
+            {**TEST_BOUNDS, "max_lateness_ns": 0},
+            {**TEST_BOUNDS, "max_lateness_ns": 4_000_000_000},
+            {**TEST_BOUNDS, "max_paired_offset_difference_ns": 100},
+            {**TEST_BOUNDS, "approval": None},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(AssertionError):
+                validate_cadence_bounds(invalid)
+
+    @staticmethod
+    def cadence_arm(arm, offsets=(0, 0, 0, 0), ack=1_000_000_000):
+        from native_ms151_compare import TX_SPACING_NS
+        result = {
+            "arm": arm, "seed_commit_ack_ns": ack,
+            "seed": {"reads": [{"display_start_ns": ack + 1, "display_end_ns": ack + 2,
+                                  "display_deadline_met": True}]},
+            "seed_oracle_start_ns": ack + 3, "seed_oracle_complete_ns": ack + 4,
+            "transactions": [],
+        }
+        previous_offer = None
+        for step, offset in enumerate(offsets, start=1):
+            target = ack + step * TX_SPACING_NS
+            actual = target + offset
+            transaction = offer_timing_fields(step, ack, actual, previous_offer)
+            transaction_begin = actual + 5
+            commit_ack = actual + 10
+            first_start = commit_ack + 1
+            first_end = commit_ack + 2
+            oracle_start = first_end + 1
+            transaction.update({"step": step, "source_transaction_begin_ns": transaction_begin,
+                                "commit_ack_ns": commit_ack,
+                                "first_display_start_ns": first_start,
+                                "first_display_end_ns": first_end,
+                                "display_deadline_met": True,
+                                "oracle_start_ns": oracle_start,
+                                "oracle_complete_ns": oracle_start + 10})
+            result["transactions"].append(transaction)
+            previous_offer = actual
+        return result
+
+    def test_absolute_grid_lateness_and_paired_bounds_inside_on_outside(self):
+        arms = [self.cadence_arm("A", (0, 99, 100, 0)),
+                self.cadence_arm("B", (40, 59, 60, 40))]
+        self.assertTrue(verify_cadence(arms, TEST_BOUNDS)["passed"])
+        arms[0]["transactions"][0]["offer_actual_ns"] -= 1
+        with self.assertRaisesRegex(AssertionError, "early"):
+            verify_cadence(arms, TEST_BOUNDS)
+        arms = [self.cadence_arm("A", (0, 0, 0, 0)), self.cadence_arm("B", (41, 0, 0, 0))]
+        with self.assertRaisesRegex(AssertionError, "paired offer offsets"):
+            verify_cadence(arms, TEST_BOUNDS)
+
+    def test_approved_numeric_bound_edges_and_distinct_arm_origins(self):
+        bounds = approved_cadence_bounds()
+        ack = 5_000_000_000
+        target = offer_target_ns(ack, 1)
+        for offset in (0, 1, bounds["max_lateness_ns"] - 1, bounds["max_lateness_ns"]):
+            with self.subTest(offset=offset):
+                self.assertEqual(validate_offer_time(1, ack, target + offset, bounds)["offer_offset_ns"], offset)
+        with self.assertRaisesRegex(AssertionError, "early"):
+            validate_offer_time(1, ack, target - 1, bounds)
+        with self.assertRaisesRegex(AssertionError, "maximum lateness"):
+            validate_offer_time(1, ack, target + bounds["max_lateness_ns"] + 1, bounds)
+        for difference in (bounds["max_paired_offset_difference_ns"] - 1,
+                           bounds["max_paired_offset_difference_ns"]):
+            arms = [self.cadence_arm("A", ack=1_000_000_000),
+                    self.cadence_arm("B", (difference, 0, 0, 0), ack=8_000_000_000)]
+            self.assertTrue(verify_cadence(arms, bounds)["passed"])
+        arms = [self.cadence_arm("A", ack=1_000_000_000),
+                self.cadence_arm("B", (bounds["max_paired_offset_difference_ns"] + 1, 0, 0, 0),
+                                 ack=8_000_000_000)]
+        with self.assertRaisesRegex(AssertionError, "paired offer offsets"):
+            verify_cadence(arms, bounds)
+
+    def test_cumulative_offset_drift_does_not_retime_later_targets(self):
+        arm = self.cadence_arm("A", (1, 20, 60, 99))
+        self.assertEqual([item["offer_target_ns"] for item in arm["transactions"]],
+                         [arm["seed_commit_ack_ns"] + step * 4_000_000_000
+                          for step in range(1, 5)])
+        self.assertEqual([item["offer_offset_ns"] for item in arm["transactions"]], [1, 20, 60, 99])
+        self.assertNotEqual(arm["transactions"][1]["actual_offer_spacing_ns"], 4_000_000_000)
+        with self.assertRaisesRegex(AssertionError, "maximum lateness"):
+            validate_offer_time(4, arm["seed_commit_ack_ns"],
+                                arm["seed_commit_ack_ns"] + 4 * 4_000_000_000 + 101, TEST_BOUNDS)
+
+    def test_missing_duplicate_offers_deadline_overrun_and_oracle_order_fail(self):
+        arms = [self.cadence_arm("A"), self.cadence_arm("B")]
+        arms[0]["seed_oracle_complete_ns"] = arms[0]["seed_commit_ack_ns"] - 1
+        with self.assertRaisesRegex(AssertionError, "seed ACK, display or independent oracle"):
+            verify_cadence(arms, TEST_BOUNDS)
+        arms = [self.cadence_arm("A"), self.cadence_arm("B")]
+        arms[0]["transactions"].pop()
+        with self.assertRaisesRegex(AssertionError, "incomplete or duplicated"):
+            verify_cadence(arms, TEST_BOUNDS)
+        arms = [self.cadence_arm("A"), self.cadence_arm("B")]
+        arms[0]["transactions"][2]["step"] = 2
+        with self.assertRaisesRegex(AssertionError, "incomplete or duplicated"):
+            verify_cadence(arms, TEST_BOUNDS)
+        arms = [self.cadence_arm("A"), self.cadence_arm("B")]
+        item = arms[0]["transactions"][0]
+        item["source_transaction_begin_ns"] = item["offer_actual_ns"] - 3
+        item["commit_ack_ns"] = item["offer_actual_ns"] - 2
+        item["first_display_start_ns"] = item["commit_ack_ns"] + 1
+        item["first_display_end_ns"] = item["commit_ack_ns"] + 2
+        item["oracle_start_ns"] = item["first_display_end_ns"] + 1
+        item["oracle_complete_ns"] = item["oracle_start_ns"] + 10
+        with self.assertRaisesRegex(AssertionError, "offer, transaction begin, ACK"):
+            verify_cadence(arms, TEST_BOUNDS)
+        arms = [self.cadence_arm("A"), self.cadence_arm("B")]
+        item = arms[0]["transactions"][0]
+        item["first_display_end_ns"] = item["commit_ack_ns"] + 2_000_000_001
+        item["display_deadline_met"] = False
+        with self.assertRaisesRegex(AssertionError, "two-second display deadline"):
+            verify_cadence(arms, TEST_BOUNDS)
+        arms = [self.cadence_arm("A"), self.cadence_arm("B")]
+        arms[0]["transactions"][0]["oracle_complete_ns"] = arms[0]["seed_commit_ack_ns"] + 8_000_000_001
+        with self.assertRaisesRegex(AssertionError, "offered before the preceding oracle"):
+            verify_cadence(arms, TEST_BOUNDS)
+
+    def test_readiness_and_stderr_diagnostics_are_bounded_and_secret_safe(self):
+        self.assertEqual(readiness_response(17, None)["state"], "missing")
+        self.assertEqual(readiness_response(17, '{"ready":\n')["state"], "malformed")
+        self.assertEqual(readiness_response(17, '{"ready":18}\n')["state"], "invalid")
+        self.assertEqual(readiness_response(17, '{"ready":17}\n')["state"], "valid")
+        secret = "private-secret-material"
+        diagnostic = readiness_response(17, f"{secret}x" * 40000)
+        self.assertTrue(diagnostic["truncated"])
+        self.assertNotIn(secret, repr(diagnostic))
+        running = type("Child", (), {"poll": lambda self: None})()
+        exited = type("Child", (), {"poll": lambda self: -9})()
+        wrong_ready = readiness_event(17, '{"ready":18}\n', running)
+        self.assertEqual((wrong_ready["state"], wrong_ready["child_poll_state"]), ("invalid", "running"))
+        malformed = readiness_failure_events(17, readiness_response(17, '{"ready":\n'),
+                                             running, RuntimeError())
+        self.assertEqual((malformed[0]["state"], malformed[0]["child_poll_state"]),
+                         ("malformed", "running"))
+        termination = readiness_failure_events(17, None, exited, RuntimeError())
+        self.assertEqual(termination[0]["state"], "missing")
+        self.assertEqual(termination[0]["child_returncode"], -9)
+        self.assertNotIn("cause", termination[0])
+        timeout = readiness_failure_events(17, readiness_response(17, None), running, TimeoutError())
+        self.assertEqual([event["event"] for event in timeout], ["readiness_failure", "readiness_timeout"])
+        recognized = replacement_harness.ms151_stderr_classification(b"activation deadline")
+        unknown = replacement_harness.ms151_stderr_classification(secret.encode())
+        self.assertEqual(recognized["classification"], "recognized")
+        self.assertEqual(unknown["classification"], "unknown")
+        self.assertNotIn(secret, repr(unknown))
+        self.assertTrue(replacement_harness.ms151_stderr_classification(b"x" * 4097)["truncated"])
+        self.assertTrue(replacement_harness.ms151_stderr_classification("ø" * 2049)["truncated"])
+
+    def test_cleanup_signal_and_watchdog_events_retain_outcomes_without_cause_inference(self):
+        usage = SimpleNamespace(ru_maxrss=1024, ru_utime=0.0, ru_stime=0.0)
+        with tempfile.TemporaryDirectory() as scratch:
+            run, child = self.mock_ms151_worker(scratch, [None] * 4 + [-9] * 8)
+            with patch.object(replacement_harness.subprocess, "Popen") as popen, \
+                 patch.object(replacement_harness, "record") as record, \
+                 patch.object(replacement_harness.os, "killpg") as killpg, \
+                 patch.object(replacement_harness.resource, "getrusage", return_value=usage):
+                popen.return_value.__enter__.return_value = child
+                with self.worker_temp_directory(scratch), run.worker("init"):
+                    pass
+            killpg.assert_called_once()
+            events = [call.args[0] for call in record.call_args_list]
+            signal_event = next(call.kwargs for call in record.call_args_list
+                                if call.args[0] == "signal_attempt")
+            self.assertEqual((signal_event["phase"], signal_event["outcome"]), ("cleanup", "sent"))
+            stderr = next(call.kwargs for call in record.call_args_list
+                          if call.args[0] == "stderr_classification")
+            self.assertEqual(stderr["classification"], "unknown")
+            self.assertNotIn("private-secret-material", repr(record.call_args_list))
+            self.assertIn("child_exit", events)
+
+        class ImmediateTimer:
+            def __init__(self, _seconds, callback):
+                self.callback = callback
+            def start(self):
+                self.callback()
+            def cancel(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as scratch:
+            run, child = self.mock_ms151_worker(scratch, [None] * 5 + [-9] * 8)
+            with patch.object(replacement_harness.subprocess, "Popen") as popen, \
+                 patch.object(replacement_harness.threading, "Timer", ImmediateTimer), \
+                 patch.object(replacement_harness, "record") as record, \
+                 patch.object(replacement_harness.os, "killpg") as killpg, \
+                 patch.object(replacement_harness.resource, "getrusage", return_value=usage):
+                popen.return_value.__enter__.return_value = child
+                with self.worker_temp_directory(scratch), self.assertRaisesRegex(RuntimeError, "readiness failed"):
+                    with run.worker("init"):
+                        raise RuntimeError("readiness failed")
+            self.assertEqual(killpg.call_count, 1)
+            self.assertIn("watchdog_expired", [call.args[0] for call in record.call_args_list])
+            watchdog_signal = next(call.kwargs for call in record.call_args_list
+                                   if call.args[0] == "signal_attempt")
+            self.assertEqual(watchdog_signal["phase"], "watchdog")
+            failure_events = [(call.args[0], call.kwargs.get("phase"))
+                              for call in record.call_args_list
+                              if call.args[0] in ("first_failure", "subsequent_failure")]
+            self.assertEqual(failure_events, [("first_failure", "watchdog"),
+                                               ("subsequent_failure", "worker")])
+            self.assertLess([call.args[0] for call in record.call_args_list].index("first_failure"),
+                            [call.args[0] for call in record.call_args_list].index("signal_attempt"))
+
+        with tempfile.TemporaryDirectory() as scratch:
+            run, child = self.mock_ms151_worker(scratch, [None] * 5 + [-9] * 8)
+            def fail_watchdog_event(event, **_fields):
+                if event == "watchdog_expired":
+                    raise OSError("trace write failed")
+
+            with patch.object(replacement_harness.subprocess, "Popen") as popen, \
+                 patch.object(replacement_harness.threading, "Timer", ImmediateTimer), \
+                 patch.object(replacement_harness, "record", side_effect=fail_watchdog_event) as record, \
+                 patch.object(replacement_harness.os, "killpg") as killpg, \
+                 patch.object(replacement_harness.resource, "getrusage", return_value=usage):
+                popen.return_value.__enter__.return_value = child
+                with self.worker_temp_directory(scratch), self.assertRaisesRegex(RuntimeError, "readiness failed"):
+                    with run.worker("init"):
+                        raise RuntimeError("readiness failed")
+            killpg.assert_called_once()
+            watchdog_signal = next(call.kwargs for call in record.call_args_list
+                                   if call.args[0] == "signal_attempt")
+            self.assertEqual(watchdog_signal["phase"], "watchdog")
+            telemetry_failure = next(call.kwargs for call in record.call_args_list
+                                     if call.args[0] == "observability_write_failure")
+            self.assertEqual(telemetry_failure["failures"],
+                             [{"event": "watchdog_expired", "error_type": "OSError"}])
+
+        with tempfile.TemporaryDirectory() as scratch:
+            run, child = self.mock_ms151_worker(scratch, [None] * 5 + [-9] * 8)
+            def fail_child_started(event, **_fields):
+                if event == "child_started":
+                    raise OSError("trace write failed")
+
+            with patch.object(replacement_harness.subprocess, "Popen") as popen, \
+                 patch.object(replacement_harness, "record", side_effect=fail_child_started) as record, \
+                 patch.object(replacement_harness.os, "killpg") as killpg, \
+                 patch.object(replacement_harness.resource, "getrusage", return_value=usage):
+                popen.return_value.__enter__.return_value = child
+                with self.worker_temp_directory(scratch), self.assertRaisesRegex(RuntimeError, "child-start observation"):
+                    with run.worker("init"):
+                        raise RuntimeError("readiness failed")
+            killpg.assert_called_once()
+            telemetry_failure = next(call.kwargs for call in record.call_args_list
+                                     if call.args[0] == "observability_write_failure")
+            self.assertEqual(telemetry_failure["failures"],
+                             [{"event": "child_started", "error_type": "OSError"}])
+
+        with tempfile.TemporaryDirectory() as scratch:
+            run, child = self.mock_ms151_worker(scratch, [None, OSError("poll failed"), None, None] + [-9] * 20)
+            with patch.object(replacement_harness.subprocess, "Popen") as popen, \
+                 patch.object(replacement_harness.threading, "Timer", ImmediateTimer), \
+                 patch.object(replacement_harness, "record") as record, \
+                 patch.object(replacement_harness.os, "killpg") as killpg, \
+                 patch.object(replacement_harness.resource, "getrusage", return_value=usage):
+                popen.return_value.__enter__.return_value = child
+                with self.worker_temp_directory(scratch), self.assertRaisesRegex(RuntimeError, "readiness failed"):
+                    with run.worker("init"):
+                        raise RuntimeError("readiness failed")
+            killpg.assert_called_once()
+            watchdog_event = next(call.kwargs for call in record.call_args_list
+                                  if call.args[0] == "watchdog_expired")
+            self.assertEqual((watchdog_event["poll_state"], watchdog_event["poll_error_type"]),
+                             ("unavailable", "OSError"))
+            watchdog_signal = next(call.kwargs for call in record.call_args_list
+                                   if call.args[0] == "signal_attempt")
+            self.assertEqual(watchdog_signal["phase"], "watchdog")
+
+        with tempfile.TemporaryDirectory() as scratch:
+            run, child = self.mock_ms151_worker(scratch, [None] * 8 + [-9] * 8)
+            def fail_first_failure(event, **_fields):
+                if event == "first_failure":
+                    raise OSError("trace write failed")
+
+            with patch.object(replacement_harness.subprocess, "Popen") as popen, \
+                 patch.object(replacement_harness, "record", side_effect=fail_first_failure) as record, \
+                 patch.object(replacement_harness.os, "killpg"), \
+                 patch.object(replacement_harness.resource, "getrusage", return_value=usage):
+                popen.return_value.__enter__.return_value = child
+                with self.worker_temp_directory(scratch), self.assertRaisesRegex(RuntimeError, "readiness failed"):
+                    with run.worker("init"):
+                        raise RuntimeError("readiness failed")
+            telemetry_failure = next(call.kwargs for call in record.call_args_list
+                                     if call.args[0] == "observability_write_failure")
+            self.assertEqual(telemetry_failure["failures"],
+                             [{"event": "worker_failure", "error_type": "OSError"}])
+
+        with tempfile.TemporaryDirectory() as scratch:
+            run, child = self.mock_ms151_worker(scratch, [None] * 8 + [-9] * 8)
+            child.wait.side_effect = subprocess.TimeoutExpired("native", 5)
+            with patch.object(replacement_harness.subprocess, "Popen") as popen, \
+                 patch.object(replacement_harness, "record") as record, \
+                 patch.object(replacement_harness.os, "killpg"), \
+                 patch.object(replacement_harness.resource, "getrusage", return_value=usage):
+                popen.return_value.__enter__.return_value = child
+                with self.worker_temp_directory(scratch), self.assertRaisesRegex(RuntimeError, "readiness failed"):
+                    with run.worker("init"):
+                        raise RuntimeError("readiness failed")
+            events = [(call.args[0], call.kwargs) for call in record.call_args_list]
+            names = [event for event, _ in events]
+            self.assertLess(names.index("first_failure"), names.index("cleanup_failure"))
+            self.assertEqual(next(fields["outcome"] for event, fields in events
+                                  if event == "signal_attempt"), "sent")
+
+    def test_resource_sample_labels_cumulative_and_unavailable_measurements(self):
+        usage = type("Usage", (), {"ru_utime": 1.0, "ru_stime": 2.0, "ru_maxrss": 4096})()
+        with patch("native_ms140_costs.process_sample", return_value={"worker": None,
+              "postgres_postmaster": None, "silo_cgroup": None}), \
+             patch("native_ms151_compare.resource.getrusage", return_value=usage):
+            sample = process_sample(type("Run", (), {"root": Path("/no-postgres-fixture")})())
+        self.assertEqual(sample["worker_sample_status"], "unavailable")
+        self.assertEqual(sample["silo_cgroup_status"], "unavailable")
+        self.assertEqual(sample["supervisor"]["cumulative_self_cpu_seconds"], 3.0)
+        self.assertIn("all reaped supervisor children", sample["reaped_children_cumulative"]["scope"])
+        self.assertEqual(sample["reaped_children_cumulative"]["cumulative_rss_high_water_platform_units"], 4096)
+
+        worker = {"pid": 123, "cpu_time": "00:00:01", "rss_kib": 2048}
+        with patch("native_ms140_costs.process_sample", return_value={"worker": worker,
+              "postgres_postmaster": None, "silo_cgroup": "cpu 10 20"}), \
+             patch("native_ms151_compare.resource.getrusage", return_value=usage):
+            sample = process_sample(type("Run", (), {"root": Path("/no-postgres-fixture")})())
+        self.assertEqual(sample["worker_sample_status"], "attributed_pid_sample")
+        self.assertEqual(sample["worker"]["cpu_time_scope"],
+                         "cumulative CPU time for this exact PID; ps resolution")
+        self.assertEqual(sample["worker"]["rss_scope"],
+                         "instantaneous resident set in KiB; not a high-water mark")
+        self.assertEqual(sample["silo_cgroup_status"], "attributed_fixture_sample")
+
+    def test_timed_context_retains_cleanup_interval_when_attempt_fails(self):
+        class ExitContext:
+            def __init__(self, failure=None):
+                self.failure = failure
+
+            def __exit__(self, _kind, _error, _trace):
+                if self.failure:
+                    raise self.failure
+                return False
+
+        result = {}
+        context = TimedContext(ExitContext(), "postgres_fixture")
+        context.result = result
+        output = io.StringIO()
+        primary = RuntimeError("private-secret-material")
+        with patch("native_ms151_compare.time.monotonic_ns", side_effect=(100, 150)), \
+             redirect_stdout(output):
+            context.__exit__(RuntimeError, primary, None)
+        event = json.loads(output.getvalue())
+        self.assertEqual((event["scope"], event["duration_ns"], event["triggering_failure_type"]),
+                         ("postgres_fixture", 50, "RuntimeError"))
+        self.assertAlmostEqual(result["cleanup_seconds"], 50 / 1_000_000_000)
+        self.assertNotIn("private-secret-material", output.getvalue())
+
+        cleanup_failure = RuntimeError("cleanup failed")
+        context = TimedContext(ExitContext(cleanup_failure), "native_fixture")
+        output = io.StringIO()
+        with patch("native_ms151_compare.time.monotonic_ns", side_effect=(200, 275)), \
+             redirect_stdout(output), self.assertRaisesRegex(RuntimeError, "cleanup failed"):
+            context.__exit__(None, None, None)
+        event = json.loads(output.getvalue())
+        self.assertEqual((event["duration_ns"], event["context_exit_returned"],
+                          event["context_exit_error_type"]), (75, False, "RuntimeError"))
+
+        context = TimedContext(ExitContext(cleanup_failure), "native_fixture")
+        primary = RuntimeError("readiness failed")
+        output = io.StringIO()
+        with patch("native_ms151_compare.time.monotonic_ns", side_effect=(300, 375)), \
+             redirect_stdout(output):
+            self.assertFalse(context.__exit__(RuntimeError, primary, None))
+        event = json.loads(output.getvalue())
+        self.assertEqual((event["triggering_failure_type"], event["context_exit_error_type"]),
+                         ("RuntimeError", "RuntimeError"))
+        self.assertNotIn("cleanup failed", output.getvalue())
+
+    def test_incomplete_attempt_retains_total_elapsed_time(self):
+        def fail():
+            raise TimeoutError("readiness timeout")
+
+        with tempfile.TemporaryDirectory() as scratch, \
+             patch("native_ms151_compare.time.monotonic_ns", side_effect=(100, 250)):
+            result = run_attempt(Path(scratch), "arm-B", fail)
+            events = [json.loads(line) for line in (Path(scratch) / "arm-B.jsonl").read_text().splitlines()]
+        self.assertEqual(result["status"], "incomplete")
+        self.assertEqual(events[-1]["event"], "attempt_end")
+        self.assertEqual((events[-1]["status"], events[-1]["duration_ns"]), ("incomplete", 150))
 
     def test_exact_result_and_negative_controls(self):
         self.assertEqual(self_check(), {
@@ -88,10 +552,11 @@ class Ms151ComparisonTests(unittest.TestCase):
         def arm(name):
             snapshot = {"indexes": [dict(index) for index in indexes],
                         "plans": [list(plan) for plan in plans]}
-            result = {"arm": name, "correct_transactions": 4, "completed_reads": 5,
+            cadence = Ms151ComparisonTests.cadence_arm(name)
+            cadence["transactions"] = [dict(item, offer_original_grid_offset_ns=0)
+                                        for item in cadence["transactions"]]
+            result = {**cadence, "correct_transactions": 4, "completed_reads": 5,
                       "logical_changes": 5, "slot_count": 0, "cleanup_seconds": 0.1,
-                      "transactions": [{"step": step, "offer_original_grid_offset_ns": 0}
-                                      for step in range(1, 5)],
                       "process_samples": {"ready": {"worker": worker,
                                                       "postgres_processes": [{"pid": 456}]}},
                       "silo": None}
@@ -106,11 +571,12 @@ class Ms151ComparisonTests(unittest.TestCase):
             return {"status": "complete", "result": result}
         return [arm("A"), arm("B")]
 
-    def test_pilot_gate_rejects_original_grid_drift_before_expansion(self):
+    def test_pilot_gate_rejects_lateness_before_expansion(self):
         pilot = self.complete_pilot()
-        pilot[0]["result"]["transactions"][2]["offer_original_grid_offset_ns"] = 1
-        with self.assertRaisesRegex(AssertionError, "fixed-cadence comparison is inconclusive"):
-            verify_pilot(pilot)
+        item = pilot[0]["result"]["transactions"][2]
+        item["offer_actual_ns"] += 101
+        with self.assertRaisesRegex(AssertionError, "maximum lateness"):
+            verify_pilot(pilot, TEST_BOUNDS)
 
     def test_every_confirmatory_pair_requires_original_grid_alignment(self):
         arms = [item["result"] for item in self.complete_pilot()]
@@ -121,29 +587,29 @@ class Ms151ComparisonTests(unittest.TestCase):
 
     def test_pilot_gate_requires_stable_worker_identity_and_matching_setup_plans(self):
         pilot = self.complete_pilot()
-        self.assertTrue(verify_pilot(pilot)["passed"])
+        self.assertTrue(verify_pilot(pilot, TEST_BOUNDS)["passed"])
 
         missing_worker = self.complete_pilot()
         del missing_worker[0]["result"]["process_samples"]["ready"]["worker"]
         with self.assertRaisesRegex(AssertionError, "worker process attribution"):
-            verify_pilot(missing_worker)
+            verify_pilot(missing_worker, TEST_BOUNDS)
 
         changed_worker = self.complete_pilot()
         changed_worker[0]["result"]["process_samples"]["later"] = {
             "worker": {"pid": 124, "cpu_time": "00:00:01", "rss_kib": 2048},
             "postgres_processes": [{"pid": 456}]}
         with self.assertRaisesRegex(AssertionError, "worker process identity changed"):
-            verify_pilot(changed_worker)
+            verify_pilot(changed_worker, TEST_BOUNDS)
 
         changed_plan = self.complete_pilot()
         changed_plan[1]["result"]["postgres_start"]["plans"][0] = ["Unexpected plan"]
         with self.assertRaisesRegex(AssertionError, "query plans differ"):
-            verify_pilot(changed_plan)
+            verify_pilot(changed_plan, TEST_BOUNDS)
 
         changed_indexes = self.complete_pilot()
         changed_indexes[1]["result"]["postgres_start"]["indexes"] = []
         with self.assertRaisesRegex(AssertionError, "index identities"):
-            verify_pilot(changed_indexes)
+            verify_pilot(changed_indexes, TEST_BOUNDS)
 
     def test_native_arm_rechecks_the_reviewed_cli_digest_before_fixture(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -161,6 +627,7 @@ class Ms151ComparisonTests(unittest.TestCase):
             binary = Path(scratch) / "missing-rockstream"
             output = Path(scratch) / "pilot"
             with patch("native_ms151_compare.self_check", return_value={}), \
+                 patch("native_ms151_compare.CADENCE_BOUNDS", APPROVED_BOUNDS), \
                  patch("native_ms151_compare.replacement.source_pin", return_value=("b" * 40, "c" * 64)), \
                  patch("native_ms151_compare.subprocess.run", return_value=type("Result", (), {"stdout": ""})()), \
                  patch("native_ms151_compare.signal.signal"):
@@ -170,6 +637,19 @@ class Ms151ComparisonTests(unittest.TestCase):
             self.assertEqual(campaign["status"], "preflight_failed")
             self.assertIn("missing-rockstream", campaign["preflight_error"]["error"])
 
+    def test_main_fails_closed_before_host_preflight_when_bounds_are_unapproved(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            binary = Path(scratch) / "unused-rockstream"
+            output = Path(scratch) / "pilot"
+            with patch("native_ms151_compare.CADENCE_BOUNDS", None), \
+                 patch("native_ms151_compare.campaign_manifest") as manifest, \
+                 patch("native_ms151_compare.signal.signal"):
+                self.assertEqual(main([str(binary), "--pilot-only", "--output", str(output)]), 1)
+            manifest.assert_not_called()
+            campaign = json.loads((output / "campaign.json").read_text())
+            self.assertEqual(campaign["status"], "preflight_failed")
+            self.assertFalse(campaign["prospective_cadence"]["bounds_approved"])
+
     def test_pilot_only_success_records_exactly_one_gated_pair(self):
         with tempfile.TemporaryDirectory() as scratch:
             binary = Path(scratch) / "rockstream"
@@ -178,6 +658,7 @@ class Ms151ComparisonTests(unittest.TestCase):
                         "cli": {"sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}}
             output = Path(scratch) / "pilot"
             with patch("native_ms151_compare.self_check", return_value={}), \
+                 patch("native_ms151_compare.CADENCE_BOUNDS", APPROVED_BOUNDS), \
                  patch("native_ms151_compare.campaign_manifest", return_value=manifest), \
                  patch("native_ms151_compare.verify_pilot", return_value={"passed": True}), \
                  patch("native_ms151_compare.direct_arm", return_value={"arm": "A"}) as direct, \
@@ -204,6 +685,7 @@ class Ms151ComparisonTests(unittest.TestCase):
             manifest = {"cli": {"sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}}
             output = Path(scratch) / "pilot"
             with patch("native_ms151_compare.self_check", return_value={}), \
+                 patch("native_ms151_compare.CADENCE_BOUNDS", APPROVED_BOUNDS), \
                  patch("native_ms151_compare.campaign_manifest", return_value=manifest), \
                  patch("native_ms151_compare.direct_arm", side_effect=RuntimeError("cleanup failed")) as direct, \
                  patch("native_ms151_compare.native_arm") as native, \
@@ -226,6 +708,7 @@ class Ms151ComparisonTests(unittest.TestCase):
             manifest = {"cli": {"sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}}
             output = Path(scratch) / "pilot"
             with patch("native_ms151_compare.self_check", return_value={}), \
+                 patch("native_ms151_compare.CADENCE_BOUNDS", APPROVED_BOUNDS), \
                  patch("native_ms151_compare.campaign_manifest", return_value=manifest), \
                  patch("native_ms151_compare.direct_arm", return_value={"arm": "A"}), \
                  patch("native_ms151_compare.native_arm", return_value={"arm": "B"}), \
@@ -245,6 +728,7 @@ class Ms151ComparisonTests(unittest.TestCase):
             binary.write_bytes(b"cli")
             output = Path(scratch) / "pilot"
             with patch("native_ms151_compare.self_check", return_value={}), \
+                 patch("native_ms151_compare.CADENCE_BOUNDS", APPROVED_BOUNDS), \
                  patch("native_ms151_compare.campaign_manifest", side_effect=RuntimeError("identity mismatch")), \
                  patch("native_ms151_compare.direct_arm") as direct, \
                  patch("native_ms151_compare.native_arm") as native, \
@@ -285,6 +769,7 @@ class Ms151ComparisonTests(unittest.TestCase):
                 return type("Result", (), {"stdout": "cargo 1.100.1 (abc 2026-01-01)\n"})()
 
             with patch("native_ms151_compare.ROOT", root), \
+                 patch("native_ms151_compare.CADENCE_BOUNDS", APPROVED_BOUNDS), \
                  patch("native_ms151_compare.replacement.source_pin", return_value=("b" * 40, "c" * 64)), \
                  patch("native_ms151_compare.subprocess.run", side_effect=command), \
                  patch("native_ms151_compare.local_endpoint", return_value=nullcontext()), \
@@ -366,13 +851,12 @@ class Ms151ComparisonTests(unittest.TestCase):
 
             def complete(_output, attempt_id, _function, *_args):
                 calls.append(attempt_id)
-                return {"id": attempt_id, "status": "complete", "result": {
-                            "arm": attempt_id[-1],
-                            "transactions": [{"step": step, "offer_original_grid_offset_ns": 0}
-                                             for step in range(1, 5)]},
+                arm = self.cadence_arm(attempt_id[-1])
+                return {"id": attempt_id, "status": "complete", "result": arm,
                         "raw_file": attempt_id + ".jsonl"}
 
             with patch("native_ms151_compare.self_check", return_value={}), \
+                 patch("native_ms151_compare.CADENCE_BOUNDS", APPROVED_BOUNDS), \
                  patch("native_ms151_compare.campaign_manifest", return_value=manifest), \
                  patch("native_ms151_compare.run_attempt", side_effect=complete), \
                  patch("native_ms151_compare.verify_pilot", return_value={"passed": True}), \
@@ -385,20 +869,19 @@ class Ms151ComparisonTests(unittest.TestCase):
             self.assertEqual(len(campaign["fairness_controls"]), 3)
             self.assertTrue(all(pair["cadence_gate"]["passed"] for pair in campaign["pairs"]))
 
-    def test_default_mode_stops_on_drifted_confirmatory_pair(self):
+    def test_default_mode_stops_on_uncomparable_confirmatory_pair(self):
         with tempfile.TemporaryDirectory() as scratch:
             binary = Path(scratch) / "rockstream"
             binary.write_bytes(b"cli")
             manifest = {"cli": {"sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}}
             output = Path(scratch) / "campaign"
             def complete(_output, attempt_id, _function, *_args):
-                result = {"arm": attempt_id[-1],
-                          "transactions": [{"step": step, "offer_original_grid_offset_ns":
-                                            (1 if attempt_id.endswith("-B") else 0)}
-                                           for step in range(1, 5)]}
+                offsets = (50_000_001, 0, 0, 0) if attempt_id.endswith("-B") else (0, 0, 0, 0)
+                result = self.cadence_arm(attempt_id[-1], offsets)
                 return {"id": attempt_id, "status": "complete", "result": result,
                         "raw_file": attempt_id + ".jsonl"}
             with patch("native_ms151_compare.self_check", return_value={}), \
+                 patch("native_ms151_compare.CADENCE_BOUNDS", APPROVED_BOUNDS), \
                  patch("native_ms151_compare.campaign_manifest", return_value=manifest), \
                  patch("native_ms151_compare.run_attempt", side_effect=complete), \
                  patch("native_ms151_compare.verify_pilot", return_value={"passed": True}), \
