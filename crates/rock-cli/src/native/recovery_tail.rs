@@ -2095,6 +2095,14 @@ pub(super) mod tests {
         format!("{PATH}/wal/{id:020}.sst").into()
     }
 
+    fn fixture_sha(bytes: &[u8]) -> String {
+        ring::digest::digest(&ring::digest::SHA256, bytes)
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
     const BOOT: &str = "ms110:1:13:1:postgres:2:wfpub:3:4:5:wfslot:1";
 
     pub(in crate::native) fn batches(n: u64, region: &str) -> Outcome<Vec<WriteBatch>> {
@@ -2953,7 +2961,7 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn only_verified_recovery_files_fit_above_64() -> Outcome<()> {
+    async fn candidate_replay_layout_preserves_recovery_negative_controls() -> Outcome<()> {
         for ordinary in [63, 64, 65] {
             let store = Arc::new(InMemory::new());
             let db = open(store.clone()).await?;
@@ -2981,10 +2989,10 @@ pub(super) mod tests {
                 assert!(verify(store, PATH, &initial).await.is_err());
                 continue;
             }
-            assert_eq!(
-                verify(store.clone(), PATH, &initial).await?.files,
-                ordinary as usize
-            );
+            let verified = verify(store.clone(), PATH, &initial).await?;
+            // The clean producer cut retains the full suffix; later open settles it.
+            let candidate_files = ordinary as usize;
+            assert_eq!(verified.files, candidate_files);
             let db = open(store.clone()).await?;
             let manifest = db.manifest();
             // A manifest-only interruption has no new WAL to replay.
@@ -3025,12 +3033,11 @@ pub(super) mod tests {
             let bumped = interrupted.manifest();
             let second_fence = wal(ordinary + 5);
             let second_owner = wal(ordinary + 6);
-            let n = usize::try_from(ordinary)?;
             assert_eq!(
                 verify(store.clone(), PATH, &bumped).await?,
                 Verified {
                     query: None,
-                    files: n + 3,
+                    files: 2,
                     seq: ordinary + 2,
                     epoch: bumped.writer_epoch(),
                     ownerless_fences: 1,
@@ -3048,7 +3055,7 @@ pub(super) mod tests {
                 verify(store.clone(), PATH, &bumped).await?,
                 Verified {
                     query: None,
-                    files: n + 4,
+                    files: 3,
                     seq: ordinary + 3,
                     epoch: bumped.writer_epoch(),
                     ownerless_fences: 0,
@@ -3066,13 +3073,144 @@ pub(super) mod tests {
             store.delete(&second_owner).await?;
             store.delete(&second_fence).await?;
             // A manifest-only interruption leaves epoch 2's intact owner.
-            assert_eq!(verify(store.clone(), PATH, &bumped).await?.files, n + 2);
+            assert_eq!(verify(store.clone(), PATH, &bumped).await?.files, 1);
             // The two consecutive fences each require an epoch.
             store.put(&last, vec![].into()).await?;
-            assert_eq!(verify(store.clone(), PATH, &bumped).await?.files, n + 2);
+            assert_eq!(verify(store.clone(), PATH, &bumped).await?.files, 1);
             assert!(verify(store.clone(), PATH, &manifest).await.is_err());
             store.delete(&wal(5)).await?;
             assert!(verify(store, PATH, &manifest).await.is_err());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn captured_0181_wal_boundary_fixtures() -> Outcome<()> {
+        for (fixture, raw_wals, expected_files, refusal, expected_objects, expected_bytes, sha) in [
+            (
+                include_bytes!("../../../../fixtures/slatedb-0181/ordinary-63.json").as_slice(),
+                65,
+                Some(63),
+                None,
+                70,
+                32_525,
+                "28b6be56db85ca5591f6092fd8e6c8d7b0c215a824b9ad79ecb17b4438615f02",
+            ),
+            (
+                include_bytes!("../../../../fixtures/slatedb-0181/ordinary-64.json").as_slice(),
+                66,
+                Some(64),
+                None,
+                71,
+                32_997,
+                "e182af334b84f201083f655d8fcec2ad237c5ebd45fb1484abfc494efee9861e",
+            ),
+            (
+                include_bytes!("../../../../fixtures/slatedb-0181/ordinary-65-refusal.json")
+                    .as_slice(),
+                67,
+                None,
+                Some("unverified recovery WAL"),
+                72,
+                33_469,
+                "7a31832800a376a9714763a181f1dfcd8967a52eca6b796b2be5867e0f76d93f",
+            ),
+            (
+                include_bytes!("../../../../fixtures/slatedb-0181/ordinary-66-two-fences.json")
+                    .as_slice(),
+                68,
+                Some(66),
+                None,
+                77,
+                34_733,
+                "8c18f3891cc70c100d1c25f5855ab7fca9aa5cafc240eda5f91e67b0ddfc1d18",
+            ),
+            (
+                include_bytes!("../../../../fixtures/slatedb-0181/mixed-69-refusal.json")
+                    .as_slice(),
+                71,
+                None,
+                Some("replay reserve"),
+                82,
+                36_029,
+                "d1c53a5cefe0696b46b26e52221b3d4f4cd9a5cbfb97190c7956714082d3e391",
+            ),
+        ] {
+            assert_eq!(fixture_sha(fixture), sha);
+            let objects: Vec<(String, Vec<u8>)> = serde_json::from_slice(fixture)?;
+            let baseline = Arc::new(InMemory::new());
+            for (key, value) in &objects {
+                baseline
+                    .put(&key.clone().into(), value.clone().into())
+                    .await?;
+            }
+            let listed = baseline.list(None).try_collect::<Vec<_>>().await?;
+            assert_eq!(listed.len(), expected_objects);
+            assert_eq!(
+                listed
+                    .iter()
+                    .filter(|object| object.location.to_string().contains("/wal/"))
+                    .count(),
+                raw_wals
+            );
+            assert_eq!(
+                listed.iter().map(|object| object.size).sum::<u64>(),
+                expected_bytes
+            );
+            for (key, expected) in &objects {
+                assert_eq!(
+                    baseline
+                        .get(&key.clone().into())
+                        .await?
+                        .bytes()
+                        .await?
+                        .as_ref(),
+                    expected
+                );
+            }
+            let store = Arc::new(baseline.fork());
+            if let Some(expected_files) = expected_files {
+                let prior = slatedb::admin::Admin::builder(PATH, store.clone())
+                    .build()
+                    .read_manifest(None)
+                    .await?
+                    .ok_or("missing historical manifest")?;
+                assert_eq!(
+                    verify(store.clone(), PATH, &prior).await?.files,
+                    expected_files
+                );
+                let db = open(store.clone()).await?;
+                let active = db.manifest().clone();
+                let settled = verify(store, PATH, &active).await?;
+                assert_eq!(settled.epoch, active.writer_epoch());
+                assert_eq!(db.snapshot()?.seq(), settled.seq);
+                eprintln!(
+                    "FIXTURE ordinary={expected_files} objects={expected_objects} bytes={expected_bytes} opened_epoch={} l0={} suffix={} ownerless={}",
+                    active.writer_epoch(),
+                    active.l0().len(),
+                    settled.files,
+                    settled.ownerless_fences
+                );
+                db.close_with_options(CloseOptions { flush_type: None })
+                    .await?;
+            } else {
+                let manifest = slatedb::admin::Admin::builder(PATH, store.clone())
+                    .build()
+                    .read_manifest(None)
+                    .await?
+                    .ok_or("missing refusal manifest")?;
+                assert_eq!(
+                    verify(store.clone(), PATH, &manifest)
+                        .await
+                        .unwrap_err()
+                        .to_string(),
+                    refusal.ok_or("missing expected refusal")?
+                );
+                assert_eq!(
+                    baseline.list(None).try_collect::<Vec<_>>().await?.len(),
+                    expected_objects
+                );
+            }
         }
         Ok(())
     }

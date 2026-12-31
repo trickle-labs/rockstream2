@@ -1047,8 +1047,8 @@ fn pinned_read_allocation_ladder_matches_exact_cut() {
         assert_eq!(observed(actual.as_ref().unwrap()), expected_result);
         measurements.push(allocation);
         eprintln!(
-            "pinned-read populated-groups={unrelated_count}: allocation total={} B, peak={} B",
-            allocation.bytes_total, allocation.bytes_max
+            "pinned-read populated-groups={unrelated_count}: allocation total={} B, current={} B, peak={} B",
+            allocation.bytes_total, allocation.bytes_current, allocation.bytes_max
         );
     }
     assert!(

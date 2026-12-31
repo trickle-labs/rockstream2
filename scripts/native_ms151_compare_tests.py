@@ -293,7 +293,8 @@ class Ms151ComparisonTests(unittest.TestCase):
             binary.parent.mkdir(parents=True)
             binary.write_bytes(b"reviewed cli")
             binary.chmod(0o700)
-            (root / "Cargo.lock").write_text("lock")
+            lock_contents = frozen_lock()
+            (root / "Cargo.lock").write_text(lock_contents)
             (root / "rust-toolchain.toml").write_text("toolchain")
             output = Path(scratch) / "pilot"
             output.mkdir(mode=0o700)
@@ -328,7 +329,7 @@ class Ms151ComparisonTests(unittest.TestCase):
                 self.assertEqual(manifest["postgres"]["executables"], pg)
                 self.assertEqual(manifest["cli"]["reviewed_sha256"], expected_sha256)
                 self.assertEqual(manifest["cli"]["build_provenance"]["cargo_lock_sha256"],
-                                 hashlib.sha256(b"lock").hexdigest())
+                                 hashlib.sha256(lock_contents.encode()).hexdigest())
                 self.assertEqual(manifest["cache"]["os_cache_state"], "unknown")
                 with self.assertRaisesRegex(AssertionError, "reviewed build record"):
                     campaign_manifest(binary, {}, output, True, "d" * 64)
