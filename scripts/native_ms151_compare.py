@@ -1013,7 +1013,7 @@ def campaign_manifest(binary, negative_controls, output, pilot_only, expected_cl
                            "adjustable": clock.adjustable},
                  "cpu_count": os.cpu_count(), "load_average": list(os.getloadavg()),
                  "private_tmp_free_bytes": shutil.disk_usage("/private/tmp").free},
-        "supervisor_process_identity": {"path": supervisor_path, "start_time": list(supervisor_start)},
+        "supervisor_process_identity": {"path": str(supervisor_path), "start_time": list(supervisor_start)},
         "postgres": {"executables": postgres, "server_version_num_expected": "180007",
                      "settings_sha256": PG_SETTINGS,
                      "server_identity_settings_indexes_and_query_plans": "captured in each arm's setup fixture snapshot"},

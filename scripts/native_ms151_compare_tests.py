@@ -294,9 +294,11 @@ class Ms151ComparisonTests(unittest.TestCase):
                  patch("native_ms151_compare.platform.platform", return_value="Darwin"), \
                  patch("native_ms151_compare.platform.machine", return_value="arm64"), \
                  patch.object(diagnostic, "postgres_identities", return_value=pg), \
-                 patch.object(diagnostic, "process_identity", return_value=("/python", (1, 2))):
+                 patch.object(diagnostic, "process_identity", return_value=(Path("/python"), (1, 2))):
                 expected_sha256 = hashlib.sha256(b"reviewed cli").hexdigest()
                 manifest = campaign_manifest(binary, {}, output, True, expected_sha256)
+                self.assertEqual(json.loads(json.dumps(manifest))["supervisor_process_identity"]["path"],
+                                 "/python")
                 self.assertEqual(manifest["execution_scope"], "one gated small A/B pilot pair only")
                 self.assertEqual(manifest["postgres"]["executables"], pg)
                 self.assertEqual(manifest["cli"]["reviewed_sha256"], expected_sha256)
