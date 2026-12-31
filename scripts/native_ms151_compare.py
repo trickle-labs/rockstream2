@@ -92,6 +92,15 @@ def assert_rows(actual, expected, label):
         raise AssertionError(f"{label}: complete result differs from independent expected rows")
 
 
+def offer_timing_fields(step, seed_commit_ack_ns, adjusted_target_ns, offer_ns):
+    original_grid_target_ns = seed_commit_ack_ns + step * TX_SPACING_NS
+    return {
+        "offer_original_grid_target_ns": original_grid_target_ns,
+        "offer_original_grid_offset_ns": offer_ns - original_grid_target_ns,
+        "offer_lateness_ns": max(0, offer_ns - adjusted_target_ns),
+    }
+
+
 def self_check():
     """Exercise the exact comparator with wrong-cents, stale and partial controls."""
     actual = {name: rows[:] for name, rows in HARDCODED_ROWS[1].items()}
@@ -603,7 +612,8 @@ def direct_arm(arm_id, cohort, demand, binary):
                     offer_origin = initial_ack_ns + TX_SPACING_NS
                     previous_offer_ns = None
                     for step, (_label, statement, _keys, expected) in enumerate(TRANSACTIONS, start=1):
-                        target_offer = offer_origin + (step - 1) * TX_SPACING_NS
+                        original_grid_target = offer_origin + (step - 1) * TX_SPACING_NS
+                        target_offer = original_grid_target
                         if previous_offer_ns is not None:
                             target_offer = max(target_offer, previous_offer_ns + TX_SPACING_NS)
                         wait_until(target_offer)
@@ -624,7 +634,7 @@ def direct_arm(arm_id, cohort, demand, binary):
                         tx.append({
                             "step": step, "cut": cut, "xid": xid,
                             "offer_target_ns": target_offer, "offer_ns": offer_ns,
-                            "offer_lateness_ns": max(0, offer_ns - target_offer),
+                            **offer_timing_fields(step, initial_ack_ns, target_offer, offer_ns),
                             "source_offer_to_begin_seconds": (begin_ns - offer_ns) / 1e9,
                             "source_transaction_seconds": (commit_ack_ns - begin_ns) / 1e9,
                             "source_ack_to_cut_resolution_seconds": (cut_resolved_ns - commit_ack_ns) / 1e9,
@@ -646,7 +656,8 @@ def direct_arm(arm_id, cohort, demand, binary):
                     client_close_seconds = (time.monotonic_ns() - client_close_start) / 1e9
                     measurements = {
                         "arm": "A", "arm_id": arm_id, "cohort": cohort, "read_demand": demand,
-                        "fixture_setup_seconds": (setup_done - started) / 1e9,
+                        "postgres_fixture_seed_setup_seconds": (setup_done - started) / 1e9,
+                        "postgres_setup_snapshot_seconds": (launch_ns - setup_done) / 1e9,
                         "launch_to_first_correct_display_seconds": (first_display_ns - launch_ns) / 1e9,
                         "seed_commit_to_first_display_seconds": (first_display_ns - initial_ack_ns) / 1e9,
                         "seed": {"cut": source["cut"], "counts": source["counts"], "reads": initial_reads},
@@ -762,7 +773,8 @@ def native_arm(arm_id, cohort, demand, binary):
                 previous_offer_ns = None
                 prior = seed_state
                 for step, (_label, statement, keys, expected) in enumerate(TRANSACTIONS, start=1):
-                    target_offer = offer_origin + (step - 1) * TX_SPACING_NS
+                    original_grid_target = offer_origin + (step - 1) * TX_SPACING_NS
+                    target_offer = original_grid_target
                     if previous_offer_ns is not None:
                         target_offer = max(target_offer, previous_offer_ns + TX_SPACING_NS)
                     wait_until(target_offer)
@@ -820,7 +832,7 @@ def native_arm(arm_id, cohort, demand, binary):
                     tx.append({
                         "step": step, "cut": cut, "xid": xid,
                         "offer_target_ns": target_offer, "offer_ns": offer_ns,
-                        "offer_lateness_ns": max(0, offer_ns - target_offer),
+                        **offer_timing_fields(step, initial_ack_ns, target_offer, offer_ns),
                         "source_offer_to_begin_seconds": (begin_ns - offer_ns) / 1e9,
                         "source_transaction_seconds": (commit_ack_ns - begin_ns) / 1e9,
                         "source_ack_to_cut_resolution_seconds": (cut_resolved_ns - commit_ack_ns) / 1e9,
@@ -852,7 +864,7 @@ def native_arm(arm_id, cohort, demand, binary):
             process_samples["after_drain"] = process_sample(run)
             measurements = {
                 "arm": "B", "arm_id": arm_id, "cohort": cohort, "read_demand": demand,
-                "fixture_setup_seconds": (launch_ns - fixture_start) / 1e9,
+                "postgres_silo_native_prelaunch_setup_seconds": (launch_ns - fixture_start) / 1e9,
                 "launch_to_first_correct_display_seconds": (first_display_ns - launch_ns) / 1e9,
                 "seed_commit_to_first_display_seconds": (first_display_ns - initial_ack_ns) / 1e9,
                 "seed": {"cut": source["cut"], "counts": source["counts"], "reads": initial_reads},

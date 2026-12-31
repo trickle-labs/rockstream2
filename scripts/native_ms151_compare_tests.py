@@ -27,10 +27,24 @@ from native_ms151_compare import (
     main,
     campaign_manifest,
     pg_snapshot,
+    offer_timing_fields,
 )
 
 
 class Ms151ComparisonTests(unittest.TestCase):
+    def test_offer_timing_separates_original_grid_offset_from_adjusted_lateness(self):
+        from native_ms151_compare import TX_SPACING_NS
+
+        seed_ack_ns = 1_000_000_000
+        original_grid_target_ns = seed_ack_ns + 2 * TX_SPACING_NS
+        adjusted_target_ns = original_grid_target_ns + 500_000_000
+        offer_ns = adjusted_target_ns + 250_000_000
+        self.assertEqual(offer_timing_fields(2, seed_ack_ns, adjusted_target_ns, offer_ns), {
+            "offer_original_grid_target_ns": original_grid_target_ns,
+            "offer_original_grid_offset_ns": 750_000_000,
+            "offer_lateness_ns": 250_000_000,
+        })
+
     def test_exact_result_and_negative_controls(self):
         self.assertEqual(self_check(), {
             "positive_exact_cut": True,
@@ -243,6 +257,8 @@ class Ms151ComparisonTests(unittest.TestCase):
                  patch("native_ms151_compare.subprocess.run", side_effect=command), \
                  patch("native_ms151_compare.local_endpoint", return_value=nullcontext()), \
                  patch("native_ms151_compare.docker", return_value=DEFAULT_DAEMON), \
+                 patch("native_ms151_compare.shutil.disk_usage",
+                       return_value=type("DiskUsage", (), {"free": 1 << 30})()), \
                  patch("native_ms151_compare.platform.platform", return_value="Darwin"), \
                  patch("native_ms151_compare.platform.machine", return_value="arm64"), \
                  patch.object(diagnostic, "postgres_identities", return_value=pg), \
