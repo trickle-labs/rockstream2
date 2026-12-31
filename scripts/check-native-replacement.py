@@ -355,25 +355,41 @@ class Run(base.Run):
                     except Exception as error:
                         return None, error
 
+                telemetry_failures = []
+                telemetry_lock = threading.Lock()
+
+                def record_observed(event, **fields):
+                    try:
+                        record(event, **fields)
+                        return True
+                    except Exception as error:
+                        with telemetry_lock:
+                            telemetry_failures.append({
+                                "event": event, "error_type": type(error).__name__
+                            })
+                        return False
+
+                def report_telemetry_failures():
+                    with telemetry_lock:
+                        failures = list(telemetry_failures)
+                    if failures and record_observed("observability_write_failure", failures=failures):
+                        with telemetry_lock:
+                            del telemetry_failures[:len(failures)]
+
                 if getattr(self, "ms151_observability", False):
                     poll_state, poll_error = sample_child_poll()
-                    record("child_started", mode=mode, pid=child.pid,
-                           poll_state="unavailable" if poll_error else
-                           "running" if poll_state is None else "exited",
-                           returncode=poll_state,
-                           poll_error_type=type(poll_error).__name__ if poll_error else None)
+                    child_started_recorded = record_observed(
+                        "child_started", mode=mode, pid=child.pid,
+                        poll_state="unavailable" if poll_error else
+                        "running" if poll_state is None else "exited",
+                        returncode=poll_state,
+                        poll_error_type=type(poll_error).__name__ if poll_error else None)
+                    report_telemetry_failures()
+                else:
+                    child_started_recorded = True
                 deadline_hit = threading.Event()
                 failure_lock = threading.Lock()
                 first_failure = [None]
-                watchdog_telemetry_failures = []
-
-                def record_watchdog(event, **fields):
-                    try:
-                        record(event, **fields)
-                    except Exception as error:
-                        watchdog_telemetry_failures.append({
-                            "event": event, "error_type": type(error).__name__
-                        })
 
                 def record_failure(phase, error_type, poll_state):
                     with failure_lock:
@@ -419,7 +435,7 @@ class Run(base.Run):
                                       "poll_after_state": "unavailable" if poll_after_error else
                                       "running" if poll_after is None else "exited"}
                             if reason == "watchdog":
-                                record_watchdog("signal_attempt", **fields)
+                                record_observed("signal_attempt", **fields)
                             else:
                                 record("signal_attempt", **fields)
                     return outcome
@@ -428,7 +444,7 @@ class Run(base.Run):
                     deadline_hit.set()
                     if getattr(self, "ms151_observability", False):
                         poll_state, poll_error = sample_child_poll()
-                        record_watchdog("watchdog_expired", mode=mode, pid=child.pid,
+                        record_observed("watchdog_expired", mode=mode, pid=child.pid,
                                         poll_state="unavailable" if poll_error else
                                         "running" if poll_state is None else "exited",
                                         returncode=poll_state,
@@ -439,29 +455,41 @@ class Run(base.Run):
                                            "unavailable" if poll_error else
                                            "running" if poll_state is None else poll_state)
                         except Exception as error:
-                            watchdog_telemetry_failures.append({
-                                "event": "watchdog_failure", "error_type": type(error).__name__
-                            })
+                            with telemetry_lock:
+                                telemetry_failures.append({
+                                    "event": "watchdog_failure", "error_type": type(error).__name__
+                                })
                     try:
                         kill_group("watchdog")
                     except BaseException as error:
                         if getattr(self, "ms151_observability", False):
-                            record_watchdog("cleanup_failure", phase="watchdog_signal",
+                            record_observed("cleanup_failure", phase="watchdog_signal",
                                             error_type=type(error).__name__)
-                    if getattr(self, "ms151_observability", False) and watchdog_telemetry_failures:
-                        record_watchdog("watchdog_telemetry_failure",
-                                        failures=list(watchdog_telemetry_failures))
+                    if getattr(self, "ms151_observability", False):
+                        report_telemetry_failures()
 
                 timer = threading.Timer(max(0, self.deadline - time.monotonic()), expire_group)
                 timer.daemon = True
                 timer.start()
                 primary_failure = None
                 try:
+                    if not child_started_recorded:
+                        raise RuntimeError("MS-151 child-start observation could not be recorded")
                     yield child
                 except BaseException as error:
                     primary_failure = error
                     if getattr(self, "ms151_observability", False):
-                        record_failure("worker", type(error).__name__, child.poll())
+                        poll_state, poll_error = sample_child_poll()
+                        try:
+                            record_failure("worker", type(error).__name__,
+                                           "unavailable" if poll_error else
+                                           "running" if poll_state is None else poll_state)
+                        except Exception as telemetry_error:
+                            with telemetry_lock:
+                                telemetry_failures.append({
+                                    "event": "worker_failure", "error_type": type(telemetry_error).__name__
+                                })
+                            report_telemetry_failures()
                     raise
                 finally:
                     timer.cancel()

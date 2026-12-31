@@ -342,9 +342,29 @@ class Ms151ComparisonTests(unittest.TestCase):
                                    if call.args[0] == "signal_attempt")
             self.assertEqual(watchdog_signal["phase"], "watchdog")
             telemetry_failure = next(call.kwargs for call in record.call_args_list
-                                     if call.args[0] == "watchdog_telemetry_failure")
+                                     if call.args[0] == "observability_write_failure")
             self.assertEqual(telemetry_failure["failures"],
                              [{"event": "watchdog_expired", "error_type": "OSError"}])
+
+        with tempfile.TemporaryDirectory() as scratch:
+            run, child = self.mock_ms151_worker(scratch, [None] * 5 + [-9] * 8)
+            def fail_child_started(event, **_fields):
+                if event == "child_started":
+                    raise OSError("trace write failed")
+
+            with patch.object(replacement_harness.subprocess, "Popen") as popen, \
+                 patch.object(replacement_harness, "record", side_effect=fail_child_started) as record, \
+                 patch.object(replacement_harness.os, "killpg") as killpg, \
+                 patch.object(replacement_harness.resource, "getrusage", return_value=usage):
+                popen.return_value.__enter__.return_value = child
+                with self.assertRaisesRegex(RuntimeError, "child-start observation"):
+                    with run.worker("init"):
+                        raise RuntimeError("readiness failed")
+            killpg.assert_called_once()
+            telemetry_failure = next(call.kwargs for call in record.call_args_list
+                                     if call.args[0] == "observability_write_failure")
+            self.assertEqual(telemetry_failure["failures"],
+                             [{"event": "child_started", "error_type": "OSError"}])
 
         with tempfile.TemporaryDirectory() as scratch:
             run, child = self.mock_ms151_worker(scratch, [None, OSError("poll failed"), None, None] + [-9] * 20)
@@ -365,6 +385,25 @@ class Ms151ComparisonTests(unittest.TestCase):
             watchdog_signal = next(call.kwargs for call in record.call_args_list
                                    if call.args[0] == "signal_attempt")
             self.assertEqual(watchdog_signal["phase"], "watchdog")
+
+        with tempfile.TemporaryDirectory() as scratch:
+            run, child = self.mock_ms151_worker(scratch, [None] * 8 + [-9] * 8)
+            def fail_first_failure(event, **_fields):
+                if event == "first_failure":
+                    raise OSError("trace write failed")
+
+            with patch.object(replacement_harness.subprocess, "Popen") as popen, \
+                 patch.object(replacement_harness, "record", side_effect=fail_first_failure) as record, \
+                 patch.object(replacement_harness.os, "killpg"), \
+                 patch.object(replacement_harness.resource, "getrusage", return_value=usage):
+                popen.return_value.__enter__.return_value = child
+                with self.assertRaisesRegex(RuntimeError, "readiness failed"):
+                    with run.worker("init"):
+                        raise RuntimeError("readiness failed")
+            telemetry_failure = next(call.kwargs for call in record.call_args_list
+                                     if call.args[0] == "observability_write_failure")
+            self.assertEqual(telemetry_failure["failures"],
+                             [{"event": "worker_failure", "error_type": "OSError"}])
 
         with tempfile.TemporaryDirectory() as scratch:
             run, child = self.mock_ms151_worker(scratch, [None] * 8 + [-9] * 8)
