@@ -1773,6 +1773,8 @@ pub(super) mod tests {
             );
             if site == "drain-owner-after-flush" {
                 assert_eq!(verified.epoch, manifest.writer_epoch());
+                assert_eq!(verified.continuation, recovery_tail::Continuation::High);
+                assert_eq!(verified.ready_tail, 0);
             } else {
                 assert!(verified.epoch < manifest.writer_epoch());
             }

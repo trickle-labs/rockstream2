@@ -460,8 +460,8 @@ async fn ms148_seven_l0() -> Outcome<()> {
     assert_eq!((gap.l0, gap.tail), (4, 1080));
     drain(store.clone(), true).await?;
     let cut = observe(&store, "five").await?;
-    assert_eq!((cut.files, cut.tail), (0, 709));
-    assert!(cut.l0 <= 8, "candidate L0 occupancy {}", cut.l0);
+    // SlateDB 0.19 settles the final replay memtable as an additional L0.
+    assert_eq!((cut.l0, cut.files, cut.tail), (6, 0, 709));
     assert_eq!(cut.job, r.job);
     drain(store.clone(), false).await?;
 
@@ -480,11 +480,7 @@ async fn ms148_seven_l0() -> Outcome<()> {
                 other => other?,
             };
             let cut = observe(&store, "interrupted").await?;
-            assert!(
-                cut.l0 <= 8,
-                "candidate L0 occupancy {} at {next}/{i}",
-                cut.l0
-            );
+            assert_eq!((cut.l0, cut.files), (if next == 6 { 6 } else { 8 }, i * 2));
             eprintln!(
                 "CANDIDATE INTERMEDIATE next={next} i={i} l0={} files={}",
                 cut.l0, cut.files
@@ -502,15 +498,10 @@ async fn ms148_seven_l0() -> Outcome<()> {
         }
         let cut = observe(&store, "early").await?;
         if next == 6 {
-            assert_eq!((cut.files, cut.tail), (0, 709));
+            assert_eq!((cut.l0, cut.files, cut.tail), (8, 0, 709));
         } else {
-            assert_eq!((cut.files, cut.tail), (64, 328));
+            assert_eq!((cut.l0, cut.files, cut.tail), (8, 64, 328));
         }
-        assert!(
-            cut.l0 <= 8,
-            "candidate L0 occupancy {} after {next}",
-            cut.l0
-        );
         assert_eq!(cut.job, r.job);
     }
     successor(store, pin, r.job, arm).await?;
