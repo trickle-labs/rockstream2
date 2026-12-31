@@ -41,8 +41,10 @@ from native_ms151_compare import (
     readiness_response,
     readiness_event,
     readiness_failure_events,
+    TimedContext,
     child_poll_state,
     process_sample,
+    run_attempt,
     verify_original_grid,
 )
 from native_lifecycle_fixture import replacement as replacement_harness
@@ -136,11 +138,13 @@ class Ms151ComparisonTests(unittest.TestCase):
             target = ack + step * TX_SPACING_NS
             actual = target + offset
             transaction = offer_timing_fields(step, ack, actual, previous_offer)
+            transaction_begin = actual + 5
             commit_ack = actual + 10
             first_start = commit_ack + 1
             first_end = commit_ack + 2
             oracle_start = first_end + 1
-            transaction.update({"step": step, "commit_ack_ns": commit_ack,
+            transaction.update({"step": step, "source_transaction_begin_ns": transaction_begin,
+                                "commit_ack_ns": commit_ack,
                                 "first_display_start_ns": first_start,
                                 "first_display_end_ns": first_end,
                                 "display_deadline_met": True,
@@ -202,6 +206,16 @@ class Ms151ComparisonTests(unittest.TestCase):
         arms = [self.cadence_arm("A"), self.cadence_arm("B")]
         arms[0]["transactions"][2]["step"] = 2
         with self.assertRaisesRegex(AssertionError, "incomplete or duplicated"):
+            verify_cadence(arms, TEST_BOUNDS)
+        arms = [self.cadence_arm("A"), self.cadence_arm("B")]
+        item = arms[0]["transactions"][0]
+        item["source_transaction_begin_ns"] = item["offer_actual_ns"] - 3
+        item["commit_ack_ns"] = item["offer_actual_ns"] - 2
+        item["first_display_start_ns"] = item["commit_ack_ns"] + 1
+        item["first_display_end_ns"] = item["commit_ack_ns"] + 2
+        item["oracle_start_ns"] = item["first_display_end_ns"] + 1
+        item["oracle_complete_ns"] = item["oracle_start_ns"] + 10
+        with self.assertRaisesRegex(AssertionError, "offer, transaction begin, ACK"):
             verify_cadence(arms, TEST_BOUNDS)
         arms = [self.cadence_arm("A"), self.cadence_arm("B")]
         item = arms[0]["transactions"][0]
@@ -339,6 +353,63 @@ class Ms151ComparisonTests(unittest.TestCase):
         self.assertEqual(sample["worker"]["rss_scope"],
                          "instantaneous resident set in KiB; not a high-water mark")
         self.assertEqual(sample["silo_cgroup_status"], "attributed_fixture_sample")
+
+    def test_timed_context_retains_cleanup_interval_when_attempt_fails(self):
+        class ExitContext:
+            def __init__(self, failure=None):
+                self.failure = failure
+
+            def __exit__(self, _kind, _error, _trace):
+                if self.failure:
+                    raise self.failure
+                return False
+
+        result = {}
+        context = TimedContext(ExitContext(), "postgres_fixture")
+        context.result = result
+        output = io.StringIO()
+        primary = RuntimeError("private-secret-material")
+        with patch("native_ms151_compare.time.monotonic_ns", side_effect=(100, 150)), \
+             redirect_stdout(output):
+            context.__exit__(RuntimeError, primary, None)
+        event = json.loads(output.getvalue())
+        self.assertEqual((event["scope"], event["duration_ns"], event["triggering_failure_type"]),
+                         ("postgres_fixture", 50, "RuntimeError"))
+        self.assertAlmostEqual(result["cleanup_seconds"], 50 / 1_000_000_000)
+        self.assertNotIn("private-secret-material", output.getvalue())
+
+        cleanup_failure = RuntimeError("cleanup failed")
+        context = TimedContext(ExitContext(cleanup_failure), "native_fixture")
+        output = io.StringIO()
+        with patch("native_ms151_compare.time.monotonic_ns", side_effect=(200, 275)), \
+             redirect_stdout(output), self.assertRaisesRegex(RuntimeError, "cleanup failed"):
+            context.__exit__(None, None, None)
+        event = json.loads(output.getvalue())
+        self.assertEqual((event["duration_ns"], event["context_exit_returned"],
+                          event["context_exit_error_type"]), (75, False, "RuntimeError"))
+
+        context = TimedContext(ExitContext(cleanup_failure), "native_fixture")
+        primary = RuntimeError("readiness failed")
+        output = io.StringIO()
+        with patch("native_ms151_compare.time.monotonic_ns", side_effect=(300, 375)), \
+             redirect_stdout(output):
+            self.assertFalse(context.__exit__(RuntimeError, primary, None))
+        event = json.loads(output.getvalue())
+        self.assertEqual((event["triggering_failure_type"], event["context_exit_error_type"]),
+                         ("RuntimeError", "RuntimeError"))
+        self.assertNotIn("cleanup failed", output.getvalue())
+
+    def test_incomplete_attempt_retains_total_elapsed_time(self):
+        def fail():
+            raise TimeoutError("readiness timeout")
+
+        with tempfile.TemporaryDirectory() as scratch, \
+             patch("native_ms151_compare.time.monotonic_ns", side_effect=(100, 250)):
+            result = run_attempt(Path(scratch), "arm-B", fail)
+            events = [json.loads(line) for line in (Path(scratch) / "arm-B.jsonl").read_text().splitlines()]
+        self.assertEqual(result["status"], "incomplete")
+        self.assertEqual(events[-1]["event"], "attempt_end")
+        self.assertEqual((events[-1]["status"], events[-1]["duration_ns"]), ("incomplete", 150))
 
     def test_exact_result_and_negative_controls(self):
         self.assertEqual(self_check(), {

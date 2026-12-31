@@ -50,8 +50,9 @@ MAX_MONOTONIC_NS = (1 << 63) - 1
 
 
 class TimedContext:
-    def __init__(self, context):
+    def __init__(self, context, scope="fixture_context"):
         self.context = context
+        self.scope = scope
         self.result = None
 
     def __enter__(self):
@@ -59,11 +60,26 @@ class TimedContext:
 
     def __exit__(self, kind, error, trace):
         started = time.monotonic_ns()
+        exit_error = None
         try:
             return self.context.__exit__(kind, error, trace)
+        except BaseException as failure:
+            exit_error = failure
+            if kind is not None:
+                return False
+            raise
         finally:
+            completed = time.monotonic_ns()
+            duration = completed - started
             if self.result is not None:
-                self.result["cleanup_seconds"] = self.result.get("cleanup_seconds", 0.0) + (time.monotonic_ns() - started) / 1e9
+                self.result["cleanup_seconds"] = self.result.get("cleanup_seconds", 0.0) + duration / 1e9
+            print(json.dumps({"event": "timed_context_exit", "scope": self.scope,
+                              "started_ns": started, "completed_ns": completed,
+                              "duration_ns": duration,
+                              "triggering_failure_type": kind.__name__ if kind else None,
+                              "context_exit_returned": exit_error is None,
+                              "context_exit_error_type": type(exit_error).__name__ if exit_error else None}),
+                  flush=True)
 
 NAMES = ("sales", "r2", "r3", "r4", "r5")
 HARDCODED_ROWS = (
@@ -225,12 +241,14 @@ def verify_cadence(arms, bounds):
                     f"comparison {arm} step {step} actual offer spacing is missing or invalid")
             require(item["offer_actual_ns"] >= previous_oracle,
                     f"comparison {arm} step {step} offered before the preceding oracle completed")
+            transaction_begin = item.get("source_transaction_begin_ns")
             ack = item.get("commit_ack_ns")
             display_start = item.get("first_display_start_ns")
             display_end = item.get("first_display_end_ns")
-            require(type(ack) is int and type(display_start) is int and type(display_end) is int
-                    and ack <= display_start <= display_end,
-                    f"comparison {arm} step {step} ACK or first-display timestamps are missing")
+            require(type(transaction_begin) is int and type(ack) is int
+                    and type(display_start) is int and type(display_end) is int
+                    and item["offer_actual_ns"] <= transaction_begin <= ack <= display_start <= display_end,
+                    f"comparison {arm} step {step} offer, transaction begin, ACK or first-display timestamps are missing or out of order")
             deadline_met = display_end - ack <= FIRST_DISPLAY_DEADLINE_NS
             require(item.get("display_deadline_met") is deadline_met and deadline_met,
                     f"comparison {arm} step {step} missed the two-second display deadline")
@@ -765,9 +783,11 @@ def direct_arm(arm_id, cohort, demand, binary, expected_cli_sha256):
     with lock_fixture(), local_endpoint(expected_daemon=DEFAULT_DAEMON):
         if ids("container") or ids("network"):
             raise RuntimeError("another owned PostgreSQL/Silo fixture is active")
-        temporary = TimedContext(tempfile.TemporaryDirectory(dir="/private/tmp", prefix="ms151-pg-"))
+        temporary = TimedContext(tempfile.TemporaryDirectory(dir="/private/tmp", prefix="ms151-pg-"),
+                                 "temporary_postgres_directory")
         with temporary as scratch:
-            postgres = TimedContext(BASE.postgres(Path(scratch), bounded=True, timestamps=True))
+            postgres = TimedContext(BASE.postgres(Path(scratch), bounded=True, timestamps=True),
+                                    "postgres_fixture")
             with postgres as (sql, _restart):
                 source = seed_and_history(sql, cohort, scratch)
                 setup_done = time.monotonic_ns()
@@ -859,6 +879,7 @@ def direct_arm(arm_id, cohort, demand, binary, expected_cli_sha256):
                         tx.append({
                             "step": step, "cut": cut, "xid": xid,
                             **timing,
+                            "source_transaction_begin_ns": begin_ns,
                             "source_offer_to_begin_seconds": (begin_ns - offer_ns) / 1e9,
                             "source_transaction_seconds": (commit_ack_ns - begin_ns) / 1e9,
                             "source_ack_to_cut_resolution_seconds": (cut_resolved_ns - commit_ack_ns) / 1e9,
@@ -933,7 +954,7 @@ def native_arm(arm_id, cohort, demand, binary, expected_cli_sha256):
     timed_fixture = TimedContext(fixture(*replacement.source_pin(ROOT), binary=binary,
                                          binary_sha256=expected_cli_sha256,
                                          count=5, case="ms140", profile="ms148-extended",
-                                         expected_daemon=DEFAULT_DAEMON))
+                                         expected_daemon=DEFAULT_DAEMON), "native_fixture")
     with timed_fixture as (run, _base, _replacement):
         run.ms140_sql = Q4_SQL
         run.ms147 = True
@@ -944,6 +965,7 @@ def native_arm(arm_id, cohort, demand, binary, expected_cli_sha256):
         postgres_start = pg_snapshot(run.sql, run.root, include_plans=True)
         app_dir = Path(tempfile.mkdtemp(dir="/private/tmp", prefix="ms151-app-"))
         sub = None
+        primary_error = None
         try:
             app_dir.chmod(0o700)
             sub_dir = app_dir / "slot-0"
@@ -1101,6 +1123,7 @@ def native_arm(arm_id, cohort, demand, binary, expected_cli_sha256):
                     tx.append({
                         "step": step, "cut": cut, "xid": xid,
                         **timing,
+                        "source_transaction_begin_ns": begin_ns,
                         "source_offer_to_begin_seconds": (begin_ns - offer_ns) / 1e9,
                         "source_transaction_seconds": (commit_ack_ns - begin_ns) / 1e9,
                         "source_ack_to_cut_resolution_seconds": (cut_resolved_ns - commit_ack_ns) / 1e9,
@@ -1183,13 +1206,28 @@ def native_arm(arm_id, cohort, demand, binary, expected_cli_sha256):
             timed_fixture.result = measurements
             print(json.dumps({"event": "arm_complete", **measurements}), flush=True)
             return measurements
+        except BaseException as error:
+            primary_error = error
+            raise
         finally:
             app_cleanup_start = time.monotonic_ns()
+            app_cleanup_error = None
             try:
                 close_app_resources(sub, app_dir)
+            except BaseException as error:
+                app_cleanup_error = error
+                if primary_error is None:
+                    raise
             finally:
+                app_cleanup_end = time.monotonic_ns()
+                app_cleanup_ns = app_cleanup_end - app_cleanup_start
                 if "measurements" in locals():
-                    measurements["cleanup_seconds"] += (time.monotonic_ns() - app_cleanup_start) / 1e9
+                    measurements["cleanup_seconds"] += app_cleanup_ns / 1e9
+                print(json.dumps({"event": "application_cleanup", "started_ns": app_cleanup_start,
+                                  "completed_ns": app_cleanup_end, "duration_ns": app_cleanup_ns,
+                                  "triggering_failure_type": type(primary_error).__name__ if primary_error else None,
+                                  "cleanup_failure_type": type(app_cleanup_error).__name__ if app_cleanup_error else None}),
+                      flush=True)
 
 
 def fairness_control(control_id, binary):
@@ -1341,7 +1379,8 @@ def run_attempt(output, attempt_id, function, *args):
     if path.exists():
         raise FileExistsError(path)
     with path.open("x", encoding="utf-8") as log, redirect_stdout(log):
-        print(json.dumps({"event": "attempt_start", "id": attempt_id, "started_ns": time.monotonic_ns()}), flush=True)
+        started = time.monotonic_ns()
+        print(json.dumps({"event": "attempt_start", "id": attempt_id, "started_ns": started}), flush=True)
         try:
             result = function(*args)
             print(json.dumps({"event": "attempt_measurement_summary", "id": attempt_id,
@@ -1349,11 +1388,15 @@ def run_attempt(output, attempt_id, function, *args):
                               "drain_seconds": result.get("drain_seconds"),
                               "source_transactions_completed": result.get("source_transactions_completed"),
                               "completed_reads": result.get("completed_reads")}), flush=True)
-            print(json.dumps({"event": "attempt_end", "id": attempt_id, "status": "complete"}), flush=True)
+            completed = time.monotonic_ns()
+            print(json.dumps({"event": "attempt_end", "id": attempt_id, "status": "complete",
+                              "completed_ns": completed, "duration_ns": completed - started}), flush=True)
             return {"id": attempt_id, "status": "complete", "result": result, "raw_file": path.name}
         except BaseException as error:
+            completed = time.monotonic_ns()
             print(json.dumps({"event": "attempt_end", "id": attempt_id, "status": "incomplete",
-                              "error_type": type(error).__name__, "error": str(error)[:512]}), flush=True)
+                              "error_type": type(error).__name__, "error": str(error)[:512],
+                              "completed_ns": completed, "duration_ns": completed - started}), flush=True)
             return {"id": attempt_id, "status": "incomplete", "error_type": type(error).__name__,
                     "error": str(error)[:512], "raw_file": path.name}
 
