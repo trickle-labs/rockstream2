@@ -421,7 +421,7 @@ class Ms151ComparisonTests(unittest.TestCase):
                  patch.object(replacement_harness.os, "killpg"), \
                  patch.object(replacement_harness.resource, "getrusage", return_value=usage):
                 popen.return_value.__enter__.return_value = child
-                with self.assertRaisesRegex(RuntimeError, "readiness failed"):
+                with self.worker_temp_directory(scratch), self.assertRaisesRegex(RuntimeError, "readiness failed"):
                     with run.worker("init"):
                         raise RuntimeError("readiness failed")
             events = [(call.args[0], call.kwargs) for call in record.call_args_list]
