@@ -1,5 +1,5 @@
 import unittest
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 import io
 import hashlib
 import json
@@ -58,6 +58,14 @@ APPROVED_BOUNDS = {"max_lateness_ns": 100_000_000,
 
 
 class Ms151ComparisonTests(unittest.TestCase):
+    @staticmethod
+    @contextmanager
+    def worker_temp_directory(scratch):
+        temporary_directory = tempfile.TemporaryDirectory
+        with patch.object(replacement_harness.tempfile, "TemporaryDirectory",
+                          side_effect=lambda **_kwargs: temporary_directory(dir=scratch)):
+            yield
+
     @staticmethod
     def mock_ms151_worker(scratch, poll_states):
         run = replacement_harness.Run.__new__(replacement_harness.Run)
@@ -277,7 +285,7 @@ class Ms151ComparisonTests(unittest.TestCase):
                  patch.object(replacement_harness.os, "killpg") as killpg, \
                  patch.object(replacement_harness.resource, "getrusage", return_value=usage):
                 popen.return_value.__enter__.return_value = child
-                with run.worker("init"):
+                with self.worker_temp_directory(scratch), run.worker("init"):
                     pass
             killpg.assert_called_once()
             events = [call.args[0] for call in record.call_args_list]
@@ -306,7 +314,7 @@ class Ms151ComparisonTests(unittest.TestCase):
                  patch.object(replacement_harness.os, "killpg") as killpg, \
                  patch.object(replacement_harness.resource, "getrusage", return_value=usage):
                 popen.return_value.__enter__.return_value = child
-                with self.assertRaisesRegex(RuntimeError, "readiness failed"):
+                with self.worker_temp_directory(scratch), self.assertRaisesRegex(RuntimeError, "readiness failed"):
                     with run.worker("init"):
                         raise RuntimeError("readiness failed")
             self.assertEqual(killpg.call_count, 1)
@@ -334,7 +342,7 @@ class Ms151ComparisonTests(unittest.TestCase):
                  patch.object(replacement_harness.os, "killpg") as killpg, \
                  patch.object(replacement_harness.resource, "getrusage", return_value=usage):
                 popen.return_value.__enter__.return_value = child
-                with self.assertRaisesRegex(RuntimeError, "readiness failed"):
+                with self.worker_temp_directory(scratch), self.assertRaisesRegex(RuntimeError, "readiness failed"):
                     with run.worker("init"):
                         raise RuntimeError("readiness failed")
             killpg.assert_called_once()
@@ -357,7 +365,7 @@ class Ms151ComparisonTests(unittest.TestCase):
                  patch.object(replacement_harness.os, "killpg") as killpg, \
                  patch.object(replacement_harness.resource, "getrusage", return_value=usage):
                 popen.return_value.__enter__.return_value = child
-                with self.assertRaisesRegex(RuntimeError, "child-start observation"):
+                with self.worker_temp_directory(scratch), self.assertRaisesRegex(RuntimeError, "child-start observation"):
                     with run.worker("init"):
                         raise RuntimeError("readiness failed")
             killpg.assert_called_once()
@@ -374,7 +382,7 @@ class Ms151ComparisonTests(unittest.TestCase):
                  patch.object(replacement_harness.os, "killpg") as killpg, \
                  patch.object(replacement_harness.resource, "getrusage", return_value=usage):
                 popen.return_value.__enter__.return_value = child
-                with self.assertRaisesRegex(RuntimeError, "readiness failed"):
+                with self.worker_temp_directory(scratch), self.assertRaisesRegex(RuntimeError, "readiness failed"):
                     with run.worker("init"):
                         raise RuntimeError("readiness failed")
             killpg.assert_called_once()
@@ -397,7 +405,7 @@ class Ms151ComparisonTests(unittest.TestCase):
                  patch.object(replacement_harness.os, "killpg"), \
                  patch.object(replacement_harness.resource, "getrusage", return_value=usage):
                 popen.return_value.__enter__.return_value = child
-                with self.assertRaisesRegex(RuntimeError, "readiness failed"):
+                with self.worker_temp_directory(scratch), self.assertRaisesRegex(RuntimeError, "readiness failed"):
                     with run.worker("init"):
                         raise RuntimeError("readiness failed")
             telemetry_failure = next(call.kwargs for call in record.call_args_list
