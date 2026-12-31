@@ -1,6 +1,6 @@
 # G2 publication and join checks
 
-G2 pins the temporary package `@rockstream/quint-compat` 0.35.1-rockstream.1,
+G2 pins the temporary package `@rockstream/quint-compat` 0.35.1-rockstream.2,
 built from official Quint v0.35.1 source commit
 `c61f2fe6b42eec930d917571e38c8efed1e55250`. Its only runtime compatibility
 changes use the tar 8 extraction API and pin tar 8.2.3; the upstream strict

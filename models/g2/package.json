@@ -1,1 +1,1 @@
-{"name":"rockstream-g2-proofs","private":true,"dependencies":{"@rockstream/quint-compat":"file:./rockstream-quint-compat-0.35.1-rockstream.1.tgz"}}
+{"name":"rockstream-g2-proofs","private":true,"dependencies":{"@rockstream/quint-compat":"file:./rockstream-quint-compat-0.35.1-rockstream.2.tgz"}}
