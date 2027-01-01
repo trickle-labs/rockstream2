@@ -1,6 +1,7 @@
 {
   "l4_pre_feedback": {
     "continuation": {
+      "absorbed_post_status": null,
       "changes_after_correction": 32,
       "cold_cut": 2,
       "correction_cut": 3,
@@ -16,6 +17,7 @@
   },
   "l5_lost_feedback": {
     "continuation": {
+      "absorbed_post_status": null,
       "changes_after_correction": 32,
       "cold_cut": 2,
       "correction_cut": 3,
@@ -34,6 +36,7 @@
     }
   },
   "r13_cold_continuation": {
+    "absorbed_post_status": null,
     "changes_after_correction": 32,
     "cold_cut": 9,
     "correction_cut": 10,
@@ -46,11 +49,26 @@
     "used_specialized_verifier": false
   },
   "r13_first_job_actually_pruned": true,
-  "r13_first_job_id": "01MB96VK6XT9GR2Y77WJHZF6VS",
+  "r13_first_job_id": "01MB99B8HEBDQSNAHNNPEXVDH4",
+  "r14_concurrent_resource_accounting": {
+    "activated_ms": 13250,
+    "delayed_get_fired": true,
+    "new_epoch": 2,
+    "opened_ms": 7978,
+    "post_cut9_r": 7168,
+    "pre_activate_r": 7172,
+    "prior_epoch": 1,
+    "protected_pin_preserved": true,
+    "rows": 1024,
+    "total_work_spent": 759695604,
+    "work_before_activate": 756452476,
+    "work_budget": 2000000000
+  },
   "r2_cold_cut": 5,
   "r2_r0": 8149,
   "r3_owner_wal_recovery": {
     "continuation": {
+      "absorbed_post_status": null,
       "changes_after_correction": 32,
       "cold_cut": 2,
       "correction_cut": 3,

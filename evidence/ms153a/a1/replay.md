@@ -17,8 +17,16 @@ cargo test -p rock-cli --bin rockstream --locked --offline --features test-publi
   - `345` events (vs 78 in #926), `73` `PutAttempt` events (vs 0), `12` `VersionHandle` events (vs 0), `12` `VersionDurable` events (vs 0).
   - 2 branches replayed cleanly.
   - Fault overlay `swap_j3_run_handles_to_j2`: `SafetyFailure at ordinal=311 branch=0 predicate=wrong_run_handles_at_equal_cardinality`.
-- **Sealed L1–L3 submission-cut archives (`a1_l1/`, `a1_l2/`, `a1_l3/`):**
-  - `a1_l1`: `VersionReserved 8153->8149`, zero `VersionSubmitted`; replay rejects at `pending_zero_at_seal` (`pending_debit=4`).
-  - `a1_l2`: `VersionReserved 8153->8149`, `PutForward`, `PutSuppressed`, zero `PutEffect`; replay rejects at `no_admitted_suppression`.
-  - `a1_l3`: `VersionReserved 8153->8149`, physical WAL `PutEffect ok=true`, zero `PutConfirm`/`VersionDurable` before gate fork.
-  - Single-fault semantic control on `a1_l1` (`VersionReserved` delta `4 -> 3`, `after 8149 -> 8150` preserving ordinals): `SafetyFailure at ordinal=67 branch=0 predicate=sealed_balance_matches detail=sealed balance 8149 != replay 8150`.
+- **Untouched original L1–L3 archives (`a1_l1/`, `a1_l2/`, `a1_l3/` — read-only cut-prefix reconstruction, no invented fork provenance):**
+  - `a1_l1`: seal ordinal `67`, `6` parent cleanup ordinals separated, `R=8,149`, `pending_debit=4`, `saw_submit=false`.
+  - `a1_l2`: seal ordinal `74`, `24` parent cleanup ordinals separated, `R=8,149`, `pending_debit=4`, `saw_suppression=true`, `saw_wal_effect=false`.
+  - `a1_l3`: seal ordinal `74`, `23` parent cleanup ordinals separated, `R=8,149`, `pending_debit=0`, `saw_wal_effect=true`, `saw_confirm=false`, `saw_durable=false`.
+- **Fresh branch-aware L1–L3 archives (`a1_l1_v2/`, `a1_l2_v2/`, `a1_l3_v2/` — positive `ReplayMode::Interrupted { focus_branch: 1 }`):**
+  - `a1_l1_v2`: `sealed=true`, `remaining_balance=8,015`, `cold_resets=1`, `parent_cleanup_events_isolated=7`, `final_selected_count=52`.
+  - `a1_l2_v2`: `sealed=true`, `remaining_balance=8,015`, `cold_resets=1`, `parent_cleanup_events_isolated=25`, `final_selected_count=52`.
+  - `a1_l3_v2`: `sealed=true`, `remaining_balance=8,015`, `cold_resets=1`, `parent_cleanup_events_isolated=24`, `final_selected_count=56`.
+- **Single-fault semantic controls (exact intended first predicate):**
+  - `l1_reserve_delta_after_mismatch` (`delta 4 -> 3`, `after=8,149`): `SafetyFailure at ordinal=66 branch=0 predicate=reservation_after_balance detail=expected after=8150, got 8149`.
+  - `l1_cold_reset_r0_inflated` (`r0 + 1`): `SafetyFailure at ordinal=105 branch=1 predicate=cold_reset_r0_matches_baseline detail=claimed R0=8154 != 8192 - E0 = 8153`.
+  - `l2_cold_reset_unbound_b_dropped` (`closed_unbound_b -> 0`): `SafetyFailure at ordinal=130 branch=1 predicate=cold_reset_closed_b_matches detail=claimed closed_unbound_b=0 != pending_debit=4`.
+  - `l3_cold_reset_baseline_e0_shrunk` (`baseline_e0 - 1`): `SafetyFailure at ordinal=129 branch=1 predicate=cold_reset_baseline_matches_selected detail=claimed E0=42 != selected=43`.

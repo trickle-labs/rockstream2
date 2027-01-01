@@ -1,5 +1,5 @@
 {
-  "c4a_c4b_r1_r4": {
+  "c4a_c4b_r1_r2_r4_r5": {
     "c4a_continuation": {
       "absorbed_post_status": null,
       "changes_after_correction": 32,
@@ -27,9 +27,27 @@
       "reoffer_cut2_fresh": false,
       "used_specialized_verifier": true
     },
-    "c4b_disposition": "OutputAlreadySelected { job_id: [48, 49, 77, 66, 57, 55, 52, 65, 68, 70, 84, 66, 81, 72, 74, 82, 74, 84, 51, 65, 57, 57, 53, 81, 55, 66] }",
-    "c4b_job_id": "01MB974ADFTBQHJRJT3A995Q7B",
+    "c4b_disposition": "OutputAlreadySelected { job_id: [48, 49, 77, 66, 57, 65, 57, 88, 68, 67, 65, 71, 51, 71, 57, 87, 87, 78, 56, 55, 72, 89, 48, 49, 74, 78] }",
+    "c4b_job_id": "01MB9A9XDCAG3G9WWN87HY01JN",
     "c4b_post_status": "Failed",
+    "r2_c4b_actual": {
+      "continuation": {
+        "absorbed_post_status": null,
+        "changes_after_correction": 32,
+        "cold_cut": 4,
+        "correction_cut": 5,
+        "final_cut": 37,
+        "final_r": 8019,
+        "post_recovery_wal_rows": 134,
+        "r0": 8153,
+        "reoffer_cut2_dup": false,
+        "reoffer_cut2_fresh": false,
+        "used_specialized_verifier": false
+      },
+      "next_r0": 8153,
+      "post_terminal_job_status": "Failed",
+      "recovery_path": "direct_open"
+    },
     "r4_pre_r": 8153,
     "r4_recovered_from_resulting_prefix": {
       "absorbed_post_status": null,
@@ -43,6 +61,24 @@
       "reoffer_cut2_dup": false,
       "reoffer_cut2_fresh": false,
       "used_specialized_verifier": false
+    },
+    "r5_c4b_actual": {
+      "continuation": {
+        "absorbed_post_status": null,
+        "changes_after_correction": 32,
+        "cold_cut": 4,
+        "correction_cut": 5,
+        "final_cut": 37,
+        "final_r": 8019,
+        "post_recovery_wal_rows": 134,
+        "r0": 8153,
+        "reoffer_cut2_dup": false,
+        "reoffer_cut2_fresh": false,
+        "used_specialized_verifier": false
+      },
+      "post_prefix_r0": 8153,
+      "pre_close_verify_r": 8153,
+      "recovery_path": "drain_then_open"
     },
     "status": "pass"
   },
@@ -86,6 +122,15 @@
       "reoffer_cut2_fresh": false,
       "used_specialized_verifier": false
     },
+    "status": "pass"
+  },
+  "r7_c4b_pending_build_and_delivery": {
+    "c4b_disposition": "OutputAlreadySelected { job_id: [48, 49, 77, 66, 57, 65, 65, 51, 57, 89, 68, 90, 68, 74, 65, 53, 71, 74, 77, 50, 80, 50, 89, 78, 49, 53] }",
+    "post_pending_build_preserved": true,
+    "post_pending_tail_len": 1,
+    "pre_pending_status": "pending",
+    "protected_pin_preserved": true,
+    "r0_preserved": 8121,
     "status": "pass"
   }
 }

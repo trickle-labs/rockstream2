@@ -345,6 +345,7 @@ pub(super) async fn run_r_and_l4_l5_histories() -> Outcome<Value> {
         })
         .await?;
 
+    let res = run_r14_largest_recovery_and_delayed_get().await?;
     Ok(json!({
         "status": "pass",
         "r2_cold_cut": 5,
@@ -355,6 +356,7 @@ pub(super) async fn run_r_and_l4_l5_histories() -> Outcome<Value> {
         "r13_first_job_id": first_job_id,
         "r13_first_job_actually_pruned": r13_pruned,
         "r13_cold_continuation": r13_cold_cont,
+        "r14_concurrent_resource_accounting": res,
         "l4_pre_feedback": {
             "feedback_sent": l4_feedback_sent,
             "continuation": l4_cont,
@@ -364,4 +366,130 @@ pub(super) async fn run_r_and_l4_l5_histories() -> Outcome<Value> {
             "continuation": l5_cont,
         },
     }))
+}
+
+/// R14: 1,024-row recovery with protected delivery pin, subsequent merge, 5.2s delayed GET
+/// (< 20s deadline), explicit work/elapsed/pin/continuation accounting in one trace.
+async fn run_r14_largest_recovery_and_delayed_get() -> Outcome<Value> {
+    use db::compaction_test::CountPuts;
+    let store = Arc::new(InMemory::new());
+    let probe = Arc::new(CountPuts::track(store.clone()));
+    let (child, pin, prior_epoch) = MEMORY
+        .scope(probe.clone(), async {
+            let rows: Vec<Change> = [Row::C(1, "North".into()), Row::C(2, "South".into())]
+                .into_iter()
+                .chain((9..9 + 992i64).map(|id| Row::C(id, format!("R{id:031}"))))
+                .chain(orders(1).map(|(id, c, x)| Row::O(id, c, x)))
+                .map(ins)
+                .collect();
+            let (a, mut s, mut engine) = fresh(ApplicationQuery::Semi, rows).await?;
+            let mut turns = subscription::Turns::default();
+            for cut in 2..=8u64 {
+                if cut == 8 {
+                    subscription::request(&a, &mut s, "grant 0 1 1").await?;
+                    subscription::request(&a, &mut s, "sub 0 0 1 register").await?;
+                    subscription::request(&a, &mut s, "protect 1").await?;
+                    probe.arm();
+                }
+                turns.settle(&a, &mut s).await?;
+                assert!(turns.before_input(&a, &mut s).await?);
+                assert!(a.admit_ms147_ordinary_data()?);
+                bounded("source admission", subscription::barrier(&a)).await?;
+                let input = tx(cut, vec![upd(changing(cut - 1), changing(cut))]);
+                let batch = s.apply_bound(&mut engine, &input, SOURCE, 1)?;
+                a.commit_with_wal_rows(batch, BatchKind::Data, s.batch_rows(), s.wal_rows())
+                    .await?;
+                a.flush().await?;
+                if cut == 4 {
+                    bounded("R14 first merge", async {
+                        while a.db.manifest().l0().len() >= 4 {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                        Ok(())
+                    })
+                    .await?;
+                }
+            }
+            let pin = subscription::request(&a, &mut s, "protected 1").await?;
+            assert_eq!(pin["status"], "protected");
+            bounded("R14 observe delayed GET", async {
+                while !probe.delayed() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Ok(())
+            })
+            .await?;
+            let cut_fork = Arc::new(store.fork());
+            let prior_epoch = a.epoch;
+            tokio::time::pause();
+            bounded("R14 close parent", a.close()).await?;
+            Ok::<_, Box<dyn std::error::Error>>((cut_fork, pin, prior_epoch))
+        })
+        .await?;
+
+    let probe2 = Arc::new(CountPuts::track(child.clone()));
+    let summary = MEMORY
+        .scope(probe2.clone(), async {
+            let mut engine = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+            let start = tokio::time::Instant::now();
+            let a = bounded("R14 Authority::open", open(&mut engine, false)).await?;
+            let opened_ms = start.elapsed().as_millis();
+            let mut s = State::restore_overlap_ms146(&a.db, &mut engine, 5, FORMAT).await?;
+            assert_eq!(s.cut, SourceEnd(8));
+            assert_eq!(s.read("sales")["rows"], json!(sales_rows(8)));
+            let work_before_activate = engine.counters.work_spent();
+            let pre_activate_r = a.ledger_remaining();
+            probe2.arm();
+            a.commit_with_wal_rows(slatedb::WriteBatch::new(), BatchKind::Owner, 0, 0)
+                .await?;
+            a.activate().await?;
+            s.set_owner_sequence(a.db.snapshot()?.seq());
+            a.startup_collect().await?;
+            let activated_ms = start.elapsed().as_millis();
+            let delayed_get_fired = probe2.delayed();
+            assert!(
+                activated_ms < 20_000,
+                "R14 activation exceeded 20s deadline"
+            );
+            assert!(
+                delayed_get_fired,
+                "R14 delayed GET must fire during activation"
+            );
+            assert_eq!(a.epoch, prior_epoch + 1);
+            assert_eq!(subscription::request(&a, &mut s, "protected 1").await?, pin);
+            // Apply one subsequent update and verify protected pin + exact Sales state.
+            let mut turns = subscription::Turns::default();
+            turns.settle(&a, &mut s).await?;
+            assert!(turns.before_input(&a, &mut s).await?);
+            assert!(a.admit_ms147_ordinary_data()?);
+            bounded("R14 source admission", subscription::barrier(&a)).await?;
+            let input9 = tx(9, vec![upd(changing(8), changing(9))]);
+            let batch9 = s.apply_bound(&mut engine, &input9, SOURCE, 1)?;
+            let wal9 = s.wal_rows();
+            a.commit_with_wal_rows(batch9, BatchKind::Data, s.batch_rows(), wal9)
+                .await?;
+            assert_eq!(s.cut, SourceEnd(9));
+            assert_eq!(s.read("sales")["rows"], json!(sales_rows(9)));
+            assert_eq!(subscription::request(&a, &mut s, "protected 1").await?, pin);
+            let final_r = a.ledger_remaining();
+            let total_work = engine.counters.work_spent();
+            a.close().await?;
+            Ok::<_, Box<dyn std::error::Error>>(json!({
+                "rows": 1024,
+                "prior_epoch": prior_epoch,
+                "new_epoch": prior_epoch + 1,
+                "opened_ms": opened_ms,
+                "activated_ms": activated_ms,
+                "delayed_get_fired": delayed_get_fired,
+                "work_before_activate": work_before_activate,
+                "total_work_spent": total_work,
+                "work_budget": MS147_RECOVERY_WORK,
+                "pre_activate_r": pre_activate_r,
+                "post_cut9_r": final_r,
+                "protected_pin_preserved": true,
+            }))
+        })
+        .await?;
+    tokio::time::resume();
+    Ok(summary)
 }

@@ -579,127 +579,216 @@ async fn ms153a1_replay() -> Outcome<()> {
     .expect_err("J3/J2 swap overlay must fail");
     assert_eq!(swap_err.predicate, "wrong_run_handles_at_equal_cardinality");
 
-    let (l3_outcome, l1_corrupt_err) = {
-        let (_l1m, l1_ev, l1_pay) =
+    let (
+        orig_l1_prefix,
+        orig_l2_prefix,
+        orig_l3_prefix,
+        l1_v2_rep,
+        l2_v2_rep,
+        l3_v2_rep,
+        l1_corrupt_err,
+        l1_cold_r0_err,
+        l2_cold_b_err,
+        l3_cold_e0_err,
+    ) = {
+        // 1. Read-only proven cut-prefix reconstruction on untouched original archives (NO invented fork provenance).
+        let (_ol1m, ol1_ev, ol1_pay) =
             super::ms153a0::checker::load_and_verify_archive(&dir.join("a1_l1"), None)
                 .map_err(|e| e.to_string())?;
-        assert!(l1_ev.iter().any(|e| matches!(
-            e.event,
-            super::ms153a0::recorder::EventKind::VersionReserved {
-                before: 8_153,
-                delta: 4,
-                after: 8_149,
-                accepted: true,
-                ..
-            }
-        )));
-        let l1_last_reserve = l1_ev
-            .iter()
-            .rposition(|e| {
-                matches!(
-                    e.event,
-                    super::ms153a0::recorder::EventKind::VersionReserved {
-                        before: 8_153,
-                        after: 8_149,
-                        ..
-                    }
-                )
-            })
-            .ok_or("missing L1 VersionReserved")?;
-        assert!(
-            !l1_ev[l1_last_reserve..].iter().any(|e| matches!(
-                e.event,
-                super::ms153a0::recorder::EventKind::VersionSubmitted { .. }
-            )),
-            "L1 must not submit after debit"
-        );
-        let l1_err = super::ms153a0::checker::replay_events("l1", true, &l1_ev, &l1_pay, None)
-            .await
-            .expect_err("L1 must seal with pending_debit=4");
-        assert_eq!(l1_err.predicate, "pending_zero_at_seal");
-        assert!(
-            l1_err.detail.contains("pending_debit=4"),
-            "unexpected L1 pending_debit detail: {}",
-            l1_err.detail
-        );
+        let orig_l1_prefix =
+            super::ms153a0::checker::reconstruct_original_cut_prefix("l1", &ol1_ev, &ol1_pay)
+                .await
+                .map_err(|e| e.to_string())?;
+        assert_eq!(orig_l1_prefix.remaining_balance, 8_149);
+        assert_eq!(orig_l1_prefix.pending_debit, 4);
+        assert!(!orig_l1_prefix.saw_submit_after_reserve);
+        assert!(orig_l1_prefix.parent_cleanup_ordinals > 0);
 
-        let (_l2m, l2_ev, l2_pay) =
+        let (_ol2m, ol2_ev, ol2_pay) =
             super::ms153a0::checker::load_and_verify_archive(&dir.join("a1_l2"), None)
                 .map_err(|e| e.to_string())?;
-        assert!(l2_ev.iter().any(|e| matches!(
-            e.event,
-            super::ms153a0::recorder::EventKind::PutSuppressed { .. }
-        )));
-        let l2_err = super::ms153a0::checker::replay_events("l2", true, &l2_ev, &l2_pay, None)
-            .await
-            .expect_err("L2 must reject suppressed WAL dispatch");
-        assert_eq!(
-            l2_err.predicate, "no_admitted_suppression",
-            "unexpected L2 predicate: {l2_err}"
-        );
+        let orig_l2_prefix =
+            super::ms153a0::checker::reconstruct_original_cut_prefix("l2", &ol2_ev, &ol2_pay)
+                .await
+                .map_err(|e| e.to_string())?;
+        assert_eq!(orig_l2_prefix.remaining_balance, 8_149);
+        assert_eq!(orig_l2_prefix.pending_debit, 4);
+        assert!(orig_l2_prefix.saw_suppression_after_reserve);
+        assert!(!orig_l2_prefix.saw_wal_effect_after_reserve);
+        assert!(orig_l2_prefix.parent_cleanup_ordinals > 0);
 
-        let (_l3m, l3_ev, l3_pay) =
+        let (_ol3m, ol3_ev, ol3_pay) =
             super::ms153a0::checker::load_and_verify_archive(&dir.join("a1_l3"), None)
                 .map_err(|e| e.to_string())?;
-        let l3_last_reserve = l3_ev
+        let orig_l3_prefix =
+            super::ms153a0::checker::reconstruct_original_cut_prefix("l3", &ol3_ev, &ol3_pay)
+                .await
+                .map_err(|e| e.to_string())?;
+        assert_eq!(orig_l3_prefix.remaining_balance, 8_149);
+        assert_eq!(orig_l3_prefix.pending_debit, 0);
+        assert!(orig_l3_prefix.saw_wal_effect_after_reserve);
+        assert!(!orig_l3_prefix.saw_confirm_after_reserve);
+        assert!(!orig_l3_prefix.saw_durable_after_reserve);
+        assert!(orig_l3_prefix.parent_cleanup_ordinals > 0);
+
+        // 2. POSITIVE branch-aware interrupted-history replay on fresh a1_l1_v2, a1_l2_v2, a1_l3_v2!
+        let mode = super::ms153a0::checker::ReplayMode::Interrupted { focus_branch: 1 };
+
+        let (_l1m, l1_ev, l1_pay) =
+            super::ms153a0::checker::load_and_verify_archive(&dir.join("a1_l1_v2"), None)
+                .map_err(|e| e.to_string())?;
+        let l1_v2_rep = super::ms153a0::checker::replay_events_with_mode(
+            "l1_v2", true, &l1_ev, &l1_pay, None, mode,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        assert_eq!(l1_v2_rep.remaining_balance, Some(8_015));
+        assert_eq!(l1_v2_rep.cold_resets, 1);
+        assert!(l1_v2_rep.parent_cleanup_events_isolated > 0);
+
+        let (_l2m, l2_ev, l2_pay) =
+            super::ms153a0::checker::load_and_verify_archive(&dir.join("a1_l2_v2"), None)
+                .map_err(|e| e.to_string())?;
+        let l2_v2_rep = super::ms153a0::checker::replay_events_with_mode(
+            "l2_v2", true, &l2_ev, &l2_pay, None, mode,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        assert_eq!(l2_v2_rep.remaining_balance, Some(8_015));
+        assert_eq!(l2_v2_rep.cold_resets, 1);
+        assert!(l2_v2_rep.parent_cleanup_events_isolated > 0);
+
+        let (_l3m, l3_ev, l3_pay) =
+            super::ms153a0::checker::load_and_verify_archive(&dir.join("a1_l3_v2"), None)
+                .map_err(|e| e.to_string())?;
+        let l3_v2_rep = super::ms153a0::checker::replay_events_with_mode(
+            "l3_v2", true, &l3_ev, &l3_pay, None, mode,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        assert_eq!(l3_v2_rep.remaining_balance, Some(8_015));
+        assert_eq!(l3_v2_rep.cold_resets, 1);
+        assert!(l3_v2_rep.parent_cleanup_events_isolated > 0);
+
+        // 3. Single-fault semantic controls rejecting at the EXACT intended first predicate!
+        let l1_last_reserve = l1_ev
             .iter()
-            .rposition(|e| {
+            .position(|e| {
                 matches!(
                     e.event,
                     super::ms153a0::recorder::EventKind::VersionReserved {
                         before: 8_153,
+                        delta: 4,
                         after: 8_149,
+                        accepted: true,
                         ..
                     }
                 )
             })
-            .ok_or("missing L3 VersionReserved")?;
-        assert!(
-            l3_ev[l3_last_reserve..].iter().any(|e| matches!(
-                &e.event,
-                super::ms153a0::recorder::EventKind::PutEffect { path, ok: true, .. }
-                    if path.contains("/wal/")
-            )),
-            "L3 must have physical WAL PutEffect ok=true"
-        );
-        let l3_res = super::ms153a0::checker::replay_events("l3", true, &l3_ev, &l3_pay, None)
-            .await
-            .map_err(|e| e.to_string());
-        let l3_outcome = match &l3_res {
-            Ok(rep) => {
-                assert_eq!(rep.remaining_balance, Some(8_149));
-                json!({"result": "ok", "remaining_balance": rep.remaining_balance})
-            }
-            Err(e) => {
-                assert!(
-                    e.contains("open_attempts") || e.contains("unconfirmed"),
-                    "unexpected L3 replay error: {e}"
-                );
-                json!({"result": "err", "detail": e})
-            }
-        };
-
-        // Single-fault semantic control on L1: corrupt VersionReserved delta 4 -> 3 (keeping exact
-        // ordinals intact) so replay rejects on a semantic accounting predicate, NOT monotonic_ordinal.
-        let mut l1_bad = l1_ev.clone();
-        if let super::ms153a0::recorder::EventKind::VersionReserved { delta, after, .. } =
-            &mut l1_bad[l1_last_reserve].event
+            .ok_or("missing L1 v2 VersionReserved")?;
+        let mut l1_bad_after = l1_ev.clone();
+        if let super::ms153a0::recorder::EventKind::VersionReserved { delta, .. } =
+            &mut l1_bad_after[l1_last_reserve].event
         {
-            *delta = 3;
-            *after = 8_150;
+            *delta = 3; // after remains 8149 != 8153 - 3 = 8150 -> reservation_after_balance!
         }
-        let bad_err = super::ms153a0::checker::replay_events("l1", true, &l1_bad, &l1_pay, None)
-            .await
-            .expect_err("L1 corrupted VersionReserved must fail");
-        assert_ne!(
-            bad_err.predicate, "monotonic_ordinal",
-            "semantic control must not be masked by monotonic_ordinal"
+        let l1_corrupt_err = super::ms153a0::checker::replay_events_with_mode(
+            "l1_v2",
+            true,
+            &l1_bad_after,
+            &l1_pay,
+            None,
+            mode,
+        )
+        .await
+        .expect_err("L1 delta 4->3 with after=8149 must fail immediately");
+        assert_eq!(l1_corrupt_err.predicate, "reservation_after_balance");
+
+        // ColdReset R0 inflation control on L1 v2
+        let mut l1_bad_r0 = l1_ev.clone();
+        let l1_reset_idx = l1_bad_r0
+            .iter()
+            .position(|e| {
+                matches!(
+                    e.event,
+                    super::ms153a0::recorder::EventKind::ColdReset { .. }
+                )
+            })
+            .ok_or("missing L1 v2 ColdReset")?;
+        if let super::ms153a0::recorder::EventKind::ColdReset { r0, .. } =
+            &mut l1_bad_r0[l1_reset_idx].event
+        {
+            *r0 += 1;
+        }
+        let l1_cold_r0_err = super::ms153a0::checker::replay_events_with_mode(
+            "l1_v2", true, &l1_bad_r0, &l1_pay, None, mode,
+        )
+        .await
+        .expect_err("L1 inflated ColdReset R0 must fail");
+        assert_eq!(l1_cold_r0_err.predicate, "cold_reset_r0_matches_baseline");
+
+        // ColdReset closed_unbound_b control on L2 v2
+        let mut l2_bad_b = l2_ev.clone();
+        let l2_reset_idx = l2_bad_b
+            .iter()
+            .position(|e| {
+                matches!(
+                    e.event,
+                    super::ms153a0::recorder::EventKind::ColdReset { .. }
+                )
+            })
+            .ok_or("missing L2 v2 ColdReset")?;
+        if let super::ms153a0::recorder::EventKind::ColdReset {
+            closed_unbound_b, ..
+        } = &mut l2_bad_b[l2_reset_idx].event
+        {
+            *closed_unbound_b = 0;
+        }
+        let l2_cold_b_err = super::ms153a0::checker::replay_events_with_mode(
+            "l2_v2", true, &l2_bad_b, &l2_pay, None, mode,
+        )
+        .await
+        .expect_err("L2 ColdReset dropping unbound B must fail");
+        assert_eq!(l2_cold_b_err.predicate, "cold_reset_closed_b_matches");
+
+        // ColdReset baseline E0 control on L3 v2
+        let mut l3_bad_e0 = l3_ev.clone();
+        let l3_reset_idx = l3_bad_e0
+            .iter()
+            .position(|e| {
+                matches!(
+                    e.event,
+                    super::ms153a0::recorder::EventKind::ColdReset { .. }
+                )
+            })
+            .ok_or("missing L3 v2 ColdReset")?;
+        if let super::ms153a0::recorder::EventKind::ColdReset { baseline_e0, .. } =
+            &mut l3_bad_e0[l3_reset_idx].event
+        {
+            *baseline_e0 -= 1;
+        }
+        let l3_cold_e0_err = super::ms153a0::checker::replay_events_with_mode(
+            "l3_v2", true, &l3_bad_e0, &l3_pay, None, mode,
+        )
+        .await
+        .expect_err("L3 ColdReset shrinking baseline E0 must fail");
+        assert_eq!(
+            l3_cold_e0_err.predicate,
+            "cold_reset_baseline_matches_selected"
         );
-        assert_ne!(
-            bad_err.predicate, "pending_zero_at_seal",
-            "semantic control must fail accounting before seal"
-        );
-        (l3_outcome, bad_err.to_string())
+
+        (
+            orig_l1_prefix,
+            orig_l2_prefix,
+            orig_l3_prefix,
+            l1_v2_rep,
+            l2_v2_rep,
+            l3_v2_rep,
+            l1_corrupt_err.to_string(),
+            l1_cold_r0_err.to_string(),
+            l2_cold_b_err.to_string(),
+            l3_cold_e0_err.to_string(),
+        )
     };
 
     let report = json!({
@@ -710,9 +799,61 @@ async fn ms153a1_replay() -> Outcome<()> {
         "h2_recapture_version_handles": handle_count,
         "h2_recapture_version_durables": durable_count,
         "h2_recapture_swap_overlay": swap_err.to_string(),
-        "a1_l1_l2_l3_replayed": true,
-        "a1_l3_replay_outcome": l3_outcome,
-        "a1_l1_corrupted_reserve_delta_control": l1_corrupt_err,
+        "original_cut_prefixes_untouched": {
+            "a1_l1": {
+                "seal_ordinal": orig_l1_prefix.seal_ordinal,
+                "parent_cleanup_ordinals": orig_l1_prefix.parent_cleanup_ordinals,
+                "remaining_balance": orig_l1_prefix.remaining_balance,
+                "pending_debit": orig_l1_prefix.pending_debit,
+                "saw_submit": orig_l1_prefix.saw_submit_after_reserve,
+            },
+            "a1_l2": {
+                "seal_ordinal": orig_l2_prefix.seal_ordinal,
+                "parent_cleanup_ordinals": orig_l2_prefix.parent_cleanup_ordinals,
+                "remaining_balance": orig_l2_prefix.remaining_balance,
+                "pending_debit": orig_l2_prefix.pending_debit,
+                "saw_suppression": orig_l2_prefix.saw_suppression_after_reserve,
+                "saw_wal_effect": orig_l2_prefix.saw_wal_effect_after_reserve,
+            },
+            "a1_l3": {
+                "seal_ordinal": orig_l3_prefix.seal_ordinal,
+                "parent_cleanup_ordinals": orig_l3_prefix.parent_cleanup_ordinals,
+                "remaining_balance": orig_l3_prefix.remaining_balance,
+                "pending_debit": orig_l3_prefix.pending_debit,
+                "saw_wal_effect": orig_l3_prefix.saw_wal_effect_after_reserve,
+                "saw_confirm": orig_l3_prefix.saw_confirm_after_reserve,
+                "saw_durable": orig_l3_prefix.saw_durable_after_reserve,
+            },
+        },
+        "branch_aware_positive_replay": {
+            "a1_l1_v2": {
+                "sealed": l1_v2_rep.sealed,
+                "remaining_balance": l1_v2_rep.remaining_balance,
+                "cold_resets": l1_v2_rep.cold_resets,
+                "parent_cleanup_events_isolated": l1_v2_rep.parent_cleanup_events_isolated,
+                "final_selected_count": l1_v2_rep.final_selected_count,
+            },
+            "a1_l2_v2": {
+                "sealed": l2_v2_rep.sealed,
+                "remaining_balance": l2_v2_rep.remaining_balance,
+                "cold_resets": l2_v2_rep.cold_resets,
+                "parent_cleanup_events_isolated": l2_v2_rep.parent_cleanup_events_isolated,
+                "final_selected_count": l2_v2_rep.final_selected_count,
+            },
+            "a1_l3_v2": {
+                "sealed": l3_v2_rep.sealed,
+                "remaining_balance": l3_v2_rep.remaining_balance,
+                "cold_resets": l3_v2_rep.cold_resets,
+                "parent_cleanup_events_isolated": l3_v2_rep.parent_cleanup_events_isolated,
+                "final_selected_count": l3_v2_rep.final_selected_count,
+            },
+        },
+        "single_fault_controls": {
+            "l1_reserve_delta_after_mismatch": l1_corrupt_err,
+            "l1_cold_reset_r0_inflated": l1_cold_r0_err,
+            "l2_cold_reset_unbound_b_dropped": l2_cold_b_err,
+            "l3_cold_reset_baseline_e0_shrunk": l3_cold_e0_err,
+        },
     });
     std::fs::write(
         dir.join("replay_report.json"),
@@ -874,15 +1015,21 @@ async fn ms153a1_real_forks() -> Outcome<()> {
         );
     }
 
-    let l_res = forks::run_l1_l2_l3_forks().await?;
+    let l_res = Box::pin(forks::run_l1_l2_l3_forks()).await?;
     eprintln!("MS153A1_L1_L3_FORKS: {l_res}");
-    let c4_res = forks::run_c4a_c4b_real_forks().await?;
+    let c4_res = Box::pin(forks::run_c4a_c4b_real_forks()).await?;
     eprintln!("MS153A1_C4A_C4B_FORKS: {c4_res}");
+    let r7_res = Box::pin(forks::run_r7_c4b_pending_build_and_delivery()).await?;
+    eprintln!("MS153A1_R7_C4B: {r7_res}");
     if let Some(base) = std::env::var_os("MS153A1_TRACE_DIR").map(std::path::PathBuf::from) {
         std::fs::create_dir_all(&base)?;
         std::fs::write(
             base.join("forks_summary.json"),
-            serde_json::to_vec_pretty(&json!({"l1_l2_l3": l_res, "c4a_c4b_r1_r4": c4_res}))?,
+            serde_json::to_vec_pretty(&json!({
+                "l1_l2_l3": l_res,
+                "c4a_c4b_r1_r2_r4_r5": c4_res,
+                "r7_c4b_pending_build_and_delivery": r7_res,
+            }))?,
         )?;
     }
     Ok(())
