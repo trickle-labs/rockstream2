@@ -74,6 +74,60 @@ pub(super) const MS147_STOP: Cost = Cost {
     bytes: 256 * MIB,
 };
 
+// MS-148 preventive maintenance constants for ordinary ms147-v1/ CDC.
+pub(super) const PREVENTIVE_TRIGGER: Cost = Cost {
+    objects: 384,
+    bytes: 80 * MIB,
+};
+pub(super) const SETTLEMENT_LIMIT: Cost = Cost {
+    objects: 64,
+    bytes: 8 * MIB,
+};
+pub(super) const PREVENTIVE_EPISODE_MAX_POLLS: usize = 48;
+pub(super) const PREVENTIVE_POLL_CALLS: usize = 8;
+pub(super) const PREVENTIVE_GC_OVERHEAD_CALLS: usize = 128;
+pub(super) const PREVENTIVE_INVENTORY_CALLS: usize = 128;
+
+// Prospective control-call bound for one bounded preventive maintenance episode:
+// - `max_polls * PREVENTIVE_POLL_CALLS`: manifest/compactions reads and retries per poll
+// - `effective_objects + PREVENTIVE_GC_OVERHEAD_CALLS`: worst-case 1 DELETE per live object
+//   plus GC directory LIST paging, metadata reads, and up to 4 PUTs (prunes/boundaries)
+// - `PREVENTIVE_INVENTORY_CALLS`: final inventory LIST paging and verification overhead
+pub(super) const fn preventive_required_calls(
+    max_polls: usize,
+    effective_objects: usize,
+) -> Option<usize> {
+    let Some(poll_calls) = max_polls.checked_mul(PREVENTIVE_POLL_CALLS) else {
+        return None;
+    };
+    let Some(gc_calls) = effective_objects.checked_add(PREVENTIVE_GC_OVERHEAD_CALLS) else {
+        return None;
+    };
+    let Some(with_gc) = poll_calls.checked_add(gc_calls) else {
+        return None;
+    };
+    with_gc.checked_add(PREVENTIVE_INVENTORY_CALLS)
+}
+
+pub(super) const fn preventive_due(effective: Cost) -> bool {
+    effective.objects >= PREVENTIVE_TRIGGER.objects || effective.bytes >= PREVENTIVE_TRIGGER.bytes
+}
+
+pub(super) const fn is_settled(effective: Cost) -> bool {
+    effective.objects <= SETTLEMENT_LIMIT.objects && effective.bytes <= SETTLEMENT_LIMIT.bytes
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PreventiveHeadroom {
+    pub effective: Cost,
+    pub control_calls: usize,
+    pub control_puts: Cost,
+    pub work_calls: usize,
+    pub work_puts: Cost,
+    pub work_denied: bool,
+    pub control_denied: bool,
+}
+
 #[derive(Debug)]
 struct Limits {
     stop: Cost,
@@ -197,6 +251,24 @@ const _: () = {
             + MS147.headroom().bytes
             + 3 * MS147.recovery.bytes
             <= MS147_STOP.bytes
+    );
+    assert!(SETTLEMENT_LIMIT.objects == 64 && SETTLEMENT_LIMIT.bytes == 8 * MIB);
+    assert!(PREVENTIVE_TRIGGER.objects == 384 && PREVENTIVE_TRIGGER.bytes == 80 * MIB);
+    assert!(PREVENTIVE_TRIGGER.objects < MS147.pressure.objects);
+    assert!(PREVENTIVE_TRIGGER.bytes < MS147.pressure.bytes);
+    assert!(MS147.gc.objects == 4 && MS147.gc.bytes == MIB);
+    assert!(match preventive_required_calls(
+        PREVENTIVE_EPISODE_MAX_POLLS,
+        MS147.pressure.objects - 1
+    ) {
+        Some(calls) => calls <= MS147.calls,
+        None => false,
+    });
+    assert!(
+        match preventive_required_calls(PREVENTIVE_EPISODE_MAX_POLLS, MS147_STOP.objects - 1) {
+            Some(calls) => calls <= MS147.calls,
+            None => false,
+        }
     );
 };
 
@@ -2500,6 +2572,76 @@ impl Budget {
             .lock()
             .map_err(|_| "storage accounting")?
             .confirmed)
+    }
+
+    pub(super) fn effective_exposure(&self, before: Cost, inventory: Cost) -> Outcome<Cost> {
+        let ledger = self.ledger.lock().map_err(|_| "storage accounting")?;
+        ledger
+            .dispatched
+            .sub(before)
+            .and_then(|debt| inventory.add(debt))
+            .ok_or_else(|| "storage accounting".into())
+    }
+
+    pub(super) fn pool_snapshot(&self) -> Outcome<(usize, Cost, usize, Cost)> {
+        let ledger = self.ledger.lock().map_err(|_| "storage accounting")?;
+        Ok((
+            ledger.control.calls,
+            ledger.control.puts,
+            ledger.work.calls,
+            ledger.work.puts,
+        ))
+    }
+
+    // Prospectively verify that the active ordinary grant can fund one bounded
+    // preventive maintenance episode without extra grant cycling or pool borrowing.
+    pub(super) fn check_preventive_funding(
+        &self,
+        before: Cost,
+        inventory: Cost,
+        max_polls: usize,
+    ) -> Outcome<PreventiveHeadroom> {
+        let ledger = self.ledger.lock().map_err(|_| "storage accounting")?;
+        if !matches!(ledger.phase, Phase::Writer { .. }) {
+            return Err("preventive maintenance unfunded: invalid phase".into());
+        }
+        if ledger.work_denied || ledger.control_denied {
+            return Err("preventive maintenance unfunded: budget denied".into());
+        }
+        let effective = ledger
+            .dispatched
+            .sub(before)
+            .and_then(|debt| inventory.add(debt))
+            .ok_or("storage accounting")?;
+        if !effective.below(self.limits.pressure) || !effective.below(self.limits.stop) {
+            return Err("storage pressure".into());
+        }
+        let required_calls = preventive_required_calls(max_polls, effective.objects)
+            .ok_or("preventive maintenance unfunded: call count overflow")?;
+        if ledger.control.calls < required_calls {
+            return Err("preventive maintenance unfunded: control calls".into());
+        }
+        if ledger.control.puts.objects < self.limits.gc.objects
+            || ledger.control.puts.bytes < self.limits.gc.bytes
+        {
+            return Err("preventive maintenance unfunded: GC grant".into());
+        }
+        if ledger.prefix.starts_with("ms147-v1/") {
+            let mut probe = ledger.ids.ok_or("missing online identifiers")?;
+            // Reserve up to two manifest revisions for checkpoint prunes inside the 4-PUT GC ceiling.
+            probe
+                .take(IdCounter::ManifestRevision, 2)
+                .ok_or("preventive maintenance unfunded: manifest reserve")?;
+        }
+        Ok(PreventiveHeadroom {
+            effective,
+            control_calls: ledger.control.calls,
+            control_puts: ledger.control.puts,
+            work_calls: ledger.work.calls,
+            work_puts: ledger.work.puts,
+            work_denied: ledger.work_denied,
+            control_denied: ledger.control_denied,
+        })
     }
 
     pub fn ready_tail(&self) -> Outcome<u64> {
