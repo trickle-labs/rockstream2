@@ -5,9 +5,11 @@ a0_h1_checkpoint_audit	replay	pass	h1_checkpoint_audit.json (m=7..10)
 a0_h2_recapture	component	pass	a0_recapture/h2 (345 events, 73 attempts, 12 handles, 12 durables)
 ms153a1_unit	unit	pass	CompactedIds, RawRestoreCapture 2114/2115, C5c, synthetic release, bounds
 ms153a1_funding	unit	pass	F/Stock/Drain/ReconcileSelected (773624816) exact/one-short, 0.19.0 freeze 888555, MS-148 math
-ms153a1_histories	component	pass	H1 audit + H2a/H2b reuse + C5b real store & 5-L0 + C4a/C4b real H2 classify + C3b stale J2 vs J3 & zero-mutation witness + C5c real FlatBuffer version discriminator + R8-R12 unmasked + deletion-rich cold reopen + L1-L3 accounting + C2a real AlreadyExists conflict + C2b real GC post-write rejection & same-UUID retry
-ms153a1_real_forks	component	pass	real charged L1/L2/L3 submission-cut forks (incl. L3 cut-3 correction) + real charged C4a (SourcesPresent) & C4b (OutputAlreadySelected) crash-cut forks recovering through verify_c4b_and_startup_collect
+ms153a1_histories	component	pass	H1 audit + H2a/H2b reuse + C5b real store & 5-L0 + C4a/C4b real H2 classify + C3b stale J2 vs J3 & zero-mutation witness + C5c real FlatBuffer version/spec_type discriminators & legacy Running output_ssts normalization + R8-R12 unmasked + deletion-rich cold reopen + L1-L3 accounting + C2a real AlreadyExists conflict + C2b real GC post-write rejection & same-UUID retry
+ms153a1_real_forks	component	pass	real charged L1/L2/L3 submission-cut forks (incl. L3 cut-3 correction), C4a (SourcesPresent) & C4b (OutputAlreadySelected) crash-cut forks, and R4 mid-verification failure recovering cleanly from untouched c4b_child
+ms153a1_r_suite	component	pass	real charged R2 (terminal jobs cold open), R3 (owner-WAL-only fork recovery), R5 (pre-startup-GC drain + reopen), R6 (strict replacement of prior run-0 SST IDs at cut 9), R13 (terminal idle recovery), L4 (pre-feedback recovery), and L5 (exact Ok zero-row duplicate cut-2 no-op, single debit R=8149)
+c5a_r7_r14_inherited_worker	component	pass	ms148_recovery::inherited_worker (1,024 rows, Running reclaim, strict heartbeat expiry, cancel/replace refusal, protected delivery pin, 5.2s delayed GET < 20s) on top of classify_inherited + CLASSIFY_WORK
 ms153a1_replay	replay	pass	#926 H0/H1 + preserved H2 recapture + J3/J2 swap overlay (read-only)
-rock_cli_unit_suite	unit	pass	371 passed, 0 failed, 7 ignored (see PR checks)
+rock_cli_unit_suite	unit	pass	371 passed, 0 failed, 8 ignored (see PR checks)
 ms153a1_cold_recovery	component	pass	cold object-only loss & recovery + correction (cut 3) + 32 more changes (cuts 4..=35) with exact Sales & ledger debit
-remaining_c5a_c5c_ctx_r2_r7_r13_r14_l4_l5	component	open	remaining qualification work in #903
+remaining_c5c_ctx_hosted_ci	component	open	C5c unknown ctx_type on context-populated payload and hosted CI completion in #903

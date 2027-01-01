@@ -13,6 +13,8 @@ mod c4b;
 mod extra;
 #[path = "ms153a1_forks.rs"]
 mod forks;
+#[path = "ms153a1_r_suite.rs"]
+mod r_suite;
 #[path = "ms153a1_real.rs"]
 mod real;
 
@@ -747,5 +749,35 @@ async fn ms153a1_real_forks() -> Outcome<()> {
     eprintln!("MS153A1_L1_L3_FORKS: {l_res}");
     let c4_res = forks::run_c4a_c4b_real_forks().await?;
     eprintln!("MS153A1_C4A_C4B_FORKS: {c4_res}");
+    Ok(())
+}
+
+/// Real charged R2/R5/R6 and modeled-feedback L4/L5 continuation histories (MS-153A.1 v8 §4-§5).
+#[tokio::test]
+#[ignore = "MS-153A.1 v8 real charged R2/R5/R6 and L4/L5 histories"]
+async fn ms153a1_r_suite() -> Outcome<()> {
+    if std::env::var_os("ROCKSTREAM_MS147_ENV_CHILD").is_none() {
+        return with_ms147_env(
+            concat!(module_path!(), "::ms153a1_r_suite")
+                .split_once("::")
+                .unwrap()
+                .1,
+            |child| {
+                let mut cmd = child("ms153a1_r_suite");
+                let out = cmd
+                    .arg("--ignored")
+                    .stderr(std::process::Stdio::inherit())
+                    .output()?;
+                let report = String::from_utf8_lossy(&out.stdout);
+                print!("{report}");
+                if !out.status.success() || !report.contains("1 passed") {
+                    return Err(format!("ms153a1_r_suite child {}: {report}", out.status).into());
+                }
+                Ok(())
+            },
+        );
+    }
+    let res = r_suite::run_r_and_l4_l5_histories().await?;
+    eprintln!("MS153A1_R_L4_L5: {res}");
     Ok(())
 }
