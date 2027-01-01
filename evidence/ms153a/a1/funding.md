@@ -25,14 +25,20 @@ Proposed additional C4b comparison allowances (from `evidence/ms148/funding.md:2
 - **Subtotal:** `99,770,980`
 - With general `Q = 248,265,744`: `348,036,724`
 
-| Route | Required Remaining Before Mutation | Construction Total | Margin vs `1,789,226,154` |
+| Route | Required Remaining Before Mutation | Construction Total (with `CLASSIFY_WORK`) | Margin vs `1,789,226,154` |
 | --- | ---: | ---: | ---: |
-| `Stock` | `425,588,092` | `1,331,001,967` | **`+458,224,187`** |
-| `Stock` + heartbeat recheck | `425,588,092` | `1,395,489,391` | **`+393,736,763`** |
-| `Drain` (selected `Q`) | `673,853,836` | `1,576,650,163` | **`+212,575,991`** |
+| `Stock` | `425,588,092` | `1,333,688,943` | **`+455,537,211`** |
+| `Stock` + heartbeat recheck | `425,588,092` | `1,398,176,367` | **`+391,049,787`** |
+| `Drain` (selected `Q`) | `673,853,836` | `1,579,337,139` | **`+209,889,015`** |
 | `Stock` + unrestricted 2nd `P` (rejected) | — | `1,894,525,392` | **`-105,299,238`** |
-| `ReconcileSelected` (general `Q` only) | `673,853,836` | `1,579,267,711` | **`+209,958,443`** |
-| **`ReconcileSelected` (general `Q` + comparison allowances)** | **`773,624,816`** | **`1,679,038,691`** | **`+110,187,463`** |
+| `ReconcileSelected` (general `Q` only) | `673,853,836` | `1,581,954,687` | **`+207,271,467`** |
+| **`ReconcileSelected` (general `Q` + comparison allowances)** | **`773,624,816`** | **`1,681,725,667`** | **`+107,500,487`** |
+
+**Prospective adapter charges (enforced at runtime):**
+- `inherited::CLASSIFY_WORK = 2,560 * 1,024 + 65,536 = 2,686,976` (charged in `db.rs::prepare` before `classify_inherited` and `validate_subcompaction_context`).
+- `RawRestoreCapture` row copies in `state.rs::restore_mode_for_request_inner` prospectively charge `key.len() + value.len()` before copying (bounded inside `C4B_CAPTURE = 21,436,140`).
+- `verify_reconciled_activation` prospectively charges `expected_image.work_cost()` before `to_images()`, plus `1,024` per canonical WAL suffix listing entry (bounded inside `C4B_LOOKUP_EQ = 33,324,032`).
+- General `Q = 248,265,744` remains enforced in production (`Ms147Route::SELECTED_Q`).
 
 **Calculation (historical wider sensitivities):**
 - Additional historical sensitivities (`lifecycle depth 82,862,080 + live seed 1,454,080 + cleanup owner 180 + live head 4,989,538 = 89,305,878`, plus `45,010,808` snapshot metadata on `P`):

@@ -1381,6 +1381,12 @@ impl State {
             return Err("invalid head".into());
         }
         if let Some(cap) = raw_capture.as_deref_mut() {
+            let cost = head
+                .key
+                .len()
+                .checked_add(head.value.len())
+                .ok_or("raw capture charge overflow")?;
+            engine.counters.charge_read_work(cost)?;
             cap.record(head.key.as_ref(), head.value.as_ref())?;
         }
         let (mut state, counts): (Self, [usize; 3]) = from_slice(&head.value)?;
@@ -1451,6 +1457,11 @@ impl State {
                 continue;
             }
             if let Some(cap) = raw_capture.as_deref_mut() {
+                let cost = k
+                    .len()
+                    .checked_add(v.len())
+                    .ok_or("raw capture charge overflow")?;
+                engine.counters.charge_read_work(cost)?;
                 cap.record(k, v)?;
             }
             if v.len() > MAX_RECORD {

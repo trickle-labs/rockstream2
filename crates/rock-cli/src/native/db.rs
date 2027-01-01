@@ -525,6 +525,19 @@ async fn prepare(
                     );
                 }
             }
+            let ms147_disposition = if format == super::NativeFormat::Ms147 {
+                evaluation
+                    .as_deref_mut()
+                    .ok_or("missing recovery meter")?
+                    .charge_read_work(inherited::CLASSIFY_WORK)?;
+                Some(inherited::classify_inherited(
+                    &manifest,
+                    &jobs,
+                    &total.compacted_ids,
+                )?)
+            } else {
+                None
+            };
             let (verified, verified_versions_left) = recovery_tail::verify_with_versions(
                 store.clone(),
                 &path,
@@ -534,9 +547,7 @@ async fn prepare(
             .await?;
             // A valid but different SQL definition must not spend a writer fence.
             verified.check_definition(query)?;
-            if format == super::NativeFormat::Ms147 {
-                let disposition =
-                    inherited::classify_inherited(&manifest, &jobs, &total.compacted_ids)?;
+            if let Some(disposition) = ms147_disposition {
                 let route = if drain {
                     super::counters::Ms147Route::Drain
                 } else if let inherited::InheritedDisposition::OutputAlreadySelected { job_id } =

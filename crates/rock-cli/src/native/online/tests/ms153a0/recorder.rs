@@ -278,12 +278,12 @@ struct GateState {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct GateHandle {
+pub(in crate::native) struct GateHandle {
     gate: Arc<OneShotGate>,
 }
 
 impl GateHandle {
-    pub(super) async fn wait_arrival(&self, timeout: Duration) -> Option<(u64, String, String)> {
+    pub(in crate::native) async fn wait_arrival(&self, timeout: Duration) -> Option<(u64, String, String)> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let notified = self.gate.arrived_notify.notified();
@@ -303,7 +303,7 @@ impl GateHandle {
         }
     }
 
-    pub(super) fn release(&self) {
+    pub(in crate::native) fn release(&self) {
         let mut st = self.gate.state.lock().unwrap();
         st.released = true;
         drop(st);
@@ -331,7 +331,7 @@ struct Inner {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct Recorder {
+pub(in crate::native) struct Recorder {
     inner: Arc<Mutex<Inner>>,
     /// Active branch for witness callbacks (H0/H1 have only branch 0; H2b forks to branch 1).
     witness_branch: u64,
@@ -451,7 +451,7 @@ impl Inner {
 }
 
 impl Recorder {
-    pub(super) fn new(history: impl Into<String>) -> Self {
+    pub(in crate::native) fn new(history: impl Into<String>) -> Self {
         let mut branches = BTreeMap::new();
         branches.insert(0, BranchState::default());
         Self {
@@ -488,7 +488,7 @@ impl Recorder {
         self.inner.lock().unwrap().halted.clone()
     }
 
-    pub(super) fn arm_gate(
+    pub(in crate::native) fn arm_gate(
         &self,
         name: impl Into<String>,
         predicate: impl Fn(&str, &[u8], &PutMode) -> bool + Send + Sync + 'static,
@@ -507,7 +507,7 @@ impl Recorder {
         GateHandle { gate }
     }
 
-    pub(super) fn release_all_gates(&self) {
+    pub(in crate::native) fn release_all_gates(&self) {
         let gates = self.inner.lock().unwrap().gates.clone();
         for g in gates {
             let mut st = g.state.lock().unwrap();
@@ -671,7 +671,7 @@ impl Recorder {
         Ok((child_store, prefix_ordinal))
     }
 
-    pub(super) fn snapshot_events(&self) -> Vec<TraceEvent> {
+    pub(in crate::native) fn snapshot_events(&self) -> Vec<TraceEvent> {
         self.inner.lock().unwrap().events.clone()
     }
 
@@ -1069,6 +1069,13 @@ impl StoreRecorder for Recorder {
         let mode_rec = PutModeRecord::from_mode(&opts.mode);
 
         let mut inner = self.inner.lock().unwrap();
+        let needed_events = if attempt_id.is_none() { 4 } else { 1 };
+        if !inner.can_reserve(needed_events, needed_events * RESERVE_EVENT_BYTES) {
+            inner.halted = Some("recorder event capacity exhausted before put dispatch".to_owned());
+            return Err(object_store::Error::NotSupported {
+                source: "ms153a0 recorder event capacity exhausted before put".into(),
+            });
+        }
         let Some(payload_hash) = inner.store_payload(&raw) else {
             return Err(object_store::Error::NotSupported {
                 source: "ms153a0 recorder payload capacity exhausted".into(),
@@ -1176,6 +1183,13 @@ impl StoreRecorder for Recorder {
         path: Path,
     ) -> StoreResult<Path> {
         let mut inner = self.inner.lock().unwrap();
+        if !inner.can_reserve(1, RESERVE_EVENT_BYTES) {
+            inner.halted =
+                Some("recorder event capacity exhausted before delete dispatch".to_owned());
+            return Err(object_store::Error::NotSupported {
+                source: "ms153a0 recorder event capacity exhausted before delete".into(),
+            });
+        }
         let p = path.clone();
         let fut = inner_store.delete(&p);
         tokio::pin!(fut);
