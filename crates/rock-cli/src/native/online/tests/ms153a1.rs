@@ -397,6 +397,8 @@ async fn ms153a1_histories() -> Outcome<()> {
     let r9 = extra::test_r9_changed_bytes_equal_population().await?;
     let c3b = extra::test_c3b_stale_j2_against_j3_manifest(&h2_dir).await?;
     let del = extra::test_deletion_rich_cold_reopen().await?;
+    let c2b = extra::test_c2b_manifest_gc_boundary().await?;
+    let c5b_5l0 = extra::test_c5b_five_l0_manifest().await?;
 
     let summary = json!({
         "schema_version": 1,
@@ -404,12 +406,14 @@ async fn ms153a1_histories() -> Outcome<()> {
         "h2a_recapture": h2a,
         "h2b_recapture": h2b,
         "c5b_real_store": c5b_real,
+        "c5b_five_l0": c5b_5l0,
         "r8_r12_controls": r8_r12,
         "r9_equal_pop_changed_bytes": r9,
         "c3b_stale_j2_against_j3": c3b,
         "deletion_rich_cold_reopen": del,
         "l1_l3_accounting": l1_l3,
         "c2a_detached_checkpoint": c2a,
+        "c2b_manifest_gc_boundary": c2b,
     });
     std::fs::write(
         dir.join("summary.json"),
