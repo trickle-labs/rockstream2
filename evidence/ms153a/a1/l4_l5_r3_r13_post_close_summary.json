@@ -1,0 +1,303 @@
+{
+  "l4_pre_feedback": {
+    "continuation": {
+      "absorbed_post_status": null,
+      "changes_after_correction": 32,
+      "cold_cut": 2,
+      "correction_cut": 3,
+      "final_closed_e0_r": 8136,
+      "final_cut": 35,
+      "final_epoch": 2,
+      "final_exposure": {
+        "bytes": 129825,
+        "objects": 90
+      },
+      "final_r": 8015,
+      "oracle_bags_checked": [
+        "sales",
+        "orders",
+        "r2",
+        "r3",
+        "r4",
+        "r5"
+      ],
+      "oracle_final_closed_state_reconciled": true,
+      "oracle_folded_wal_independent": true,
+      "oracle_receipt_mapping_exact": true,
+      "oracle_source_images_exact": true,
+      "post_close_durable_observer": {
+        "fork_bytes_after": 149500,
+        "fork_objects_after": 106,
+        "isolated_memory": true,
+        "isolated_witness": true,
+        "parent_bytes": 129825,
+        "parent_inventory_unchanged": true,
+        "parent_objects": 90,
+        "protected_pin_verified": false,
+        "recovery_path": "drain_then_open",
+        "witness": {
+          "delete_allowed": 0,
+          "delete_refused": 0,
+          "put_attempted_bytes": 19675,
+          "put_attempts": 16,
+          "put_charge_accepted": 16,
+          "put_charge_denied": 0,
+          "put_confirmed": 16,
+          "put_confirmed_bytes": 19675,
+          "put_forwarded": 16,
+          "put_forwarded_bytes": 19675,
+          "put_precheck_refusals": 0,
+          "put_terminal_failed": 0,
+          "put_terminal_ok": 16,
+          "read_list_denials": 0,
+          "reconciled": true,
+          "version_caller_outcome": 0,
+          "version_durable": 0,
+          "version_handle": 0,
+          "version_reserved_delta": 0,
+          "version_reserved_events": 0,
+          "version_submitted": 0
+        }
+      },
+      "post_recovery_wal_rows": 134,
+      "pre_exposure": {
+        "bytes": 17508,
+        "objects": 19
+      },
+      "r0": 8149,
+      "recorded_branch_uncontaminated": false,
+      "reoffer_cut2_dup": true,
+      "reoffer_cut2_fresh": false,
+      "used_specialized_verifier": false
+    },
+    "feedback_sent": false
+  },
+  "l5_lost_feedback": {
+    "continuation": {
+      "absorbed_post_status": null,
+      "changes_after_correction": 32,
+      "cold_cut": 2,
+      "correction_cut": 3,
+      "final_closed_e0_r": 8136,
+      "final_cut": 35,
+      "final_epoch": 2,
+      "final_exposure": {
+        "bytes": 120781,
+        "objects": 80
+      },
+      "final_r": 8015,
+      "oracle_bags_checked": [
+        "sales",
+        "orders",
+        "r2",
+        "r3",
+        "r4",
+        "r5"
+      ],
+      "oracle_final_closed_state_reconciled": true,
+      "oracle_folded_wal_independent": true,
+      "oracle_receipt_mapping_exact": true,
+      "oracle_source_images_exact": true,
+      "post_close_durable_observer": {
+        "fork_bytes_after": 140459,
+        "fork_objects_after": 96,
+        "isolated_memory": true,
+        "isolated_witness": true,
+        "parent_bytes": 120781,
+        "parent_inventory_unchanged": true,
+        "parent_objects": 80,
+        "protected_pin_verified": false,
+        "recovery_path": "drain_then_open",
+        "witness": {
+          "delete_allowed": 0,
+          "delete_refused": 0,
+          "put_attempted_bytes": 19678,
+          "put_attempts": 16,
+          "put_charge_accepted": 16,
+          "put_charge_denied": 0,
+          "put_confirmed": 16,
+          "put_confirmed_bytes": 19678,
+          "put_forwarded": 16,
+          "put_forwarded_bytes": 19678,
+          "put_precheck_refusals": 0,
+          "put_terminal_failed": 0,
+          "put_terminal_ok": 16,
+          "read_list_denials": 0,
+          "reconciled": true,
+          "version_caller_outcome": 0,
+          "version_durable": 0,
+          "version_handle": 0,
+          "version_reserved_delta": 0,
+          "version_reserved_events": 0,
+          "version_submitted": 0
+        }
+      },
+      "post_recovery_wal_rows": 134,
+      "pre_exposure": {
+        "bytes": 17508,
+        "objects": 19
+      },
+      "r0": 8149,
+      "recorded_branch_uncontaminated": false,
+      "reoffer_cut2_dup": true,
+      "reoffer_cut2_fresh": false,
+      "used_specialized_verifier": false
+    },
+    "feedback_event": {
+      "kind": "simulated_not_live_pg",
+      "modeled_feedback_cut": 2,
+      "reply": "lost"
+    }
+  },
+  "r13_cold_continuation": {
+    "absorbed_post_status": null,
+    "changes_after_correction": 32,
+    "cold_cut": 9,
+    "correction_cut": 10,
+    "final_closed_e0_r": 8145,
+    "final_cut": 42,
+    "final_epoch": 5,
+    "final_exposure": {
+      "bytes": 118877,
+      "objects": 75
+    },
+    "final_r": 8003,
+    "oracle_bags_checked": [
+      "sales",
+      "orders",
+      "r2",
+      "r3",
+      "r4",
+      "r5"
+    ],
+    "oracle_final_closed_state_reconciled": true,
+    "oracle_folded_wal_independent": true,
+    "oracle_receipt_mapping_exact": true,
+    "oracle_source_images_exact": true,
+    "post_close_durable_observer": {
+      "fork_bytes_after": 122999,
+      "fork_objects_after": 81,
+      "isolated_memory": true,
+      "isolated_witness": true,
+      "parent_bytes": 118877,
+      "parent_inventory_unchanged": true,
+      "parent_objects": 75,
+      "protected_pin_verified": false,
+      "recovery_path": "direct_open",
+      "witness": {
+        "delete_allowed": 0,
+        "delete_refused": 0,
+        "put_attempted_bytes": 4122,
+        "put_attempts": 6,
+        "put_charge_accepted": 6,
+        "put_charge_denied": 0,
+        "put_confirmed": 6,
+        "put_confirmed_bytes": 4122,
+        "put_forwarded": 6,
+        "put_forwarded_bytes": 4122,
+        "put_precheck_refusals": 0,
+        "put_terminal_failed": 0,
+        "put_terminal_ok": 6,
+        "read_list_denials": 0,
+        "reconciled": true,
+        "version_caller_outcome": 0,
+        "version_durable": 0,
+        "version_handle": 0,
+        "version_reserved_delta": 0,
+        "version_reserved_events": 0,
+        "version_submitted": 0
+      }
+    },
+    "post_recovery_wal_rows": 134,
+    "pre_exposure": {
+      "bytes": 72455,
+      "objects": 62
+    },
+    "r0": 8137,
+    "recorded_branch_uncontaminated": false,
+    "reoffer_cut2_dup": false,
+    "reoffer_cut2_fresh": false,
+    "used_specialized_verifier": false
+  },
+  "r13_first_job_actually_pruned": true,
+  "r13_first_job_id": "01MB9H0B08R8FS7WMR85FWB7M3",
+  "r14_rerun": false,
+  "r2_cold_cut": 5,
+  "r2_r0": 8149,
+  "r3_owner_wal_recovery": {
+    "continuation": {
+      "absorbed_post_status": null,
+      "changes_after_correction": 32,
+      "cold_cut": 2,
+      "correction_cut": 3,
+      "final_closed_e0_r": 8144,
+      "final_cut": 35,
+      "final_epoch": 4,
+      "final_exposure": {
+        "bytes": 147149,
+        "objects": 111
+      },
+      "final_r": 8015,
+      "oracle_bags_checked": [
+        "sales",
+        "orders",
+        "r2",
+        "r3",
+        "r4",
+        "r5"
+      ],
+      "oracle_final_closed_state_reconciled": true,
+      "oracle_folded_wal_independent": true,
+      "oracle_receipt_mapping_exact": true,
+      "oracle_source_images_exact": true,
+      "post_close_durable_observer": {
+        "fork_bytes_after": 151439,
+        "fork_objects_after": 117,
+        "isolated_memory": true,
+        "isolated_witness": true,
+        "parent_bytes": 147149,
+        "parent_inventory_unchanged": true,
+        "parent_objects": 111,
+        "protected_pin_verified": false,
+        "recovery_path": "direct_open",
+        "witness": {
+          "delete_allowed": 0,
+          "delete_refused": 0,
+          "put_attempted_bytes": 4290,
+          "put_attempts": 6,
+          "put_charge_accepted": 6,
+          "put_charge_denied": 0,
+          "put_confirmed": 6,
+          "put_confirmed_bytes": 4290,
+          "put_forwarded": 6,
+          "put_forwarded_bytes": 4290,
+          "put_precheck_refusals": 0,
+          "put_terminal_failed": 0,
+          "put_terminal_ok": 6,
+          "read_list_denials": 0,
+          "reconciled": true,
+          "version_caller_outcome": 0,
+          "version_durable": 0,
+          "version_handle": 0,
+          "version_reserved_delta": 0,
+          "version_reserved_events": 0,
+          "version_submitted": 0
+        }
+      },
+      "post_recovery_wal_rows": 134,
+      "pre_exposure": {
+        "bytes": 24126,
+        "objects": 31
+      },
+      "r0": 8149,
+      "recorded_branch_uncontaminated": false,
+      "reoffer_cut2_dup": true,
+      "reoffer_cut2_fresh": false,
+      "used_specialized_verifier": false
+    },
+    "recovery_path": "drain_then_open"
+  },
+  "r5_before_startup_gc_recovery": "pass",
+  "r6_run_zero_replaced": true,
+  "status": "pass"
+}
