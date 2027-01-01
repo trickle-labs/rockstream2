@@ -16,11 +16,21 @@ fn start_target(plan: &crate::Plan, target: Target) -> Outcome<(State, Engine<'_
     start_target_profile(plan, target, false)
 }
 
-fn start_target_profile(
+fn delivery_engine(plan: &crate::Plan) -> Outcome<Engine<'_>> {
+    let (_, schemas) = crate::w1g_profile()?;
+    Ok(Engine {
+        sales: JoinCountEngine::new(plan, DELIVERY_LIMITS).unwrap(),
+        filtered: Some(JoinCountEngine::new(plan, DELIVERY_LIMITS).unwrap()),
+        schemas,
+        counters: Default::default(),
+    })
+}
+
+fn seed_batch(
     plan: &crate::Plan,
     target: Target,
     ms147: bool,
-) -> Outcome<(State, Engine<'_>)> {
+) -> Outcome<(State, Engine<'_>, slatedb::WriteBatch)> {
     subscription::test_key();
     let mut s = State::new_overlap(SOURCE.into(), 5);
     s.init_application(rock_sql::ApplicationQuery::Left);
@@ -29,14 +39,8 @@ fn start_target_profile(
     if ms147 {
         s.init_ms147()?;
     }
-    let (_, schemas) = crate::w1g_profile()?;
-    let mut engine = Engine {
-        sales: JoinCountEngine::new(plan, DELIVERY_LIMITS).unwrap(),
-        filtered: Some(JoinCountEngine::new(plan, DELIVERY_LIMITS).unwrap()),
-        schemas,
-        counters: Default::default(),
-    };
-    s.apply(
+    let mut engine = delivery_engine(plan)?;
+    let batch = s.apply(
         &mut engine,
         &Tx {
             xid: 0,
@@ -52,6 +56,15 @@ fn start_target_profile(
                 .collect(),
         },
     )?;
+    Ok((s, engine, batch))
+}
+
+fn start_target_profile(
+    plan: &crate::Plan,
+    target: Target,
+    ms147: bool,
+) -> Outcome<(State, Engine<'_>)> {
+    let (mut s, engine, _) = seed_batch(plan, target, ms147)?;
     if target != Target::Sales {
         return Ok((s, engine));
     }
@@ -230,6 +243,122 @@ fn expired_status_resolves_lost_renewal_after_recovery() -> Outcome<()> {
             status
         })
     );
+    Ok(())
+}
+
+// Two histories with identical administrative summaries and different
+// successors for slot 0. Request 4 committed on just one of the two slots.
+#[tokio::test]
+async fn regrant_after_lost_renewal_needs_a_confirmed_predecessor() -> Outcome<()> {
+    use crate::native::recovery_tail::{Continuation, owner_value};
+    use slatedb::{Db, object_store::memory::InMemory};
+    use std::sync::Arc;
+
+    async fn commit(db: &Db, s: &mut State, cmd: &str, ms: u64) -> Outcome<Value> {
+        let (reply, changed) = s.delivery_request(cmd, ms)?;
+        assert!(changed);
+        s.begin_delivery()?;
+        let (batch, _) = s.control_batch()?;
+        db.write(batch).await?.await_durable().await?;
+        Ok(reply)
+    }
+
+    let (plan, _) = crate::w1g_profile()?;
+    let path = "ms140-v2/test";
+    let mut observations = Vec::new();
+    for (renewed_slot, expected_next, wrong) in [(0, 5, 4), (1, 4, 5)] {
+        let store = Arc::new(InMemory::new());
+        let ms = {
+            let db = Db::open(path, store.clone()).await?;
+            let (mut s, _, mut batch) = seed_batch(&plan, Target::Sales, false)?;
+            batch.put(b"owner", owner_value(path, 1, Continuation::Normal, 0));
+            db.write(batch).await?.await_durable().await?;
+            let ms = subscription::now()?;
+            for slot in 0..2 {
+                commit(&db, &mut s, &format!("grant {slot} 1 1"), ms).await?;
+                let reg = format!("sub {slot} 0 1 register");
+                let mut frame = commit(&db, &mut s, &reg, ms).await?;
+                for kind in ["begin", "rows", "end"] {
+                    let token = frame["token"].as_str().unwrap();
+                    let pull = format!("sub {slot} 1 0 pull {token}");
+                    frame = command(&mut s, &pull, ms, false)?;
+                    assert_eq!(frame["kind"], kind);
+                }
+                let ack = format!("sub {slot} 1 2 ack {}", frame["token"].as_str().unwrap());
+                commit(&db, &mut s, &ack, ms).await?;
+            }
+            for slot in 0..2 {
+                let renew = format!("sub {slot} 1 3 renew");
+                commit(&db, &mut s, &renew, ms + 55_000).await?;
+            }
+            let lost = format!("sub {renewed_slot} 1 4 renew");
+            commit(&db, &mut s, &lost, ms + 110_000).await?;
+            commit(&db, &mut s, "protect 1", ms + 110_000).await?;
+            let status = command(&mut s, "sub 0 1 0 status", ms + 110_000, false)?;
+            assert_eq!(status["request"], expected_next - 1);
+            for slot in 0..2 {
+                let revoke = format!("grant {slot} 2 0");
+                commit(&db, &mut s, &revoke, ms + 111_000).await?;
+            }
+            for cmd in ["sub 0 1 0 status", "sub 0 1 4 renew"] {
+                let reply = command(&mut s, cmd, ms + 111_000, false)?;
+                assert_eq!(reply, json!({"error":"denied"}));
+            }
+            for slot in 0..2 {
+                let regrant = format!("grant {slot} 3 1");
+                commit(&db, &mut s, &regrant, ms + 112_000).await?;
+            }
+            db.close().await?;
+            ms
+        };
+
+        // Only the object store survives. Rebuild the engine and all maps.
+        let db = Db::open(path, store).await?;
+        let mut engine = delivery_engine(&plan)?;
+        let mut cold = State::restore_overlap(&db, &mut engine, 5).await?;
+        cold.validate_delivery("test", Target::Sales)?;
+        let before = cold.encode_head()?;
+        let mut reports = Vec::new();
+        // At regrant both leases would still be valid by age. At hard
+        // expiry neither caller may fall through to the expiry receipt.
+        for at in [ms + 112_000, ms + 120_000] {
+            let mut report = json!({});
+            cold.delivery_stats(&mut report, at)?;
+            cold.inspect_protection(&mut report, at)?;
+            assert_eq!(report["delivery_live"], 0);
+            assert_eq!(report["protection"]["pin_cut"], 1);
+            let acks = &report["protection"]["acknowledged"];
+            assert_eq!(acks, &json!([null, null, null]));
+            reports.push(report);
+            for cmd in ["sub 0 1 0 status", "sub 0 1 4 renew"] {
+                let reply = command(&mut cold, cmd, at, false)?;
+                assert_eq!(reply, json!({"error":"invalid identity"}));
+            }
+        }
+        observations.push(reports);
+        let at = ms + 120_000;
+        let grant = command(&mut cold, "grant 0 3 1", at, false)?;
+        assert_eq!(grant, json!({"status":"granted","revision":3}));
+
+        // Negative control: the other history's successor must never write.
+        let other = format!("sub 0 1 {wrong} register");
+        let reply = command(&mut cold, &other, at, false)?;
+        assert_eq!(reply, json!({"error":"invalid request sequence"}));
+        assert_eq!(cold.encode_head()?, before);
+
+        // Positive control only: use the independently known predecessor.
+        // An ambiguous client has no such input and must stop before this step.
+        let register = format!("sub 0 1 {expected_next} register");
+        let result = commit(&db, &mut cold, &register, at).await?;
+        assert_eq!(result["generation"], 2);
+        assert_eq!(command(&mut cold, &register, at, false)?, result);
+        let pull = format!("sub 0 2 0 pull {}", result["token"].as_str().unwrap());
+        let begin = command(&mut cold, &pull, at, false)?;
+        assert_eq!(begin["kind"], "begin");
+        assert_eq!(begin["snapshot"], true);
+        db.close().await?;
+    }
+    assert_eq!(observations[0], observations[1]);
     Ok(())
 }
 
