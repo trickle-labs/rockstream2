@@ -253,11 +253,12 @@ fn has_single_list_document(body: &[u8]) -> bool {
     loop {
         match reader.read_resolved_event() {
             Ok((namespace, Event::Start(element))) => {
+                if !matches!(namespace, ResolveResult::Bound(value) if value.as_ref() == S3_LIST_NS)
+                {
+                    return false;
+                }
                 if depth == 0 {
-                    if root_seen
-                        || element.name().local_name().as_ref() != "ListBucketResult"
-                        || !matches!(namespace, ResolveResult::Bound(value) if value.as_ref() == S3_LIST_NS)
-                    {
+                    if root_seen || element.name().local_name().as_ref() != "ListBucketResult" {
                         return false;
                     }
                     root_seen = true;
@@ -267,16 +268,18 @@ fn has_single_list_document(body: &[u8]) -> bool {
                 };
                 depth = next;
             }
-            Ok((namespace, Event::Empty(element))) if depth == 0 => {
-                if root_seen
-                    || element.name().local_name().as_ref() != "ListBucketResult"
-                    || !matches!(namespace, ResolveResult::Bound(value) if value.as_ref() == S3_LIST_NS)
+            Ok((namespace, Event::Empty(element))) => {
+                if !matches!(namespace, ResolveResult::Bound(value) if value.as_ref() == S3_LIST_NS)
                 {
                     return false;
                 }
-                root_seen = true;
+                if depth == 0 {
+                    if root_seen || element.name().local_name().as_ref() != "ListBucketResult" {
+                        return false;
+                    }
+                    root_seen = true;
+                }
             }
-            Ok((_, Event::Empty(_))) => {}
             Ok((_, Event::End(_))) => {
                 let Some(next) = depth.checked_sub(1) else {
                     return false;
@@ -882,6 +885,7 @@ mod tests {
             format!("<ListBucketResult xmlns=\"{S3_LIST_NS}\"><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult><Another/>"),
             format!("<ListBucketResult xmlns=\"{S3_LIST_NS}\"><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>trailing text"),
             format!("<ListBucketResult xmlns=\"{S3_LIST_NS}\">"),
+            format!("<ListBucketResult xmlns=\"{S3_LIST_NS}\"><KeyCount xmlns=\"urn:not-s3\">0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>"),
             "<ListBucketResult><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>".into(),
             "<ListBucketResult xmlns=\"urn:not-s3\"><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>".into(),
         ];
