@@ -1,7 +1,7 @@
 //! Opt-in benchmark counter for pinned SlateDB retry notifications.
 //!
 //! No log arguments are formatted or stored. The two line numbers are specific
-//! to SlateDB 0.18.1; an unexpected INFO site makes the sample unusable.
+//! to SlateDB 0.19.0; an unexpected INFO site makes the sample unusable.
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use log::{Level, LevelFilter, Log, Metadata, Record};

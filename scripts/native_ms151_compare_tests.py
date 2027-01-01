@@ -46,6 +46,7 @@ from native_ms151_compare import (
     child_poll_state,
     process_sample,
     run_attempt,
+    require_frozen_storage_pin,
     verify_original_grid,
 )
 from native_lifecycle_fixture import replacement as replacement_harness
@@ -58,7 +59,31 @@ APPROVED_BOUNDS = {"max_lateness_ns": 100_000_000,
                    "approval": {"decision_ref": CADENCE_APPROVAL_REF, "approved_by": "Grove"}}
 
 
+def frozen_lock(version="0.18.1"):
+    return "\n".join(
+        f'[[package]]\nname = "{name}"\nversion = "{version}"\n'
+        'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+        for name in ("slatedb", "slatedb-common", "slatedb-mirror", "slatedb-txn-obj")
+    )
+
+
 class Ms151ComparisonTests(unittest.TestCase):
+    def test_frozen_storage_pin_rejects_candidate_and_mixed_versions(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            lock = root / "Cargo.lock"
+            lock.write_text(frozen_lock(), encoding="utf-8")
+            require_frozen_storage_pin(root)
+            for disallowed in (frozen_lock("0.19.0"),
+                               frozen_lock().replace('version = "0.18.1"', 'version = "0.19.0"', 1),
+                               frozen_lock().replace('registry+https://github.com/rust-lang/crates.io-index',
+                                                     'git+https://github.com/slatedb/slatedb', 1),
+                               frozen_lock() + frozen_lock("0.19.0"),
+                               frozen_lock().rsplit("[[package]]", 1)[0]):
+                lock.write_text(disallowed, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    require_frozen_storage_pin(root)
+
     @staticmethod
     @contextmanager
     def worker_temp_directory(scratch):
@@ -762,7 +787,8 @@ class Ms151ComparisonTests(unittest.TestCase):
             binary.parent.mkdir(parents=True)
             binary.write_bytes(b"reviewed cli")
             binary.chmod(0o700)
-            (root / "Cargo.lock").write_text("lock")
+            lock_contents = frozen_lock()
+            (root / "Cargo.lock").write_text(lock_contents)
             (root / "rust-toolchain.toml").write_text("toolchain")
             output = Path(scratch) / "pilot"
             output.mkdir(mode=0o700)
@@ -804,7 +830,7 @@ class Ms151ComparisonTests(unittest.TestCase):
                     campaign_manifest(binary, {}, output, False)
                 self.assertEqual(manifest["cli"]["reviewed_sha256"], expected_sha256)
                 self.assertEqual(manifest["cli"]["build_provenance"]["cargo_lock_sha256"],
-                                 hashlib.sha256(b"lock").hexdigest())
+                                 hashlib.sha256(lock_contents.encode()).hexdigest())
                 self.assertEqual(manifest["cache"]["os_cache_state"], "unknown")
                 with self.assertRaisesRegex(AssertionError, "reviewed build record"):
                     campaign_manifest(binary, {}, output, True, "d" * 64)
@@ -1185,13 +1211,17 @@ class Ms151OfflineDiagnosticTests(unittest.TestCase):
         import native_ms151_diagnostic as diagnostic
 
         with tempfile.TemporaryDirectory() as scratch:
-            binary = Path(scratch) / "rockstream"
+            root = Path(scratch)
+            binary = root / "rockstream"
             binary.write_bytes(b"cli")
             binary.chmod(0o700)
+            (root / "Cargo.lock").write_text(frozen_lock(), encoding="utf-8")
+            (root / "rust-toolchain.toml").write_text("toolchain", encoding="utf-8")
             sha = hashlib.sha256(b"cli").hexdigest()
             identity = {name: {"path": "/p/" + name, "version": "18.7", "sha256": "a" * 64}
                         for name in ("psql", "initdb", "pg_ctl", "postgres")}
-            with patch.object(diagnostic.ms.replacement, "source_pin", return_value=("b" * 40, "c" * 64)), \
+            with patch.object(diagnostic.ms, "ROOT", root), \
+                 patch.object(diagnostic.ms.replacement, "source_pin", return_value=("b" * 40, "c" * 64)), \
                  patch.object(diagnostic, "postgres_identities", return_value=identity):
                 manifest = diagnostic.manifest(binary, "b" * 40, "c" * 64, sha)
                 self.assertEqual(manifest["cache"]["os_cache_state"], "unknown")

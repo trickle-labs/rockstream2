@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 
 sys.dont_write_bytecode = True
 
@@ -1304,7 +1305,21 @@ def fairness_control(control_id, binary):
                 return report
 
 
+def require_frozen_storage_pin(root):
+    # The lockfile is a necessary check, not proof of the binary's build provenance.
+    expected = {"slatedb", "slatedb-common", "slatedb-mirror", "slatedb-txn-obj"}
+    with (root / "Cargo.lock").open("rb") as lock:
+        packages = [p for p in tomllib.load(lock)["package"] if p["name"] in expected]
+    if (len(packages) != len(expected)
+            or {p["name"] for p in packages} != expected
+            or any(p["version"] != "0.18.1"
+                   or p.get("source") != "registry+https://github.com/rust-lang/crates.io-index"
+                   for p in packages)):
+        raise ValueError("MS-151 requires the reviewed SlateDB 0.18.1 checkout and build")
+
+
 def campaign_manifest(binary, negative_controls, output, pilot_only, expected_cli_sha256=None):
+    require_frozen_storage_pin(ROOT)
     revision, tree = replacement.source_pin(ROOT)
     require(re.fullmatch(r"[0-9a-f]{40}", revision) is not None, "invalid source revision")
     require(re.fullmatch(r"[0-9a-f]{64}", tree) is not None, "invalid source tree digest")

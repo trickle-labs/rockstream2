@@ -1046,18 +1046,17 @@ fn pinned_read_allocation_ladder_matches_exact_cut() {
         });
         assert_eq!(observed(actual.as_ref().unwrap()), expected_result);
         measurements.push(allocation);
-        eprintln!(
-            "pinned-read populated-groups={unrelated_count}: allocation total={} B, peak={} B",
-            allocation.bytes_total, allocation.bytes_max
-        );
+        eprintln!("pinned-read populated-groups={unrelated_count}: allocation={allocation:?}");
     }
+    // allocation-counter reports thread-local net deltas; deallocating a prior allocation can
+    // offset live output, so bound cumulative allocation traffic instead.
     assert!(
         measurements
             .iter()
-            .all(|allocation| allocation.bytes_current > 0)
+            .all(|allocation| allocation.bytes_total > 0)
     );
+    assert!(measurements[2].count_total <= measurements[1].count_total * 20);
     assert!(measurements[2].bytes_total <= measurements[1].bytes_total * 20);
-    assert!(measurements[2].bytes_max <= measurements[1].bytes_max * 20);
 }
 
 #[tokio::test]
@@ -1315,7 +1314,7 @@ async fn writer_epoch_probe_limit_fails_closed_and_raised_bound_recovers() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     for expected_epoch in 0..=4 {
         Db::builder(path.clone(), store.clone())
-            .with_expected_epoch(expected_epoch)
+            .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(expected_epoch))
             .build()
             .await
             .unwrap()
@@ -5970,7 +5969,7 @@ async fn sigkill_child_mode(mode: String) {
             slate_db_path(scope(), &object_store::path::Path::from("metadata/root")),
             store,
         )
-        .with_expected_epoch(1)
+        .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(1))
         .build()
         .await
         .unwrap();

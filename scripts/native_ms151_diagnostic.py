@@ -119,6 +119,7 @@ def postgres_identities():
 
 
 def manifest(binary, revision, tree_sha256, binary_sha256):
+    ms.require_frozen_storage_pin(ms.ROOT)
     ms.require(re.fullmatch(r"[0-9a-f]{40}", revision) is not None, "invalid source revision")
     ms.require(re.fullmatch(r"[0-9a-f]{64}", tree_sha256) is not None, "invalid source tree digest")
     ms.require(re.fullmatch(r"[0-9a-f]{64}", binary_sha256) is not None, "invalid CLI digest")

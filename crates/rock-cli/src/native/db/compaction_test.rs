@@ -259,7 +259,7 @@ async fn legacy_writer(store: Arc<CountPuts>) -> Outcome<Authority> {
     settings.compactor_options = None;
     let db = Db::builder(path, store.clone())
         .with_settings(settings)
-        .with_expected_epoch(0)
+        .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(0))
         .build()
         .await?;
     Ok(Authority {

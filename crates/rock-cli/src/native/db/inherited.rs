@@ -85,7 +85,7 @@ impl Snapshot {
     }
 }
 
-// SlateDB 0.18.1 reclaims only at age > timeout. A small forward offset
+// SlateDB 0.19.0 reclaims only at age > timeout. A small forward offset
 // of the prior writer's clock adds to the wait. Never sleep unboundedly
 // on a corrupt future timestamp or treat a missing worker as recent.
 fn residual(now_ms: u64, heartbeat_ms: u64, timeout: Duration) -> Outcome<Duration> {
