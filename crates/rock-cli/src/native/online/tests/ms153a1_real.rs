@@ -508,10 +508,96 @@ fn patch_compaction_u8(bytes: &[u8], idx: usize, vt_off: usize, new_val: u8) -> 
     Some(out)
 }
 
+/// Append a new vtable with `VT_CTX_TYPE = 16` set to `ctx_type_val` to a real
+/// `CompactionsV1` FlatBuffer payload so SlateDB's verifier accepts the buffer
+/// and hits the `unknown compaction context type` match arm directly.
+fn inject_unknown_ctx_type(bytes: &[u8], idx: usize, ctx_type_val: u8) -> Option<Vec<u8>> {
+    let mut out = bytes.to_vec();
+    if out.len() < 10 {
+        return None;
+    }
+    let fb_start = 2usize;
+    let fb = &out[fb_start..];
+    let root = usize::try_from(u32::from_le_bytes(fb.get(0..4)?.try_into().ok()?)).ok()?;
+    let vt_rel = i32::from_le_bytes(fb.get(root..root + 4)?.try_into().ok()?);
+    let vt = usize::try_from(i64::from(u32::try_from(root).ok()?) - i64::from(vt_rel)).ok()?;
+    let vt_len = usize::from(u16::from_le_bytes(fb.get(vt..vt + 2)?.try_into().ok()?));
+    if 8 > vt_len {
+        return None;
+    }
+    let field_rel = usize::from(u16::from_le_bytes(fb.get(vt + 6..vt + 8)?.try_into().ok()?));
+    if field_rel == 0 {
+        return None;
+    }
+    let vec_slot = root.checked_add(field_rel)?;
+    let vec_rel = usize::try_from(u32::from_le_bytes(
+        fb.get(vec_slot..vec_slot + 4)?.try_into().ok()?,
+    ))
+    .ok()?;
+    let vec_pos = vec_slot.checked_add(vec_rel)?;
+    let vec_len = usize::try_from(u32::from_le_bytes(
+        fb.get(vec_pos..vec_pos + 4)?.try_into().ok()?,
+    ))
+    .ok()?;
+    if idx >= vec_len {
+        return None;
+    }
+    let elem_slot = vec_pos.checked_add(4)?.checked_add(idx.checked_mul(4)?)?;
+    let elem_rel = usize::try_from(u32::from_le_bytes(
+        fb.get(elem_slot..elem_slot + 4)?.try_into().ok()?,
+    ))
+    .ok()?;
+    let tbl = elem_slot.checked_add(elem_rel)?;
+    let tvt_rel = i32::from_le_bytes(fb.get(tbl..tbl + 4)?.try_into().ok()?);
+    let tvt = usize::try_from(i64::from(u32::try_from(tbl).ok()?) - i64::from(tvt_rel)).ok()?;
+    let tvt_len = usize::from(u16::from_le_bytes(fb.get(tvt..tvt + 2)?.try_into().ok()?));
+    let tbl_size = usize::from(u16::from_le_bytes(
+        fb.get(tvt + 2..tvt + 4)?.try_into().ok()?,
+    ));
+
+    // Append `ctx_type: u8`, aligned `ctx_slot: u32` (pointing to an empty 0-field table),
+    // and an extended vtable with both `VT_CTX_TYPE = 16` and `VT_CTX = 18`.
+    let new_ctx_pos = out.len() - fb_start;
+    let ctx_rel_u16 = u16::try_from(new_ctx_pos.checked_sub(tbl)?).ok()?;
+    out.push(ctx_type_val);
+    while (out.len() - fb_start) % 4 != 0 {
+        out.push(0);
+    }
+    let new_ctx_val_slot = out.len() - fb_start;
+    let ctx_val_rel_u16 = u16::try_from(new_ctx_val_slot.checked_sub(tbl)?).ok()?;
+    let empty_tbl_pos = new_ctx_val_slot + 4;
+    let ctx_val_offset = u32::try_from(empty_tbl_pos.checked_sub(new_ctx_val_slot)?).ok()?;
+    out.extend_from_slice(&ctx_val_offset.to_le_bytes());
+    // Empty table (soffset to appended empty vtable)
+    let empty_vt_pos = empty_tbl_pos + 4;
+    let empty_soffset =
+        i32::try_from(i64::try_from(empty_tbl_pos).ok()? - i64::try_from(empty_vt_pos).ok()?)
+            .ok()?;
+    out.extend_from_slice(&empty_soffset.to_le_bytes());
+    out.extend_from_slice(&4u16.to_le_bytes()); // vtable len = 4
+    out.extend_from_slice(&4u16.to_le_bytes()); // table size = 4
+    // Now append the extended Compaction vtable with VT_CTX_TYPE = 16 and VT_CTX = 18.
+    let new_vt_pos = out.len() - fb_start;
+    let new_vt_len: usize = tvt_len.max(20);
+    let mut new_vt = vec![0u8; new_vt_len];
+    new_vt[..tvt_len].copy_from_slice(&out[fb_start + tvt..fb_start + tvt + tvt_len]);
+    new_vt[0..2].copy_from_slice(&(u16::try_from(new_vt_len).ok()?).to_le_bytes());
+    let new_tbl_size = u16::try_from(tbl_size.max(usize::from(ctx_val_rel_u16) + 4)).ok()?;
+    new_vt[2..4].copy_from_slice(&new_tbl_size.to_le_bytes());
+    new_vt[16..18].copy_from_slice(&ctx_rel_u16.to_le_bytes());
+    new_vt[18..20].copy_from_slice(&ctx_val_rel_u16.to_le_bytes());
+    out.extend_from_slice(&new_vt);
+    // Update table's vtable soffset (tbl - new_vt_pos is negative -> i32).
+    let soffset = i32::try_from(i64::try_from(tbl).ok()? - i64::try_from(new_vt_pos).ok()?).ok()?;
+    out[fb_start + tbl..fb_start + tbl + 4].copy_from_slice(&soffset.to_le_bytes());
+    Some(out)
+}
+
 /// C5c: verify stock SlateDB 0.19.0 wire rejection of:
 /// 1. Unsupported format version header (`InvalidVersion`)
 /// 2. Unknown `spec_type` union discriminator (`VT_SPEC_TYPE = 6 -> 99`, `InvalidCompaction`)
 /// 3. Legacy normalization (`VT_STATUS = 10 -> Running` clears `output_ssts` on decode)
+/// 4. Unknown `ctx_type` union discriminator (`VT_CTX_TYPE = 16 -> 99`, `InvalidCompaction`)
 pub(super) async fn test_c5c_real_wire_discriminator(h2_dir: &std::path::Path) -> Outcome<Value> {
     let (h2m, h2_events, h2_payloads) =
         super::ms153a0::checker::load_and_verify_archive(h2_dir, None)
@@ -614,11 +700,29 @@ pub(super) async fn test_c5c_real_wire_discriminator(h2_dir: &std::path::Path) -
         "C5c unknown spec_type must fail with InvalidCompaction, got: {spec_err}"
     );
 
+    // 4. Unknown ctx_type union discriminator (VT_CTX_TYPE = 16 -> 99) -> InvalidCompaction.
+    let bad_ctx = inject_unknown_ctx_type(orig, orig_compacted_idx, 99)
+        .ok_or("failed to inject VT_CTX_TYPE on real J2 payload")?;
+    let p_bad_ctx = StorePath::from(format!(
+        "{path}/compactions/00000000000000000005.compactions"
+    ));
+    raw.put(&p_bad_ctx, bad_ctx.into()).await?;
+    let ctx_err = admin
+        .read_compactions(Some(5))
+        .await
+        .expect_err("C5c unknown ctx_type must fail decode")
+        .to_string();
+    assert!(
+        ctx_err.to_lowercase().contains("invalid compaction"),
+        "C5c unknown ctx_type must fail with InvalidCompaction, got: {ctx_err}"
+    );
+
     Ok(json!({
         "status": "pass",
         "baseline_jobs": decoded.recent_compactions().count(),
         "unknown_version_error": ver_err,
         "legacy_norm_output_ssts_cleared": true,
         "unknown_spec_type_error": spec_err,
+        "unknown_ctx_type_error": ctx_err,
     }))
 }

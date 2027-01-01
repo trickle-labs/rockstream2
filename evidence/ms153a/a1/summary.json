@@ -2,12 +2,12 @@
   "c2a_detached_checkpoint": {
     "after_rev": 6,
     "before_rev": 5,
-    "checkpoint_id": "038e195c-0759-4228-a319-fb84fb39f1f3",
+    "checkpoint_id": "c3006bc6-273b-48f0-a88f-7059cc6ec443",
     "manifest_id": 6,
     "status": "pass"
   },
   "c2a_real_conflict": {
-    "competitor_ckpt_id": "94398e8b-68ca-47af-8fe8-a0947c89fb94",
+    "competitor_ckpt_id": "2daf683b-bf6d-49a4-8867-a4d691708643",
     "final_rev": 11,
     "final_run_count": 1,
     "held_rev": 9,
@@ -26,7 +26,7 @@
     "status": "pass",
     "v": 5,
     "v_absent_before_release": true,
-    "writer_ckpt_id": "c619e9d7-6048-4690-bc17-281ff86c0e73"
+    "writer_ckpt_id": "1c83d464-6004-4d66-b5a9-6b2e3ae911cd"
   },
   "c3b_stale_j2_against_j3": {
     "detail": "marker Some(Ulid(2174642463862186618349735866946842004)) != J[0] 01MB92DG7QJM59399227WP8ACR",
@@ -61,6 +61,7 @@
     "baseline_jobs": 2,
     "legacy_norm_output_ssts_cleared": true,
     "status": "pass",
+    "unknown_ctx_type_error": "Invalid error: invalid compaction",
     "unknown_spec_type_error": "Invalid error: invalid compaction",
     "unknown_version_error": "Data error: unsupported compactions format version. supported_versions=`[1, 2]`, actual_version=`127`"
   },
@@ -211,7 +212,7 @@
     "status": "pass"
   },
   "r8_r12_controls": {
-    "r10": "Object at location ms147-v1/c4b-test/compacted/01MB93G99M5XDWPX6JD5EWDZ24.sst not found: No data in memory found. Location: ms147-v1/c4b-test/compacted/01MB93G99M5XDWPX6JD5EWDZ24.sst",
+    "r10": "Object at location ms147-v1/c4b-test/compacted/01MB940X28B65VMCSCV705JE43.sst not found: No data in memory found. Location: ms147-v1/c4b-test/compacted/01MB940X28B65VMCSCV705JE43.sst",
     "r11": "C4b unexpected active WAL suffix",
     "r12": "replacement work limit",
     "r8a": "C4b writer epoch mismatch",
