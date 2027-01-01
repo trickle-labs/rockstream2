@@ -184,13 +184,7 @@ impl ObjectStore for Store {
                 .get::<crate::native::recovery_dispatch::AttemptId>()
                 .map(|a| a.0);
             recorder
-                .before_put_gate(
-                    *branch_id,
-                    attempt_id.unwrap_or(0),
-                    path,
-                    &payload,
-                    &opts,
-                )
+                .before_put_gate(*branch_id, attempt_id.unwrap_or(0), path, &payload, &opts)
                 .await;
             let result = recorder.record_put_sync(
                 *branch_id,

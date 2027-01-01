@@ -8,8 +8,8 @@
 //!   (`output_mismatch`), and zero-mutation witness.
 //! - C5c: real FlatBuffer `.compactions` unknown `ctx_type` discriminator rejection and
 //!   legacy `Running`/`Scheduled` `output_ssts` normalization check.
-use super::*;
 use super::super::meter::Store;
+use super::*;
 use crate::native::db::inherited;
 use object_store::{
     ObjectStore, ObjectStoreExt, PutMode, memory::InMemory, path::Path as StorePath,
@@ -441,7 +441,10 @@ pub(super) async fn test_c3b_zero_mutation_and_output_mismatch(
             )
         })
         .count();
-    assert_eq!(new_mutations, 0, "C3b preflight must perform zero mutations");
+    assert_eq!(
+        new_mutations, 0,
+        "C3b preflight must perform zero mutations"
+    );
 
     Ok(json!({
         "status": "pass",
@@ -548,7 +551,9 @@ fn inject_unknown_ctx_type(bytes: &[u8], idx: usize, ctx_type_val: u8) -> Option
     let tvt_rel = i32::from_le_bytes(fb.get(tbl..tbl + 4)?.try_into().ok()?);
     let tvt = usize::try_from(i64::from(u32::try_from(tbl).ok()?) - i64::from(tvt_rel)).ok()?;
     let tvt_len = usize::from(u16::from_le_bytes(fb.get(tvt..tvt + 2)?.try_into().ok()?));
-    let tbl_size = usize::from(u16::from_le_bytes(fb.get(tvt + 2..tvt + 4)?.try_into().ok()?));
+    let tbl_size = usize::from(u16::from_le_bytes(
+        fb.get(tvt + 2..tvt + 4)?.try_into().ok()?,
+    ));
 
     // Append `ctx_type: u8`, aligned `ctx_slot: u32` (pointing to an empty 0-field table),
     // and an extended vtable with both `VT_CTX_TYPE = 16` and `VT_CTX = 18`.
@@ -593,9 +598,7 @@ fn inject_unknown_ctx_type(bytes: &[u8], idx: usize, ctx_type_val: u8) -> Option
 /// 2. Unknown `spec_type` union discriminator (`VT_SPEC_TYPE = 6 -> 99`, `InvalidCompaction`)
 /// 3. Legacy normalization (`VT_STATUS = 10 -> Running` clears `output_ssts` on decode)
 /// 4. Unknown `ctx_type` union discriminator (`VT_CTX_TYPE = 16 -> 99`, `InvalidCompaction`)
-pub(super) async fn test_c5c_real_wire_discriminator(
-    h2_dir: &std::path::Path,
-) -> Outcome<Value> {
+pub(super) async fn test_c5c_real_wire_discriminator(h2_dir: &std::path::Path) -> Outcome<Value> {
     let (h2m, h2_events, h2_payloads) =
         super::ms153a0::checker::load_and_verify_archive(h2_dir, None)
             .map_err(|e| e.to_string())?;
@@ -618,7 +621,9 @@ pub(super) async fn test_c5c_real_wire_discriminator(
         .get(&j2_hash)
         .ok_or("missing J2 payload bytes")?;
     let path = "ms147-v1/c5c-wire";
-    let p_orig = StorePath::from(format!("{path}/compactions/00000000000000000001.compactions"));
+    let p_orig = StorePath::from(format!(
+        "{path}/compactions/00000000000000000001.compactions"
+    ));
 
     // Baseline: original J2 payload decodes cleanly with non-empty output_ssts.
     let raw = Arc::new(InMemory::new());
@@ -640,7 +645,9 @@ pub(super) async fn test_c5c_real_wire_discriminator(
     let mut bad_ver = orig.clone();
     bad_ver[0] = 0x00;
     bad_ver[1] = 0x7F;
-    let p_bad_ver = StorePath::from(format!("{path}/compactions/00000000000000000002.compactions"));
+    let p_bad_ver = StorePath::from(format!(
+        "{path}/compactions/00000000000000000002.compactions"
+    ));
     raw.put(&p_bad_ver, bad_ver.into()).await?;
     let ver_err = admin
         .read_compactions(Some(2))
@@ -655,7 +662,9 @@ pub(super) async fn test_c5c_real_wire_discriminator(
     // 2. Legacy normalization: patch Compacted job status to Running (1) -> output_ssts cleared!
     let legacy_bytes = patch_compaction_u8(orig, orig_compacted_idx, 10, 1)
         .ok_or("failed to patch VT_STATUS for legacy normalization")?;
-    let p_legacy = StorePath::from(format!("{path}/compactions/00000000000000000003.compactions"));
+    let p_legacy = StorePath::from(format!(
+        "{path}/compactions/00000000000000000003.compactions"
+    ));
     raw.put(&p_legacy, legacy_bytes.into()).await?;
     let legacy_decoded = admin
         .read_compactions(Some(3))
