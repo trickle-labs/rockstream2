@@ -333,6 +333,24 @@ impl RunningServer {
         grant_select: bool,
         silo: Option<(&str, &str, &str)>,
     ) -> Command {
+        Self::command_with_binary(
+            data,
+            allow_view_drop,
+            pause_after_accept,
+            grant_select,
+            silo,
+            FsPath::new(env!("CARGO_BIN_EXE_rockstream")),
+        )
+    }
+
+    fn command_with_binary(
+        data: &LocalData,
+        allow_view_drop: bool,
+        pause_after_accept: bool,
+        grant_select: bool,
+        silo: Option<(&str, &str, &str)>,
+        binary: &FsPath,
+    ) -> Command {
         let password_file = data.0.join("local-password");
         fs::write(&password_file, PASSWORD.as_bytes()).expect("write mounted password fixture");
         let reader_password_file = data.0.join("reader-password");
@@ -340,7 +358,7 @@ impl RunningServer {
             fs::write(&reader_password_file, READER_PASSWORD.as_bytes())
                 .expect("write reader password fixture");
         }
-        let mut command = Command::new(env!("CARGO_BIN_EXE_rockstream"));
+        let mut command = Command::new(binary);
         command.args([
             "--data-dir",
             data.0.to_str().expect("temporary path is utf-8"),
@@ -413,6 +431,25 @@ impl RunningServer {
             pause_after_accept,
             grant_select,
             silo,
+        ))
+    }
+
+    #[cfg(feature = "test-publication-gate")]
+    fn start_with_store_binary(
+        data: &LocalData,
+        allow_view_drop: bool,
+        pause_after_accept: bool,
+        grant_select: bool,
+        silo: Option<(&str, &str, &str)>,
+        binary: &FsPath,
+    ) -> Self {
+        Self::start_command(Self::command_with_binary(
+            data,
+            allow_view_drop,
+            pause_after_accept,
+            grant_select,
+            silo,
+            binary,
         ))
     }
 
@@ -2593,7 +2630,7 @@ async fn local_query_grant_is_durable_and_removed_when_bootstrap_policy_changes(
 #[tokio::test]
 async fn local_w1g_recovers_accepted_input_after_sigkill_before_publication()
 -> Result<(), Box<dyn Error>> {
-    w1g_recovers_accepted_input_after_sigkill_before_publication(None).await
+    w1g_recovers_accepted_input_after_sigkill_before_publication(None, None, None).await
 }
 
 #[cfg(all(unix, feature = "test-publication-gate"))]
@@ -2610,11 +2647,44 @@ async fn silo_w1g_recovers_accepted_input_after_sigkill_before_publication()
     let trap = std::net::TcpListener::bind("127.0.0.1:0")?;
     trap.set_nonblocking(true)?;
     let proxy = format!("http://{}", trap.local_addr()?);
-    w1g_recovers_accepted_input_after_sigkill_before_publication(Some((&port, &bucket, &proxy)))
-        .await?;
+    w1g_recovers_accepted_input_after_sigkill_before_publication(
+        Some((&port, &bucket, &proxy)),
+        None,
+        None,
+    )
+    .await?;
     assert_eq!(
         trap.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
+    );
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "test-publication-gate"))]
+#[tokio::test]
+#[ignore = "requires an explicitly prepared disposable local Silo bucket and SlateDB binaries"]
+async fn silo_w1g_recovers_accepted_input_across_slatedb_versions() -> Result<(), Box<dyn Error>> {
+    assert_eq!(
+        std::env::var("ROCKSTREAM_SILO_ISOLATED").as_deref(),
+        Ok("1")
+    );
+    let writer_binary = std::env::var("ROCKSTREAM_SLATE_WRITER_BINARY")?;
+    let recovery_binary = std::env::var("ROCKSTREAM_SLATE_RECOVERY_BINARY")?;
+    let port = std::env::var("ROCKSTREAM_SILO_PORT")?;
+    let bucket = std::env::var("ROCKSTREAM_SILO_BUCKET")?;
+    let trap = std::net::TcpListener::bind("127.0.0.1:0")?;
+    trap.set_nonblocking(true)?;
+    let proxy = format!("http://{}", trap.local_addr()?);
+    w1g_recovers_accepted_input_after_sigkill_before_publication(
+        Some((&port, &bucket, &proxy)),
+        Some(FsPath::new(&writer_binary)),
+        Some(FsPath::new(&recovery_binary)),
+    )
+    .await?;
+    assert_eq!(
+        trap.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "Silo requests reached the ambient proxy"
     );
     Ok(())
 }
@@ -3660,9 +3730,16 @@ test "$memory_peak" -le 402653184
 #[cfg(feature = "test-publication-gate")]
 async fn w1g_recovers_accepted_input_after_sigkill_before_publication(
     silo: Option<(&str, &str, &str)>,
+    writer_binary: Option<&FsPath>,
+    recovery_binary: Option<&FsPath>,
 ) -> Result<(), Box<dyn Error>> {
     let data = LocalData::new();
-    let mut server = RunningServer::start_with_store(&data, false, true, false, silo);
+    let mut server = match writer_binary {
+        Some(binary) => {
+            RunningServer::start_with_store_binary(&data, false, true, false, silo, binary)
+        }
+        None => RunningServer::start_with_store(&data, false, true, false, silo),
+    };
     let address = server.address().await;
     let (client, connection) = connect(&address).await;
     let history = w1g_transactions();
@@ -3730,7 +3807,12 @@ async fn w1g_recovers_accepted_input_after_sigkill_before_publication(
         );
     }
 
-    let mut restarted = RunningServer::start_with_store(&data, false, false, false, silo);
+    let mut restarted = match recovery_binary {
+        Some(binary) => {
+            RunningServer::start_with_store_binary(&data, false, false, false, silo, binary)
+        }
+        None => RunningServer::start_with_store(&data, false, false, false, silo),
+    };
     let restart_address = restarted.address().await;
     let (client, connection) = connect(&restart_address).await;
     let recovered = write_status(&client, 1).await;
@@ -3741,6 +3823,19 @@ async fn w1g_recovers_accepted_input_after_sigkill_before_publication(
         .expect("retry the same accepted input after process loss");
     assert_eq!(write_status(&client, 1).await, recovered);
     wait_and_read(&client, &recovered, &expected).await;
+    let next = apply_w1g_epoch(
+        &client,
+        2,
+        &w1g_transactions()[1],
+        &mut customers,
+        &mut orders,
+    )
+    .await;
+    assert_ne!(next, recovered, "the next transaction has a distinct token");
+    assert_eq!(write_status(&client, 2).await, next);
+    let next_expected = oracle_rows(&customers, &orders);
+    assert_eq!(next_expected, expected_w1g_cut(2));
+    wait_and_read(&client, &next, &next_expected).await;
     drop(client);
     connection.abort();
     restarted.stop().await;
