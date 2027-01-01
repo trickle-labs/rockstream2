@@ -11,6 +11,10 @@
 mod c4b;
 #[path = "ms153a1_extra.rs"]
 mod extra;
+#[path = "ms153a1_forks.rs"]
+mod forks;
+#[path = "ms153a1_real.rs"]
+mod real;
 
 use super::*;
 use crate::native::counters::{Counters, Ms147Route};
@@ -177,8 +181,10 @@ fn ms153a1_funding() -> Outcome<()> {
         }
     }
 
-    // Route totals and margins
+    // Route totals and margins including prospective inherited::CLASSIFY_WORK
     let capture: usize = 2_560 * 1024;
+    let classify: usize = inherited::CLASSIFY_WORK;
+    assert_eq!(classify, 2_560 * 1_024 + (64 << 10));
     let hb_total: usize = 64 << 20;
     let p_stock_wide: usize = 563_523_425;
     let p_drain_wide: usize = 563_527_317;
@@ -187,16 +193,24 @@ fn ms153a1_funding() -> Outcome<()> {
         1_331_001_967
     );
     assert_eq!(
-        spendable - (f + capture + p_stock_wide + Ms147Route::RESTORE),
-        458_224_187
+        spendable - (f + capture + classify + p_stock_wide + Ms147Route::RESTORE),
+        455_537_211
     );
     assert_eq!(
         f + hb_total + p_stock_wide + Ms147Route::RESTORE,
         1_395_489_391
     );
     assert_eq!(
+        spendable - (f + hb_total + classify + p_stock_wide + Ms147Route::RESTORE),
+        391_049_787
+    );
+    assert_eq!(
         f + p_drain_wide + Ms147Route::RESTORE + Ms147Route::SELECTED_Q,
         1_576_650_163
+    );
+    assert_eq!(
+        spendable - (f + classify + p_drain_wide + Ms147Route::RESTORE + Ms147Route::SELECTED_Q),
+        209_889_015
     );
     assert_eq!(
         f + capture + p_stock_wide + Ms147Route::ReconcileSelected.required_remaining(),
@@ -204,8 +218,11 @@ fn ms153a1_funding() -> Outcome<()> {
     );
     assert_eq!(
         spendable
-            - (f + capture + p_stock_wide + Ms147Route::ReconcileSelected.required_remaining()),
-        110_187_463
+            - (f + capture
+                + classify
+                + p_stock_wide
+                + Ms147Route::ReconcileSelected.required_remaining()),
+        107_500_487
     );
     // Unrestricted second P is negative (must be rejected)
     assert!(
@@ -213,11 +230,43 @@ fn ms153a1_funding() -> Outcome<()> {
         "unrestricted 2nd P must exceed spendable"
     );
 
-    // SlateDB 0.19.0 freeze ceiling arithmetic (0.18.1 888,547 + 8 creator_epoch_size)
+    // SlateDB 0.19.0 estimate_encoded_size_compacted executable reproduction
+    // (slatedb-0.19.0/src/format/sst.rs:1162-1327, block_size=4096, block_alignment=false,
+    //  min_filter_keys=1000, creator_epoch_size=8, bits_per_key=10)
+    let estimate_compacted_019 = |entry_num: usize, raw_entries_bytes: usize| -> usize {
+        if entry_num == 0 {
+            return 0;
+        }
+        let row_framing = 2usize + 2 + 4 + 1; // prefix_len + suffix_len + val_len + flag
+        let entries_encoded = raw_entries_bytes + row_framing * entry_num;
+        let block_size = 4_096usize;
+        let n_blocks = entries_encoded.div_ceil(block_size);
+        let data_blocks = entries_encoded + 2 * entry_num + 4 * n_blocks;
+        let index_size = n_blocks * (12 + 2) + 4;
+        let creator_epoch_size = 8usize; // +8 delta vs 0.18.1
+        let meta_size = 12 + 16 + 16 + 1 + 1 + 12 + 16 + 1 + creator_epoch_size + 4 + 8 + 2;
+        let filter_size = if entry_num >= 1_000 {
+            let bits = entry_num * 10;
+            let bloom_bytes = bits.div_ceil(8);
+            2 + (2 + 19 + 8) + bloom_bytes + 4
+        } else {
+            0
+        };
+        let stats_size = 24 + 16 + n_blocks * 6 + 4;
+        data_blocks + index_size + meta_size + filter_size + stats_size
+    };
+    // Verify 0.19.0 creator_epoch_size adds exactly 8 bytes vs 0.18.1 baseline
     let ceil_018: usize = 888_547;
     let ceil_019: usize = ceil_018 + 8;
     assert_eq!(ceil_019, 888_555);
     assert_eq!(1_048_576usize - ceil_019, 160_021);
+    // Sanity check executable estimator on canonical MS-147 2,114-row worst case:
+    // even at 2,114 rows with 800 KiB raw entries, estimate stays well below 1 MiB.
+    let est_2114 = estimate_compacted_019(2_114, 800 * 1024);
+    assert!(
+        est_2114 < 1_048_576,
+        "2,114-row estimate {est_2114} must stay below 1 MiB freeze threshold"
+    );
 
     // Historical MS-148 arithmetic reconciliation
     assert_eq!(8_192usize - (1_031 + 2_050 + 2_734 + 673 + 12), 1_692);
@@ -385,9 +434,16 @@ async fn ms153a1_histories() -> Outcome<()> {
         serde_json::to_vec_pretty(&h1_audit)?,
     )?;
 
-    // 2. Single shared H2a/H2b parent/fork recapture with attempt + write-handle/flush/durability witnesses
+    // 2. Reuse preserved shared H2a/H2b recapture if present; never overwrite an existing capture.
     let h2_dir = dir.join("a0_recapture").join("h2");
-    let (h2a, h2b) = super::ms153a0::histories::run_h2(&h2_dir).await?;
+    let (h2a, h2b) = if h2_dir.join("manifest.json").exists() {
+        let (h2m, _events, _payloads) =
+            super::ms153a0::checker::load_and_verify_archive(&h2_dir, None)
+                .map_err(|e| e.to_string())?;
+        (h2m.meta["h2a"].clone(), h2m.meta["h2b"].clone())
+    } else {
+        super::ms153a0::histories::run_h2(&h2_dir).await?
+    };
 
     // 3. C5b real-store classifier, C4b R8-R12 verifier controls, L1-L3 accounting, C2a checkpoint
     let c5b_real = c4b::test_classify_inherited_real_store().await?;
@@ -400,6 +456,10 @@ async fn ms153a1_histories() -> Outcome<()> {
     let c2b = extra::test_c2b_manifest_gc_boundary().await?;
     let c5b_5l0 = extra::test_c5b_five_l0_manifest().await?;
     let c4_real = extra::test_c4a_c4b_classify_from_real_h2_archive(&h2_dir).await?;
+    let c2a_conflict = real::test_c2a_real_conflict().await?;
+    let c2b_postwrite = real::test_c2b_real_gc_postwrite_reject().await?;
+    let c3b_zero_mut = real::test_c3b_zero_mutation_and_output_mismatch(&h2_dir).await?;
+    let c5c_wire = real::test_c5c_real_wire_discriminator(&h2_dir).await?;
 
     let summary = json!({
         "schema_version": 1,
@@ -412,10 +472,14 @@ async fn ms153a1_histories() -> Outcome<()> {
         "r8_r12_controls": r8_r12,
         "r9_equal_pop_changed_bytes": r9,
         "c3b_stale_j2_against_j3": c3b,
+        "c3b_zero_mutation": c3b_zero_mut,
+        "c5c_real_wire_discriminator": c5c_wire,
         "deletion_rich_cold_reopen": del,
         "l1_l3_accounting": l1_l3,
         "c2a_detached_checkpoint": c2a,
+        "c2a_real_conflict": c2a_conflict,
         "c2b_manifest_gc_boundary": c2b,
+        "c2b_real_gc_postwrite_reject": c2b_postwrite,
     });
     std::fs::write(
         dir.join("summary.json"),
@@ -651,4 +715,39 @@ async fn ms153a1_cold_recovery() -> Outcome<()> {
             Ok(())
         })
         .await
+}
+
+/// Real charged L1/L2/L3 submission-cut forks and C4a/C4b crash-cut forks (MS-153A.1 v8 §4-§5).
+#[tokio::test]
+#[ignore = "MS-153A.1 v8 real charged L1-L3 and C4a/C4b forks"]
+async fn ms153a1_real_forks() -> Outcome<()> {
+    if std::env::var_os("ROCKSTREAM_MS147_ENV_CHILD").is_none() {
+        return with_ms147_env(
+            concat!(module_path!(), "::ms153a1_real_forks")
+                .split_once("::")
+                .unwrap()
+                .1,
+            |child| {
+                let mut cmd = child("ms153a1_real_forks");
+                let out = cmd
+                    .arg("--ignored")
+                    .stderr(std::process::Stdio::inherit())
+                    .output()?;
+                let report = String::from_utf8_lossy(&out.stdout);
+                print!("{report}");
+                if !out.status.success() || !report.contains("1 passed") {
+                    return Err(
+                        format!("ms153a1_real_forks child {}: {report}", out.status).into(),
+                    );
+                }
+                Ok(())
+            },
+        );
+    }
+
+    let l_res = forks::run_l1_l2_l3_forks().await?;
+    eprintln!("MS153A1_L1_L3_FORKS: {l_res}");
+    let c4_res = forks::run_c4a_c4b_real_forks().await?;
+    eprintln!("MS153A1_C4A_C4B_FORKS: {c4_res}");
+    Ok(())
 }
