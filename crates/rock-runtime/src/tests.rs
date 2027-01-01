@@ -1030,6 +1030,20 @@ async fn populated_pinned_read_case(
     (pinned, expected(&customers, &orders))
 }
 
+struct SynchronousRelease {
+    allocation: Option<Box<[u8]>>,
+    released: Arc<AtomicBool>,
+    owner: std::thread::ThreadId,
+}
+
+impl Drop for SynchronousRelease {
+    fn drop(&mut self) {
+        assert_eq!(std::thread::current().id(), self.owner);
+        drop(self.allocation.take());
+        self.released.store(true, Ordering::Release);
+    }
+}
+
 #[test]
 fn pinned_read_allocation_ladder_matches_exact_cut() {
     let executor = tokio::runtime::Builder::new_current_thread()
@@ -1048,15 +1062,47 @@ fn pinned_read_allocation_ladder_matches_exact_cut() {
         measurements.push(allocation);
         eprintln!("pinned-read populated-groups={unrelated_count}: allocation={allocation:?}");
     }
-    // allocation-counter reports thread-local net deltas; deallocating a prior allocation can
-    // offset live output, so bound cumulative allocation traffic instead.
     assert!(
         measurements
             .iter()
             .all(|allocation| allocation.bytes_total > 0)
     );
+    assert!(
+        measurements
+            .iter()
+            .all(|allocation| allocation.bytes_max > 0)
+    );
     assert!(measurements[2].count_total <= measurements[1].count_total * 20);
     assert!(measurements[2].bytes_total <= measurements[1].bytes_total * 20);
+    assert!(measurements[2].bytes_max <= measurements[1].bytes_max * 20);
+
+    const PREEXISTING_BYTES: usize = 1 << 20;
+    let (pinned, expected_result) = executor.block_on(populated_pinned_read_case(1));
+    let released = Arc::new(AtomicBool::new(false));
+    let preexisting = SynchronousRelease {
+        allocation: Some(vec![0_u8; PREEXISTING_BYTES].into_boxed_slice()),
+        released: Arc::clone(&released),
+        owner: std::thread::current().id(),
+    };
+    let gate = Arc::new(std::sync::Barrier::new(2));
+    let worker_gate = Arc::clone(&gate);
+    let worker = std::thread::spawn(move || worker_gate.wait());
+    let mut actual = None;
+    let allocation = allocation_counter::measure(|| {
+        actual = Some(executor.block_on(pinned.read()).unwrap());
+        gate.wait();
+        drop(preexisting);
+    });
+    worker.join().unwrap();
+    assert!(released.load(Ordering::Acquire));
+    assert!(allocation.bytes_total > 0);
+    assert!(allocation.bytes_total < PREEXISTING_BYTES as u64);
+    assert!(allocation.bytes_current <= 0);
+    assert!(allocation.bytes_max > 0);
+    eprintln!("pinned-read synchronized preexisting-release control: allocation={allocation:?}");
+    drop(pinned);
+    drop(executor);
+    assert_eq!(observed(actual.as_ref().unwrap()), expected_result);
 }
 
 #[tokio::test]
