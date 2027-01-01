@@ -1460,6 +1460,14 @@ async fn serve(
                 }
             }
             if !state.pending() {
+                authority
+                    .try_preventive_maintenance(
+                        db::PreventiveMaintenanceMode::Disabled,
+                        &mut maintenance,
+                        state.pending(),
+                        turns.responding(Instant::now()),
+                    )
+                    .await?;
                 if !authority.admit_ms147_ordinary_data()? {
                     let _ = pending_at_entry;
                     // MS-153A.2: barrier mode defaults to Disabled and never installs credits.
