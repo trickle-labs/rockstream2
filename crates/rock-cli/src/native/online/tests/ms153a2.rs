@@ -681,7 +681,15 @@ async fn run_32_preventive_arm(
             assert_eq!((gen_after, rem_after), (gen_before, rem_before));
 
             let refs = w.a.references().await?;
-            let eligible_after = store.eligible(&refs).await?;
+            let protected_count = refs["protected"]
+                .as_array()
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let eligible_after = if protected_count == 0 {
+                Some(store.eligible(&refs).await?)
+            } else {
+                None
+            };
 
             // Independent identity count E and SQL state reconciliation.
             let oracle_lineage = check_ms148_lineage(&w.s, 32, cut, None);
@@ -717,6 +725,7 @@ async fn run_32_preventive_arm(
                 "terminal_l0_count": term_manifest.l0().len(),
                 "terminal_checkpoint_count": term_manifest.checkpoints().len(),
                 "terminal_active_jobs": term_active_jobs,
+                "terminal_protected_count": protected_count,
                 "terminal_eligible_after": eligible_after,
                 "terminal_verified_remaining": refs["verified_remaining"],
                 "independent_manifest_id": manifest_id,

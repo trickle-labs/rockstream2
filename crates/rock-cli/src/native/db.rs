@@ -40,7 +40,10 @@ pub(super) enum BatchKind {
 pub(super) enum PreventiveMaintenanceMode {
     #[default]
     Disabled,
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(
+        not(all(test, debug_assertions, feature = "test-publication-gate")),
+        allow(dead_code)
+    )]
     Enabled,
 }
 
@@ -1295,7 +1298,7 @@ tokio::task_local! {
 }
 
 /// MS-153A.2 version-barrier mode. Observe-only; installation is not enabled in A.2.
-#[cfg(any(test, feature = "test-publication-gate"))]
+#[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum VersionBarrierMode {
     #[default]
@@ -1304,7 +1307,7 @@ pub(super) enum VersionBarrierMode {
 }
 
 /// Attempt-scoped binding captured before an MS-153A.2 observation attempt.
-#[cfg(any(test, feature = "test-publication-gate"))]
+#[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct VersionBarrierBinding {
     pub path: String,
@@ -1323,7 +1326,7 @@ pub(super) struct VersionBarrierBinding {
 }
 
 /// Exhaustive outcome classification for MS-153A.2 observe-only barrier.
-#[cfg(any(test, feature = "test-publication-gate"))]
+#[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(super) enum VersionBarrierOutcome {
@@ -1347,7 +1350,7 @@ pub(super) enum VersionBarrierOutcome {
 }
 
 /// Structured report emitted by `Authority::try_observe_version_barrier`.
-#[cfg(any(test, feature = "test-publication-gate"))]
+#[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
 #[derive(Clone, Debug, serde::Serialize)]
 pub(super) struct VersionBarrierReport {
     pub outcome: VersionBarrierOutcome,
@@ -1379,15 +1382,15 @@ pub(super) struct VersionBarrierReport {
 
 /// Minimum physical call headroom required before attempting an A.2 observation
 /// (3x manifest+compactions+WAL paging up to 4 pages + up to 128 selected SST GETs + overhead).
-#[cfg(any(test, feature = "test-publication-gate"))]
+#[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
 pub(super) const MS153A2_MIN_WORK_CALLS: usize = 256;
-#[cfg(any(test, feature = "test-publication-gate"))]
+#[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
 pub(super) const MS153A2_MIN_CONTROL_CALLS: usize = 16;
 /// Complete wall-clock deadline for an MS-153A.2 observation episode.
-#[cfg(any(test, feature = "test-publication-gate"))]
+#[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
 pub(super) const MS153A2_OBSERVE_DEADLINE: Duration = Duration::from_secs(12);
 
-#[cfg(any(test, feature = "test-publication-gate"))]
+#[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
 async fn scan_observe_wal_suffix(
     store: &dyn ObjectStore,
     wal_prefix: &object_store::path::Path,
@@ -1432,14 +1435,14 @@ impl Authority {
             .and_then(|l| l.lock().ok().map(|g| g.remaining()))
     }
 
-    #[cfg(any(test, feature = "test-publication-gate"))]
+    #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
     pub(super) fn ledger_snapshot(&self) -> Option<(u64, usize)> {
         self.version_ledger
             .as_ref()
             .and_then(|l| l.lock().ok().map(|g| g.snapshot()))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
     pub(super) fn set_test_version_ledger(&self, remaining: usize) -> Outcome<()> {
         let ledger = self
             .version_ledger
@@ -1450,7 +1453,7 @@ impl Authority {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
     pub(super) fn budget_observe_headroom(&self) -> Value {
         match self.budget.as_ref().map(Budget::observe_headroom) {
             Some(Ok((wc, cc, objs, bytes, wd, cd))) => json!({
@@ -1467,7 +1470,7 @@ impl Authority {
     }
 
     /// Observe-only MS-153A.2 version barrier. Never modifies the ledger or grants credit.
-    #[cfg(any(test, feature = "test-publication-gate"))]
+    #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
     pub(super) async fn try_observe_version_barrier(
         &self,
         mode: VersionBarrierMode,
@@ -1513,7 +1516,7 @@ impl Authority {
     }
 
     /// Internal entry point allowing exact / one-short funding controls.
-    #[cfg(any(test, feature = "test-publication-gate"))]
+    #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
     pub(super) async fn try_observe_version_barrier_with_budget(
         &self,
         mode: VersionBarrierMode,
@@ -2586,7 +2589,7 @@ impl Authority {
     // ordinary ms147-v1/ CDC only. Reuses stock compaction, checkpoint expiry,
     // online_gc_ready, collect_once, and existing Budget/inventory accounting.
     // Fails closed if unfunded, denied, stalled, over deadline, or unsettled.
-    #[cfg(test)]
+    #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
     pub(super) fn check_preventive_funding_for_test(
         &self,
         before: Cost,

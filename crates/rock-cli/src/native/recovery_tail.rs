@@ -1769,7 +1769,7 @@ impl ProfileVersionLedger {
     }
 
     /// Read-only snapshot of `(generation, remaining)` for MS-153A.2 observation binding.
-    #[cfg(any(test, feature = "test-publication-gate"))]
+    #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
     pub(in crate::native) fn snapshot(&self) -> (u64, usize) {
         (self.generation, self.remaining)
     }
@@ -1859,7 +1859,7 @@ pub(super) async fn verify_with_work(
         .map(|(verified, _)| verified)
 }
 
-#[cfg(any(test, feature = "test-publication-gate"))]
+#[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
 const MS147_HEAD_MAP_ITEMS: usize = 5 * 32; // 160: matches preflight::preflight and line 2251.
 
 /// Independently derived worst-case MS-153A.2 observation work bound (empty replay suffix).
@@ -1869,7 +1869,7 @@ const MS147_HEAD_MAP_ITEMS: usize = 5 * 32; // 160: matches preflight::preflight
 /// expected-head byte equality (<=1 MiB across heads), plus ancillary `CLASSIFY_WORK` (pre + optional
 /// post-flush + final), WAL listings (3x `MS147_STOP.objects` * 1024), remote manifest/compactions reads
 /// (3x 2 * 2 MiB), and final metadata equality check.
-#[cfg(any(test, feature = "test-publication-gate"))]
+#[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
 pub(in crate::native) fn ms153a2_observe_work_bound() -> Outcome<usize> {
     let format = super::NativeFormat::Ms147;
     let fetch_work = usize::try_from(VERIFY_BYTES)?;
@@ -1924,7 +1924,7 @@ pub(super) async fn verify_with_versions(
         .map(|(verified, left, _)| (verified, left))
 }
 
-#[cfg(any(test, feature = "test-publication-gate"))]
+#[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
 pub(super) async fn verify_with_versions_and_head(
     store: Arc<dyn ObjectStore>,
     path: &str,
