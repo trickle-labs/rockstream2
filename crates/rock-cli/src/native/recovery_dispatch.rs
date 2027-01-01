@@ -20,6 +20,7 @@ use std::{
 
 // Match the Silo proxy's per-request and per-response ceilings.
 pub(super) const BODY_BYTES: usize = 2 << 20;
+const S3_LIST_NS: &str = "http://s3.amazonaws.com/doc/2006-03-01/";
 type ListScope = [u8; 32];
 type ListToken = [u8; 32];
 type ListPages = HashMap<ListScope, HashMap<ListToken, Option<ListToken>>>;
@@ -244,15 +245,19 @@ struct ListPage {
 
 fn has_single_list_document(body: &[u8]) -> bool {
     use quick_xml::events::Event;
+    use quick_xml::name::ResolveResult;
 
-    let mut reader = quick_xml::Reader::from_reader(body);
+    let mut reader = quick_xml::reader::NsReader::from_reader(body);
     let mut depth = 0usize;
     let mut root_seen = false;
     loop {
-        match reader.read_event() {
-            Ok(Event::Start(element)) => {
+        match reader.read_resolved_event() {
+            Ok((namespace, Event::Start(element))) => {
                 if depth == 0 {
-                    if root_seen || element.name().local_name().as_ref() != "ListBucketResult" {
+                    if root_seen
+                        || element.name().local_name().as_ref() != "ListBucketResult"
+                        || !matches!(namespace, ResolveResult::Bound(value) if value.as_ref() == S3_LIST_NS)
+                    {
                         return false;
                     }
                     root_seen = true;
@@ -262,27 +267,30 @@ fn has_single_list_document(body: &[u8]) -> bool {
                 };
                 depth = next;
             }
-            Ok(Event::Empty(element)) if depth == 0 => {
-                if root_seen || element.name().local_name().as_ref() != "ListBucketResult" {
+            Ok((namespace, Event::Empty(element))) if depth == 0 => {
+                if root_seen
+                    || element.name().local_name().as_ref() != "ListBucketResult"
+                    || !matches!(namespace, ResolveResult::Bound(value) if value.as_ref() == S3_LIST_NS)
+                {
                     return false;
                 }
                 root_seen = true;
             }
-            Ok(Event::Empty(_)) => {}
-            Ok(Event::End(_)) => {
+            Ok((_, Event::Empty(_))) => {}
+            Ok((_, Event::End(_))) => {
                 let Some(next) = depth.checked_sub(1) else {
                     return false;
                 };
                 depth = next;
             }
-            Ok(Event::Text(text)) if depth == 0 => {
+            Ok((_, Event::Text(text))) if depth == 0 => {
                 if !text.as_ref().chars().all(char::is_whitespace) {
                     return false;
                 }
             }
-            Ok(Event::CData(_)) if depth == 0 => return false,
-            Ok(Event::DocType(_)) if root_seen => return false,
-            Ok(Event::Eof) => return root_seen && depth == 0,
+            Ok((_, Event::CData(_))) if depth == 0 => return false,
+            Ok((_, Event::DocType(_))) if root_seen => return false,
+            Ok((_, Event::Eof)) => return root_seen && depth == 0,
             Ok(_) => {}
             Err(_) => return false,
         }
@@ -862,21 +870,23 @@ mod tests {
     #[tokio::test]
     async fn successful_list_pages_require_consistent_metadata() {
         let invalid = [
-            "<ListBucketResult><KeyCount>0</KeyCount></ListBucketResult>",
-            "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>",
-            "<ListBucketResult><KeyCount>1</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>",
-            "<ListBucketResult><KeyCount>0</KeyCount><IsTruncated>true</IsTruncated></ListBucketResult>",
-            "<ListBucketResult><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated><NextContinuationToken>stale</NextContinuationToken></ListBucketResult>",
-            "<ListBucketResult><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated><IsTruncated>true</IsTruncated></ListBucketResult>",
-            "<ListBucketResult><KeyCount>0</KeyCount><IsTruncated>sometimes</IsTruncated></ListBucketResult>",
-            "<ListBucketResult><KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><CommonPrefixes><Prefix>hidden/</Prefix></CommonPrefixes></ListBucketResult>",
-            "<WrongRoot><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></WrongRoot>",
-            "<ListBucketResult><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult><Another/>",
-            "<ListBucketResult><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>trailing text",
-            "<ListBucketResult>",
+            format!("<ListBucketResult xmlns=\"{S3_LIST_NS}\"><KeyCount>0</KeyCount></ListBucketResult>"),
+            format!("<ListBucketResult xmlns=\"{S3_LIST_NS}\"><IsTruncated>false</IsTruncated></ListBucketResult>"),
+            format!("<ListBucketResult xmlns=\"{S3_LIST_NS}\"><KeyCount>1</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>"),
+            format!("<ListBucketResult xmlns=\"{S3_LIST_NS}\"><KeyCount>0</KeyCount><IsTruncated>true</IsTruncated></ListBucketResult>"),
+            format!("<ListBucketResult xmlns=\"{S3_LIST_NS}\"><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated><NextContinuationToken>stale</NextContinuationToken></ListBucketResult>"),
+            format!("<ListBucketResult xmlns=\"{S3_LIST_NS}\"><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated><IsTruncated>true</IsTruncated></ListBucketResult>"),
+            format!("<ListBucketResult xmlns=\"{S3_LIST_NS}\"><KeyCount>0</KeyCount><IsTruncated>sometimes</IsTruncated></ListBucketResult>"),
+            format!("<ListBucketResult xmlns=\"{S3_LIST_NS}\"><KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><CommonPrefixes><Prefix>hidden/</Prefix></CommonPrefixes></ListBucketResult>"),
+            format!("<WrongRoot xmlns=\"{S3_LIST_NS}\"><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></WrongRoot>"),
+            format!("<ListBucketResult xmlns=\"{S3_LIST_NS}\"><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult><Another/>"),
+            format!("<ListBucketResult xmlns=\"{S3_LIST_NS}\"><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>trailing text"),
+            format!("<ListBucketResult xmlns=\"{S3_LIST_NS}\">"),
+            "<ListBucketResult><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>".into(),
+            "<ListBucketResult xmlns=\"urn:not-s3\"><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>".into(),
         ];
         for page in invalid {
-            let replies = [Xml(page.into())];
+            let replies = [Xml(page.clone())];
             let (store, charge, calls) = scripted_store(&replies);
             let error = store.list(None).try_next().await.unwrap_err();
             assert!(!should_retry(&error), "invalid metadata retried: {page}");
@@ -975,9 +985,9 @@ mod tests {
             .clone()
             .activate(Cost::default(), 64, false, u64::MAX, 64, false)
             .unwrap();
-        let replies = [Xml(
-            "<ListBucketResult><KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><Contents/></ListBucketResult>".into(),
-        )];
+        let replies = [Xml(format!(
+            "<ListBucketResult xmlns=\"{S3_LIST_NS}\"><KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><Contents/></ListBucketResult>"
+        ))];
         let calls = Arc::new(AtomicUsize::new(0));
         let work_client = Dispatch {
             inner: HttpClient::new(Script {
