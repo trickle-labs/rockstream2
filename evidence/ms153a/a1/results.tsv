@@ -1,0 +1,11 @@
+case	layer	status	evidence
+a0_archive_untouched	archive	pass	evidence/ms153a/a0 SHA256SUMS 153/153 OK
+a0_v2_marker_and_error_checks	replay	pass	ms153a0_replay passed on untouched #926 archive
+a0_h1_checkpoint_audit	replay	pass	h1_checkpoint_audit.json (m=7..10)
+a0_h2_recapture	component	pass	a0_recapture/h2 (345 events, 73 attempts, 12 handles, 12 durables)
+ms153a1_unit	unit	pass	CompactedIds, RawRestoreCapture 2114/2115, C5c, synthetic release, bounds
+ms153a1_funding	unit	pass	F/Stock/Drain/ReconcileSelected (773624816) exact/one-short, 0.19.0 freeze 888555, MS-148 math
+ms153a1_histories	component	pass	H1 audit + H2a/H2b recapture + C5b real store + C3b stale J2 vs J3 + R8/R9/R10/R11/R12 unmasked + deletion-rich cold reopen + L1-L3 accounting + C2a detached checkpoint
+ms153a1_replay	replay	pass	#926 H0/H1 + H2 recapture + J3/J2 swap overlay
+rock_cli_unit_suite	unit	pass	371 passed, 0 failed, 6 ignored
+full_c2b_c4_c5a_r1_r7_r13_r14_l4_l5_live_interleavings	component	open	remaining qualification work in #903

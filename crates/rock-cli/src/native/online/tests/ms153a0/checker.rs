@@ -24,7 +24,7 @@ pub(super) enum VerdictClass {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct CheckFailure {
+pub(in crate::native) struct CheckFailure {
     pub class: VerdictClass,
     pub ordinal: u64,
     pub branch: u64,
@@ -170,8 +170,12 @@ struct BranchReplay {
     /// Current manifest revision seen on this branch.
     current_manifest_rev: Option<u64>,
     current_manifest_l0_ids: Vec<String>,
+    /// Pre-merge L0 `(view_id, physical_sst_id)` pairs in newest-first manifest order.
+    current_manifest_l0_views: Vec<(String, String)>,
     current_manifest_run_ids: Vec<String>,
     current_replay_after_wal_id: u64,
+    /// Verified V2 view-to-physical compaction marker checks observed on this branch.
+    v2_marker_checks: usize,
     /// Current jobs revision seen on this branch.
     current_jobs_rev: Option<u64>,
     /// Observed H0/H1 cut counter.
@@ -196,8 +200,10 @@ impl BranchReplay {
             vanished: BTreeSet::new(),
             current_manifest_rev: None,
             current_manifest_l0_ids: Vec::new(),
+            current_manifest_l0_views: Vec::new(),
             current_manifest_run_ids: Vec::new(),
             current_replay_after_wal_id: 0,
+            v2_marker_checks: 0,
             current_jobs_rev: None,
             observed_cuts: 0,
             saw_four_l0_replacement: false,
@@ -217,8 +223,10 @@ impl BranchReplay {
             vanished: self.vanished.clone(),
             current_manifest_rev: self.current_manifest_rev,
             current_manifest_l0_ids: self.current_manifest_l0_ids.clone(),
+            current_manifest_l0_views: self.current_manifest_l0_views.clone(),
             current_manifest_run_ids: self.current_manifest_run_ids.clone(),
             current_replay_after_wal_id: self.current_replay_after_wal_id,
+            v2_marker_checks: self.v2_marker_checks,
             current_jobs_rev: self.current_jobs_rev,
             observed_cuts: self.observed_cuts,
             saw_four_l0_replacement: self.saw_four_l0_replacement,
@@ -229,7 +237,7 @@ impl BranchReplay {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct ReplayReport {
+pub(in crate::native) struct ReplayReport {
     pub history: String,
     pub charged: bool,
     pub event_count: usize,
@@ -246,7 +254,7 @@ pub(super) struct ReplayReport {
 /// Optional overlay hook for qualification-export controls (step 6).
 /// Never mutates the original archive on disk.
 #[derive(Clone, Debug, Default)]
-pub(super) struct ReplayOverlay {
+pub(in crate::native) struct ReplayOverlay {
     pub omit_first_data_reservation: bool,
     pub omit_one_new_pair_at_append: Option<u64>,
     pub omit_older_pair_at_manifest_rev: Option<u64>,
@@ -257,7 +265,7 @@ pub(super) struct ReplayOverlay {
 
 /// Load and verify integrity of a sealed archive directory before replay.
 #[allow(clippy::result_large_err)]
-pub(super) fn load_and_verify_archive(
+pub(in crate::native) fn load_and_verify_archive(
     dir: &FsPath,
     overlay: Option<&ReplayOverlay>,
 ) -> Result<LoadedArchive, CheckFailure> {
@@ -674,7 +682,7 @@ pub(super) fn check_identity_transition(
 
 /// Independently replay a complete event stream from empty.
 #[allow(clippy::result_large_err)]
-pub(super) async fn replay_events(
+pub(in crate::native) async fn replay_events(
     history: &str,
     charged: bool,
     events: &[TraceEvent],
@@ -1229,6 +1237,11 @@ pub(super) async fn replay_events(
                             .iter()
                             .map(|v| v.sst.id.value().to_string())
                             .collect();
+                        let new_l0_views: Vec<(String, String)> = manifest
+                            .l0()
+                            .iter()
+                            .map(|v| (v.id.to_string(), v.sst.id.value().to_string()))
+                            .collect();
                         let new_runs: Vec<String> = manifest
                             .compacted()
                             .iter()
@@ -1247,6 +1260,47 @@ pub(super) async fn replay_events(
                         let transition = if is_compaction {
                             if branch.current_manifest_l0_ids.len() >= 4 {
                                 branch.saw_four_l0_replacement = true;
+                            }
+                            let new_view_ids: BTreeSet<&str> =
+                                new_l0_views.iter().map(|(vid, _)| vid.as_str()).collect();
+                            let absorbed: Vec<&(String, String)> = branch
+                                .current_manifest_l0_views
+                                .iter()
+                                .filter(|(vid, _)| !new_view_ids.contains(vid.as_str()))
+                                .collect();
+                            let absorbed_views: BTreeSet<String> =
+                                absorbed.iter().map(|(vid, _)| vid.clone()).collect();
+                            if let Some((newest_vid, newest_sst)) = absorbed.first() {
+                                let view_marker = manifest
+                                    .last_compacted_l0_sst_view_id()
+                                    .map(|u| u.to_string());
+                                if view_marker.as_deref() != Some(newest_vid.as_str()) {
+                                    return Err(CheckFailure::new(
+                                        VerdictClass::SafetyFailure,
+                                        ev.ordinal,
+                                        ev.branch,
+                                        "v2_marker_matches_newest_absorbed_view",
+                                        format!(
+                                            "manifest {mrev}: last_compacted_l0_sst_view_id={view_marker:?}, expected newest absorbed view {newest_vid} (sst={newest_sst})"
+                                        ),
+                                    )
+                                    .with_revision(Some(mrev)));
+                                }
+                                if let Some(phys_marker) = manifest.last_compacted_l0_sst_id()
+                                    && phys_marker.to_string() != *newest_sst
+                                {
+                                    return Err(CheckFailure::new(
+                                        VerdictClass::SafetyFailure,
+                                        ev.ordinal,
+                                        ev.branch,
+                                        "v1_physical_marker_matches_mapped_sst",
+                                        format!(
+                                            "manifest {mrev}: last_compacted_l0_sst_id={phys_marker}, expected mapped sst {newest_sst}"
+                                        ),
+                                    )
+                                    .with_revision(Some(mrev)));
+                                }
+                                branch.v2_marker_checks += 1;
                             }
                             if !charged {
                                 h2_job_replacements += 1;
@@ -1270,9 +1324,7 @@ pub(super) async fn replay_events(
                                     .with_revision(Some(mrev)));
                                 }
                             }
-                            TransitionKind::CompactionReplacement {
-                                absorbed_views: BTreeSet::new(),
-                            }
+                            TransitionKind::CompactionReplacement { absorbed_views }
                         } else if is_flush && !branch.current_manifest_l0_ids.is_empty() {
                             TransitionKind::MemtableFlush
                         } else {
@@ -1301,10 +1353,18 @@ pub(super) async fn replay_events(
                                     }
                                     continue;
                                 }
-                                let file = match sst_reader.open(view.sst.id.value()).await {
-                                    Ok(f) => f,
-                                    Err(_) => continue,
-                                };
+                                let file = sst_reader.open(view.sst.id.value()).await.map_err(|e| {
+                                    CheckFailure::new(
+                                        VerdictClass::Incomplete,
+                                        ev.ordinal,
+                                        ev.branch,
+                                        "selected_sst_open",
+                                        format!(
+                                            "manifest {mrev}: failed opening selected SST {sst_id_str}: {e}"
+                                        ),
+                                    )
+                                    .with_revision(Some(mrev))
+                                })?;
                                 let mut decoded = BTreeMap::new();
                                 let idx_len = file
                                     .index()
@@ -1362,26 +1422,62 @@ pub(super) async fn replay_events(
 
                             // Include WAL rows above replay_after_wal_id
                             let wal_reader = WalReader::new(prefix, branch.store.clone());
-                            if let Ok(files) = wal_reader.list((new_replay_after + 1)..).await {
-                                for wf in files {
-                                    if let Ok(mut it) = wf.iterator().await {
-                                        while let Ok(Some(row)) = it.next().await {
-                                            if row.key.as_ref() == b"owner" {
-                                                continue;
-                                            }
-                                            let kb = match row.value {
-                                                ValueDeletable::Value(v) => {
-                                                    RowKindBytes::Value(v.to_vec())
-                                                }
-                                                ValueDeletable::Tombstone => {
-                                                    RowKindBytes::Tombstone
-                                                }
-                                                ValueDeletable::Merge(_) => continue,
-                                            };
-                                            curr_selected.insert((row.seq, row.key.to_vec()));
-                                            curr_vals.insert((row.seq, row.key.to_vec()), kb);
-                                        }
+                            let files = wal_reader
+                                .list((new_replay_after + 1)..)
+                                .await
+                                .map_err(|e| {
+                                    CheckFailure::new(
+                                        VerdictClass::Incomplete,
+                                        ev.ordinal,
+                                        ev.branch,
+                                        "wal_suffix_list",
+                                        format!(
+                                            "manifest {mrev}: failed listing WAL suffix above {new_replay_after}: {e}"
+                                        ),
+                                    )
+                                    .with_revision(Some(mrev))
+                                })?;
+                            for wf in files {
+                                let mut it = wf.iterator().await.map_err(|e| {
+                                    CheckFailure::new(
+                                        VerdictClass::Incomplete,
+                                        ev.ordinal,
+                                        ev.branch,
+                                        "wal_suffix_iter",
+                                        format!(
+                                            "manifest {mrev}: failed opening WAL iterator: {e}"
+                                        ),
+                                    )
+                                    .with_revision(Some(mrev))
+                                })?;
+                                while let Some(row) = it.next().await.map_err(|e| {
+                                    CheckFailure::new(
+                                        VerdictClass::Incomplete,
+                                        ev.ordinal,
+                                        ev.branch,
+                                        "wal_suffix_next",
+                                        format!("manifest {mrev}: failed reading WAL row: {e}"),
+                                    )
+                                    .with_revision(Some(mrev))
+                                })? {
+                                    if row.key.as_ref() == b"owner" {
+                                        continue;
                                     }
+                                    let kb = match row.value {
+                                        ValueDeletable::Value(v) => RowKindBytes::Value(v.to_vec()),
+                                        ValueDeletable::Tombstone => RowKindBytes::Tombstone,
+                                        ValueDeletable::Merge(_) => {
+                                            return Err(CheckFailure::new(
+                                                VerdictClass::Incomplete,
+                                                ev.ordinal,
+                                                ev.branch,
+                                                "unsupported_merge_op",
+                                                "unexpected merge operand in WAL suffix",
+                                            ));
+                                        }
+                                    };
+                                    curr_selected.insert((row.seq, row.key.to_vec()));
+                                    curr_vals.insert((row.seq, row.key.to_vec()), kb);
                                 }
                             }
 
@@ -1418,6 +1514,7 @@ pub(super) async fn replay_events(
 
                         branch.current_manifest_rev = Some(mrev);
                         branch.current_manifest_l0_ids = new_l0;
+                        branch.current_manifest_l0_views = new_l0_views;
                         branch.current_manifest_run_ids = new_runs;
                         branch.current_replay_after_wal_id = new_replay_after;
                     }

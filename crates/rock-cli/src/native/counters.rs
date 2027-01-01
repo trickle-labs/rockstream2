@@ -2,6 +2,32 @@
 use rock_engine::JoinCountEngine;
 use serde_json::{Value, json};
 
+/// Typed MS-147 pre-mutation recovery continuation routes (MS-153A.1 v8 §6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Ms147Route {
+    Stock,
+    Drain,
+    ReconcileSelected,
+}
+
+impl Ms147Route {
+    pub(super) const RESTORE: usize = 27_864_636 + 2 * 198_861_728;
+    pub(super) const SELECTED_Q: usize = 248_265_744;
+    pub(super) const C4B_CAPTURE: usize = 21_436_140;
+    pub(super) const C4B_LOOKUP_EQ: usize = 33_324_032;
+    pub(super) const C4B_SNAPSHOT_META: usize = 45_010_808;
+    pub(super) const C4B_COMPARISON: usize =
+        Self::C4B_CAPTURE + Self::C4B_LOOKUP_EQ + Self::C4B_SNAPSHOT_META;
+
+    pub(super) const fn required_remaining(self) -> usize {
+        match self {
+            Self::Stock => Self::RESTORE,
+            Self::Drain => Self::RESTORE + Self::SELECTED_Q,
+            Self::ReconcileSelected => Self::RESTORE + Self::SELECTED_Q + Self::C4B_COMPARISON,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Access {
     probes: usize,
@@ -175,16 +201,19 @@ impl Counters {
         Ok(())
     }
 
-    // Canonical metered continuation from evidence/ms148/prefix.md. The
-    // verifier and hydration still debit actual work against this same balance.
+    // Canonical metered continuation from evidence/ms148/funding.md and MS-153A.1 v8.
+    // The verifier and hydration still debit actual work against this same balance.
     pub(super) fn check_ms147_continuation(&self, drain: bool) -> Result<(), &'static str> {
-        const RESTORE: usize = 27_864_636 + 2 * 198_861_728;
-        const DRAIN_VERIFY: usize = 248_265_744;
-        let required = if drain {
-            RESTORE + DRAIN_VERIFY
+        let route = if drain {
+            Ms147Route::Drain
         } else {
-            RESTORE
+            Ms147Route::Stock
         };
+        self.check_ms147_route(route)
+    }
+
+    pub(super) fn check_ms147_route(&self, route: Ms147Route) -> Result<(), &'static str> {
+        let required = route.required_remaining();
         if self.replacement_work_budget != Some(MS147_CONSTRUCTION)
             || self
                 .replacement_work_remaining
