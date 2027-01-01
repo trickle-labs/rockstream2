@@ -450,8 +450,65 @@ pub(super) async fn test_c3b_zero_mutation_and_output_mismatch(
     }))
 }
 
-/// C5c: verify stock SlateDB 0.19.0 wire rejection of a real `.compactions` FlatBuffer
-/// with an unsupported format version header (NOT generic garbage bytes).
+/// Pure FlatBuffer byte patcher for a scalar `u8`/`i8` field inside `CompactionsV1.recent_compactions[idx]`.
+/// Uses SlateDB 0.19.0's generated vtable offsets (`VT_STATUS = 10`, `VT_CTX_TYPE = 16`).
+fn patch_compaction_u8(bytes: &[u8], idx: usize, vt_off: usize, new_val: u8) -> Option<Vec<u8>> {
+    let mut out = bytes.to_vec();
+    if out.len() < 10 {
+        return None;
+    }
+    let fb = &mut out[2..];
+    let root = usize::try_from(u32::from_le_bytes(fb[0..4].try_into().ok()?)).ok()?;
+    let vt_rel = i32::from_le_bytes(fb.get(root..root + 4)?.try_into().ok()?);
+    let vt = usize::try_from(i64::from(u32::try_from(root).ok()?) - i64::from(vt_rel)).ok()?;
+    let vt_len = usize::from(u16::from_le_bytes(fb.get(vt..vt + 2)?.try_into().ok()?));
+    // VT_RECENT_COMPACTIONS = 6
+    if 6 + 2 > vt_len {
+        return None;
+    }
+    let field_rel = usize::from(u16::from_le_bytes(fb.get(vt + 6..vt + 8)?.try_into().ok()?));
+    if field_rel == 0 {
+        return None;
+    }
+    let vec_slot = root + field_rel;
+    let vec_rel = usize::try_from(u32::from_le_bytes(
+        fb.get(vec_slot..vec_slot + 4)?.try_into().ok()?,
+    ))
+    .ok()?;
+    let vec_pos = vec_slot + vec_rel;
+    let vec_len = usize::try_from(u32::from_le_bytes(
+        fb.get(vec_pos..vec_pos + 4)?.try_into().ok()?,
+    ))
+    .ok()?;
+    if idx >= vec_len {
+        return None;
+    }
+    let elem_slot = vec_pos + 4 + idx * 4;
+    let elem_rel = usize::try_from(u32::from_le_bytes(
+        fb.get(elem_slot..elem_slot + 4)?.try_into().ok()?,
+    ))
+    .ok()?;
+    let tbl = elem_slot + elem_rel;
+    let tvt_rel = i32::from_le_bytes(fb.get(tbl..tbl + 4)?.try_into().ok()?);
+    let tvt = usize::try_from(i64::from(u32::try_from(tbl).ok()?) - i64::from(tvt_rel)).ok()?;
+    let tvt_len = usize::from(u16::from_le_bytes(fb.get(tvt..tvt + 2)?.try_into().ok()?));
+    if vt_off + 2 > tvt_len {
+        return None;
+    }
+    let f_rel = usize::from(u16::from_le_bytes(
+        fb.get(tvt + vt_off..tvt + vt_off + 2)?.try_into().ok()?,
+    ));
+    if f_rel == 0 {
+        return None;
+    }
+    *fb.get_mut(tbl + f_rel)? = new_val;
+    Some(out)
+}
+
+/// C5c: verify stock SlateDB 0.19.0 wire rejection of:
+/// 1. Unsupported format version header (`InvalidVersion`)
+/// 2. Unknown `spec_type` union discriminator (`VT_SPEC_TYPE = 6 -> 99`, `InvalidCompaction`)
+/// 3. Legacy normalization (`VT_STATUS = 10 -> Running` clears `output_ssts` on decode)
 pub(super) async fn test_c5c_real_wire_discriminator(
     h2_dir: &std::path::Path,
 ) -> Outcome<Value> {
@@ -479,7 +536,7 @@ pub(super) async fn test_c5c_real_wire_discriminator(
     let path = "ms147-v1/c5c-wire";
     let p_orig = StorePath::from(format!("{path}/compactions/00000000000000000001.compactions"));
 
-    // Baseline: original payload decodes cleanly.
+    // Baseline: original J2 payload decodes cleanly with non-empty output_ssts.
     let raw = Arc::new(InMemory::new());
     raw.put(&p_orig, orig.clone().into()).await?;
     let admin = Admin::builder(path, raw.clone()).build();
@@ -487,9 +544,15 @@ pub(super) async fn test_c5c_real_wire_discriminator(
         .read_compactions(Some(1))
         .await?
         .ok_or("baseline C5c payload must decode")?;
-    assert!(decoded.recent_compactions().count() > 0);
+    let orig_compacted_idx = decoded
+        .recent_compactions()
+        .position(|c| {
+            c.status() == slatedb::compactor::CompactionStatus::Compacted
+                && !c.output_ssts().is_empty()
+        })
+        .ok_or("expected Compacted job with output_ssts in J2 payload")?;
 
-    // Mutate only the version header byte to an unsupported format version -> InvalidVersion
+    // 1. Mutate only the version header byte to an unsupported format version -> InvalidVersion
     let mut bad_ver = orig.clone();
     bad_ver[0] = 0x00;
     bad_ver[1] = 0x7F;
@@ -501,9 +564,50 @@ pub(super) async fn test_c5c_real_wire_discriminator(
         .expect_err("C5c unknown compactions format version must fail")
         .to_string();
 
+    // 2. Legacy normalization: patch Compacted job status to Running (1) -> output_ssts cleared!
+    let legacy_bytes = patch_compaction_u8(orig, orig_compacted_idx, 10, 1)
+        .ok_or("failed to patch VT_STATUS for legacy normalization")?;
+    let p_legacy = StorePath::from(format!("{path}/compactions/00000000000000000003.compactions"));
+    raw.put(&p_legacy, legacy_bytes.into()).await?;
+    let legacy_decoded = admin
+        .read_compactions(Some(3))
+        .await?
+        .ok_or("legacy normalized payload must decode")?;
+    let legacy_job = legacy_decoded
+        .recent_compactions()
+        .nth(orig_compacted_idx)
+        .ok_or("missing patched job")?;
+    assert_eq!(
+        legacy_job.status(),
+        slatedb::compactor::CompactionStatus::Running
+    );
+    assert!(
+        legacy_job.output_ssts().is_empty(),
+        "C5c legacy normalization must clear output_ssts for Running status"
+    );
+
+    // 3. Unknown spec_type union discriminator (VT_SPEC_TYPE = 6 -> 99) on the real J2 payload -> InvalidCompaction.
+    let bad_spec = patch_compaction_u8(orig, orig_compacted_idx, 6, 99)
+        .ok_or("failed to patch VT_SPEC_TYPE on real J2 payload")?;
+    let p_bad_spec = StorePath::from(format!(
+        "{path}/compactions/00000000000000000004.compactions"
+    ));
+    raw.put(&p_bad_spec, bad_spec.into()).await?;
+    let spec_err = admin
+        .read_compactions(Some(4))
+        .await
+        .expect_err("C5c unknown spec_type must fail decode")
+        .to_string();
+    assert!(
+        spec_err.to_lowercase().contains("invalid compaction"),
+        "C5c unknown spec_type must fail with InvalidCompaction, got: {spec_err}"
+    );
+
     Ok(json!({
         "status": "pass",
         "baseline_jobs": decoded.recent_compactions().count(),
         "unknown_version_error": ver_err,
+        "legacy_norm_output_ssts_cleared": true,
+        "unknown_spec_type_error": spec_err,
     }))
 }
