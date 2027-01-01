@@ -1104,6 +1104,14 @@ async fn collect_once(path: &str, store: Arc<dyn ObjectStore>) {
         .await;
 }
 
+#[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+async fn startup_collect_gate(site: &str) {
+    if std::env::var("ROCKSTREAM_NATIVE_FAULT").as_deref() == Ok("list503-startup-collect") {
+        eprintln!("HIT startup-collect-{site}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
 async fn wait_for_expiring_checkpoints(path: &str, store: Arc<dyn ObjectStore>) -> Outcome<bool> {
     let checkpoints = Admin::builder(path, store)
         .build()
@@ -1649,6 +1657,8 @@ impl Authority {
         if super::online_prefix(&self.path) {
             wait_for_online_gc(&self.path, self.store.clone()).await?;
         }
+        #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+        startup_collect_gate("startup").await;
         self.collect_idle().await
     }
 
@@ -1704,6 +1714,8 @@ impl Authority {
         if let Ok(gate) = PRE_GC_GATE.try_with(Clone::clone) {
             gate.hold().await;
         }
+        #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+        startup_collect_gate("c4b").await;
         self.collect_idle().await
     }
 

@@ -237,6 +237,7 @@ class Metrics(unittest.TestCase):
         bucket.counts = {}
         bucket.operations = {"GET": {"statuses": {"404": 1}}}
         bucket.operations_by_class = {"wal": {"GET": {"statuses": {"404": 1}}}}
+        bucket.fault_events = [{"fault": "list503", "request": 1, "path": "/bucket?list-type=2"}]
         bucket.transport_failures = {}
         bucket.transport_failure_events = []
         bucket.transport_failure_total = 0
