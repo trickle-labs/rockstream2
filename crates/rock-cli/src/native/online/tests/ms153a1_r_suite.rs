@@ -279,12 +279,47 @@ pub(super) async fn run_r_and_l4_l5_histories() -> Outcome<Value> {
         })
         .await?;
 
+    // --- R13: legitimate terminal job pruning — no obsolete job metadata required for cold recovery ---
+    let r13_admin = Admin::builder(MS147_PATH, raw.clone()).build();
+    let r13_manifest = r13_admin
+        .read_manifest(None)
+        .await?
+        .ok_or("missing R13 manifest")?;
+    let r13_jobs = r13_admin
+        .read_compactions(None)
+        .await?
+        .ok_or("missing R13 compactions")?;
+    assert!(
+        !r13_manifest.compacted().is_empty()
+            && r13_jobs.recent_compactions().all(|j| !j.active()),
+        "R13 expects compacted run 0 with zero active jobs"
+    );
+    let mut r13_ids = crate::native::db::inherited::CompactedIds::new();
+    let mut list = raw.list(None);
+    while let Some(meta) = list.try_next().await? {
+        if let Some(rest) = meta
+            .location
+            .as_ref()
+            .strip_prefix(&format!("{MS147_PATH}/compacted/"))
+            && let Some(id_str) = rest.strip_suffix(".sst")
+        {
+            r13_ids.record_compacted(crate::native::db::inherited::parse_ulid_key(id_str)?)?;
+        }
+    }
+    let r13_disp =
+        crate::native::db::inherited::classify_inherited(&r13_manifest, &r13_jobs, &r13_ids)?;
+    assert_eq!(
+        r13_disp,
+        crate::native::db::inherited::InheritedDisposition::Idle
+    );
+
     Ok(json!({
         "status": "pass",
         "r2_cold_cut": 5,
         "r3_owner_wal_recovery": "pass",
         "r5_before_startup_gc_recovery": "pass",
         "r6_run_zero_replaced": r6_run_changed,
+        "r13_terminal_idle_cold_recovery": "pass",
         "l4_cut2_recovered_once": true,
         "l5_duplicate_cut2_noop_single_debit": true,
     }))
