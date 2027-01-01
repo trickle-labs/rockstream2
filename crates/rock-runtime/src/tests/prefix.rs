@@ -226,7 +226,13 @@ async fn projected_count_collision_preserves_the_readable_cut() {
         };
         for (sequence, changes) in (1..=4).zip(changes) {
             let upper = Epoch(sequence);
-            let token = publish_healthy(&mut runtime, offer(owner, sequence, changes)).await;
+            let AcceptResult::Accepted(token) = runtime
+                .accept(offer(owner, sequence, changes))
+                .await
+                .unwrap()
+            else {
+                panic!("valid {history:?} input was rejected at {upper:?}");
+            };
             let group = &runtime.views[&GROUP];
             let projected = &group.views[&COUPLED_BAD_VIEW].engine;
             if sequence == 2 {
@@ -267,6 +273,7 @@ async fn projected_count_collision_preserves_the_readable_cut() {
                     quarantine_digest(&EngineError::OutputLimit)
                 );
             }
+            runtime.wait_for_publication(token).await.unwrap();
             let result = runtime
                 .wait_for_view_publication(GROUP, COUPLED_GOOD_VIEW, token)
                 .await;
