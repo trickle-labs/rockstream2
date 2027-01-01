@@ -1,0 +1,212 @@
+{
+  "attempt_policy": "append-only attempt files; no retry or selective replacement",
+  "cache": {
+    "os_cache_state": "unknown",
+    "postgres_cache_state": "unknown unless directly observed",
+    "procedure": "fresh isolated fixture; no cache flush"
+  },
+  "cli": {
+    "build_provenance": {
+      "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)\nrelease: 1.100.1\ncommit-hash: 3acc79c0c841844675bc53a605922dbfc441e750\ncommit-date: 2026-11-05\nhost: aarch64-apple-darwin\nlibgit2: 1.9.6 (sys:0.21.0 vendored)\nlibcurl: 8.7.1 (sys:0.4.90+curl-8.21.0 system ssl:(SecureTransport) LibreSSL/3.3.6)\nssl: OpenSSL 3.6.3 9 Jun 2026\nos: Mac OS 27.2.1 [64-bit]",
+      "cargo_lock_sha256": "693bb213b02f48afdc8568806bf4379492190c5e0c6bb70d956c8ca17f32a8f3",
+      "command": "rustup run 1.100.1 cargo build --package rock-cli --locked --offline --features test-publication-gate",
+      "note": "reviewed build record is required; the binary digest alone does not attest its build inputs",
+      "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)\nbinary: rustc\ncommit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf\ncommit-date: 2026-11-25\nhost: aarch64-apple-darwin\nrelease: 1.100.1\nLLVM version: 23.1.5",
+      "rustup": "rustup 1.29.4 (2026-12-15)",
+      "toolchain_file_sha256": "509474c2e917ad89cf2ced34ba4ebc276d6a0e0eea7d4ad07a2d158901d24ba1"
+    },
+    "path": "/private/tmp/ms151-run-827154/target/debug/rockstream",
+    "reviewed_sha256": "74f6c66f1b025f94e6865647f941ad7d3b8d097b06d5af7351fe86da56d7dcb3",
+    "sha256": "74f6c66f1b025f94e6865647f941ad7d3b8d097b06d5af7351fe86da56d7dcb3"
+  },
+  "commit_clock": "host monotonic time when psql receives its post-COMMIT marker; post-ACK cut lookup delay is recorded separately",
+  "confirmation_order": [
+    [
+      "A",
+      "B"
+    ],
+    [
+      "B",
+      "A"
+    ],
+    [
+      "A",
+      "B"
+    ]
+  ],
+  "cost_rates": "symbolic only; no provider price or commercial claim",
+  "counterbalance_seed": "ms151-2026-01",
+  "docker_daemon": {
+    "identity": "5cfbcc23-d323-498f-a0bd-d841b48ff27a Docker Desktop 29.10.1",
+    "verified": true
+  },
+  "execution_scope": "three confirmation pairs only",
+  "fairness_control": {
+    "runs": 0
+  },
+  "fixture_custody": {
+    "docker_label": "rockstream.ms110.fixture",
+    "fixture_lock": "/private/tmp/ms110-single-runner.lock",
+    "output_directory": "/private/tmp/ms151-reduced-20270101-0310",
+    "output_mode": "0o700",
+    "owned_resource_ids": "recorded by each arm; cleanup and drain gates remain mandatory",
+    "owner_uid": 501
+  },
+  "historical_cadence": {
+    "applies_to": "historical experiment disposition only",
+    "offer_offset_ns": 0,
+    "version": "ms151-historical-exact-zero-v1"
+  },
+  "host": {
+    "clock": {
+      "adjustable": false,
+      "implementation": "mach_absolute_time()",
+      "monotonic": true,
+      "name": "monotonic",
+      "resolution_seconds": 4.166666666666667e-08
+    },
+    "cpu_count": 10,
+    "load_average": [
+      1.85205078125,
+      1.599609375,
+      1.68115234375
+    ],
+    "locale": "C.UTF-8",
+    "machine": "arm64",
+    "private_tmp_free_bytes": 113884119040,
+    "python": "3.9.6 (default, Oct 19 2026, 19:18:13) \n[Clang 21.0.0 (clang-2100.4.1.1)]",
+    "system": "macOS-27.2.1-arm64-arm-64bit",
+    "timezone": [
+      "CET",
+      "CEST"
+    ]
+  },
+  "host_resource_limits": {
+    "RLIMIT_AS": [
+      9223372036854775807,
+      9223372036854775807
+    ],
+    "RLIMIT_CPU": [
+      9223372036854775807,
+      9223372036854775807
+    ],
+    "RLIMIT_FSIZE": [
+      9223372036854775807,
+      9223372036854775807
+    ],
+    "RLIMIT_NOFILE": [
+      8192,
+      9223372036854775807
+    ]
+  },
+  "limits": {
+    "canonical_bytes": 65536,
+    "native_fixture_seconds": 300,
+    "orders": 32,
+    "postgres_file_bytes": 67108864,
+    "postgres_tree_bytes": 536870912,
+    "source_images": 1024
+  },
+  "measured_arms_including_pilot": 8,
+  "pilot": {
+    "cohort": "small",
+    "matched_pairs": 1,
+    "read_demand": 1
+  },
+  "positive_and_negative_controls": {
+    "positive_exact_cut": true,
+    "rejected": {
+      "partial": true,
+      "stale": true,
+      "wrong_cents": true
+    }
+  },
+  "postgres": {
+    "executables": {
+      "initdb": {
+        "path": "/opt/homebrew/Cellar/postgresql@18/18.7/bin/initdb",
+        "provenance": "resolved local executable; package provenance not independently established",
+        "sha256": "eecffa6baacd1ab5c4133662c8fa8299b4956f43c1cd2c88fbe3921f1a5d473e",
+        "version": "initdb (PostgreSQL) 18.7 (Homebrew)"
+      },
+      "pg_ctl": {
+        "path": "/opt/homebrew/Cellar/postgresql@18/18.7/bin/pg_ctl",
+        "provenance": "resolved local executable; package provenance not independently established",
+        "sha256": "b6cb9e907240b094be4b31fb2f1088246079507adcd5cc392442d71a4e9c84b0",
+        "version": "pg_ctl (PostgreSQL) 18.7 (Homebrew)"
+      },
+      "postgres": {
+        "path": "/opt/homebrew/Cellar/postgresql@18/18.7/bin/postgres",
+        "provenance": "resolved local executable; package provenance not independently established",
+        "sha256": "ce4ee5a2aa52bc5712b029912ecd4b42d92e8f4706450ec4bc8ff7614f881048",
+        "version": "postgres (PostgreSQL) 18.7 (Homebrew)"
+      },
+      "psql": {
+        "path": "/opt/homebrew/Cellar/postgresql@18/18.7/bin/psql",
+        "provenance": "resolved local executable; package provenance not independently established",
+        "sha256": "e9a0d6fdcbe01f711f50630277beb072b2a62ba9d27830020814c9ca75edac6f",
+        "version": "psql (PostgreSQL) 18.7 (Homebrew)"
+      }
+    },
+    "server_identity_settings_indexes_and_query_plans": "captured in each arm's setup fixture snapshot",
+    "server_version_num_expected": "180007",
+    "settings_sha256": "5c07ee5cf774cbd4a27ee152c00d361ae10d163b9804ddbdc5671640b7178086"
+  },
+  "primary_pairs": 3,
+  "process_attribution": "per-arm PostgreSQL process tree, exact-PID worker samples and owned Silo cgroup counters; RUSAGE_CHILDREN is cumulative supervisor-wide and not arm-specific",
+  "prospective_cadence": {
+    "approval": {
+      "approved_by": "Grove",
+      "decision_ref": "https://github.com/trickle-labs/rockstream2/issues/863#issuecomment-8257494163"
+    },
+    "bounds_approved": true,
+    "max_lateness_ns": 100000000,
+    "max_paired_offset_difference_ns": 50000000,
+    "offset_definition": "O_k = actual_offer_ns - T_k (signed nanoseconds)",
+    "target_definition": "T_k = seed_commit_ack_ns + k * 4000000000",
+    "target_retiming": false,
+    "version": "ms151-absolute-grid-v2"
+  },
+  "protocol": "ms151-small-one-read-2027-01-01",
+  "query_definitions": [
+    "SELECT c.region, COUNT(*), SUM(o.amount) FROM customers c JOIN orders o ON c.customer_id=o.customer_id GROUP BY c.region",
+    "SELECT c.region, COUNT(*) FROM customers c JOIN orders o ON c.customer_id=o.customer_id GROUP BY c.region",
+    "SELECT c.region, CAST(SUM(o.amount) AS numeric(4,2)) FROM customers c JOIN orders o ON c.customer_id=o.customer_id GROUP BY c.region",
+    "SELECT c.region, COUNT(*) FROM customers c JOIN orders o ON c.customer_id=o.customer_id WHERE o.amount > 0 GROUP BY c.region",
+    "SELECT c.region, SUM(o.amount) FROM customers c JOIN orders o ON c.customer_id=o.customer_id WHERE o.amount > 0 GROUP BY c.region"
+  ],
+  "query_plans": "retained in each PostgreSQL fixture snapshot; pilot gate requires matching A/B setup plans and expected index identities",
+  "read_demands": [
+    1
+  ],
+  "schedule": {
+    "final_idle_seconds": 5,
+    "first_display_deadline_seconds": 2,
+    "one_read_window_seconds": 3,
+    "reads_at_ack_seconds": [
+      0
+    ],
+    "transaction_offer_spacing_seconds": 4,
+    "transaction_offer_targets": "immutable absolute grid from seed commit ACK"
+  },
+  "silo_image": "pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329",
+  "slatedb_version": "0.18.1",
+  "source_cohorts": {
+    "small_images": 2
+  },
+  "source_revision": "2e90e5be78b61fbd02ac8856e67949b86ece506f",
+  "source_tree_sha256": "757663272d7b7d4cec0d9c1b57e12bdd0ae96dfafd4f39781b44d30accbf7dad",
+  "supervisor_process_identity": {
+    "path": "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python",
+    "start_time": [
+      1798775537,
+      372106
+    ]
+  },
+  "transactions": [
+    "UPDATE customers SET region='West' WHERE customer_id=1; INSERT INTO orders VALUES (102,1,20);",
+    "UPDATE orders SET amount=18.50 WHERE order_id=102;",
+    "DELETE FROM orders WHERE order_id=101;",
+    "INSERT INTO orders VALUES (103,1,5.00);"
+  ]
+}

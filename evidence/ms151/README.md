@@ -1,28 +1,16 @@
-# MS-151 evidence and pilot preparation handoff
+# MS-151 evidence and execution handoff
 
-## Reduced comparison
+## Reduced campaign — complete, formal acceptance pending
 
-The [scope decision](https://github.com/trickle-labs/rockstream2/issues/863#issuecomment-8268481623) and [conditional approval](https://github.com/trickle-labs/rockstream2/issues/863#issuecomment-8268610456) supersede earlier execution instructions. This handoff records no new live results. Check #863 for the current owner, allowance and remaining time before doing anything. There is one shared allowance across sessions and hosts. Never start another root to replace an attempt.
+The [scope decision](https://github.com/trickle-labs/rockstream2/issues/863#issuecomment-8268481623) and [conditional approval](https://github.com/trickle-labs/rockstream2/issues/863#issuecomment-8268610456) authorized one gated pilot followed only on pilot pass by three independently initialized confirmation pairs. On 2027-01-01, the pilot passed and exactly three pairs completed in AB, BA, AB order on the same reviewed build. All campaign allowances are now consumed. No retry, replacement, fairness control, calibration, warm-up or additional arm ran. MS-151 remains unaccepted until a maintainer records the formal decision in #863.
 
-1. Review the [specification and acceptance matrix](../../docs/planning/ms151.md#acceptance-matrix). Finish independent review and integration under [repository policy](../../DEVELOPMENT.md#3-risk-based-required-checks). Verify a quiet prepared Mac, clock resolution and monotonic timestamp readback, process visibility, PostgreSQL 18.7 executable identities, Docker daemon and pinned Silo identity. Obtain a fresh scoped inventory and independent custody review. Keep the old protected key directory untouched. Stop if safe isolation or cleanup cannot be established.
-2. From a clean integrated checkout use `rustup run 1.100.1 cargo build --package rock-cli --locked --offline --features test-publication-gate`. Independently verify source revision, `replacement.source_pin` digest, toolchain, build record, CLI digest and pre-run manifest. Record these, planned commands, applicable checks, owner and time remaining in #863 before running. Use the reviewed CLI SHA-256 as `CLI_SHA` and an unused absolute path outside the checkout as `ROOT_OUT`. Keep private traces local and redact published evidence.
-3. Run the pilot once. The harness creates the private root and stops after the pair.
+The exact candidate was PR #920 integration revision `2e90e5be78b61fbd02ac8856e67949b86ece506f`, source-tree SHA-256 `757663272d7b7d4cec0d9c1b57e12bdd0ae96dfafd4f39781b44d30accbf7dad`, CLI SHA-256 `74f6c66f1b025f94e6865647f941ad7d3b8d097b06d5af7351fe86da56d7dcb3`, and Cargo.lock SHA-256 `693bb213b02f48afdc8568806bf4379492190c5e0c6bb70d956c8ca17f32a8f3`. It pins SlateDB 0.18.1 and implements `ms151-absolute-grid-v2`. Current main `3bf276ad345857bc838290836bcf734e7a4167c6` uses 0.19.0 and was not used. Results are not pooled across revisions.
 
-```sh
-python3 -B scripts/native_ms151_compare.py target/debug/rockstream \
-  --expected-cli-sha256 "${CLI_SHA:?}" --output "${ROOT_OUT:?}" --pilot-only
-```
+The detailed [campaign report](campaign-2027-01-01/REPORT.md) records the outcome, paired timing and resource observations, limitations, review and CI state. The [pilot bundle](campaign-2027-01-01/pilot/) and [confirmation bundle](campaign-2027-01-01/confirmation/) preserve their exact manifests, campaign records and all eight raw arm traces. The confirmation campaign binds to pilot `campaign.json` SHA-256 `47324c09ab603f0852a50876584b0f284ddfaf0da5ef031998cc2fc67c745d9f`. The trace format includes three expected legacy plain-text records in B logs; retain these with the JSON events and do not normalize them. Stderr was recorded only as bounded classification and byte-count evidence, not raw text.
 
-4. Require `pilot_only_passed`, verify both logs, exact results, cadence, deadlines, process and resource attribution, successful drain, slot removal and fresh cleanup reconciliation. Record the SHA-256 of the verified root `campaign.json` as `PILOT_SHA` in #863. A digest alone cannot establish custody or accuracy. Check remaining time and all host gates again. No additional maintainer reply is needed.
-5. Only after all checks pass, use the same checkout, binary and root. The command exclusively creates `confirmation/`, checks the saved pilot and both log hashes, and runs AB, BA, AB with the full gate on each pair. There is no default full campaign.
+Fresh read-only reconciliation after the pilot and confirmations found zero containers and networks under `rockstream.ms110.fixture`, with the shared lock released. The retained key directory `/private/tmp/ms140-key-05r5koc1` remains protected and unresolved; it was not accessed or changed. Historical unexplained timeout and Arm B initialization failure remain unchanged and are not explained by the successful 2027 runs. MS-152 remains conditional on formal acceptance, decision-grade evidence and separate commission; MS-200 remains paused.
 
-```sh
-python3 -B scripts/native_ms151_compare.py target/debug/rockstream \
-  --expected-cli-sha256 "${CLI_SHA:?}" --output "${ROOT_OUT:?}" \
-  --confirm-pilot-sha256 "${PILOT_SHA:?}"
-```
-
-Stop at the first failed or uncertain gate. No retries, alternate paths, additional arms or budget resets. Preserve the original failure and reconcile only proven new resources. Report every attempt, paired differences for the three confirmation pairs only, medians, ranges, missing data, unmatched service boundaries and actual consumption with hypothetical rates only. Obtain independent review and complete required CI reconciliation before requesting formal acceptance in #863. If evidence falls short, report blocked or inconclusive within the same two active working days. MS-152 remains conditional and MS-200 paused.
+The commands below are historical records of this consumed authorization. Do not run them again or create another evidence root under this allowance.
 
 ## Historical offline correction checkpoint (2026-12-31)
 
