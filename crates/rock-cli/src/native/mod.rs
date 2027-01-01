@@ -16,6 +16,7 @@ mod recovery_tail;
 mod retry_notifications;
 mod state;
 mod subscription;
+mod supervision;
 mod view;
 
 use subscription::delivery_key;
@@ -176,7 +177,10 @@ fn construct_after_seed<T>(
 
 #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
 fn hit(site: &str) -> Result<()> {
-    if env::var("ROCKSTREAM_NATIVE_FAULT").as_deref() == Ok(site) {
+    let fault = env::var("ROCKSTREAM_NATIVE_FAULT").unwrap_or_default();
+    if fault == site
+        || (site == "after" && matches!(fault.as_str(), "handoff-after" | "ms148-source-crash"))
+    {
         eprintln!("HIT {site}");
         thread::sleep(Duration::from_secs(20));
         return Err("test gate timed out".into());
@@ -314,6 +318,52 @@ fn measured_read(
     };
     counters.read(visits, copied)?;
     Ok(value)
+}
+
+// The line reader also needs space for the final newline.
+fn overlap_reply_size(bytes: usize, value: &Value) -> Outcome<Option<usize>> {
+    let size = serde_json::to_vec(value)?.len();
+    Ok(bytes.checked_add(size).filter(|&total| total < 65536))
+}
+
+// MS-106 only. Run the same logical reads and charge the same copies as
+// the eight-command client. Never end a pin owned by an earlier request.
+fn overlap_snapshot(
+    reader: &mut Pin,
+    state: &State,
+    count: u8,
+    counters: &mut counters::Counters,
+) -> Outcome<Value> {
+    let begin = measured_read(reader, state, "begin", counters)?;
+    if begin.get("ok") != Some(&Value::Bool(true)) {
+        return Ok(begin);
+    }
+    let mut values = Vec::with_capacity(6);
+    let mut bytes = 7usize; // two brackets and five commas
+    let commands = ["sales", "r2", "r3", "r4", "r5", "orders"];
+    for (i, name) in commands.into_iter().enumerate() {
+        let cmd = if i < usize::from(count) || i == 5 {
+            name
+        } else {
+            "sales"
+        };
+        let value = measured_read(reader, state, cmd, counters)?;
+        if value.get("error").is_some() {
+            measured_read(reader, state, "end", counters)?;
+            return Ok(value);
+        }
+        let Some(total) = overlap_reply_size(bytes, &value)? else {
+            measured_read(reader, state, "end", counters)?;
+            return Ok(json!({"error":"snapshot capacity"}));
+        };
+        bytes = total;
+        values.push(value);
+    }
+    let end = measured_read(reader, state, "end", counters)?;
+    if end.get("ok") != Some(&Value::Bool(true)) {
+        return Ok(end);
+    }
+    Ok(Value::Array(values))
 }
 
 fn inspection_result(
@@ -546,9 +596,11 @@ pub(super) fn run() -> Outcome<()> {
         ))
 }
 
+const STAGE_TIMEOUT: Duration = Duration::from_secs(12);
+
 async fn bounded<T>(stage: &'static str, op: impl Future<Output = Outcome<T>>) -> Outcome<T> {
     // Any timeout is terminal. Never infer that a canceled PUT failed.
-    tokio::time::timeout(Duration::from_secs(12), op)
+    tokio::time::timeout(STAGE_TIMEOUT, op)
         .await
         .map_err(|_| format!("{stage} deadline"))?
 }
@@ -590,7 +642,10 @@ async fn start(
     if keyed && (overlap != Some(5) || replacement.is_some()) {
         return Err("invalid keyed profile".into());
     }
-    let startup_work_budget = if format == NativeFormat::Ms147 && !fresh {
+    let recovering_ms147 = format == NativeFormat::Ms147 && !fresh;
+    let mut supervisor = supervision::Supervisor::explicit(port, bucket, query);
+    let launch = supervisor.dispatch()?;
+    let startup_work_budget = if recovering_ms147 {
         MS147_RECOVERY_WORK
     } else {
         aggregate_limits(format).work
@@ -628,11 +683,7 @@ async fn start(
         }
     }
     if drain {
-        bounded(
-            "drain",
-            db::drain(port, bucket, &mut engine, overlap, query),
-        )
-        .await?;
+        bounded("drain", db::drain(launch, &mut engine, overlap)).await?;
         writeln!(io::stdout(), "{}", json!({"drained":true}))?;
         return Ok(());
     }
@@ -644,11 +695,9 @@ async fn start(
     let authority = bounded(
         "Authority::open",
         Authority::open(
-            port,
-            bucket,
+            launch,
             fresh,
-            overlap.is_some(),
-            query,
+            overlap,
             initial_engine_work,
             &mut engine.counters,
         ),
@@ -761,10 +810,12 @@ async fn start(
     }
     if online {
         state.record_activation_work(engine.counters.work_spent())?;
-        engine.counters.finish_activation();
-        engine
-            .counters
-            .set_work_budget(aggregate_limits(format).work);
+        if !recovering_ms147 {
+            engine.counters.finish_activation();
+            engine
+                .counters
+                .set_work_budget(aggregate_limits(format).work);
+        }
     }
     let seed_rows = state.batch_rows();
     let seed_wal_rows = state.wal_rows();
@@ -823,7 +874,9 @@ async fn start(
         state = next;
         source = Some(fresh);
     }
-    engine.counters.finish_activation();
+    if !recovering_ms147 {
+        engine.counters.finish_activation();
+    }
     if Instant::now() >= deadline {
         return Err("activation deadline".into());
     }
@@ -887,14 +940,43 @@ fn inspect(
     Ok(result)
 }
 
-fn snapshot_gate() -> Result<()> {
+#[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+fn step_source_enabled() -> bool {
+    matches!(
+        env::var("ROCKSTREAM_NATIVE_FAULT").as_deref(),
+        Ok("ms148-source-handoff" | "ms148-source-step" | "ms148-source-crash")
+    )
+}
+
+fn snapshot_gate(phase: cdc::SnapshotPhase) -> Result<()> {
     #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
-    if env::var("ROCKSTREAM_NATIVE_FAULT").as_deref() == Ok("snapshot") {
-        eprintln!("HIT snapshot");
-        if command(&mut io::stdin().lock())? != "continue" {
-            return Err("snapshot gate".into());
+    {
+        use cdc::SnapshotPhase;
+
+        let fault = env::var("ROCKSTREAM_NATIVE_FAULT").unwrap_or_default();
+        let handoff = matches!(
+            fault.as_str(),
+            "handoff"
+                | "handoff-after"
+                | "handoff-lostreply"
+                | "ms148-source-handoff"
+                | "ms148-source-crash"
+        );
+        let site = match phase {
+            SnapshotPhase::CustomerScanComplete if fault == "snapshot" => Some("snapshot"),
+            SnapshotPhase::SnapshotComplete if handoff => Some("handoff-after-final-scan"),
+            SnapshotPhase::StreamStarted if handoff => Some("handoff-after-stream-start"),
+            _ => None,
+        };
+        if let Some(site) = site {
+            eprintln!("HIT {site}");
+            if command(&mut io::stdin().lock())? != "continue" {
+                return Err("snapshot gate".into());
+            }
         }
     }
+    #[cfg(not(all(debug_assertions, feature = "test-publication-gate")))]
+    let _ = phase;
     Ok(())
 }
 
@@ -921,6 +1003,40 @@ fn ready_write(fd: impl std::os::fd::AsFd, bytes: &[u8], deadline: Instant) -> O
     result
 }
 
+// A pending build skipped ordinary admission. Expiry can spend its last WAL before feedback or READY.
+async fn expire_before_ready(authority: &Authority, state: &mut State) -> Outcome<()> {
+    let pending = state.ms147() && state.pending();
+    online::expire(authority, state).await?;
+    if pending && !state.pending() {
+        authority.check_ms147_sequence(recovery_tail::ms147_data_rows())?;
+        bounded("post-expiry WAL admission", authority.admit()).await?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct Profile<'a>(Option<&'a std::os::unix::net::UnixDatagram>);
+
+impl Profile<'_> {
+    fn now(self) -> i128 {
+        if self.0.is_none() {
+            return 0;
+        }
+        let ts = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+        i128::from(ts.tv_sec) * 1_000_000_000 + i128::from(ts.tv_nsec)
+    }
+
+    fn finish(self, stage: &'static str, start: i128) -> Outcome<()> {
+        if let Some(socket) = self.0 {
+            let message = format!("MS106_SPAN {stage} {start} {}", self.now());
+            if socket.send(message.as_bytes())? != message.len() {
+                return Err("incomplete MS106 span".into());
+            }
+        }
+        Ok(())
+    }
+}
+
 async fn serve(
     authority: &Authority,
     mut source: Option<Source>,
@@ -943,22 +1059,30 @@ async fn serve(
             Some(socket)
         }
     };
+    let diagnostic = trace.is_some() && !authority.ms110() && !state.online() && _overlap.is_some();
+    let profile = if diagnostic && env::var("ROCKSTREAM_NATIVE_PROFILE").as_deref() == Ok("1") {
+        Profile(trace.as_ref())
+    } else {
+        Profile(None)
+    };
     let mut reader = Pin::None;
-    let mut turns = subscription::Turns::default();
     let mut waiting = None;
     online::expire(authority, state).await?;
     let mut lag = source.as_mut().map_or(Ok(0), Source::retention)?;
     let mut maintenance = db::Maintenance::default();
     let mut monitored = Instant::now();
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    let mut polls = [0_u64; 3];
     authority.check()?;
     if authority.ms110() {
         // Do not acknowledge a source cut or emit READY unless the next
         // ordinary WAL batch can retain its full recovery reserve.
         if !state.pending() {
+            authority.check_ms147_sequence(recovery_tail::ms147_data_rows())?;
             bounded("initial WAL admission", authority.admit()).await?;
         }
     }
-    online::expire(authority, state).await?;
+    expire_before_ready(authority, state).await?;
     state.check_delivery_time()?;
     if let Some(source) = &mut source {
         source.ack(state.cut, Some(deadline))?;
@@ -985,9 +1109,15 @@ async fn serve(
     authority.check()?;
     let (requests, inbox) = mpsc::sync_channel(1);
     let (outbox, replies) = mpsc::sync_channel(1);
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    // Fresh resets before owner commit. Recovery continues charging through readiness.
+    let activation_charged = state
+        .activation_charge()
+        .unwrap_or_default()
+        .max(engine.counters.work_spent());
     // Slow clients cannot hold the writer or an expired snapshot.
     if authority.ms110() {
-        online::expire(authority, state).await?;
+        expire_before_ready(authority, state).await?;
         let ready = if state.direct_mode() {
             json!({
                 "ready":state.cut,
@@ -1001,6 +1131,12 @@ async fn serve(
             json!({"ready":state.cut})
         };
         ready_write(io::stdout(), format!("{ready}\n").as_bytes(), deadline)?;
+        // Inspection and drain exit on their recovery budget. Only a ready
+        // writer can start separately funded service turns.
+        if state.ms147() {
+            engine.counters.finish_activation();
+            engine.counters.set_work_budget(MS147_AGGREGATE_LIMITS.work);
+        }
         thread::spawn(move || {
             let mut input = io::stdin().lock();
             let mut output = io::stdout().lock();
@@ -1051,15 +1187,48 @@ async fn serve(
         outbox.try_send(json!({"ready":state.cut}))?;
     }
 
+    let mut turns = subscription::Turns::on_ready(state);
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    let step_source = state.ms147() && step_source_enabled();
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    let mut observed_cut = None;
     loop {
+        // Hold each confirmed cut until the fixture checks feedback, before decoding the next.
+        #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+        if step_source && observed_cut != Some(state.cut) {
+            eprintln!("HIT ms148-source-cut {}", state.cut.0);
+            if inbox.recv_timeout(Duration::from_secs(3))? != "continue" {
+                return Err("source checkpoint".into());
+            }
+            outbox.try_send(inspect(
+                authority,
+                state,
+                "orders stale",
+                _overlap,
+                &mut engine.counters,
+            )?)?;
+            observed_cut = Some(state.cut);
+        }
         authority.check()?;
         // Do not spend a lag-three subscriber's response window in maintenance.
+        #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+        if state.ms147() && monitored.elapsed() >= Duration::from_secs(1) {
+            let index = if turns.responding(Instant::now()) {
+                2
+            } else {
+                usize::from(state.pending())
+            };
+            polls[index] = polls[index].checked_add(1).ok_or("poll counter")?;
+        }
         if monitored.elapsed() >= Duration::from_secs(1) && !turns.responding(Instant::now()) {
             if let Some(source) = &mut source {
+                let started = profile.now();
                 lag = source.retention()?;
+                profile.finish("retention", started)?;
             }
             if !state.pending() {
-                bounded("maintenance", authority.monitor(&mut maintenance)).await?;
+                let monitor = authority.monitor_traced(&mut maintenance, profile);
+                bounded("maintenance", monitor).await?;
             }
             monitored = Instant::now();
         }
@@ -1068,6 +1237,9 @@ async fn serve(
             online::tick(authority, state).await?;
         }
         turns.settle(authority, state).await?;
+        // If grace expires between an empty poll and the input gate, poll
+        // again before advancing over an Ack queued during that interval.
+        let polled_at = Instant::now();
         match inbox.try_recv() {
             Ok(cmd)
                 if state.delivering()
@@ -1102,7 +1274,9 @@ async fn serve(
                     && let Some(control) = state::lifecycle::Control::parse(cmd) =>
             {
                 use state::lifecycle::Control;
-                if turns.responding(Instant::now()) && control.needs_idle_delivery() {
+                if turns.protecting_retirement(state, Instant::now())
+                    && control.needs_idle_delivery()
+                {
                     outbox.try_send(json!({"error":"acknowledgement grace"}))?;
                 } else {
                     if matches!(control, Control::Build(..) | Control::Activate(..))
@@ -1121,24 +1295,69 @@ async fn serve(
             }
             Ok(cmd) if cmd == "quit" => return Ok(()),
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+            Ok(cmd) if cmd == "lineage" && state.ms147() => {
+                outbox.try_send(state.lineage())?;
+            }
+            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+            Ok(cmd) if cmd == "ledger" && state.ms147() => {
+                let mut reply = inspection_result(state, "orders", _overlap, &mut engine.counters)?;
+                reply["view"] = state.read("view");
+                reply["ledger"] = authority.ms148_telemetry(state)?;
+                reply["polls"] = json!({
+                    "due": polls[0], "pending": polls[1], "grace": polls[2],
+                });
+                reply["work"] = json!({
+                    "activation_charged": activation_charged,
+                    "charged": engine.counters.work_spent(),
+                    "last_sales": engine.sales.last_work(),
+                    "last_filtered": engine.filtered.as_ref().map(|v| v.last_work()),
+                });
+                // Read-only projection. Never acquire a physical grant for a diagnostic.
+                let admission = match authority.admit_ms147_ordinary_data() {
+                    Ok(true) => "available",
+                    Ok(false) => "version reserve",
+                    Err(e) if e.to_string() == "MS-147 sequence identifier reserve" => {
+                        "sequence reserve"
+                    }
+                    Err(e) => return Err(e),
+                };
+                reply["data_admission"] = json!(admission);
+                reply["build_admission"] = json!(authority.admit_ms147_build(state.source_rows())?);
+                let (serialized, puts, commits) = authority.control_stats();
+                reply["access"]["control_serialized_bytes"] = json!(serialized);
+                reply["access"]["control_put_bytes"] = json!(puts);
+                reply["access"]["control_commits"] = json!(commits);
+                reply["queued"] = json!(source.as_ref().map_or(0, Source::queued));
+                reply["peak_queued"] = json!(source.as_ref().map_or(0, |s| s.peak_queued));
+                reply["source_restart_lag"] = json!(lag);
+                outbox.try_send(reply)?;
+            }
+            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
             Ok(cmd) if cmd == "references" && authority.ms110() => {
                 outbox.try_send(bounded("references", authority.references()).await?)?;
             }
             Ok(cmd) if matches!(cmd.as_str(), "stats" | "collect" | "maintain") => {
                 if cmd == "maintain" {
+                    let started = profile.now();
                     bounded("authority.flush", authority.flush()).await?;
+                    profile.finish("admin_flush", started)?;
                 }
                 if cmd != "stats" {
                     if state.online() {
                         bounded("maintenance", authority.monitor(&mut maintenance)).await?;
                     } else {
+                        let started = profile.now();
                         bounded("authority.collect", authority.collect()).await?;
+                        profile.finish("admin_collection", started)?;
                     }
                 }
                 let started = Instant::now();
+                let sampling = profile.now();
                 let mut reply = bounded("authority.stats", authority.stats(state)).await?;
+                profile.finish("stats", sampling)?;
                 if state.delivering() {
                     turns.exclude_blocking_turn(started, Instant::now())?;
+                    subscription::sample_grants(authority, state);
                     state.delivery_stats(&mut reply, subscription::now()?)?;
                 }
                 reply["queued"] = json!(source.as_ref().map_or(0, Source::queued));
@@ -1156,19 +1375,27 @@ async fn serve(
                 }
                 outbox.try_send(reply)?;
             }
-            Ok(cmd) => outbox.try_send(measured_read(
-                &mut reader,
-                state,
-                &cmd,
-                &mut engine.counters,
-            )?)?,
+            Ok(cmd) => {
+                let started = profile.now();
+                let reply = if diagnostic && cmd == "snapshot" {
+                    let count = _overlap.ok_or("missing overlap count")?;
+                    overlap_snapshot(&mut reader, state, count, &mut engine.counters)?
+                } else {
+                    measured_read(&mut reader, state, &cmd, &mut engine.counters)?
+                };
+                profile.finish("read", started)?;
+                outbox.try_send(reply)?;
+            }
             Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
             Err(mpsc::TryRecvError::Empty) => {}
         }
         // Polling may synchronously recheck the source catalog.
-        if turns.responding(Instant::now())
-            && !turns.input_allowed(state, Instant::now(), subscription::now()?)?
-        {
+        let gate = if state.ms147() {
+            polled_at
+        } else {
+            Instant::now()
+        };
+        if turns.responding(gate) && !turns.input_allowed(state, gate, subscription::now()?)? {
             thread::sleep(Duration::from_millis(2));
             continue;
         }
@@ -1197,7 +1424,7 @@ async fn serve(
             }
 
             if state.pending() {
-                let pending_ok = bounded("extend build", authority.admit_pending()).await?
+                let pending_ok = bounded("extend build", authority.admit_pending(state)).await?
                     && authority.admit_ms147_pending_extension(
                         state.pending_tail_len().unwrap_or(0),
                         state.pending_snapshot_count().unwrap_or(0),
@@ -1220,7 +1447,9 @@ async fn serve(
                 if state.delivering() {
                     bounded("source admission", subscription::barrier(authority)).await?;
                 } else {
+                    let started = profile.now();
                     bounded("authority.admit", authority.admit()).await?;
+                    profile.finish("admission", started)?;
                 }
             }
             let prior = state.cut;
@@ -1242,11 +1471,13 @@ async fn serve(
             // No selection or feedback between private evaluation and durable commit.
             let batch_rows = state.batch_rows();
             let wal_rows = state.wal_rows();
+            let publishing = profile.now();
             bounded(
                 "authority.commit",
                 authority.commit_with_wal_rows(batch, BatchKind::Data, batch_rows, wal_rows),
             )
             .await?;
+            profile.finish("commit", publishing)?;
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
             hit("after")?;
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
@@ -1261,7 +1492,9 @@ async fn serve(
                 && state.sequence.0.is_multiple_of(16)
                 && !hold_checkpoints
             {
+                let started = profile.now();
                 bounded("authority.flush", authority.flush()).await?;
+                profile.finish("flush", started)?;
             }
             if prior != state.cut {
                 reader.after_publication(state, r3_failed);

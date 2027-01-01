@@ -1,9 +1,16 @@
-//! Carry the accounting across invocations. Only the object store supplies state.
+//! Compare independently funded invocations with the historical cumulative debit.
 use super::*;
-use crate::native::{db, recovery_dispatch::MEMORY};
+use crate::native::{
+    db,
+    recovery_dispatch::MEMORY,
+    supervision::{Settlement, Step, Supervisor},
+};
 use futures_util::TryStreamExt;
 use object_store::{ObjectStore, ObjectStoreExt};
 use slatedb::{VersionedManifest, admin::Admin};
+
+#[path = "seven.rs"]
+mod seven;
 
 const FORMAT: NativeFormat = NativeFormat::Ms147;
 const QUERY: Option<ApplicationQuery> = Some(ApplicationQuery::Semi);
@@ -22,11 +29,14 @@ fn cold(counters: Counters) -> Outcome<Engine<'static>> {
 
 async fn open(engine: &mut Engine<'_>, fresh: bool) -> Outcome<Authority> {
     Authority::open(
-        0,
-        "test",
+        Supervisor::explicit(
+            0,
+            "test",
+            crate::native::application_query(&engine.schemas)?,
+        )
+        .dispatch()?,
         fresh,
-        true,
-        crate::native::application_query(&engine.schemas)?,
+        Some(5),
         Some(engine.init_work()?),
         &mut engine.counters,
     )
@@ -34,6 +44,13 @@ async fn open(engine: &mut Engine<'_>, fresh: bool) -> Outcome<Authority> {
 }
 
 pub(super) async fn reconcile() -> Outcome<()> {
+    for n in [889, 888, 1024] {
+        let store = Arc::new(InMemory::new());
+        MEMORY
+            .scope(store.clone(), low_build_cycles(store, n))
+            .await?;
+    }
+    inherited_worker().await?;
     for (pending, overlap) in [(false, false), (false, true), (true, false)] {
         let store = Arc::new(InMemory::new());
         MEMORY
@@ -46,7 +63,9 @@ pub(super) async fn reconcile() -> Outcome<()> {
         .await?;
     for end in [LowEnd::Complete, LowEnd::Interrupted, LowEnd::Short] {
         let store = Arc::new(InMemory::new());
-        MEMORY.scope(store.clone(), low_retry(store, end)).await?;
+        MEMORY
+            .scope(store.clone(), Box::pin(low_retry(store, end)))
+            .await?;
     }
     Ok(())
 }
@@ -62,8 +81,15 @@ async fn low_retry(store: Arc<InMemory>, end: LowEnd) -> Outcome<()> {
     let entry = || cold(Counters::with_work_budget(MS147_RECOVERY_WORK));
     seed(false).await?;
     db::interrupt_ms148_open(&mut entry()?).await?;
-    db::drain(0, "test", &mut entry()?, Some(5), QUERY).await?;
+    db::drain(
+        Supervisor::explicit(0, "test", QUERY).dispatch()?,
+        &mut entry()?,
+        Some(5),
+    )
+    .await?;
     let admin = Admin::builder(MS147_PATH.to_owned(), store.clone()).build();
+    let mut supervisor =
+        Supervisor::authorize(0, "test", ApplicationQuery::Semi, Step::Open, 4_000_000_000)?;
     let mut exact = 0;
     for k in 0..=3 {
         let manifest = admin.read_manifest(None).await?.unwrap();
@@ -80,9 +106,13 @@ async fn low_retry(store: Arc<InMemory>, end: LowEnd) -> Outcome<()> {
             for drain in [false, true] {
                 let mut attempt = entry()?;
                 let error = if drain {
-                    db::drain(0, "test", &mut attempt, Some(5), QUERY)
-                        .await
-                        .unwrap_err()
+                    db::drain(
+                        Supervisor::explicit(0, "test", QUERY).dispatch()?,
+                        &mut attempt,
+                        Some(5),
+                    )
+                    .await
+                    .unwrap_err()
                 } else {
                     open(&mut attempt, false)
                         .await
@@ -107,33 +137,87 @@ async fn low_retry(store: Arc<InMemory>, end: LowEnd) -> Outcome<()> {
             return Ok(());
         }
         // Additional empty fences change neither the selected tables nor the
-        // fetched bytes. Inject only the last construction allowance.
+        // fetched bytes. Challenge both restore and command allowances.
         let short = k == 2 && matches!(end, LowEnd::Short);
-        let mut engine = if short {
-            cold(Counters::with_work_budget(exact - 1))?
+        if short {
+            let before = store.list(None).try_collect::<Vec<_>>().await?;
+            for limit in [exact - 1, MS147_RECOVERY_WORK - 1] {
+                let mut underfunded = cold(Counters::with_work_budget(limit))?;
+                let error = open(&mut underfunded, false)
+                    .await
+                    .err()
+                    .ok_or("underfunded Low open spent the last fence")?;
+                assert_eq!(error.to_string(), "MS-147 recovery allocation");
+                assert_eq!(store.list(None).try_collect::<Vec<_>>().await?, before);
+            }
+        }
+        if k > 0 {
+            // The interrupted worker has closed and the fresh inventory still selects Low stock.
+            supervisor.settle(Settlement::VerifiedRetry(Step::Open));
+        }
+        let mut explicit;
+        let launch = if k < 2 {
+            supervisor.dispatch()?
         } else {
-            entry()?
+            assert!(supervisor.dispatch().is_err());
+            // Even independent automatic funding cannot consume the last legal opportunity.
+            let before = store.list(None).try_collect::<Vec<_>>().await?;
+            let mut replacement = Supervisor::authorize(
+                0,
+                "test",
+                ApplicationQuery::Semi,
+                Step::Open,
+                4_000_000_000,
+            )?;
+            let grant = replacement.dispatch()?;
+            let mut probe = entry()?;
+            let error = Authority::open(
+                grant,
+                false,
+                Some(5),
+                Some(probe.init_work()?),
+                &mut probe.counters,
+            )
+            .await
+            .err()
+            .ok_or("automatic final attempt")?;
+            assert_eq!(error.to_string(), "explicit recovery required");
+            assert_eq!(store.list(None).try_collect::<Vec<_>>().await?, before);
+            replacement.settle(Settlement::Stop);
+            assert!(replacement.dispatch().is_err());
+            explicit = Supervisor::explicit(0, "test", QUERY);
+            explicit.dispatch()?
         };
-        let a = open(&mut engine, false).await?;
+        let mut engine = entry()?;
+        let a = Authority::open(
+            launch,
+            false,
+            Some(5),
+            Some(engine.init_work()?),
+            &mut engine.counters,
+        )
+        .await?;
         assert_eq!(a.epoch, 4 + k);
         let before_restore = engine.counters.work_spent();
-        let restored = State::restore_overlap_ms146(&a.db, &mut engine, 5, FORMAT).await;
         if short {
-            let err = restored.err().ok_or("unexpected short restore")?;
-            assert_eq!(err.to_string(), "restoring filtered");
-            eprintln!("Low short limit={} error={err}", exact - 1);
-            let mut replay = cold(Counters::with_work_budget(exact))?;
-            replay
-                .counters
-                .charge_work(before_restore - replay.counters.work_spent())?;
-            let s = State::restore_overlap_ms146(&a.db, &mut replay, 5, FORMAT).await?;
-            sales(&s, 2);
-            assert_eq!(replay.counters.work_limit(), 0);
-            a.db.close_with_options(slatedb::config::CloseOptions { flush_type: None })
-                .await?;
-            continue;
+            // Exercise the old restore-only boundary against this funded snapshot.
+            for limit in [exact - 1, exact] {
+                let mut replay = cold(Counters::with_work_budget(limit))?;
+                replay
+                    .counters
+                    .charge_work(before_restore - replay.counters.work_spent())?;
+                let restored = State::restore_overlap_ms146(&a.db, &mut replay, 5, FORMAT).await;
+                if limit < exact {
+                    let err = restored.err().ok_or("unexpected short restore")?;
+                    assert_eq!(err.to_string(), "restoring filtered");
+                    eprintln!("Low short limit={limit} error={err}");
+                } else {
+                    sales(&restored?, 2);
+                    assert_eq!(replay.counters.work_limit(), 0);
+                }
+            }
         }
-        let mut s = restored?;
+        let mut s = State::restore_overlap_ms146(&a.db, &mut engine, 5, FORMAT).await?;
         sales(&s, 2);
         assert_eq!(s.cut, SourceEnd(1));
         let work = engine.counters.work_spent();
@@ -143,17 +227,56 @@ async fn low_retry(store: Arc<InMemory>, end: LowEnd) -> Outcome<()> {
             exact = work;
         }
         assert_eq!(work, exact);
-        if k == 2 && matches!(end, LowEnd::Complete) {
+        if k == 2 && !matches!(end, LowEnd::Interrupted) {
             activate(&a, &mut s, &mut engine, work).await?;
             assert!(a.admit_ms147_ordinary_data()?);
             subscription::barrier(&a).await?;
             change(&a, &mut s, &mut engine, 2, 3).await?;
+            // Seven Low rounds less two failed fences, the current fence and owner.
+            updates(&a, &mut s, &mut engine, 2..=17).await?;
+            assert_eq!(a.ms148_ledger().remaining(), 7050);
+            assert_eq!(a.db.snapshot()?.seq(), 20);
+            finish(a, store.clone()).await?;
+            drop((s, engine));
+            let mut engine = entry()?;
+            let a = open(&mut engine, false).await?;
+            assert_eq!(a.epoch, 7);
+            let mut s = State::restore_overlap_ms146(&a.db, &mut engine, 5, FORMAT).await?;
+            sales(&s, 19);
+            assert_eq!(s.cut, SourceEnd(18));
+            let work = engine.counters.work_spent();
+            assert!(work + RETRY <= MS147_RECOVERY_WORK);
+            activate(&a, &mut s, &mut engine, work).await?;
+            // Fresh authorization at Low/392 buys six rounds less the fence and owner.
+            updates(&a, &mut s, &mut engine, 18..=33).await?;
+            assert_eq!(s.cut, SourceEnd(34));
             return finish(a, store).await;
         }
         a.db.close_with_options(slatedb::config::CloseOptions { flush_type: None })
             .await?;
     }
     unreachable!()
+}
+
+async fn updates(
+    a: &Authority,
+    s: &mut State,
+    engine: &mut Engine<'_>,
+    range: std::ops::RangeInclusive<i64>,
+) -> Outcome<()> {
+    for n in range {
+        assert!(a.admit_ms147_ordinary_data()?);
+        subscription::barrier(a).await?;
+        change(a, s, engine, n + 1, n + 2).await?;
+    }
+    let seq = a.db.snapshot()?.seq();
+    let versions = a.ms148_ledger().remaining();
+    assert!(a.admit_ms147_ordinary_data()?);
+    // The next WAL now comes from headroom above the protected successor.
+    subscription::barrier(a).await?;
+    assert_eq!(a.db.snapshot()?.seq(), seq);
+    assert_eq!(a.ms148_ledger().remaining(), versions);
+    a.check()
 }
 
 async fn fresh(
@@ -170,7 +293,7 @@ async fn fresh(
         crate::native::application_query(&engine.schemas)?,
         Some(query)
     );
-    let a = open(&mut engine, true).await?;
+    let a = bounded("Authority::open", open(&mut engine, true)).await?;
     let mut s = State::new_overlap(SOURCE.into(), 5);
     s.init_application(query);
     s.init_delivery("test")?;
@@ -179,11 +302,14 @@ async fn fresh(
     let batch = s.apply(&mut engine, &seed)?;
     s.record_activation_work(engine.counters.work_spent())?;
     engine.counters.finish_activation();
-    a.commit_with_wal_rows(batch, BatchKind::Owner, s.batch_rows(), s.wal_rows())
-        .await?;
-    a.activate().await?;
+    bounded(
+        "authority.commit",
+        a.commit_with_wal_rows(batch, BatchKind::Owner, s.batch_rows(), s.wal_rows()),
+    )
+    .await?;
+    bounded("authority.activate", a.activate()).await?;
     s.set_owner_sequence(a.db.snapshot()?.seq());
-    a.startup_collect().await?;
+    bounded("startup collection", a.startup_collect()).await?;
     Ok((a, s, engine))
 }
 
@@ -195,7 +321,7 @@ async fn seed(pending: bool) -> Outcome<()> {
             command(&a, &mut s, Control::Build(1, 0, SourceEnd(1))).await?["status"],
             "pending"
         );
-        assert!(a.admit_pending().await? && a.admit_ms147_pending_extension(0, 1024)?);
+        assert!(a.admit_pending(&s).await? && a.admit_ms147_pending_extension(0, 1024)?);
         change(&a, &mut s, &mut engine, 2, 9).await?;
     }
     a.db.close_with_options(slatedb::config::CloseOptions {
@@ -209,8 +335,9 @@ async fn seed(pending: bool) -> Outcome<()> {
 async fn interrupted_twice(store: Arc<InMemory>) -> Outcome<()> {
     seed(false).await?;
     let mut shared = Counters::with_work_budget(MS147_RECOVERY_WORK);
+    shared.begin_work();
     for epoch in 2..=3 {
-        let mut engine = cold(shared)?;
+        let mut engine = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
         let a = open(&mut engine, false).await?;
         let s = State::restore_overlap_ms146(&a.db, &mut engine, 5, FORMAT).await?;
         sales(&s, 2);
@@ -222,7 +349,7 @@ async fn interrupted_twice(store: Arc<InMemory>) -> Outcome<()> {
         );
         a.db.close_with_options(slatedb::config::CloseOptions { flush_type: None })
             .await?;
-        shared = engine.counters;
+        shared.charge_work(engine.counters.work_spent())?;
     }
     let prior = Admin::builder(MS147_PATH.to_owned(), store.clone())
         .build()
@@ -273,12 +400,17 @@ async fn interrupted_twice(store: Arc<InMemory>) -> Outcome<()> {
     assert!(a.admit_ms147_ordinary_data()?);
     subscription::barrier(&a).await?;
     change(&a, &mut s, &mut engine, 2, 3).await?;
-    subscription::request(&a, &mut s, "grant 0 1 1").await?;
-    let mut reply = subscription::request(&a, &mut s, "sub 0 0 1 register").await?;
+    delivered_snapshot(&a, &mut s).await?;
+    finish(a, store).await
+}
+
+async fn delivered_snapshot(a: &Authority, s: &mut State) -> Outcome<()> {
+    subscription::request(a, s, "grant 0 1 1").await?;
+    let mut reply = subscription::request(a, s, "sub 0 0 1 register").await?;
     let mut rows = Vec::new();
     for kind in ["begin", "rows", "rows", "end"] {
         let token = reply["token"].as_str().ok_or("missing cursor")?;
-        reply = subscription::request(&a, &mut s, &format!("sub 0 1 0 pull {token}")).await?;
+        reply = subscription::request(a, s, &format!("sub 0 1 0 pull {token}")).await?;
         assert_eq!(reply["kind"], kind);
         assert_eq!(reply["snapshot"], true);
         rows.extend_from_slice(reply["rows"].as_array().unwrap());
@@ -289,10 +421,75 @@ async fn interrupted_twice(store: Arc<InMemory>) -> Outcome<()> {
     assert_eq!(rows, expected);
     let token = reply["token"].as_str().ok_or("missing end cursor")?;
     assert_eq!(
-        subscription::request(&a, &mut s, &format!("sub 0 1 2 ack {token}")).await?["status"],
+        subscription::request(a, s, &format!("sub 0 1 2 ack {token}")).await?["status"],
         "acked"
     );
-    finish(a, store).await
+    Ok(())
+}
+
+// A real interrupted claim and drain reach the three-round Low/200 stage.
+async fn low_build_cycles(store: Arc<InMemory>, n: usize) -> Outcome<()> {
+    let entry = || cold(Counters::with_work_budget(MS147_RECOVERY_WORK));
+    let rows = fixture_1024(n - 32, 32).into_iter().map(ins).collect();
+    let (seed, _, _) = fresh(ApplicationQuery::Semi, rows).await?;
+    seed.close().await?;
+    drop(seed);
+    db::interrupt_ms148_open(&mut entry()?).await?;
+    db::drain(
+        Supervisor::explicit(0, "test", QUERY).dispatch()?,
+        &mut entry()?,
+        Some(5),
+    )
+    .await?;
+    let admin = Admin::builder(MS147_PATH.to_owned(), store.clone()).build();
+    for tail in [709, 392, 328, 264, 200, 136] {
+        let m = admin.read_manifest(None).await?.unwrap();
+        let v = recovery_tail::verify(store.clone(), MS147_PATH, &m).await?;
+        assert_eq!(v.ready_tail, tail);
+        let mut engine = entry()?;
+        let a = open(&mut engine, false).await?;
+        let mut s = State::restore_overlap_ms146(&a.db, &mut engine, 5, FORMAT).await?;
+
+        let work = engine.counters.work_spent();
+        activate(&a, &mut s, &mut engine, work).await?;
+        recover(&a, &mut s).await?;
+        subscription::barrier(&a).await?;
+        if tail == 200 {
+            for id in [1, 2] {
+                // Allow the previous files to reach the collection age.
+                tokio::time::sleep(Duration::from_millis(2350)).await;
+                a.collect().await?;
+
+                let r = command(&a, &mut s, Control::Build(id, 0, SourceEnd(1))).await?;
+                assert_eq!(r["status"], "pending");
+                assert_eq!(count_live_b_keys(&a.db).await?, n);
+                assert_eq!(
+                    command(&a, &mut s, Control::Cancel(id)).await?["status"],
+                    "cancelled"
+                );
+                assert_eq!(count_live_b_keys(&a.db).await?, 0);
+            }
+            assert!(a.admit_ms147_ordinary_data()?);
+            subscription::barrier(&a).await?;
+            change(&a, &mut s, &mut engine, 2, 3).await?;
+            a.db.close_with_options(slatedb::config::CloseOptions { flush_type: None })
+                .await?;
+            continue;
+        }
+        if tail == 136 {
+            assert_eq!(s.cut, SourceEnd(2));
+            assert_eq!(s.status()["operation"], 2);
+            assert_eq!(s.status()["status"], "cancelled");
+            assert_eq!(count_live_b_keys(&a.db).await?, 0);
+            sales(&s, 3);
+            delivered_snapshot(&a, &mut s).await?;
+            assert!(a.admit_ms147_ordinary_data()?);
+            subscription::barrier(&a).await?;
+            change(&a, &mut s, &mut engine, 3, 4).await?;
+        }
+        finish(a, store.clone()).await?;
+    }
+    Ok(())
 }
 
 async fn seed_overlap(
@@ -382,9 +579,32 @@ async fn history(store: Arc<InMemory>, pending: bool, overlap: bool) -> Outcome<
     );
     assert_eq!((prior.writer_epoch(), v.epoch), (2, 1));
 
-    let mut drain = cold(failed.counters)?;
-    db::drain(0, "test", &mut drain, Some(5), QUERY).await?;
-    let second = drain.counters.work_spent();
+    let before = store.list(None).try_collect::<Vec<_>>().await?;
+    for mut short in [
+        cold(failed.counters)?,
+        cold(Counters::with_work_budget(MS147_RECOVERY_WORK - 1))?,
+    ] {
+        let error = db::drain(
+            Supervisor::explicit(0, "test", QUERY).dispatch()?,
+            &mut short,
+            Some(5),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "MS-147 recovery allocation");
+        assert_eq!(store.list(None).try_collect::<Vec<_>>().await?, before);
+    }
+    let mut supervisor = Supervisor::authorize(
+        0,
+        "test",
+        ApplicationQuery::Semi,
+        Step::Drain,
+        4_000_000_000,
+    )?;
+    let launch = supervisor.dispatch()?;
+    let mut drain = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+    db::drain(launch, &mut drain, Some(5)).await?;
+    let second = first + drain.counters.work_spent();
     let post = admin.read_manifest(None).await?.unwrap();
     let mut check = Counters::with_work_budget(MS147_RECOVERY_WORK);
     check.begin_work();
@@ -412,30 +632,49 @@ async fn history(store: Arc<InMemory>, pending: bool, overlap: bool) -> Outcome<
         (3, 0, recovery_tail::Continuation::Low)
     );
 
-    let mut engine = cold(drain.counters)?;
-    let a = open(&mut engine, false).await?;
-    let verified = engine.counters.work_spent();
+    supervisor.settle(Settlement::Drained(v.continuation));
+    let launch = supervisor.dispatch()?;
+    let mut engine = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+    let a = Authority::open(
+        launch,
+        false,
+        Some(5),
+        Some(engine.init_work()?),
+        &mut engine.counters,
+    )
+    .await?;
+    assert!(supervisor.dispatch().is_err());
+    let verified = second + engine.counters.work_spent();
     assert_eq!(a.ms148_ledger().remaining(), left);
     let mut s = State::restore_overlap_ms146(&a.db, &mut engine, 5, FORMAT).await?;
-    let total = engine.counters.work_spent();
+    let total = second + engine.counters.work_spent();
     eprintln!(
         "pending={pending} overlap={overlap} first={first} drain={second} verified={verified} total={total}"
     );
-    assert_eq!(verified - second, fixed + selected);
+    // The initial and final stock invocations retain the inventory.
+    // The intervening drain verifies without a heartbeat wait.
+    let capture = 2560 * 1024;
+    assert_eq!(verified - second, fixed + selected + capture);
     eprintln!(
         "selected={} drained_restore={} writable_restore={}",
         selected,
-        second - 2 * first - selected,
+        second - 2 * first - selected + capture,
         total - verified
     );
     // The two live images differ only by the one-byte-shorter Low owner (five work units).
-    assert_eq!(second - 2 * first - selected, total - verified + 5);
+    assert_eq!(
+        second - 2 * first - selected + capture,
+        total - verified + 5
+    );
     for work in [first, second - first, total - second] {
         assert!(work > RETRY && work + RETRY <= MS147_RECOVERY_WORK);
     }
-    let remaining = engine.counters.work_limit();
-    assert_eq!(remaining, MS147_RECOVERY_WORK - total);
-    assert!(remaining < RETRY);
+    // All three commands together would have invaded the protected floor.
+    assert!(MS147_RECOVERY_WORK - total < RETRY);
+    assert_eq!(
+        engine.counters.work_limit(),
+        MS147_RECOVERY_WORK - RETRY - (total - second)
+    );
     sales(&s, if pending { 9 } else { 2 });
     activate(&a, &mut s, &mut engine, total - second).await?;
     assert_eq!(s.pending(), pending);
@@ -455,8 +694,8 @@ async fn history(store: Arc<InMemory>, pending: bool, overlap: bool) -> Outcome<
     recover(&a, &mut s).await?;
     eprintln!("objects={objects} recovered={}", s.status());
     if s.pending() {
-        assert!(pending && objects <= 26);
-        assert!(a.admit_pending().await? && a.admit_ms147_pending_extension(1, 1024)?);
+        assert!(pending && objects <= 134);
+        assert!(a.admit_pending(&s).await? && a.admit_ms147_pending_extension(1, 1024)?);
     } else {
         if pending {
             assert_eq!(s.status()["reason"], "capacity");
@@ -492,12 +731,20 @@ async fn activate(
     s.check_delivery_time()?;
     // Store only the last command's work, as a real new process would.
     s.record_activation_work(work)?;
+    bounded(
+        "authority.commit",
+        a.commit(WriteBatch::new(), BatchKind::Owner, 0),
+    )
+    .await?;
+    bounded("authority.activate", a.activate()).await?;
+    s.set_owner_sequence(a.db.snapshot()?.seq());
+    bounded("startup collection", a.startup_collect()).await?;
+    assert_eq!(
+        engine.counters.work_limit(),
+        MS147_RECOVERY_WORK - RETRY - work
+    );
     engine.counters.finish_activation();
     engine.counters.set_work_budget(MS147_AGGREGATE_LIMITS.work);
-    a.commit(WriteBatch::new(), BatchKind::Owner, 0).await?;
-    a.activate().await?;
-    s.set_owner_sequence(a.db.snapshot()?.seq());
-    a.startup_collect().await?;
     Ok(())
 }
 
@@ -510,7 +757,7 @@ async fn change(
 ) -> Outcome<()> {
     let left = a.ms148_ledger().remaining();
     let order = |amount| Row::O(10_000, 0, amount);
-    let end = if old == 9 { 3 } else { 2 };
+    let end = s.cut.0.checked_add(1).ok_or("cut overflow")?;
     let batch = s.apply_bound(
         engine,
         &tx(end, vec![upd(order(old), order(new))]),
@@ -537,6 +784,11 @@ fn sales(s: &State, amount: i64) {
 
 // The old customer-first prefix can overflow before the NULL witness.
 pub(super) async fn prefix(subscriber: bool) -> Outcome<()> {
+    if subscriber {
+        assert_eq!(recovery_tail::ms147_data_rows(), 161);
+        assert_eq!(recovery_tail::ms147_pending_rows(1024, None)?, 2217);
+        assert_eq!(recovery_tail::ms147_pending_rows(992, Some(1024))?, 1353);
+    }
     // Same 65 images, query, turn size and cap. Only the private traversal changes.
     let mut view =
         View::profile_application(Plan::Indexed, ApplicationQuery::NotIn, MS147_SOURCE_ROWS);
@@ -612,7 +864,7 @@ async fn prefix_history(
         if subscriber {
             subscription::request(&a, &mut s, "grant 0 1 1").await?;
             let start = subscription::request(&a, &mut s, "sub 0 0 1 register").await?;
-            cursor = Some(deliver(&a, &mut s, start, true, &[]).await?);
+            cursor = Some(deliver(&a, &mut s, start).await?);
         }
         assert_eq!(s.source_rows(), customers as usize + 1);
         assert_eq!(s.read("view")["rows"], json!([]));
@@ -639,7 +891,12 @@ async fn prefix_history(
     assert_eq!(manifest.writer_epoch(), 1 + u64::from(drain));
     if drain {
         let mut engine = entry()?;
-        let result = db::drain(0, "test", &mut engine, Some(5), Some(query)).await;
+        let result = db::drain(
+            Supervisor::explicit(0, "test", Some(query)).dispatch()?,
+            &mut engine,
+            Some(5),
+        )
+        .await;
         let work = engine.counters.work_spent();
         eprintln!("prefix customers={customers} drain left={left} spent={work}");
         assert!(work <= 1_576_650_163);
@@ -656,6 +913,19 @@ async fn prefix_history(
     assert_eq!(s.cut, SourceEnd(2));
     assert_eq!(s.read("view")["rows"], json!([]));
     activate(&a, &mut s, &mut engine, work).await?;
+    if let Some(frame) = cursor {
+        let end = frame["token"].as_str().ok_or("missing end receipt")?;
+        // A fresh writer starts without grants at both replacement clock values.
+        let elapsed = std::time::Duration::from_secs(if drain { 1_000_000_000 } else { 0 });
+        let pull = format!("sub 0 1 0 pull {end}");
+        let stale = subscription::request_with_clock(&a, &mut s, &pull, || Ok(elapsed)).await?;
+        assert_eq!(stale["error"], "RS_CURSOR_EXPIRED");
+        let before = s.delivery_revision();
+        let ack = format!("sub 0 1 2 ack {end}");
+        let replay = subscription::request_with_clock(&a, &mut s, &ack, || Ok(elapsed)).await?;
+        assert_eq!(replay, json!({"status":"acked"}));
+        assert_eq!(s.delivery_revision(), before);
+    }
     assert!(a.admit_ms147_ordinary_data()?);
     subscription::barrier(&a).await?;
     // Remove the NULL witness. On the longer arm the same order now hides C64.
@@ -674,36 +944,145 @@ async fn prefix_history(
     regions.sort();
     let expected: Vec<_> = regions.iter().map(|r| json!([[r], 1])).collect();
     assert_eq!(s.read("view")["rows"], json!(expected));
-    if let Some(cursor) = cursor {
-        let expected: Vec<_> = regions.iter().map(|r| json!([r, 1])).collect();
-        deliver(&a, &mut s, cursor, false, &expected).await?;
-    }
     finish(a, store).await
 }
 
-async fn deliver(
-    a: &Authority,
-    s: &mut State,
-    mut frame: Value,
-    snapshot: bool,
-    expected: &[Value],
-) -> Outcome<Value> {
+async fn deliver(a: &Authority, s: &mut State, mut frame: Value) -> Outcome<Value> {
     let mut rows = Vec::new();
-    let pages = if snapshot { 1 } else { 4 };
-    for kind in std::iter::once("begin")
-        .chain(std::iter::repeat_n("rows", pages))
-        .chain(["end"])
-    {
+    for kind in ["begin", "rows", "end"] {
         let cursor = frame["token"].as_str().ok_or("missing view cursor")?;
         frame = subscription::request(a, s, &format!("sub 0 1 0 pull {cursor}")).await?;
         assert_eq!(frame["kind"], kind);
-        assert_eq!(frame["snapshot"], snapshot);
+        assert_eq!(frame["snapshot"], true);
         rows.extend_from_slice(frame["rows"].as_array().ok_or("missing view page")?);
     }
-    assert_eq!(rows, expected);
+    assert!(rows.is_empty());
     let cursor = frame["token"].as_str().ok_or("missing end token")?;
-    let request = if snapshot { 2 } else { 3 };
-    let ack = subscription::request(a, s, &format!("sub 0 1 {request} ack {cursor}")).await?;
+    let ack = subscription::request(a, s, &format!("sub 0 1 2 ack {cursor}")).await?;
     assert_eq!(ack["status"], "acked");
     Ok(frame)
 }
+
+// Fork at a real Running revision. A fresh worker cannot claim until the
+// strict heartbeat deadline, and the first merge GET then takes 5.2 s.
+async fn inherited_worker() -> Outcome<()> {
+    use db::compaction_test::CountPuts;
+    use std::time::Duration;
+    let store = Arc::new(InMemory::new());
+    let probe = Arc::new(CountPuts::track(store.clone()));
+    let (child, pin) = MEMORY
+        .scope(probe.clone(), async {
+            let rows = fixture_1024(992, 32).into_iter().map(ins).collect();
+            let (a, mut s, mut engine) = fresh(ApplicationQuery::Semi, rows).await?;
+            for i in 2..=8 {
+                if i == 8 {
+                    subscription::request(&a, &mut s, "grant 0 1 1").await?;
+                    subscription::request(&a, &mut s, "sub 0 0 1 register").await?;
+                    subscription::request(&a, &mut s, "protect 1").await?;
+                    probe.arm();
+                }
+                assert!(a.admit_ms147_ordinary_data()?);
+                subscription::barrier(&a).await?;
+                change(&a, &mut s, &mut engine, i, i + 1).await?;
+                a.flush().await?;
+                if i == 4 {
+                    bounded("first merge", async {
+                        while a.db.manifest().l0().len() >= 4 {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                        Ok(())
+                    })
+                    .await?;
+                }
+            }
+            let pin = subscription::request(&a, &mut s, "protected 1").await?;
+            assert_eq!(pin["status"], "protected");
+            bounded("observe running", async {
+                while !probe.delayed() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Ok(())
+            })
+            .await?;
+            let cut = Arc::new(store.fork());
+            tokio::time::pause();
+            bounded("close parent", a.close()).await?;
+            Ok::<_, Box<dyn std::error::Error>>((cut, pin))
+        })
+        .await?;
+    let admin = Admin::builder(MS147_PATH, child.clone()).build();
+    let prior = admin.read_manifest(None).await?.unwrap();
+    assert_eq!((prior.l0().len(), prior.compacted().len()), (4, 1));
+    let jobs = admin.read_compactions(None).await?.unwrap();
+    let running = jobs
+        .recent_compactions()
+        .find(|j| j.status() == slatedb::compactor::CompactionStatus::Running)
+        .unwrap();
+    assert!(running.worker().is_some());
+    // Cancellation before expiry and a same-path same-length replacement
+    // during the wait both leave the builder and owner untouched.
+    let stale = Arc::new(child.fork());
+    MEMORY
+        .scope(stale.clone(), async {
+            let before = stale.list(None).try_collect::<Vec<_>>().await?;
+            let mut under = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), open(&mut under, false))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(stale.list(None).try_collect::<Vec<_>>().await?, before);
+            let mut other = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+            let replace = async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let key = &before[0].location;
+                let bytes = stale.get(key).await?.bytes().await?;
+                stale.put(key, bytes.into()).await?;
+                stale.list(None).try_collect::<Vec<_>>().await
+            };
+            let (denied, after) = tokio::join!(open(&mut other, false), replace);
+            assert_eq!(
+                denied.err().unwrap().to_string(),
+                "changed recovery inventory"
+            );
+            assert_eq!(stale.list(None).try_collect::<Vec<_>>().await?, after?);
+            Ok::<_, Box<dyn std::error::Error>>(())
+        })
+        .await?;
+    let probe = Arc::new(CountPuts::track(child.clone()));
+    MEMORY
+        .scope(probe.clone(), async {
+            let mut engine = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+            let start = tokio::time::Instant::now();
+            let a = bounded("Authority::open", open(&mut engine, false)).await?;
+            let opened = start.elapsed();
+            let mut s = State::restore_overlap_ms146(&a.db, &mut engine, 5, FORMAT).await?;
+            sales(&s, 9);
+            let work = engine.counters.work_spent();
+            probe.arm();
+            let result = bounded(
+                "authority.activate",
+                activate(&a, &mut s, &mut engine, work),
+            )
+            .await;
+            eprintln!(
+                "inherited Running opened={opened:?}, activated={:?} result={result:?}",
+                start.elapsed()
+            );
+            result?;
+            assert!(start.elapsed() < Duration::from_secs(20) && probe.delayed());
+            assert_eq!(a.epoch, prior.writer_epoch() + 1);
+            assert_eq!(subscription::request(&a, &mut s, "protected 1").await?, pin);
+            assert!(a.admit_ms147_ordinary_data()?);
+            subscription::barrier(&a).await?;
+            change(&a, &mut s, &mut engine, 9, 10).await?;
+            assert_eq!(subscription::request(&a, &mut s, "protected 1").await?, pin);
+            finish(a, child).await
+        })
+        .await?;
+    tokio::time::resume();
+    Ok(())
+}
+
+#[path = "ms148_windows.rs"]
+mod windows;

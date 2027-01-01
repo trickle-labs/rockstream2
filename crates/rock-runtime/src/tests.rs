@@ -1031,6 +1031,20 @@ async fn populated_pinned_read_case(
     (pinned, expected(&customers, &orders))
 }
 
+struct SynchronousRelease {
+    allocation: Option<Box<[u8]>>,
+    released: Arc<AtomicBool>,
+    owner: std::thread::ThreadId,
+}
+
+impl Drop for SynchronousRelease {
+    fn drop(&mut self) {
+        assert_eq!(std::thread::current().id(), self.owner);
+        drop(self.allocation.take());
+        self.released.store(true, Ordering::Release);
+    }
+}
+
 #[test]
 fn pinned_read_allocation_ladder_matches_exact_cut() {
     let executor = tokio::runtime::Builder::new_current_thread()
@@ -1047,18 +1061,49 @@ fn pinned_read_allocation_ladder_matches_exact_cut() {
         });
         assert_eq!(observed(actual.as_ref().unwrap()), expected_result);
         measurements.push(allocation);
-        eprintln!(
-            "pinned-read populated-groups={unrelated_count}: allocation total={} B, peak={} B",
-            allocation.bytes_total, allocation.bytes_max
-        );
+        eprintln!("pinned-read populated-groups={unrelated_count}: allocation={allocation:?}");
     }
     assert!(
         measurements
             .iter()
-            .all(|allocation| allocation.bytes_current > 0)
+            .all(|allocation| allocation.bytes_total > 0)
     );
+    assert!(
+        measurements
+            .iter()
+            .all(|allocation| allocation.bytes_max > 0)
+    );
+    assert!(measurements[2].count_total <= measurements[1].count_total * 20);
     assert!(measurements[2].bytes_total <= measurements[1].bytes_total * 20);
     assert!(measurements[2].bytes_max <= measurements[1].bytes_max * 20);
+
+    const PREEXISTING_BYTES: usize = 1 << 20;
+    let (pinned, expected_result) = executor.block_on(populated_pinned_read_case(1));
+    let released = Arc::new(AtomicBool::new(false));
+    let preexisting = SynchronousRelease {
+        allocation: Some(vec![0_u8; PREEXISTING_BYTES].into_boxed_slice()),
+        released: Arc::clone(&released),
+        owner: std::thread::current().id(),
+    };
+    let gate = Arc::new(std::sync::Barrier::new(2));
+    let worker_gate = Arc::clone(&gate);
+    let worker = std::thread::spawn(move || worker_gate.wait());
+    let mut actual = None;
+    let allocation = allocation_counter::measure(|| {
+        actual = Some(executor.block_on(pinned.read()).unwrap());
+        gate.wait();
+        drop(preexisting);
+    });
+    worker.join().unwrap();
+    assert!(released.load(Ordering::Acquire));
+    assert!(allocation.bytes_total > 0);
+    assert!(allocation.bytes_total < PREEXISTING_BYTES as u64);
+    assert!(allocation.bytes_current <= 0);
+    assert!(allocation.bytes_max > 0);
+    eprintln!("pinned-read synchronized preexisting-release control: allocation={allocation:?}");
+    drop(pinned);
+    drop(executor);
+    assert_eq!(observed(actual.as_ref().unwrap()), expected_result);
 }
 
 #[tokio::test]
@@ -1316,7 +1361,7 @@ async fn writer_epoch_probe_limit_fails_closed_and_raised_bound_recovers() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     for expected_epoch in 0..=4 {
         Db::builder(path.clone(), store.clone())
-            .with_expected_epoch(expected_epoch)
+            .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(expected_epoch))
             .build()
             .await
             .unwrap()
@@ -5971,7 +6016,7 @@ async fn sigkill_child_mode(mode: String) {
             slate_db_path(scope(), &object_store::path::Path::from("metadata/root")),
             store,
         )
-        .with_expected_epoch(1)
+        .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(1))
         .build()
         .await
         .unwrap();

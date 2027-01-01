@@ -6,6 +6,7 @@ use super::{
         Budget, Cost, HIGH_DRAIN_ENTRY_TAIL, IdDemand, IdHighwater, MAX_MANIFEST_BYTES,
     },
     recovery_dispatch, recovery_tail,
+    supervision::Launch,
 };
 use futures_util::TryStreamExt;
 use object_store::ObjectStore;
@@ -35,6 +36,8 @@ pub(super) enum BatchKind {
     Drop,
 }
 
+mod inherited;
+
 const ONLINE_L0: usize = 4;
 const CHECKPOINT_LIFETIME: Duration = Duration::from_secs(2);
 
@@ -48,8 +51,17 @@ struct Inventory {
 }
 
 async fn inventory(store: &dyn ObjectStore, path: &str) -> Outcome<Inventory> {
+    inventory_with_snapshot(store, path, None).await
+}
+
+async fn inventory_with_snapshot(
+    store: &dyn ObjectStore,
+    path: &str,
+    mut snapshot: Option<&mut inherited::Snapshot>,
+) -> Outcome<Inventory> {
     let mut list = store.list(None);
     let mut total = Inventory::default();
+    let limit = recovery_tail::inventory_limit(path);
     let prefix = format!("{path}/");
     while let Some(item) = list.try_next().await? {
         let name = item
@@ -108,8 +120,11 @@ async fn inventory(store: &dyn ObjectStore, path: &str) -> Outcome<Inventory> {
             .bytes
             .checked_add(item.size)
             .ok_or("inventory overflow")?;
-        if total.cost.objects > 768 || total.cost.bytes > 48 * 1024 * 1024 {
+        if total.cost.objects > limit.objects || total.cost.bytes > limit.bytes {
             return Err("recovery reserve".into());
+        }
+        if let Some(record) = snapshot.as_deref_mut() {
+            record.record(item);
         }
     }
     Ok(total)
@@ -166,6 +181,10 @@ pub(super) fn writer_settings(ms110: bool, path: &str) -> Settings {
             c.worker_heartbeat_timeout = Duration::from_secs(8);
             if let Some(w) = &mut c.worker {
                 w.heartbeat_interval = Duration::from_secs(5);
+                if path.starts_with("ms147-v1/") {
+                    // Only new jobs are planned here. SlateDB resumes persisted ranges verbatim.
+                    w.max_subcompactions = 1;
+                }
             }
         }
     }
@@ -180,7 +199,7 @@ struct OnlineScheduler(Box<dyn CompactionScheduler>);
 pub(super) struct OnlineSupplier;
 
 #[cfg(test)]
-mod compaction_test;
+pub(super) mod compaction_test;
 
 impl CompactionSchedulerSupplier for OnlineSupplier {
     fn compaction_scheduler(
@@ -320,6 +339,10 @@ pub(super) struct Authority {
     path: String,
     format: super::NativeFormat,
     budget: Option<Budget>,
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    startup_versions: Option<(u64, usize)>,
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    startup_compacted: Vec<String>,
     version_ledger: Option<std::sync::Mutex<recovery_tail::ProfileVersionLedger>>,
     through: u64,
     continuation: recovery_tail::Continuation,
@@ -329,11 +352,16 @@ pub(super) struct Authority {
 }
 
 struct Prepared {
+    inherited: Option<inherited::Worker>,
     path: String,
     format: super::NativeFormat,
     store: Arc<dyn ObjectStore>,
     writer: Arc<dyn ObjectStore>,
     budget: Option<Budget>,
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    startup_manifest: u64,
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    startup_compacted: Vec<String>,
     versions_left: Option<usize>,
     expected: u64,
     through: u64,
@@ -342,16 +370,31 @@ struct Prepared {
 }
 
 async fn prepare(
-    port: u16,
-    bucket: &str,
+    launch: Launch<'_>,
     fresh: bool,
-    overlap: bool,
+    overlap: Option<u8>,
     drain: bool,
-    query: Option<rock_sql::ApplicationQuery>,
-    evaluation: Option<&mut super::counters::Counters>,
+    mut evaluation: Option<&mut super::counters::Counters>,
 ) -> Outcome<Prepared> {
     let online = super::online_profile()?;
+    let query = launch.query();
     let format = super::native_format(query)?;
+    let (port, bucket, automatic) = launch.consume(fresh, drain, format)?;
+    if automatic
+        && (overlap != Some(5)
+            || super::direct::enabled()
+            || !super::subscription::enabled()
+            || super::subscription::target() != super::state::Target::Sales)
+    {
+        return Err("wrong automatic recovery profile".into());
+    }
+    if !fresh && format == super::NativeFormat::Ms147 {
+        let meter = evaluation.as_deref_mut().ok_or("missing recovery meter")?;
+        meter.protect_ms147_recovery()?;
+        if !drain {
+            meter.charge_read_work(inherited::CAPTURE_WORK)?;
+        }
+    }
     let version = match format {
         super::NativeFormat::Ms147 => "ms147-v1",
         super::NativeFormat::Ms146 => "ms146-v1",
@@ -367,7 +410,7 @@ async fn prepare(
             } else {
                 match std::env::var("ROCKSTREAM_NATIVE_MS110") {
                     Ok(value) if value == "1" => "ms110-v3",
-                    Err(std::env::VarError::NotPresent) if overlap => "ms106-v1",
+                    Err(std::env::VarError::NotPresent) if overlap.is_some() => "ms106-v1",
                     Err(std::env::VarError::NotPresent) => "ms105-v1",
                     _ => return Err("invalid native format".into()),
                 }
@@ -389,7 +432,9 @@ async fn prepare(
         Some(b) => recovery_dispatch::store(port, bucket, Arc::new(b.clone()))?,
         None => super::super::silo_store(port, bucket, 1)?,
     };
-    let total = inventory(store.as_ref(), &path).await?;
+    let mut snapshot = inherited::Snapshot::for_open(format, fresh, drain);
+    let total = inventory_with_snapshot(store.as_ref(), &path, snapshot.as_mut()).await?;
+    let mut inherited = None;
     if fresh != (total.cost.objects == 0) {
         return Err("wrong store identity".into());
     }
@@ -412,6 +457,8 @@ async fn prepare(
         (format == super::NativeFormat::Ms147).then_some(recovery_tail::ONLINE_VERSIONS);
     let remaining = u64::MAX;
     let mut id_highwater = IdHighwater::new(0, 0, 0, 0, 0, 0, 0);
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    let mut startup_compacted = Vec::new();
     let expected = if fresh {
         0
     } else {
@@ -438,21 +485,46 @@ async fn prepare(
             }
             if online {
                 let mut active = jobs.recent_compactions().filter(|job| job.active());
+                let first = active.next();
                 if manifest.compacted().len() > 1
                     || manifest.compacted().iter().any(|r| r.id != 0)
-                    || active.next().is_some_and(|job| !online_job(job.spec()))
+                    || first.is_some_and(|job| !online_job(job.spec()))
                     || active.next().is_some()
                 {
                     return Err("invalid online compaction".into());
                 }
+                if let (Some(record), Some(job)) = (snapshot.take(), first) {
+                    inherited = record.running(
+                        manifest.l0().len(),
+                        job.status(),
+                        job.worker().map(|w| w.last_heartbeat_ms),
+                    );
+                }
             }
-            let (verified, verified_versions_left) =
-                recovery_tail::verify_with_versions(store.clone(), &path, &manifest, evaluation)
-                    .await?;
+            let (verified, verified_versions_left) = recovery_tail::verify_with_versions(
+                store.clone(),
+                &path,
+                &manifest,
+                evaluation.as_deref_mut(),
+            )
+            .await?;
             // A valid but different SQL definition must not spend a writer fence.
             verified.check_definition(query)?;
             if format == super::NativeFormat::Ms147 {
+                // Before either offline collection fallback or the epoch claim.
+                evaluation
+                    .ok_or("missing recovery meter")?
+                    .check_ms147_continuation(drain)?;
                 versions_left = Some(verified_versions_left);
+                #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+                {
+                    startup_compacted = manifest
+                        .compacted()
+                        .iter()
+                        .flat_map(|run| run.sst_views())
+                        .map(|v| v.sst.id.value().to_string())
+                        .collect();
+                }
             }
             files = verified.files;
             continuation = verified.continuation;
@@ -506,8 +578,17 @@ async fn prepare(
                 verified.continuation,
                 verified.ready_tail,
             ) && !low_manifest_retry;
+            if automatic
+                && ownerless_fences
+                    .checked_add(epoch_gap)
+                    .is_none_or(|debt| debt >= 2)
+            {
+                return Err("explicit recovery required".into());
+            }
             if requires_drain != drain
-                && !(drain && early_drain_allowed(verified.files, epoch_gap, verified.continuation))
+                && (automatic
+                    || !(drain
+                        && early_drain_allowed(verified.files, epoch_gap, verified.continuation)))
             {
                 return Err(if drain {
                     "drain requires a 63–68 file suffix or an interrupted open"
@@ -573,7 +654,7 @@ async fn prepare(
         epoch
     };
     let budget = if let Some(control) = budget {
-        let available = Budget::credits(total.cost, remaining);
+        let available = control.credits(total.cost, remaining);
         let required = Budget::minimum(files, drain, false).ok_or("invalid recovery suffix")?;
         let terminal = terminal_recovery(
             std::env::var("ROCKSTREAM_NATIVE_TERMINAL"),
@@ -582,6 +663,9 @@ async fn prepare(
             fresh,
             drain,
         )?;
+        if automatic && terminal {
+            return Err("explicit recovery required".into());
+        }
         let max_batch_rows = format.max_batch_rows();
         let demand = if terminal {
             IdDemand::terminal_drain().with_cleanup_manifest(checkpoint_prune_id_needed)?
@@ -633,6 +717,9 @@ async fn prepare(
             )?
         };
         if let Err(error) = control.attach_ids(id_highwater, demand) {
+            if automatic {
+                return Err(error);
+            }
             // ID refusal cannot be repaired by checkpoint pruning: a
             // deletion-only collection may release eligible objects, but it
             // cannot advance a durable ID counter or change protected refs.
@@ -693,8 +780,19 @@ async fn prepare(
             )
         };
         match admission {
-            Ok(writer) => Some(writer),
-            Err(error) if error.to_string() == "recovery reserve" => {
+            Ok(writer) => {
+                if automatic {
+                    writer.check_automatic(
+                        total.cost,
+                        files,
+                        drain,
+                        epoch_gap,
+                        versions_left.ok_or("missing version ledger")?,
+                    )?;
+                }
+                Some(writer)
+            }
+            Err(error) if !automatic && error.to_string() == "recovery reserve" => {
                 // Excluded predecessors, validated authority and no writer. A
                 // cleanup-only invocation may release old debt before the
                 // current activation grant. Reopen only on a new invocation
@@ -750,11 +848,16 @@ async fn prepare(
         activation_continuation
     };
     Ok(Prepared {
+        inherited,
         path,
         format,
         store,
         writer,
         budget,
+        #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+        startup_manifest: total.manifest,
+        #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+        startup_compacted,
         versions_left,
         expected,
         through: last_wal,
@@ -865,11 +968,9 @@ fn high_recovery_tail(
 }
 
 pub(super) async fn drain(
-    port: u16,
-    bucket: &str,
+    launch: Launch<'_>,
     engine: &mut super::Engine<'_>,
     mode: Option<u8>,
-    query: Option<rock_sql::ApplicationQuery>,
 ) -> Outcome<()> {
     let evaluation = if super::online_profile()? {
         let work = engine.init_work()?;
@@ -878,7 +979,7 @@ pub(super) async fn drain(
     } else {
         None
     };
-    let prepared = prepare(port, bucket, false, mode.is_some(), true, query, evaluation).await?;
+    let prepared = prepare(launch, false, mode, true, evaluation).await?;
     let (manifest, verified) = prepared.maintenance.ok_or("missing replay evidence")?;
     let ready_tail = prepared
         .budget
@@ -1016,28 +1117,32 @@ impl Authority {
     }
 
     pub async fn open(
-        port: u16,
-        bucket: &str,
+        launch: Launch<'_>,
         fresh: bool,
-        overlap: bool,
-        query: Option<rock_sql::ApplicationQuery>,
+        overlap: Option<u8>,
         init_work: Option<usize>,
         counters: &mut super::counters::Counters,
     ) -> Outcome<Self> {
+        let opened = tokio::time::Instant::now();
         precharge_initial_engine(counters, init_work.unwrap_or(0), init_work.is_some())?;
-        let evaluation = init_work.map(|_| counters);
+        let evaluation = init_work.map(|_| &mut *counters);
         let Prepared {
+            inherited,
             path,
             format,
             store,
             writer,
             budget,
+            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+            startup_manifest,
+            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+            startup_compacted,
             versions_left,
             expected,
             through,
             continuation,
             ..
-        } = prepare(port, bucket, fresh, overlap, false, query, evaluation).await?;
+        } = prepare(launch, fresh, overlap, false, evaluation).await?;
         let version_ledger = versions_left
             .map(recovery_tail::ProfileVersionLedger::from_verified)
             .transpose()?
@@ -1046,9 +1151,14 @@ impl Authority {
         if let Some(budget) = &budget {
             budget.reserve_builder()?;
         }
-        let db = writer_builder(path.clone(), writer, budget.as_ref())?
+        let mut builder = writer_builder(path.clone(), writer, budget.as_ref())?;
+        if let Some(worker) = inherited {
+            let clock = worker.wait(&path, store.as_ref(), counters, opened).await?;
+            builder = builder.with_system_clock(clock);
+        }
+        let db = builder
             .with_db_cache_disabled()
-            .with_expected_epoch(expected)
+            .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(expected))
             .build()
             .await?;
         let this = Self {
@@ -1058,6 +1168,10 @@ impl Authority {
             path,
             format,
             budget,
+            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+            startup_versions: versions_left.map(|n| (startup_manifest, n)),
+            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+            startup_compacted,
             version_ledger,
             through,
             continuation,
@@ -1177,10 +1291,21 @@ impl Authority {
             .admits_pending_extension(tail_len, snapshot_rows)
     }
 
+    pub(super) fn check_ms147_sequence(&self, rows: usize) -> Outcome<()> {
+        if self.format == super::NativeFormat::Ms147 {
+            self.budget
+                .as_ref()
+                .ok_or("missing MS-147 budget")?
+                .check_sequence_rows(rows)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn admit_ms147_ordinary_data(&self) -> Outcome<bool> {
         let Some(ledger) = &self.version_ledger else {
             return Ok(true);
         };
+        self.check_ms147_sequence(recovery_tail::ms147_data_rows())?;
         Ok(ledger
             .lock()
             .map_err(|_| "version ledger")?
@@ -1191,6 +1316,7 @@ impl Authority {
         let Some(ledger) = &self.version_ledger else {
             return Ok(true);
         };
+        self.check_ms147_sequence(1)?;
         Ok(ledger
             .lock()
             .map_err(|_| "version ledger")?
@@ -1276,6 +1402,14 @@ impl Authority {
                 super::hit("owner-durable")?;
             }
             self.check()?;
+            // Model an ambiguous caller result only after the remote batch is durable.
+            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+            if matches!(kind, BatchKind::Data)
+                && std::env::var("ROCKSTREAM_NATIVE_FAULT").as_deref() == Ok("handoff-lostreply")
+            {
+                eprintln!("HIT handoff-seed-reply-lost");
+                return Err("test lost seed commit reply".into());
+            }
         }
         Ok(())
     }
@@ -1332,11 +1466,21 @@ impl Authority {
     }
 
     pub async fn monitor(&self, monitor: &mut Maintenance) -> Outcome<()> {
+        self.monitor_traced(monitor, super::Profile(None)).await
+    }
+
+    pub(super) async fn monitor_traced(
+        &self,
+        monitor: &mut Maintenance,
+        profile: super::Profile<'_>,
+    ) -> Outcome<()> {
         // MS105/106: sample every poll, but avoid retrying every denied
         // deletion on every poll. Pressure always forces a sweep and fresh LIST.
         if !self.ms110() && monitor.polls_until_collection > 0 {
             self.check()?;
+            let started = profile.now();
             let sample = inventory(self.store.as_ref(), &self.path).await?;
+            profile.finish("inventory", started)?;
             self.check()?;
             monitor.observe(self.db.manifest(), sample.compactions)?;
             if !sample.cost.pressure() {
@@ -1344,9 +1488,13 @@ impl Authority {
                 return Ok(());
             }
         }
+        let started = profile.now();
         self.collect().await?;
+        profile.finish("collection", started)?;
         let before = self.budget.as_ref().map(Budget::before_list).transpose()?;
+        let started = profile.now();
         let total = inventory(self.store.as_ref(), &self.path).await?;
+        profile.finish("inventory", started)?;
         if let (Some(b), Some(start)) = (&self.budget, before) {
             b.refresh(start, total.cost, None)?;
         }
@@ -1359,7 +1507,7 @@ impl Authority {
     }
 
     pub async fn admit(&self) -> Outcome<()> {
-        self.admit_inner(false).await.map(|_| ())
+        self.admit_inner(None).await.map(|_| ())
     }
 
     pub fn terminal_wal(&self) -> Outcome<()> {
@@ -1369,11 +1517,25 @@ impl Authority {
             .terminal_wal()
     }
 
-    pub async fn admit_pending(&self) -> Outcome<bool> {
-        self.admit_inner(true).await
+    pub async fn admit_pending(&self, state: &State) -> Outcome<bool> {
+        let rows = if self.format == super::NativeFormat::Ms147 {
+            let snapshot = if state.pending() {
+                Some(
+                    state
+                        .pending_snapshot_count()
+                        .ok_or("missing build snapshot")?,
+                )
+            } else {
+                None
+            };
+            recovery_tail::ms147_pending_rows(state.source_rows(), snapshot)?
+        } else {
+            0
+        };
+        self.admit_inner(Some(rows)).await
     }
 
-    async fn admit_inner(&self, pending: bool) -> Outcome<bool> {
+    async fn admit_inner(&self, pending_rows: Option<usize>) -> Outcome<bool> {
         #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
         if std::env::var("ROCKSTREAM_NATIVE_FAULT").as_deref() == Ok("initial-admission") {
             return Err("initial WAL admission test refusal".into());
@@ -1398,8 +1560,8 @@ impl Authority {
             if last - replay >= 64 || last.checked_add(133).is_none() {
                 return Err("replay reserve".into());
             }
-            if pending {
-                let funded = b.refresh_pending(start, total.cost, last + 1, last - replay)?;
+            if let Some(rows) = pending_rows {
+                let funded = b.refresh_pending(start, total.cost, last + 1, last - replay, rows)?;
                 self.check()?;
                 return Ok(funded);
             }
@@ -1407,6 +1569,33 @@ impl Authority {
         }
         self.check()?;
         Ok(false)
+    }
+
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    pub(super) fn ms148_telemetry(&self, state: &State) -> Outcome<Value> {
+        let remaining = self
+            .version_ledger
+            .as_ref()
+            .ok_or("missing version ledger")?
+            .lock()
+            .map_err(|_| "version ledger")?
+            .remaining();
+        let budget = self
+            .budget
+            .as_ref()
+            .ok_or("missing budget")?
+            .ms148_ledger()?;
+        let manifest = self.db.manifest();
+        let l0: Vec<_> = manifest.l0().iter().map(|v| v.sst.id.value()).collect();
+        let (startup_manifest, startup_remaining) =
+            self.startup_versions.ok_or("missing startup versions")?;
+        Ok(json!({
+            "startup_compacted": self.startup_compacted,
+            "startup_manifest": startup_manifest, "startup_remaining": startup_remaining,
+            "epoch": self.epoch, "remaining": remaining, "budget": budget,
+            "data": state.ms148_receipt(), "l0": l0, "last_compacted": manifest
+                .last_compacted_l0_sst_view_id().map(|id| id.to_string()),
+        }))
     }
 
     #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
@@ -1462,7 +1651,9 @@ impl Authority {
         if head.id() != total.manifest || jobs.id() != total.compactions {
             return Err("changing reference sample".into());
         }
-        let verified = recovery_tail::verify(self.store.clone(), &self.path, &head).await?;
+        let (verified, verified_remaining) =
+            recovery_tail::verify_with_versions(self.store.clone(), &self.path, &head, None)
+                .await?;
         let sequence_highwater = verified.seq;
         let recovery_continuation = match verified.continuation {
             recovery_tail::Continuation::Normal => "Normal",
@@ -1510,6 +1701,7 @@ impl Authority {
         self.check()?;
         Ok(json!({
             "head":head,
+            "verified_remaining":verified_remaining,
             "protected":protected,
             "highwaters":{
                 "manifest_revision":head.id(),
@@ -1566,12 +1758,15 @@ pub(super) async fn interrupt_ms148_open(engine: &mut super::Engine<'_>) -> Outc
     let init = engine.init_work()?;
     precharge_initial_engine(&mut engine.counters, init, true)?;
     let p = prepare(
-        0,
-        "test",
+        super::supervision::Supervisor::explicit(
+            0,
+            "test",
+            super::application_query(&engine.schemas)?,
+        )
+        .dispatch()?,
         false,
-        true,
+        Some(5),
         false,
-        super::application_query(&engine.schemas)?,
         Some(&mut engine.counters),
     )
     .await?;
@@ -1579,7 +1774,7 @@ pub(super) async fn interrupt_ms148_open(engine: &mut super::Engine<'_>) -> Outc
     assert!(
         writer_builder(p.path, p.writer, p.budget.as_ref())?
             .with_db_cache_disabled()
-            .with_expected_epoch(p.expected)
+            .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(p.expected))
             .with_wal_writer(Box::new(
                 super::recovery_drain::tests::InterruptedAfterManifest
             ))
@@ -1593,7 +1788,11 @@ pub(super) async fn interrupt_ms148_open(engine: &mut super::Engine<'_>) -> Outc
 #[cfg(test)]
 impl Authority {
     // Isolate command admission from HTTP dispatch and concurrent compaction.
-    pub(super) async fn ms148_fixture(path: &str, store: Arc<dyn ObjectStore>) -> Outcome<Self> {
+    pub(super) async fn ms148_fixture(
+        path: &str,
+        store: Arc<dyn ObjectStore>,
+        compact: bool,
+    ) -> Outcome<Self> {
         let format = super::NativeFormat::Ms147;
         let budget = Budget::new(path);
         budget.attach_ids(
@@ -1602,12 +1801,16 @@ impl Authority {
         )?;
         let budget = budget.activate_fresh(Cost::default(), 0, u64::MAX, 0)?;
         budget.reserve_builder()?;
-        let mut settings = writer_settings(true, path);
-        settings.compactor_options = None;
-        let db = Db::builder(path, store.clone())
-            .with_settings(settings)
+        let builder = if compact {
+            writer_builder(path.to_owned(), store.clone(), Some(&budget))?
+        } else {
+            let mut settings = writer_settings(true, path);
+            settings.compactor_options = None;
+            Db::builder(path.to_owned(), store.clone()).with_settings(settings)
+        };
+        let db = builder
             .with_db_cache_disabled()
-            .with_expected_epoch(0)
+            .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(0))
             .build()
             .await?;
         let versions =
@@ -1619,6 +1822,10 @@ impl Authority {
             path: path.into(),
             format,
             budget: Some(budget),
+            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+            startup_versions: None,
+            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+            startup_compacted: Vec::new(),
             version_ledger: Some(std::sync::Mutex::new(versions)),
             through: 0,
             continuation: recovery_tail::Continuation::Normal,
@@ -1958,6 +2165,47 @@ mod tests {
                 format!("{path}/wal/{:020}.sst", mark + 1)
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn ms148_only_ms147_limits_new_jobs_to_one_subcompaction() {
+        for (path, ranges) in [("ms146-v1/test", 4), ("ms147-v1/test", 1)] {
+            let options = writer_settings(true, path).compactor_options.unwrap();
+            assert_eq!(options.max_concurrent_compactions, 1);
+            assert_eq!(options.worker.unwrap().max_subcompactions, ranges);
+        }
+    }
+
+    #[tokio::test]
+    async fn ms148_inventory_limits_are_profile_specific() -> Outcome<()> {
+        use object_store::{ObjectStoreExt, path::Path};
+
+        let body = bytes::Bytes::from(vec![0; 1 << 20]);
+        for (path, objects, bytes) in [
+            ("ms146-v1/test", 768, 48 << 20),
+            ("ms147-v1/test", 2_559, (256 << 20) - 1),
+        ] {
+            let store = InMemory::new();
+            let key = |id| Path::from(format!("{path}/wal/{id:020}.sst"));
+            let mut left = bytes;
+            for id in 1..=objects {
+                let n = body.len().min(left);
+                store.put(&key(id), body.slice(..n).into()).await?;
+                left -= n;
+            }
+            let cost = inventory(&store, path).await?.cost;
+            assert_eq!((cost.objects, cost.bytes), (objects, u64::try_from(bytes)?));
+            store.put(&key(objects), vec![0].into()).await?;
+            assert!(
+                matches!(inventory(&store, path).await, Err(e) if e.to_string() == "recovery reserve")
+            );
+            store.put(&key(objects), vec![].into()).await?;
+            store.put(&key(objects + 1), vec![].into()).await?;
+            assert!(
+                matches!(inventory(&store, path).await, Err(e) if e.to_string() == "recovery reserve")
+            );
+        }
         Ok(())
     }
 

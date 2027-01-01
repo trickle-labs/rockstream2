@@ -13,7 +13,7 @@ rock-core = { path = "../rock-core" }
 rock-engine = { path = "../rock-engine" }
 rock-meta = { path = "../rock-meta" }
 sha2 = "=0.10.9"
-slatedb = { version = "=0.18.1", default-features = false }
+slatedb = { version = "=0.19.0", default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
 
 [dev-dependencies]

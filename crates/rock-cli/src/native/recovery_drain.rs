@@ -58,6 +58,8 @@ impl WriterInit for Replay {
         if manifest.epoch() != self.epoch || manifest.replay_after_wal_id() != self.after {
             return Err(WalError::Fenced);
         }
+        #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+        super::hit("drain-before-replay").map_err(|_| WalError::Closed)?;
         let range = WalFileRange(Bound::Excluded(self.after), Bound::Included(self.through));
         Ok(WriterInitResult {
             replay_iterator: self.reader.iterator(range).await?,
@@ -66,7 +68,7 @@ impl WriterInit for Replay {
     }
 }
 
-// With wal_enabled=false SlateDB 0.18.1 closes this writer before replay
+// With wal_enabled=false SlateDB 0.19.0 closes this writer before replay
 // and stamps the final memtable with its last durable WAL file ID.
 #[derive(Clone, Copy)]
 struct Closed(u64);
@@ -167,7 +169,7 @@ pub(super) async fn drain(
     let db = Db::builder(path, store.clone())
         .with_settings(settings)
         .with_db_cache_disabled()
-        .with_expected_epoch(expected)
+        .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(expected))
         .with_wal_writer(Box::new(Replay {
             reader,
             after,
@@ -292,6 +294,8 @@ async fn flush_owner(
     })
     .await?;
     handle.await_durable().await?;
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    super::hit("drain-owner-after-flush")?;
     Ok(images)
 }
 
@@ -362,6 +366,14 @@ pub(super) mod tests {
         Ok(total)
     }
 
+    fn fixture_sha(bytes: &[u8]) -> String {
+        ring::digest::digest(&ring::digest::SHA256, bytes)
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
     async fn input(db: &Db) -> Outcome<Vec<(bytes::Bytes, bytes::Bytes)>> {
         let mut scan = db.scan(..).await?;
         let mut records = Vec::new();
@@ -418,7 +430,9 @@ pub(super) mod tests {
         assert!(
             Db::builder(PATH, store.clone())
                 .with_settings(settings())
-                .with_expected_epoch(prior.writer_epoch())
+                .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(
+                    prior.writer_epoch()
+                ))
                 .with_wal_writer(Box::new(InterruptedAfterManifest))
                 .build()
                 .await
@@ -502,7 +516,9 @@ pub(super) mod tests {
         assert!(
             Db::builder(PATH, store.clone())
                 .with_settings(settings())
-                .with_expected_epoch(prior.writer_epoch())
+                .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(
+                    prior.writer_epoch()
+                ))
                 .with_wal_writer(Box::new(InterruptedAfterManifest))
                 .build()
                 .await
@@ -526,7 +542,9 @@ pub(super) mod tests {
         assert!(
             Db::builder(PATH, store.clone())
                 .with_settings(settings())
-                .with_expected_epoch(once.writer_epoch())
+                .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(
+                    once.writer_epoch()
+                ))
                 .with_wal_writer(Box::new(InterruptedAfterManifest))
                 .build()
                 .await
@@ -571,7 +589,9 @@ pub(super) mod tests {
         let ready_tail = budget.ready_tail()?;
         let retry = Db::builder(PATH, store.clone())
             .with_settings(settings())
-            .with_expected_epoch(interrupted.writer_epoch())
+            .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(
+                interrupted.writer_epoch(),
+            ))
             .build()
             .await?;
         let mut batch = recovery_tail::tests::batches(2, "S")?.remove(1);
@@ -615,7 +635,9 @@ pub(super) mod tests {
         let next_tail = cold_budget.ready_tail()?;
         let reopened = Db::builder(PATH, store.clone())
             .with_settings(settings())
-            .with_expected_epoch(recovered.writer_epoch())
+            .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(
+                recovered.writer_epoch(),
+            ))
             .build()
             .await?;
         let mut update = slatedb::WriteBatch::new();
@@ -666,7 +688,7 @@ pub(super) mod tests {
         let db = Db::builder(PATH, store.clone())
             .with_db_cache_disabled()
             .with_settings(settings())
-            .with_expected_epoch(seed_epoch)
+            .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(seed_epoch))
             .build()
             .await?;
         let owner_epoch = db.manifest().writer_epoch();
@@ -696,7 +718,9 @@ pub(super) mod tests {
             assert!(
                 Db::builder(PATH, store.clone())
                     .with_settings(settings())
-                    .with_expected_epoch(manifest.writer_epoch())
+                    .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(
+                        manifest.writer_epoch()
+                    ))
                     .with_wal_writer(Box::new(InterruptedAfterManifest))
                     .build()
                     .await
@@ -737,7 +761,9 @@ pub(super) mod tests {
         let ready_tail = budget.ready_tail()?;
         let retry = Db::builder(PATH, store.clone())
             .with_settings(settings())
-            .with_expected_epoch(manifest.writer_epoch())
+            .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(
+                manifest.writer_epoch(),
+            ))
             .build()
             .await?;
         let mut batch = recovery_tail::tests::batches(2, "R")?.remove(1);
@@ -775,7 +801,9 @@ pub(super) mod tests {
         let next_tail = cold_budget.ready_tail()?;
         let reopened = Db::builder(PATH, store.clone())
             .with_settings(settings())
-            .with_expected_epoch(recovered.writer_epoch())
+            .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(
+                recovered.writer_epoch(),
+            ))
             .build()
             .await?;
         let mut update = slatedb::WriteBatch::new();
@@ -868,51 +896,61 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn empty_fences_and_interrupted_owner_drain_without_another_wal() -> Outcome<()> {
-        for (updates, fences, owner, count) in [(0, 67, false, 67), (64, 2, true, 68)] {
-            let store = Arc::new(InMemory::new());
-            let db = open(store.clone()).await?;
-            for (i, batch) in recovery_tail::tests::batches(1 + updates, "N")?
-                .into_iter()
-                .enumerate()
-            {
-                let handle = db.write(batch).await?;
-                db.flush().await?;
-                handle.await_durable().await?;
-                if i == 0 {
-                    db.flush_with_options(FlushOptions {
-                        flush_type: FlushType::MemTable,
-                    })
+        for (fixture, count, sha) in [
+            (
+                include_bytes!("../../../../fixtures/slatedb-0181/empty-67.json").as_slice(),
+                67,
+                "df754511a7b711ac4d33212cd3c1060ae4fb31fff3a399323419fc5cc82c1404",
+            ),
+            (
+                include_bytes!("../../../../fixtures/slatedb-0181/mixed-68.json").as_slice(),
+                68,
+                "f3b6e03de5bc381b13e8fde2510bf45795d504eaf925edc0c14cca331156e932",
+            ),
+        ] {
+            assert_eq!(fixture_sha(fixture), sha);
+            let objects: Vec<(String, Vec<u8>)> = serde_json::from_slice(fixture)?;
+            let baseline = Arc::new(InMemory::new());
+            for (key, value) in &objects {
+                baseline
+                    .put(&key.clone().into(), value.clone().into())
                     .await?;
-                }
             }
-            let records = input(&db).await?;
-            let no_flush = CloseOptions { flush_type: None };
-            db.close_with_options(no_flush.clone()).await?;
-            for i in 1..=fences {
-                let db = open(store.clone()).await?;
-                if owner {
-                    let handle = db
-                        .put(
-                            b"owner",
-                            recovery_tail::owner_value(
-                                PATH,
-                                i + 1,
-                                recovery_tail::Continuation::Normal,
-                                0,
-                            ),
-                        )
-                        .await?;
-                    db.flush().await?;
-                    handle.await_durable().await?;
-                }
-                db.close_with_options(no_flush.clone()).await?;
+            let starting = inventory(baseline.as_ref()).await?;
+            assert_eq!(starting.objects as usize, objects.len());
+            assert_eq!(
+                starting.bytes,
+                objects
+                    .iter()
+                    .map(|(_, value)| value.len() as u64)
+                    .sum::<u64>()
+            );
+            for (key, expected) in &objects {
+                assert_eq!(
+                    baseline
+                        .get(&key.clone().into())
+                        .await?
+                        .bytes()
+                        .await?
+                        .as_ref(),
+                    expected
+                );
             }
+            let store = Arc::new(baseline.fork());
+            assert_eq!(inventory(store.as_ref()).await?, starting);
+            let oracle = Arc::new(baseline.fork());
+            let oracle_db = open(oracle).await?;
+            let records = input(&oracle_db).await?;
+            oracle_db
+                .close_with_options(CloseOptions { flush_type: None })
+                .await?;
             let admin = Admin::builder(PATH, store.clone()).build();
             let prior = admin.read_manifest(None).await?.unwrap();
             let verified = recovery_tail::verify(store.clone(), PATH, &prior).await?;
             assert_eq!(verified.files, count);
             let files = wal(store.as_ref()).await?;
-            let attempt = async |manifest: &VersionedManifest,
+            let attempt = async |target: Arc<InMemory>,
+                                 manifest: &VersionedManifest,
                                  tail: &recovery_tail::Verified,
                                  mode|
                    -> Outcome<()> {
@@ -924,7 +962,7 @@ pub(super) mod tests {
                     counters: Default::default(),
                 };
                 drain(
-                    store.clone(),
+                    target,
                     PATH,
                     settings(),
                     manifest,
@@ -946,7 +984,9 @@ pub(super) mod tests {
                     continuation: verified.continuation,
                     ready_tail: verified.ready_tail,
                 };
-                let error = attempt(&prior, &wrong, None).await.unwrap_err();
+                let error = attempt(store.clone(), &prior, &wrong, None)
+                    .await
+                    .unwrap_err();
                 assert_eq!(error.to_string(), "invalid drain range");
             }
             let wrong = recovery_tail::Verified {
@@ -958,31 +998,38 @@ pub(super) mod tests {
                 continuation: verified.continuation,
                 ready_tail: verified.ready_tail,
             };
-            let error = attempt(&prior, &wrong, None).await.unwrap_err();
+            let error = attempt(store.clone(), &prior, &wrong, None)
+                .await
+                .unwrap_err();
             assert_eq!(error.to_string(), "changed WAL end");
-            let error = attempt(&prior, &verified, Some(5)).await.unwrap_err();
+            let interrupted = Arc::new(store.fork());
+            let error = attempt(interrupted.clone(), &prior, &verified, Some(5))
+                .await
+                .unwrap_err();
             assert_eq!(error.to_string(), "incompatible result mode");
-            let current = admin.read_manifest(None).await?.unwrap();
+            let interrupted_admin = Admin::builder(PATH, interrupted.clone()).build();
+            let current = interrupted_admin.read_manifest(None).await?.unwrap();
             assert_eq!(current.writer_epoch(), prior.writer_epoch() + 1);
-            assert_eq!(current.replay_after_wal_id(), prior.replay_after_wal_id());
-            assert_eq!(current.last_l0_seq(), prior.last_l0_seq());
-            assert!(attempt(&prior, &verified, None).await.is_err());
-            let verified = recovery_tail::verify(store.clone(), PATH, &current).await?;
-            attempt(&current, &verified, None).await?;
+            assert!(
+                attempt(interrupted.clone(), &prior, &verified, None)
+                    .await
+                    .is_err()
+            );
+
+            let verified = recovery_tail::verify(store.clone(), PATH, &prior).await?;
+            attempt(store.clone(), &prior, &verified, None).await?;
             let saved = admin.read_manifest(None).await?.unwrap();
-            assert_eq!(saved.writer_epoch(), current.writer_epoch() + 1);
+            assert_eq!(saved.writer_epoch(), prior.writer_epoch() + 1);
             assert_eq!(saved.last_l0_seq(), verified.seq + 1);
             assert_eq!(
                 saved.replay_after_wal_id(),
                 prior.replay_after_wal_id() + count as u64
             );
             assert_eq!(wal(store.as_ref()).await?, files);
-            assert_eq!(
-                recovery_tail::verify(store.clone(), PATH, &saved)
-                    .await?
-                    .files,
-                0
-            );
+            let saved_tail = recovery_tail::verify(store.clone(), PATH, &saved).await?;
+            assert_eq!(saved_tail.files, 0);
+            assert_eq!(saved_tail.epoch, saved.writer_epoch());
+            assert_eq!(saved_tail.continuation, recovery_tail::Continuation::High);
             let db = open(store.clone()).await?;
             assert_eq!(input(&db).await?, records);
             assert_eq!(
@@ -990,14 +1037,29 @@ pub(super) mod tests {
                 recovery_tail::owner_value(
                     PATH,
                     saved.writer_epoch(),
-                    if count > 66 {
-                        recovery_tail::Continuation::High
-                    } else {
-                        recovery_tail::Continuation::Low
-                    },
+                    recovery_tail::Continuation::High,
                     0,
                 )
                 .as_bytes()
+            );
+            let active = db.manifest().clone();
+            assert_eq!(active.writer_epoch(), saved.writer_epoch() + 1);
+            let active_tail = recovery_tail::verify(store.clone(), PATH, &active).await?;
+            assert_eq!(active_tail.files, 1);
+            assert_eq!(active_tail.epoch, active.writer_epoch());
+            assert_eq!(active_tail.ownerless_fences, 1);
+            assert_eq!(active_tail.continuation, recovery_tail::Continuation::High);
+            eprintln!(
+                "DRAIN COMPLETE boundary={count} prior={} saved={} active={} l0={}->{} suffix={} continuation={:?} ownerless_fences={} bytes={}",
+                prior.writer_epoch(),
+                saved.writer_epoch(),
+                active.writer_epoch(),
+                prior.l0().len(),
+                active.l0().len(),
+                active_tail.files,
+                active_tail.continuation,
+                active_tail.ownerless_fences,
+                inventory(store.as_ref()).await?.bytes
             );
             assert_eq!(wal(store.as_ref()).await?.len(), files.len() + 1);
             db.close().await?;
@@ -1090,7 +1152,7 @@ pub(super) mod tests {
             for _ in 0..fences {
                 let fenced = Db::builder(PATH, store.clone())
                     .with_settings(settings())
-                    .with_expected_epoch(expected_epoch)
+                    .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(expected_epoch))
                     .build()
                     .await?;
                 expected_epoch = fenced.manifest().writer_epoch();
@@ -1101,7 +1163,7 @@ pub(super) mod tests {
             for _ in 0..gaps {
                 let interrupted = Db::builder(PATH, store.clone())
                     .with_settings(settings())
-                    .with_expected_epoch(expected_epoch)
+                    .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(expected_epoch))
                     .with_wal_writer(Box::new(InterruptedAfterManifest))
                     .build()
                     .await;
@@ -1477,7 +1539,9 @@ pub(super) mod tests {
             let recovered_db = Db::builder(POSITIVE_PATH, positive_store)
                 .with_db_cache_disabled()
                 .with_settings(no_compactor(crate::native::db::settings(true)))
-                .with_expected_epoch(recovered_manifest.writer_epoch())
+                .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(
+                    recovered_manifest.writer_epoch(),
+                ))
                 .build()
                 .await?;
             let owner = recovered_db
@@ -1499,5 +1563,224 @@ pub(super) mod tests {
             recovered_db.close().await?;
             Ok(())
         }
+    }
+
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    async fn finish_fixture_cut(store: Arc<dyn ObjectStore>, label: &str) -> Outcome<()> {
+        let current = Admin::builder(PATH, store.clone())
+            .build()
+            .read_manifest(None)
+            .await?
+            .ok_or("missing cut manifest")?;
+        let mut verified = recovery_tail::verify(store.clone(), PATH, &current).await?;
+        if verified.files > 0 || verified.epoch < current.writer_epoch() {
+            let (plan, schemas) = crate::w1g_profile()?;
+            let mut engine = Engine {
+                sales: JoinCountEngine::new(&plan, LIMITS).unwrap(),
+                filtered: None,
+                schemas,
+                counters: Default::default(),
+            };
+            drain(
+                store.clone(),
+                PATH,
+                settings(),
+                &current,
+                &verified,
+                0,
+                drain_budget(verified.files, verified.continuation)?,
+                &mut engine,
+                None,
+            )
+            .await?;
+            let recovered = Admin::builder(PATH, store.clone())
+                .build()
+                .read_manifest(None)
+                .await?
+                .ok_or("missing subsequent recovery manifest")?;
+            verified = recovery_tail::verify(store.clone(), PATH, &recovered).await?;
+            assert_eq!(verified.files, 0);
+            assert_eq!(verified.epoch, recovered.writer_epoch());
+        }
+        let db = open(store.clone()).await?;
+        let before = input(&db).await?;
+        let seq = db.snapshot()?.seq();
+        let next = recovery_tail::tests::batches(66, "N")?
+            .pop()
+            .ok_or("missing next source transaction")?;
+        let handle = db.write(next).await?;
+        db.flush().await?;
+        handle.await_durable().await?;
+        let after = input(&db).await?;
+        assert!(db.snapshot()?.seq() > seq);
+        assert_ne!(before, after);
+        db.close_with_options(CloseOptions { flush_type: None })
+            .await?;
+        let cold = open(store.clone()).await?;
+        assert_eq!(input(&cold).await?, after);
+        cold.close_with_options(CloseOptions { flush_type: None })
+            .await?;
+        eprintln!(
+            "FIXTURE {label} subsequent seq={seq}->{} records={}->{} verified_files={} owner_epoch={}",
+            seq + 1,
+            before.len(),
+            after.len(),
+            verified.files,
+            verified.epoch
+        );
+        Ok(())
+    }
+
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn captured_0181_mixed_68_process_loss_matrix() -> Outcome<()> {
+        use std::{
+            io::{BufRead, BufReader},
+            process::{Command, Stdio},
+            sync::mpsc,
+            time::{Duration, SystemTime, UNIX_EPOCH},
+        };
+
+        if let Ok(root) = std::env::var("ROCKSTREAM_0181_CUT_ROOT") {
+            let store = Arc::new(object_store::local::LocalFileSystem::new_with_prefix(root)?);
+            let prior = Admin::builder(PATH, store.clone())
+                .build()
+                .read_manifest(None)
+                .await?
+                .ok_or("missing child fixture manifest")?;
+            let verified = recovery_tail::verify(store.clone(), PATH, &prior).await?;
+            let (plan, schemas) = crate::w1g_profile()?;
+            let mut engine = Engine {
+                sales: JoinCountEngine::new(&plan, LIMITS).unwrap(),
+                filtered: None,
+                schemas,
+                counters: Default::default(),
+            };
+            drain(
+                store,
+                PATH,
+                settings(),
+                &prior,
+                &verified,
+                0,
+                drain_budget(verified.files, verified.continuation)?,
+                &mut engine,
+                None,
+            )
+            .await?;
+            return Err("child missed requested fault site".into());
+        }
+
+        const FIXTURE: &[u8] = include_bytes!("../../../../fixtures/slatedb-0181/mixed-68.json");
+        assert_eq!(
+            fixture_sha(FIXTURE),
+            "f3b6e03de5bc381b13e8fde2510bf45795d504eaf925edc0c14cca331156e932"
+        );
+        let objects: Vec<(String, Vec<u8>)> = serde_json::from_slice(FIXTURE)?;
+        for site in [
+            "drain-before-replay",
+            "drain-owner-before-flush",
+            "drain-owner-after-flush",
+        ] {
+            let suffix = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+            let root = std::env::temp_dir().join(format!(
+                "rockstream-issue887-{site}-{}-{suffix}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&root)?;
+            let store = Arc::new(object_store::local::LocalFileSystem::new_with_prefix(
+                &root,
+            )?);
+            for (key, bytes) in &objects {
+                store.put(&key.clone().into(), bytes.clone().into()).await?;
+            }
+            let starting = store.list(None).try_collect::<Vec<_>>().await?;
+            assert_eq!(starting.len(), objects.len());
+            assert_eq!(
+                starting.iter().map(|meta| meta.size).sum::<u64>(),
+                objects
+                    .iter()
+                    .map(|(_, bytes)| bytes.len() as u64)
+                    .sum::<u64>()
+            );
+            for (key, expected) in &objects {
+                assert_eq!(
+                    store
+                        .get(&key.clone().into())
+                        .await?
+                        .bytes()
+                        .await?
+                        .as_ref(),
+                    expected
+                );
+            }
+
+            let mut child = Command::new(std::env::current_exe()?)
+                .arg("--exact")
+                .arg("native::recovery_drain::tests::captured_0181_mixed_68_process_loss_matrix")
+                .arg("--nocapture")
+                .env("ROCKSTREAM_0181_CUT_ROOT", &root)
+                .env("ROCKSTREAM_NATIVE_FAULT", site)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            let stderr = child.stderr.take().ok_or("missing child stderr")?;
+            let (sender, receiver) = mpsc::channel();
+            let expected_marker = format!("HIT {site}");
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stderr);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line.contains(&expected_marker) {
+                        let _ = sender.send(line);
+                        return;
+                    }
+                    line.clear();
+                }
+            });
+            let marker = receiver.recv_timeout(Duration::from_secs(20));
+            if marker.is_err() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("child missed durable cut {site}").into());
+            }
+            child.kill()?;
+            let status = child.wait()?;
+            #[cfg(unix)]
+            assert_eq!(
+                std::os::unix::process::ExitStatusExt::signal(&status),
+                Some(9),
+                "cut did not use SIGKILL"
+            );
+            let manifest = Admin::builder(PATH, store.clone())
+                .build()
+                .read_manifest(None)
+                .await?
+                .ok_or("missing post-loss manifest")?;
+            let verified = recovery_tail::verify(store.clone(), PATH, &manifest).await?;
+            let inventory = inventory(store.as_ref()).await?;
+            eprintln!(
+                "FIXTURE {site} manifest={} epoch={} l0={} suffix={} owner_epoch={} ownerless_fences={} objects={} bytes={} marker={}",
+                manifest.id(),
+                manifest.writer_epoch(),
+                manifest.l0().len(),
+                verified.files,
+                verified.epoch,
+                verified.ownerless_fences,
+                inventory.objects,
+                inventory.bytes,
+                marker.unwrap().trim()
+            );
+            if site == "drain-owner-after-flush" {
+                assert_eq!(verified.epoch, manifest.writer_epoch());
+                assert_eq!(verified.continuation, recovery_tail::Continuation::High);
+                assert_eq!(verified.ready_tail, 0);
+            } else {
+                assert!(verified.epoch < manifest.writer_epoch());
+            }
+            finish_fixture_cut(store, site).await?;
+            std::fs::remove_dir_all(root)?;
+        }
+        Ok(())
     }
 }

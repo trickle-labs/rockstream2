@@ -1,33 +1,161 @@
 import json
 import socket
+import threading
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
+from native_silo import Handler
 from benchmark_native_overlap import (
     access_delta,
     check_diagnostic_lateness,
     check_snapshot_lateness,
     class_delta,
+    clock_pair,
     delta,
+    http_rates,
     measure_first_cold_update,
     measured_reads,
+    monotonic_seconds,
     percentile,
+    profile_reads,
     read_snapshot,
+    read_summary,
     receive_datagram,
+    record_span,
     require_commit_bracket,
     require_event_cuts,
     require_latency_samples,
+    require_maintenance,
     require_snapshot_schedule,
     retry_cold_samples,
     retry_sample,
     snapshot_period,
     timed_request,
+    verify_read,
+    window_baseline,
+    workload,
     workload_and_trace_time,
 )
 
 
 class MeasurementTests(unittest.TestCase):
+    def test_each_window_requires_monitor_inventory_collection_and_periodic_flush(self):
+        phases, spans = [], [("stats", 0, 0)]
+        for i in range(3):
+            start = 100 * i
+            phases.extend([("before", start), ("workload", start + 50)])
+            stages = ["retention", "collection", "inventory", "retention", "inventory",
+                      "retention", "inventory", "flush", "flush", "flush"]
+            spans.extend((stage, start + j, start + j + 1) for j, stage in enumerate(stages))
+            admin = ["stats", "admin_flush", "admin_collection", "stats", "admin_collection", "stats"]
+            spans.extend((stage, start + 60 + j, start + 61 + j) for j, stage in enumerate(admin))
+        require_maintenance(spans, phases, 48, True)
+        for missing in {stage for stage, _, _ in spans}:
+            i = next(i for i, row in enumerate(spans) if row[0] == missing)
+            with self.subTest(missing=missing), self.assertRaises(AssertionError):
+                require_maintenance(spans[:i] + spans[i + 1:], phases, 48, True)
+        with self.assertRaises(AssertionError):
+            require_maintenance(spans, phases, 48, False)
+
+    def test_schedule_and_clock_pairs_share_the_worker_clock_even_with_an_epoch_offset(self):
+        with (patch("time.monotonic", return_value=12345),
+              patch("time.monotonic_ns", return_value=12345_000_000_000),
+              patch("time.clock_gettime_ns", return_value=7_000_000_000) as clock):
+            start = monotonic_seconds()
+            _, _, stages = read_snapshot(lambda _: [{}] * 6, 5, True)
+            end, _, _ = clock_pair()
+            self.assertEqual((start, end), (7, 7_000_000_000))
+            self.assertEqual(stages["commands_ns"], [("snapshot", end, end)])
+            clock.assert_called_with(time.CLOCK_MONOTONIC)
+
+    def test_one_round_trip_matches_eight_including_padding(self):
+        rows = {name: {"cut": 2, "rows": [[name]]} for name in ("sales", "r2", "r3", "r4", "r5", "orders")}
+        for count in (1, 2, 5):
+            calls = []
+
+            def ask(command):
+                calls.append(command)
+                return rows.get(command, {"ok": True})
+
+            values, orders, original = read_snapshot(ask, count)
+            self.assertEqual(len(original["commands_ns"]), 8)
+            reply = [rows[cmd] for cmd in calls[1:-1]]
+            actual, paired, single = read_snapshot(lambda cmd: reply if cmd == "snapshot" else None, count, True)
+            self.assertEqual((actual, paired), (values, orders))
+            self.assertEqual(len(single["commands_ns"]), 1)
+        for bad in ({"error": "expired"}, reply[:-1], reply):
+            with self.assertRaises(AssertionError):
+                read_snapshot(lambda _: bad, 1, True)
+
+    def test_repeated_cut_requires_exact_typed_rows_and_active_paired_result(self):
+        sales = {"cut": 5, "definition": 1, "status": "active", "rows": [["North", 1, "100"]]}
+        orders = dict(sales, rows=[], failed=None, error_code=None)
+        oracle = ([sales["rows"]], [])
+        verify_read([sales], orders, 5, oracle)
+        for bad in (dict(sales, cut=4), dict(sales, rows=[["North", 1, 100]]), dict(sales, status="stale")):
+            with self.assertRaises(AssertionError):
+                verify_read([bad], orders, 5, oracle)
+        with self.assertRaises(AssertionError):
+            verify_read([sales], dict(orders, failed=5), 5, oracle)
+
+    def test_workload_and_inventory_controls(self):
+        self.assertEqual(workload(48, 2.5) * 48, workload(96, 5) * 96)
+        self.assertEqual(workload(48, 5), .2)
+        with self.assertRaises(ValueError):
+            workload(96, 2.5)
+        calls = []
+        for previous in [{"access": i} for i in range(3)]:
+            self.assertIs(window_baseline(calls.append, previous, True), previous)
+        self.assertEqual(calls, [])
+        window_baseline(calls.append, previous, False)
+        self.assertEqual(calls, ["stats"])
+        rates = http_rates({"LIST": {"requests": 6, "request_bytes": 5, "response_bytes": 15}}, 2, 4)
+        self.assertEqual(rates["LIST"], {"requests_per_second": 3, "bytes_per_second": 10,
+                                         "requests_per_change": 1.5, "bytes_per_change": 5})
+
+    def test_read_tail_handles_coalescing_and_half_open_boundaries(self):
+        result = read_summary([(1, 1), (2, 2)], [(1, 0, 1_100_000_000), (4, 0, 2_010_000_000)],
+                              [(2, 1_000_000_000), (3, 1_030_000_000), (5, 2_010_000_000)])
+        self.assertEqual(result, {"p95_ns": 100_000_000, "p99_ns": 100_000_000, "over_60ms": 1,
+                                  "newer_receipt_during_read": 1, "samples": 2})
+
+    def test_profiles_join_dispatch_and_overlaps_and_reject_missing_evidence(self):
+        spans = []
+        for event in (b"admission 5 10", b"commit 11 14", b"read 15 17", b"inventory 18 22"):
+            record_span(b"MS106_SPAN " + event, spans)
+        for event in (b"read 23 22", b"retention 20 22", b"unknown 23 24"):
+            with self.assertRaises(ValueError):
+                record_span(b"MS106_SPAN " + event, spans)
+        window = {"commands_ns": [[("snapshot", 10, 19)]], "event_receipt_monotonic_ns": [(1, 14)]}
+        proxy = [(4, 10, "GET", "other/mixed", 304, 4, 5), (18, 23, "LIST", "shared", 200, 6, 7)]
+        totals = {m: {"requests": 1, "request_bytes": a, "response_bytes": b} for _, _, m, _, _, a, b in proxy}
+        profile_reads([window], spans, proxy, totals)
+        self.assertEqual(window["request_to_dispatch_ns"], [5])
+        self.assertEqual(window["overlapping_batches"], {"admission": [], "commit": [0], "inventory": [0],
+                                                         "read": [0], "GET": [], "LIST": [0]})
+        for incomplete in (spans[1:], spans[:2]):
+            with self.assertRaises(AssertionError):
+                profile_reads([window], incomplete, proxy, totals)
+        with self.assertRaises(AssertionError):
+            profile_reads([window], spans, proxy[:-1], totals)
+
+    def test_proxy_trace_reconciles_on_the_wire_without_recording_keys(self):
+        bucket = SimpleNamespace(lock=threading.Lock(), read_trace=[], wire_handler_iterations=0,
+                                 wire_operations={}, request_budget=SimpleNamespace(product_request=lambda: True),
+                                 exchange=lambda *args: (404, [], b"missing"))
+        for path in ("/fixture/private/42.manifest", "/fixture/?list-type=2"):
+            client, server = socket.socketpair()
+            with client, server:
+                client.settimeout(1)
+                client.sendall(f"GET {path} HTTP/1.0\r\n\r\n".encode())
+                Handler(server, None, SimpleNamespace(bucket=bucket))
+                self.assertIn(b"404", client.recv(4096))
+        profile_reads([], [], bucket.read_trace, bucket.wire_operations)
+        self.assertEqual([r[2:5] for r in bucket.read_trace], [("GET", "manifest", 404), ("LIST", "shared", 404)])
+        self.assertNotIn("private", repr(bucket.read_trace))
+
     def test_snapshot_helper_preserves_distinct_result_definitions(self):
         expected = {
             "sales": {"cut": 9, "rows": [["North", 2, "3000"]]},

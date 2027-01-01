@@ -1,7 +1,7 @@
 #![cfg(rockstream_w1_ladder)]
 //! Instrumented verification build only; normal engine builds expose no hooks.
 use rock_core::RelationId;
-pub use rock_engine::{JoinCountEngine, Limits, w1_observe};
+pub use rock_engine::{Error, JoinCountEngine, Limits, w1_observe};
 use rock_sql::{Relation, bind_join};
 
 #[path = "../../rock-engine/src/w1_work.rs"]

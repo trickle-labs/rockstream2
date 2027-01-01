@@ -1,0 +1,97 @@
+{
+  "attempt_policy": "append-only attempt files; no retry or selective replacement",
+  "binary_sha256": "5229459509aa46c4c9ac93095ad3b495e6cd6952522becfa11c3b89bea7624b3",
+  "commit_clock": "pg_xact_commit_timestamp mapped to host monotonic with a <=10 ms clock-pair bracket",
+  "confirmatory_repetitions_per_cell": 3,
+  "cost_rates": "symbolic only; no provider price or commercial claim",
+  "counterbalance_seed": "ms151-2026-01",
+  "docker_daemon": "5cfbcc23-d323-498f-a0bd-d841b48ff27a Docker Desktop 29.10.1",
+  "fairness_control": {
+    "cohort": "large",
+    "queries": [
+      "SELECT c.region, COUNT(*), SUM(o.amount) FROM customers c JOIN orders o ON c.customer_id=o.customer_id GROUP BY c.region",
+      "SELECT c.region, COUNT(*) FROM customers c JOIN orders o ON c.customer_id=o.customer_id GROUP BY c.region",
+      "SELECT c.region, CAST(SUM(o.amount) AS numeric(4,2)) FROM customers c JOIN orders o ON c.customer_id=o.customer_id GROUP BY c.region",
+      "SELECT c.region, COUNT(*) FROM customers c JOIN orders o ON c.customer_id=o.customer_id WHERE o.amount > 0 GROUP BY c.region",
+      "SELECT c.region, SUM(o.amount) FROM customers c JOIN orders o ON c.customer_id=o.customer_id WHERE o.amount > 0 GROUP BY c.region"
+    ],
+    "read_demand": 8,
+    "runs": 3
+  },
+  "host": {
+    "machine": "arm64",
+    "postgres_client": "psql (PostgreSQL) 18.7 (Homebrew)",
+    "python": "3.9.6 (default, Oct 19 2026, 19:18:13) \n[Clang 21.0.0 (clang-2100.4.1.1)]",
+    "system": "macOS-27.2.1-arm64-arm-64bit"
+  },
+  "limits": {
+    "canonical_bytes": 65536,
+    "native_fixture_seconds": 300,
+    "orders": 32,
+    "postgres_file_bytes": 67108864,
+    "postgres_tree_bytes": 536870912,
+    "source_images": 1024
+  },
+  "measured_arms": 24,
+  "pilot": {
+    "cohort": "small",
+    "matched_pairs": 1,
+    "read_demand": 1
+  },
+  "positive_and_negative_controls": {
+    "positive_exact_cut": true,
+    "rejected": {
+      "partial": true,
+      "stale": true,
+      "wrong_cents": true
+    }
+  },
+  "postgres_server_version_num": "180007",
+  "postgres_settings_sha256": "5c07ee5cf774cbd4a27ee152c00d361ae10d163b9804ddbdc5671640b7178086",
+  "primary_pairs": 12,
+  "protocol": "MS-151 frozen 2026-12-29",
+  "query_definitions": [
+    "SELECT c.region, COUNT(*), SUM(o.amount) FROM customers c JOIN orders o ON c.customer_id=o.customer_id GROUP BY c.region",
+    "SELECT c.region, COUNT(*) FROM customers c JOIN orders o ON c.customer_id=o.customer_id GROUP BY c.region",
+    "SELECT c.region, CAST(SUM(o.amount) AS numeric(4,2)) FROM customers c JOIN orders o ON c.customer_id=o.customer_id GROUP BY c.region",
+    "SELECT c.region, COUNT(*) FROM customers c JOIN orders o ON c.customer_id=o.customer_id WHERE o.amount > 0 GROUP BY c.region",
+    "SELECT c.region, SUM(o.amount) FROM customers c JOIN orders o ON c.customer_id=o.customer_id WHERE o.amount > 0 GROUP BY c.region"
+  ],
+  "query_plans": "retained in each PostgreSQL fixture snapshot",
+  "read_demands": [
+    1,
+    8
+  ],
+  "schedule": {
+    "final_idle_seconds": 5,
+    "first_display_deadline_seconds": 2,
+    "one_read_window_seconds": 3,
+    "reads_at_ack_seconds": [
+      0,
+      2.0,
+      2.15,
+      2.3,
+      2.45,
+      2.6,
+      2.75,
+      2.9
+    ],
+    "transaction_offer_spacing_seconds": 4
+  },
+  "silo_image": "pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329",
+  "slatedb_version": "0.18.1",
+  "source_cohorts": {
+    "large_extra_customers": 1019,
+    "large_peak_images": 1022,
+    "large_seed_images": 1021,
+    "small_images": 2
+  },
+  "source_revision": "780a7d4dae4e5ec1b2bcf4ef806f77690ec1c07f",
+  "source_tree_sha256": "c64ebb5eec3531070da84318b5208a13307019c28f1f17f6a1c9617b3ae87428",
+  "transactions": [
+    "UPDATE customers SET region='West' WHERE customer_id=1; INSERT INTO orders VALUES (102,1,20);",
+    "UPDATE orders SET amount=18.50 WHERE order_id=102;",
+    "DELETE FROM orders WHERE order_id=101;",
+    "INSERT INTO orders VALUES (103,1,5.00);"
+  ]
+}

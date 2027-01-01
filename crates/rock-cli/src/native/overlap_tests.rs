@@ -46,6 +46,53 @@ fn engine<'a>(plan: &'a rock_algebra::Plan, schemas: [rock_meta::RelationSchema;
     }
 }
 
+#[test]
+fn snapshot_reply_reserves_one_byte_for_the_line_ending() -> Outcome<()> {
+    let value = json!("x".repeat(65526));
+    assert_eq!(overlap_reply_size(7, &value)?, Some(65535));
+    assert_eq!(overlap_reply_size(8, &value)?, None);
+    assert_eq!(overlap_reply_size(usize::MAX, &value)?, None);
+    Ok(())
+}
+
+#[test]
+fn single_request_preserves_results_charges_and_pin_ownership() -> Outcome<()> {
+    for mode in [1, 2, 5] {
+        let (plan, schemas) = w1g_profile()?;
+        let mut e = engine(&plan, schemas);
+        let mut state = State::new_overlap("a:1".into(), mode);
+        let rows = vec![insert(Row::C(1, "North".into())), insert(Row::O(1, 1, 100))];
+        let _ = state.apply(&mut e, &transaction(1, rows))?;
+        let mut reader = Pin::None;
+        let mut single = counters::Counters::default();
+        let mut baseline = counters::Counters::default();
+        let actual = overlap_snapshot(&mut reader, &state, mode, &mut single)?;
+        assert!(matches!(reader, Pin::None));
+        let commands = match mode {
+            1 => ["sales", "sales", "sales", "sales", "sales", "orders"],
+            2 => ["sales", "r2", "sales", "sales", "sales", "orders"],
+            _ => ["sales", "r2", "r3", "r4", "r5", "orders"],
+        };
+        measured_read(&mut reader, &state, "begin", &mut baseline)?;
+        let mut expected = Vec::new();
+        for cmd in commands {
+            expected.push(measured_read(&mut reader, &state, cmd, &mut baseline)?);
+        }
+        measured_read(&mut reader, &state, "end", &mut baseline)?;
+        assert_eq!(actual, Value::Array(expected));
+        assert_eq!(single.json(), baseline.json());
+        reader.read(&state, "begin");
+        let busy = overlap_snapshot(&mut reader, &state, mode, &mut single)?;
+        assert_eq!(busy, json!({"error":"already pinned"}));
+        assert!(matches!(reader, Pin::Held(..)));
+        reader.expire(true);
+        let expired = overlap_snapshot(&mut reader, &state, mode, &mut single)?;
+        assert_eq!(expired, json!({"error":"expired"}));
+        assert!(matches!(reader, Pin::Expired));
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn negative_boundary_freezes_only_r3_across_restart() -> Outcome<()> {
     let store = Arc::new(InMemory::new());
@@ -74,6 +121,10 @@ async fn negative_boundary_freezes_only_r3_across_restart() -> Outcome<()> {
         .await_durable()
         .await?;
     assert_eq!(state.read("r3"), json!({"error": "quarantined"}));
+    let mut reader = Pin::None;
+    let reply = overlap_snapshot(&mut reader, &state, 5, &mut e.counters)?;
+    assert_eq!(reply, json!({"error":"quarantined"}));
+    assert!(matches!(reader, Pin::None));
     assert_eq!(state.read("r3 stale")["rows"], json!([["North", "-9999"]]));
     assert_eq!(state.read("sales")["rows"], json!([["North", 2, "-10000"]]));
     let reversal = transaction(
@@ -149,5 +200,78 @@ fn pin_expires_when_r3_newly_quarantines() -> Outcome<()> {
         pin.read(&state, "sales")["rows"],
         json!([["N", 2, "10000"]])
     );
+    Ok(())
+}
+
+#[test]
+fn delayed_pinned_reply_keeps_its_cut_after_pin_expiry() -> Outcome<()> {
+    use std::{
+        io::{Read, Write},
+        os::unix::net::UnixStream,
+    };
+
+    let (plan, schemas) = w1g_profile()?;
+    let mut e = engine(&plan, schemas);
+    let mut state = State::new_overlap("a:1".into(), 5);
+    state.apply(
+        &mut e,
+        &transaction(
+            1,
+            vec![
+                insert(Row::C(1, "N".into())),
+                insert(Row::O(1, 1, 5000)),
+                insert(Row::O(2, 1, 4999)),
+            ],
+        ),
+    )?;
+
+    let mut pin = Pin::None;
+    assert_eq!(pin.read(&state, "begin"), json!({"ok": true}));
+    let reply = pin.read(&state, "sales");
+    assert_eq!(reply["rows"], json!([["N", 2, "9999"]]));
+    let mut expected = serde_json::to_vec(&reply)?;
+    expected.push(b'\n');
+
+    let (mut writer, mut reader) = UnixStream::pair()?;
+    writer.set_nonblocking(true)?;
+    let mut filled = 0;
+    loop {
+        match writer.write(&[0; 4096]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    assert!(filled > expected.len());
+    writer.set_nonblocking(false)?;
+
+    let (outbox, replies) = mpsc::sync_channel(1);
+    outbox.send(reply).unwrap();
+    let (started, wait_for_start) = mpsc::channel();
+    let output = thread::spawn(move || {
+        let reply = replies.recv().unwrap();
+        let mut bytes = serde_json::to_vec(&reply).unwrap();
+        bytes.push(b'\n');
+        started.send(()).unwrap();
+        writer.write_all(&bytes).unwrap();
+        bytes
+    });
+    wait_for_start.recv()?;
+    assert!(!output.is_finished());
+
+    state.apply(
+        &mut e,
+        &transaction(2, vec![update(Row::O(2, 1, 4999), Row::O(2, 1, 4998))]),
+    )?;
+    assert_eq!(state.read("sales")["rows"], json!([["N", 2, "9998"]]));
+    thread::sleep(Duration::from_millis(2100));
+    assert!(!output.is_finished());
+    assert_eq!(pin.read(&state, "sales"), json!({"error": "expired"}));
+
+    let mut received = vec![0; filled + expected.len()];
+    reader.read_exact(&mut received)?;
+    assert_eq!(&received[filled..], expected);
+    assert_eq!(output.join().unwrap(), expected);
     Ok(())
 }

@@ -1,8 +1,22 @@
 # G2 publication and join checks
 
+G2 pins the temporary package `@rockstream/quint-compat` 0.35.1-rockstream.2,
+built from official Quint v0.35.1 source commit
+`c61f2fe6b42eec930d917571e38c8efed1e55250`. Its only runtime compatibility
+changes use the tar 8 extraction API and pin tar 8.2.3; the upstream strict
+archive extraction, SHA-256 verification, atomic installation, errors and
+cleanup remain in place. The source patch, reproducible build inputs and
+artifact checksum are recorded in
+[dependency maintenance](../../docs/development/dependency-maintenance.md).
+Use Node 22.24.0 or later. The package retains Quint's Apache 2.0 license,
+upstream attribution and license file.
+
 The [formal workflow](../../.github/workflows/formal.yml) runs the proof
-and fixture checks on every PR, push to main and manual dispatch. It runs
-in parallel with Fast, which exercises the Rust replay. The workflow uses a
+and fixture checks on full-scope PRs, pushes to main, manual dispatch and
+reruns. An initial PR attempt may omit them only under the reviewed
+[docs-only selector](../../DEVELOPMENT.md#4-ci-implementation).
+It runs in parallel with Fast, which exercises the Rust replay on full scope.
+The workflow uses a
 read-only token, locked npm dependencies with install scripts disabled and a
 checksum-pinned Apalache archive. It does not change branch protection.
 
@@ -24,8 +38,9 @@ this version explicitly because Quint's default remains 0.62.4. This release
 corrects TLA+ pretty-printer precedence for `SUBSET`, `UNION` and `DOMAIN`.
 G0 Quint entrypoints retain their 0.62.4 default; the shared cache installer
 accepts only these two checksum-pinned versions. The check stops before Quint
-runs if the download or hash check fails. It does not use Quint's vulnerable
-cold-cache extraction. The verified cache is under `QUINT_HOME` (defaulting to
+runs if the download or hash check fails. The compatibility package also tests
+valid cold-cache extraction, corrupt archives, checksum rejection and cleanup.
+The verified cache is under `QUINT_HOME` (defaulting to
 the user cache). Use a clean local endpoint (port 8822) and check the reported
 backend version.
 
@@ -573,3 +588,24 @@ now supplies the coordinated cold runtime/oracle trace. B0 remains incomplete
 pending exact-base Formal CI and independent review; it establishes no runtime
 branch, physical base, zero-replay or zero-copy guarantee, or broader recovery
 bound.
+
+### MS-148 immutable subscription grants
+
+The `immutableGrant` module in [delivery.qnt](delivery.qnt) checks one slot with
+a two-tick grant lifetime, at most three writer epochs, six cuts, one independent
+pin and one end receipt. The serialized writer samples its suspension-aware
+clock before preparing the existing registration control. Selection can complete
+after the deadline, and usability still compares against the original sample.
+Recovery changes the epoch and preserves both the durable position and the
+existing end receipt while starting without local access. The cold poll action
+abstracts #819's serviceable Ack opportunity at the lag-three boundary.
+
+Directed checks cover exact expiry, delayed selection, completion after expiry,
+two replacement clock values, same-cut reacquisition, cold Ack priority and
+sticky clock loss. Negative controls extend a deadline, carry an old grant into
+a new epoch and discard both a protected position and its receipt before a
+required poll. The G2 lane runs 1,000 sampled traces of up to 20 steps (seed 557)
+in addition to the directed runs. The existing renewable delivery model remains
+the legacy-profile regression. These checks abstract fencing, cryptographic
+receipt validation, admission and the duration of a serviceable poll. The native
+tests and [live fixture](../../scripts/native_ms148_ack.py) cover those boundaries.

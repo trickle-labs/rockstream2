@@ -252,3 +252,98 @@ module delivery {
   run prematureVisibilityTest = init.then(source).then(stageA).then(selectPartialGroup)
     .expect(not(safe))
 }
+
+// One MS-147 slot. Two elapsed ticks stand for the fixed lifetime.
+// The legacy module above still checks renewable profiles.
+module immutableGrant {
+  var s: { epoch:int, now:int, clockOk:bool, head:int, generation:int, cursor:int,
+    active:bool, issued:int, deadline:int, grantEpoch:int, drafting:bool, offered:int,
+    endGen:int, endCut:int, ackCut:int, retained:bool, coldOwed:bool, pin:bool }
+
+  action init = s' = { epoch:1, now:0, clockOk:true, head:1, generation:0, cursor:0,
+    active:false, issued:0, deadline:0, grantEpoch:0, drafting:false, offered:0,
+    endGen:0, endCut:0, ackCut:0, retained:false, coldOwed:false, pin:true }
+
+  pure def allows(x, epoch, gen) =
+    x.active and x.clockOk and x.grantEpoch == x.epoch and x.epoch == epoch
+      and gen == x.generation and x.now < x.deadline
+
+  val live = allows(s, s.epoch, s.generation)
+  val receipt = s.endGen == s.generation and s.endGen > 0 and s.endCut > s.ackCut
+  val coldGate = s.coldOwed and s.head-s.cursor >= 3
+  action acquire = all {
+    s.clockOk and not(live) and not(s.drafting),
+    s' = { ...s, drafting:true, offered:s.now },
+  }
+  // Fenced durable registration can select late, with the original deadline.
+  action selectGrant = all {
+    s.drafting,
+    s' = { ...s, drafting:false, generation:s.generation+1, cursor:s.head,
+      active:s.clockOk, issued:s.offered, deadline:s.offered+2, grantEpoch:s.epoch,
+      retained:true, endGen:0, endCut:0, ackCut:0, coldOwed:false },
+  }
+  action tick = all { s.now < 8, s' = { ...s, now:s.now+1 } }
+  action pull(epoch, gen) = all {
+    allows(s, epoch, gen) and s.retained and s.ackCut < s.head,
+    s' = { ...s, endGen:gen, endCut:if (s.ackCut == 0) s.cursor else s.cursor+1 },
+  }
+  action ack(gen, cut) = all {
+    s.retained and gen == s.generation and gen == s.endGen and cut == s.endCut,
+    s' = { ...s, cursor:cut, ackCut:cut, coldOwed:false },
+  }
+  action input = all {
+    s.head < 6 and not(coldGate),
+    val keep = s.retained and s.head+1-s.cursor <= 3
+    s' = { ...s, head:s.head+1, retained:keep, active:s.active and keep,
+      endGen:if (keep) s.endGen else 0 },
+  }
+  action uncertain = s' = { ...s, clockOk:false, active:false }
+  action restart(nextNow) = all {
+    s.epoch < 3,
+    s' = { ...s, epoch:s.epoch+1, now:nextNow, clockOk:true, drafting:false, active:false,
+      coldOwed:s.retained and s.endGen > 0 },
+  }
+  // The existing serviceable poll expires before eviction may proceed.
+  action pollWindow = all { coldGate, s' = { ...s, coldOwed:false } }
+  action retire = s' = { ...s, active:false, retained:false, endGen:0, coldOwed:false }
+  action step = any {
+    acquire, selectGrant, tick, pull(s.epoch, s.generation), ack(s.generation, s.endCut),
+    input, uncertain, restart(0), restart(5), pollWindow, retire,
+  }
+
+  val safe = all {
+    s.active implies (s.clockOk and s.grantEpoch == s.epoch and s.deadline == s.issued+2),
+    (receipt or s.coldOwed) implies s.retained,
+    live implies s.retained,
+    s.retained implies (s.cursor <= s.head and s.head-s.cursor <= 3),
+    s.pin,
+  }
+
+  run exactGrantExpiryTest = init.then(acquire).then(selectGrant)
+    .then(tick).expect(live).then(tick).expect(not(live)).then(tick).expect(not(live) and safe)
+  run delayedGrantTest = init.then(acquire).then(tick).then(tick).then(selectGrant)
+    .expect(s.generation == 1 and not(live) and s.deadline == 2 and safe)
+  run delayedAckTest = init.then(acquire).then(selectGrant).then(pull(1, 1))
+    .then(tick).then(tick).then(ack(1, 1)).then(ack(1, 1))
+    .expect(s.ackCut == 1 and not(live) and safe)
+  run coldAckAndReacquireTest = init.then(acquire).then(selectGrant).then(pull(1, 1))
+    .then(restart(0)).expect(not(live) and receipt)
+    .then(ack(1, 1)).then(restart(5)).expect(not(live) and s.ackCut == 1)
+    .then(acquire).then(selectGrant).expect(live and s.generation == 2 and s.cursor == 1
+      and not(allows(s, 1, 1)) and not(allows(s, 3, 1)) and safe)
+  run coldAckBeforeEvictionTest = init.then(acquire).then(selectGrant).then(pull(1, 1))
+    .then(input).then(input).then(restart(5)).expect(receipt and not(coldGate))
+    .then(input).expect(coldGate and receipt and safe)
+    .then(ack(1, 1)).expect(not(coldGate) and s.ackCut == 1 and safe)
+  run stickyClockLossTest = init.then(acquire).then(selectGrant).then(uncertain).then(tick)
+    .expect(not(live) and not(s.clockOk) and safe)
+
+  action badRenew = s' = { ...s, deadline:s.now+2 }
+  action badRestore = s' = { ...s, epoch:s.epoch+1 }
+  action badTrim = s' = { ...s, retained:false, endGen:0 }
+  run lateRenewMutantTest = init.then(acquire).then(selectGrant).then(tick).then(tick)
+    .then(badRenew).expect(live and not(safe))
+  run restoreGrantMutantTest = init.then(acquire).then(selectGrant).then(badRestore).expect(not(safe))
+  run dropReceiptMutantTest = init.then(acquire).then(selectGrant).then(pull(1, 1))
+    .then(input).then(input).then(restart(5)).then(input).then(badTrim).expect(not(safe))
+}

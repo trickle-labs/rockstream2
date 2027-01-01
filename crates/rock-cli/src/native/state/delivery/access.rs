@@ -84,6 +84,7 @@ impl State {
             return invalid();
         };
         let pending = self.pending();
+        let keep_receipts = self.ms147();
         let d = self.delivery.as_mut().ok_or("missing delivery")?;
         if ms < d.ms {
             return Err("delivery clock regression".into());
@@ -118,6 +119,7 @@ impl State {
             d.history
                 .last()
                 .map_or(Position(0), |v| v.delivery_sequence),
+            keep_receipts,
         )?;
         Ok((done, true))
     }

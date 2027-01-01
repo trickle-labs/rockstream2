@@ -3,6 +3,7 @@
 use super::{
     Outcome, Row, State,
     counters::Counters,
+    recovery_budget::{Cost, MS147_STOP},
     state::{MAX_OVERLAP_HEAD, MAX_ROWS, MAX_TX_CHANGES, amount},
 };
 use futures_util::TryStreamExt;
@@ -16,8 +17,12 @@ use std::{
 
 const ORDINARY: usize = 64;
 const MAX_IN_FLIGHT: usize = ORDINARY + 4;
-const MAX_OBJECTS: usize = 768;
-const MAX_BYTES: u64 = 48 << 20;
+const VERIFY_BYTES: u64 = 48 << 20;
+const LEGACY_INVENTORY: Cost = Cost {
+    objects: 768,
+    bytes: 48 << 20,
+};
+
 const MAX_WAL_BYTES: u64 = 1 << 20;
 // Three external indexed maps, the head, catalog and owner.
 pub(super) const MAX_BATCH_ROWS: usize = 3 * MAX_ROWS + 3;
@@ -25,6 +30,43 @@ pub(super) const MS147_MAX_BATCH_ROWS: usize = 1_185;
 pub(super) const MS147_MAX_CAPTURE_ROWS: usize = 2_114;
 pub(super) const MS147_MAX_SURVIVING_HEADS: usize = 128;
 pub(super) const MS147_MAX_ORDINARY_DATA_VERSIONS: usize = 129;
+pub(super) const MS147_ACKS: usize = 3 * 2;
+
+// Sequence debits count both sides of replacements, even for one distinct WAL key.
+pub(super) fn ms147_data_rows() -> usize {
+    let groups = if super::subscription::target() == super::state::Target::Sales {
+        16
+    } else {
+        32
+    };
+    2 * MAX_TX_CHANGES + 2 * groups + super::state::MS147_MAX_ORDERS + 1
+}
+
+pub(super) fn ms147_pending_rows(current: usize, snapshot: Option<usize>) -> Outcome<usize> {
+    let terminal = snapshot
+        .unwrap_or(current)
+        .checked_add(1)
+        .ok_or("snapshot rows")?;
+    let data = ms147_data_rows();
+    // An extension can leave the original B keys pending. Inline cancellation costs less.
+    let proposed = if snapshot.is_some() { data } else { terminal };
+    proposed
+        .checked_add(terminal)
+        .and_then(|n| n.checked_add(MS147_ACKS + data))
+        .ok_or_else(|| "pending sequence reserve".into())
+}
+
+// Historical scans include the ceiling. MS-147 must stop strictly below it.
+pub(super) fn inventory_limit(path: &str) -> Cost {
+    if installation_suffix(path, "ms147-v1/") {
+        Cost {
+            objects: MS147_STOP.objects - 1,
+            bytes: MS147_STOP.bytes - 1,
+        }
+    } else {
+        LEGACY_INVENTORY
+    }
+}
 
 pub(super) fn prefix_max_batch_rows(prefix: &str) -> usize {
     if prefix.starts_with("ms147-v1/") {
@@ -66,7 +108,7 @@ const MAX_BINDING_VALIDATE_WORK: usize = 256 * MAX_BINDING_COMPARE_STEPS * 48 + 
 
 // A drain may retain obsolete keys and multiple versions of each live key.
 // Bound their aggregate independently of the current image.
-const MAX_VERSIONS: usize = MAX_BATCH_ROWS * MAX_OBJECTS;
+const MAX_VERSIONS: usize = MAX_BATCH_ROWS * LEGACY_INVENTORY.objects;
 // A (key, sequence, flag) entry including its key and B-tree slack
 // fits 256 bytes. Reserve 2 MiB inside online recovery workspace.
 pub(super) const ONLINE_VERSIONS: usize = 8192;
@@ -1450,13 +1492,13 @@ pub(super) async fn verify_drain_with_work(
     mut work: Option<&mut Counters>,
 ) -> Outcome<()> {
     identity(path, manifest)?;
-    let mut remaining = MAX_BYTES;
+    let mut remaining = VERIFY_BYTES;
     let Selected { epoch, batch, .. } = selected(
         store,
         path,
         manifest,
         &mut remaining,
-        MAX_OBJECTS,
+        inventory_limit(path).objects,
         Some(expected),
         &mut work,
     )
@@ -1508,7 +1550,7 @@ impl ProfileVersionLedger {
         Ok(Self { remaining })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, all(debug_assertions, feature = "test-publication-gate")))]
     pub(in crate::native) fn remaining(&self) -> usize {
         self.remaining
     }
@@ -1525,15 +1567,8 @@ impl ProfileVersionLedger {
         let b_puts = source_rows
             .checked_add(1)
             .ok_or("MS-147 build version overflow")?;
-        let tails = 4usize
-            .checked_mul(MS147_MAX_ORDINARY_DATA_VERSIONS)
-            .ok_or("MS-147 build version overflow")?;
-        let inline_cancel = source_rows
-            .checked_add(MS147_MAX_ORDINARY_DATA_VERSIONS)
-            .ok_or("MS-147 build version overflow")?;
         b_puts
-            .checked_add(tails)
-            .and_then(|n| n.checked_add(inline_cancel))
+            .checked_add(Self::pending_extension_versions(0, source_rows)?)
             .ok_or_else(|| "MS-147 build version overflow".into())
     }
 
@@ -1541,15 +1576,17 @@ impl ProfileVersionLedger {
         tail_len: usize,
         snapshot_rows: usize,
     ) -> Outcome<usize> {
-        let remaining_tails = 4usize.saturating_sub(tail_len);
+        let remaining_tails = 4usize.checked_sub(tail_len).ok_or("MS-147 pending tail")?;
         let tail_versions = remaining_tails
             .checked_mul(MS147_MAX_ORDINARY_DATA_VERSIONS)
             .ok_or("MS-147 pending version overflow")?;
         let inline_cancel = snapshot_rows
             .checked_add(MS147_MAX_ORDINARY_DATA_VERSIONS)
             .ok_or("MS-147 pending version overflow")?;
+        // INV-07: even an inline cancellation must leave six changed Acks and the first data grant.
         tail_versions
             .checked_add(inline_cancel)
+            .and_then(|n| n.checked_add(MS147_ACKS + MS147_MAX_ORDINARY_DATA_VERSIONS))
             .ok_or_else(|| "MS-147 pending version overflow".into())
     }
 
@@ -1574,7 +1611,7 @@ impl ProfileVersionLedger {
     }
 }
 
-#[cfg(any(test, all(debug_assertions, feature = "test-publication-gate")))]
+#[cfg(test)]
 pub(super) async fn verify(
     store: Arc<dyn ObjectStore>,
     path: &str,
@@ -1627,7 +1664,7 @@ async fn verify_inner(
     let prefix = Path::from(format!("{path}/wal"));
     let mut list = store.list(Some(&prefix));
     let mut files = Vec::new();
-    let mut tables_left = MAX_OBJECTS;
+    let mut tables_left = inventory_limit(path).objects;
     let mut boundary_fence = false;
     while let Some(item) = list.try_next().await? {
         tables_left = tables_left.checked_sub(1).ok_or("recovery object count")?;
@@ -1658,14 +1695,15 @@ async fn verify_inner(
         }
         last = id;
     }
-    // 0.18.1 probes offsets 1 through 128 in parallel, even for an empty suffix.
+    // Retain the conservative WAL ID headroom: 0.19.0 probes powers of two
+    // up through 128 in its initial round, including for an empty suffix.
     last.checked_add(2 + 128).ok_or("WAL id exhausted")?;
     if manifest.next_wal_sst_id() > last + 1 {
         return Err("missing WAL".into());
     }
     let writer = Epoch(manifest.writer_epoch());
     writer.0.checked_add(1).ok_or("writer epoch exhausted")?;
-    let mut remaining = MAX_BYTES;
+    let mut remaining = VERIFY_BYTES;
     let Selected {
         mut epoch,
         mut continuation,
@@ -1877,6 +1915,23 @@ pub(super) mod tests {
 
     const PATH: &str = "ms110-v3/test";
 
+    #[tokio::test]
+    async fn ms148_selected_and_wal_share_one_fetch_allowance() -> Outcome<()> {
+        let store = InMemory::new();
+        let key = Path::from("ms147-v1/test/compacted/00000000000000000000000001.sst");
+        store.put(&key, vec![0; 2 << 20].into()).await?;
+        let mut left = VERIFY_BYTES;
+        for _ in 0..24 {
+            fetch(&store, &key, None, &mut left, &mut None).await?;
+        }
+        assert_eq!(left, 0);
+        let wal = Path::from("ms147-v1/test/wal/00000000000000000001.sst");
+        store.put(&wal, vec![0].into()).await?;
+        let result = fetch(&store, &wal, Some(1), &mut left, &mut None).await;
+        assert!(matches!(result, Err(e) if e.to_string() == "recovery bytes"));
+        Ok(())
+    }
+
     fn charge_ms147_selected_pass(counters: &mut Counters) -> Outcome<usize> {
         let format = super::super::NativeFormat::Ms147;
         for versions_seen in 1..=ONLINE_VERSIONS {
@@ -2038,6 +2093,14 @@ pub(super) mod tests {
 
     fn wal(id: u64) -> Path {
         format!("{PATH}/wal/{id:020}.sst").into()
+    }
+
+    fn fixture_sha(bytes: &[u8]) -> String {
+        ring::digest::digest(&ring::digest::SHA256, bytes)
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
     }
 
     const BOOT: &str = "ms110:1:13:1:postgres:2:wfpub:3:4:5:wfslot:1";
@@ -2898,7 +2961,7 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn only_verified_recovery_files_fit_above_64() -> Outcome<()> {
+    async fn candidate_replay_layout_preserves_recovery_negative_controls() -> Outcome<()> {
         for ordinary in [63, 64, 65] {
             let store = Arc::new(InMemory::new());
             let db = open(store.clone()).await?;
@@ -2926,10 +2989,10 @@ pub(super) mod tests {
                 assert!(verify(store, PATH, &initial).await.is_err());
                 continue;
             }
-            assert_eq!(
-                verify(store.clone(), PATH, &initial).await?.files,
-                ordinary as usize
-            );
+            let verified = verify(store.clone(), PATH, &initial).await?;
+            // The clean producer cut retains the full suffix; later open settles it.
+            let candidate_files = ordinary as usize;
+            assert_eq!(verified.files, candidate_files);
             let db = open(store.clone()).await?;
             let manifest = db.manifest();
             // A manifest-only interruption has no new WAL to replay.
@@ -2970,12 +3033,11 @@ pub(super) mod tests {
             let bumped = interrupted.manifest();
             let second_fence = wal(ordinary + 5);
             let second_owner = wal(ordinary + 6);
-            let n = usize::try_from(ordinary)?;
             assert_eq!(
                 verify(store.clone(), PATH, &bumped).await?,
                 Verified {
                     query: None,
-                    files: n + 3,
+                    files: 2,
                     seq: ordinary + 2,
                     epoch: bumped.writer_epoch(),
                     ownerless_fences: 1,
@@ -2993,7 +3055,7 @@ pub(super) mod tests {
                 verify(store.clone(), PATH, &bumped).await?,
                 Verified {
                     query: None,
-                    files: n + 4,
+                    files: 3,
                     seq: ordinary + 3,
                     epoch: bumped.writer_epoch(),
                     ownerless_fences: 0,
@@ -3011,13 +3073,144 @@ pub(super) mod tests {
             store.delete(&second_owner).await?;
             store.delete(&second_fence).await?;
             // A manifest-only interruption leaves epoch 2's intact owner.
-            assert_eq!(verify(store.clone(), PATH, &bumped).await?.files, n + 2);
+            assert_eq!(verify(store.clone(), PATH, &bumped).await?.files, 1);
             // The two consecutive fences each require an epoch.
             store.put(&last, vec![].into()).await?;
-            assert_eq!(verify(store.clone(), PATH, &bumped).await?.files, n + 2);
+            assert_eq!(verify(store.clone(), PATH, &bumped).await?.files, 1);
             assert!(verify(store.clone(), PATH, &manifest).await.is_err());
             store.delete(&wal(5)).await?;
             assert!(verify(store, PATH, &manifest).await.is_err());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn captured_0181_wal_boundary_fixtures() -> Outcome<()> {
+        for (fixture, raw_wals, expected_files, refusal, expected_objects, expected_bytes, sha) in [
+            (
+                include_bytes!("../../../../fixtures/slatedb-0181/ordinary-63.json").as_slice(),
+                65,
+                Some(63),
+                None,
+                70,
+                32_525,
+                "28b6be56db85ca5591f6092fd8e6c8d7b0c215a824b9ad79ecb17b4438615f02",
+            ),
+            (
+                include_bytes!("../../../../fixtures/slatedb-0181/ordinary-64.json").as_slice(),
+                66,
+                Some(64),
+                None,
+                71,
+                32_997,
+                "e182af334b84f201083f655d8fcec2ad237c5ebd45fb1484abfc494efee9861e",
+            ),
+            (
+                include_bytes!("../../../../fixtures/slatedb-0181/ordinary-65-refusal.json")
+                    .as_slice(),
+                67,
+                None,
+                Some("unverified recovery WAL"),
+                72,
+                33_469,
+                "7a31832800a376a9714763a181f1dfcd8967a52eca6b796b2be5867e0f76d93f",
+            ),
+            (
+                include_bytes!("../../../../fixtures/slatedb-0181/ordinary-66-two-fences.json")
+                    .as_slice(),
+                68,
+                Some(66),
+                None,
+                77,
+                34_733,
+                "8c18f3891cc70c100d1c25f5855ab7fca9aa5cafc240eda5f91e67b0ddfc1d18",
+            ),
+            (
+                include_bytes!("../../../../fixtures/slatedb-0181/mixed-69-refusal.json")
+                    .as_slice(),
+                71,
+                None,
+                Some("replay reserve"),
+                82,
+                36_029,
+                "d1c53a5cefe0696b46b26e52221b3d4f4cd9a5cbfb97190c7956714082d3e391",
+            ),
+        ] {
+            assert_eq!(fixture_sha(fixture), sha);
+            let objects: Vec<(String, Vec<u8>)> = serde_json::from_slice(fixture)?;
+            let baseline = Arc::new(InMemory::new());
+            for (key, value) in &objects {
+                baseline
+                    .put(&key.clone().into(), value.clone().into())
+                    .await?;
+            }
+            let listed = baseline.list(None).try_collect::<Vec<_>>().await?;
+            assert_eq!(listed.len(), expected_objects);
+            assert_eq!(
+                listed
+                    .iter()
+                    .filter(|object| object.location.to_string().contains("/wal/"))
+                    .count(),
+                raw_wals
+            );
+            assert_eq!(
+                listed.iter().map(|object| object.size).sum::<u64>(),
+                expected_bytes
+            );
+            for (key, expected) in &objects {
+                assert_eq!(
+                    baseline
+                        .get(&key.clone().into())
+                        .await?
+                        .bytes()
+                        .await?
+                        .as_ref(),
+                    expected
+                );
+            }
+            let store = Arc::new(baseline.fork());
+            if let Some(expected_files) = expected_files {
+                let prior = slatedb::admin::Admin::builder(PATH, store.clone())
+                    .build()
+                    .read_manifest(None)
+                    .await?
+                    .ok_or("missing historical manifest")?;
+                assert_eq!(
+                    verify(store.clone(), PATH, &prior).await?.files,
+                    expected_files
+                );
+                let db = open(store.clone()).await?;
+                let active = db.manifest().clone();
+                let settled = verify(store, PATH, &active).await?;
+                assert_eq!(settled.epoch, active.writer_epoch());
+                assert_eq!(db.snapshot()?.seq(), settled.seq);
+                eprintln!(
+                    "FIXTURE ordinary={expected_files} objects={expected_objects} bytes={expected_bytes} opened_epoch={} l0={} suffix={} ownerless={}",
+                    active.writer_epoch(),
+                    active.l0().len(),
+                    settled.files,
+                    settled.ownerless_fences
+                );
+                db.close_with_options(CloseOptions { flush_type: None })
+                    .await?;
+            } else {
+                let manifest = slatedb::admin::Admin::builder(PATH, store.clone())
+                    .build()
+                    .read_manifest(None)
+                    .await?
+                    .ok_or("missing refusal manifest")?;
+                assert_eq!(
+                    verify(store.clone(), PATH, &manifest)
+                        .await
+                        .unwrap_err()
+                        .to_string(),
+                    refusal.ok_or("missing expected refusal")?
+                );
+                assert_eq!(
+                    baseline.list(None).try_collect::<Vec<_>>().await?.len(),
+                    expected_objects
+                );
+            }
         }
         Ok(())
     }

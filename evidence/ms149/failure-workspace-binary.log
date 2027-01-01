@@ -1,0 +1,6 @@
+MS-149 verification attempt retained; no subscription was registered.
+Command: python3 -Bu scripts/native_ms149_dashboard.py target/debug/rockstream
+Cause: the preceding workspace test run rebuilt target/debug/rockstream without the required test-publication-gate feature.
+Binary SHA-256: 07677398ef66481cf226f79bc72614e3b10a03b6f548f3d8873146358c6ff40f
+Observed: native init worker exited 1 before reporting ready; guarded fixture suppressed raw diagnostics.
+Recovery: reconciled only the logged fixture ID and verified key custody with native_lifecycle_fixture cleanup helpers; rebuilt with --features test-publication-gate (SHA-256 ca9764af13ff22752c8b610c4ca992b9cabe077ebf9091b2def057b977b329af); the subsequent complete run passed and verified cleanup.

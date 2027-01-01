@@ -239,7 +239,10 @@ def cleanup(fixture_id, container_name, network_name):
 
 @contextmanager
 def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case, *, predecessor=False,
-            expected_daemon=None):
+            expected_daemon=None, profile=None):
+    if case in ("ms148", "ms148-extended") or (profile is not None and (
+            profile not in ("ms148", "ms148-extended") or case != "ms140" or count != 5 or predecessor)):
+        raise ValueError("invalid MS-148 profile")
     if (not re.fullmatch(r"[0-9a-f]{40}", revision or "")
             or not re.fullmatch(r"[0-9a-f]{64}", tree_sha256 or "")
             or not re.fullmatch(r"[0-9a-f]{64}", binary_sha256 or "")
@@ -277,6 +280,7 @@ def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case, *, 
         reconcile = False
         key_dir = None
         run = None
+        first_error = None
         stage = "image"
         try:
             docker("image", "inspect", "--format", "{{.Id}}", replacement.SILO_IMAGE)
@@ -319,7 +323,8 @@ def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case, *, 
                     raise RuntimeError("Silo health request cap")
                 replacement.record("health", setup_requests=attempt)
                 stage = "scenario"
-                with base.scenario(binary, store, case, bounded=True) as (raw, _):
+                label = profile or case
+                with base.scenario(binary, store, label, bounded=True) as (raw, _):
                     run = replacement.Run(raw, count, case)
                     if case == "ms140":
                         run.silo_id = cid
@@ -345,6 +350,7 @@ def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case, *, 
                     replacement.record_fixture_pin(run, case, revision, tree_sha256, binary_sha256, PG_SETTINGS)
                     if case == "ms140":
                         key_dir = Path(tempfile.mkdtemp(dir="/private/tmp", prefix="ms140-key-"))
+                        directory_info = key_dir.lstat()
                         run.ms140_key = key_dir / "key"
                         run.ms140_additional_key_files = []
                         fd = os.open(run.ms140_key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -363,6 +369,16 @@ def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case, *, 
                             info = path.lstat()
                             run.ms140_principal_identities.append((info.st_dev, info.st_ino))
                             run.ms140_credentials.append(credential)
+                        replacement.record(
+                            "key_custody_metadata",
+                            directory={"name": key_dir.name, "device": directory_info.st_dev,
+                                       "inode": directory_info.st_ino, "uid": directory_info.st_uid,
+                                       "mode": stat.S_IMODE(directory_info.st_mode)},
+                            files=[{"name": path.name, "device": info.st_dev, "inode": info.st_ino,
+                                    "uid": info.st_uid, "mode": stat.S_IMODE(info.st_mode),
+                                    "size": info.st_size, "links": info.st_nlink}
+                                   for path in [run.ms140_key, *run.ms140_principal_files]
+                                   for info in [path.lstat()]])
                         from native_ms130_oracle import SQL
                         run.ms140_sql = SQL[0]
                         run.ms140_target = "sales"
@@ -371,8 +387,11 @@ def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case, *, 
                     else:
                         yield run, base, replacement
         except BaseException as error:
+            first_error = error
             reconcile = launch_pending or interrupted(error) or guarded
             frames = traceback.extract_tb(error.__traceback__, limit=-12)
+            replacement.record("first_failure", stage=stage, kind=type(error).__name__,
+                               locations=[(Path(f.filename).name, f.lineno, f.name) for f in frames])
             replacement.record("failure", kind=type(error).__name__,
                                locations=[(Path(f.filename).name, f.lineno, f.name) for f in frames])
             if guarded and run is not None:
@@ -398,11 +417,16 @@ def fixture(revision, tree_sha256, binary: Path, binary_sha256, count, case, *, 
                                                  run.ms140_principal_identities))
                         expected_keys.extend(run.ms140_additional_key_files)
                         remove_key_material(key_dir, expected_keys)
-                except BaseException:
+                except BaseException as cleanup_error:
                     replacement.record("reconciliation_required", fixture_id=fixture_id, stage="cleanup",
                                        network_name=network_name, container_name=container_name,
                                        daemon_id=daemon_id)
+                    replacement.record("cleanup_failure", stage="cleanup",
+                                       kind=type(cleanup_error).__name__,
+                                       first_failure_kind=type(first_error).__name__ if first_error else None)
                     if key_dir is not None:
                         replacement.record("key_custody", directory=str(key_dir))
-                    raise
-                replacement.record("cleanup_verified", fixture_id=fixture_id)
+                    if first_error is None:
+                        raise
+                else:
+                    replacement.record("cleanup_verified", fixture_id=fixture_id)

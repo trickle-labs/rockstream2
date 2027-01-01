@@ -50,6 +50,7 @@ enum Action {
     Ack,
     Renew,
     Cancel,
+    Acquire,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -113,7 +114,7 @@ impl Delivery {
             .min()
             .unwrap_or(upper)
     }
-    fn trim(&mut self, ms: u64, upper: Position) -> Outcome<()> {
+    fn trim(&mut self, ms: u64, upper: Position, keep_receipts: bool) -> Outcome<()> {
         if ms < self.ms {
             return Err("delivery clock regression".into());
         }
@@ -121,7 +122,7 @@ impl Delivery {
         self.pin.trim(ms);
         for slot in &mut self.slots {
             if slot.live()
-                && (slot.expired(ms)
+                && (!keep_receipts && slot.expired(ms)
                     || upper.0.checked_sub(slot.cursor.0).ok_or("future cursor")? > 3)
             {
                 slot.status = Status::Expired;
@@ -181,7 +182,13 @@ impl State {
         reply["delivery_live"] = json!(
             d.slots
                 .iter()
-                .filter(|s| s.live() && !s.expired(ms))
+                .enumerate()
+                .filter(|(index, slot)| slot.live()
+                    && if self.ms147() {
+                        self.subscription_grants.valid(*index, slot.generation.0)
+                    } else {
+                        !slot.expired(ms)
+                    })
                 .count()
         );
         Ok(())
@@ -204,6 +211,12 @@ impl State {
         Ok(s.live() && !s.expired(ms))
     }
 
+    pub(in crate::native) fn live_generations(&self) -> [Option<u64>; 3] {
+        self.delivery.as_ref().map_or([None; 3], |d| {
+            d.slots.map(|slot| slot.live().then_some(slot.generation.0))
+        })
+    }
+
     pub(in crate::native) fn lag_three(&self, index: usize, ms: u64) -> Outcome<bool> {
         let d = self.delivery.as_ref().ok_or("missing delivery")?;
         if ms < d.ms {
@@ -211,8 +224,16 @@ impl State {
         }
         let slot = d.slots.get(index).ok_or("missing slot")?;
         Ok(slot.live()
-            && !slot.expired(ms)
+            && (self.ms147() || !slot.expired(ms))
             && d.head()?.delivery_sequence.0.checked_sub(slot.cursor.0) == Some(3))
+    }
+
+    pub(in crate::native) fn sealed_retirement_due(&self, index: usize, ms: u64) -> bool {
+        self.target_sealed()
+            && self
+                .delivery
+                .as_ref()
+                .is_some_and(|d| d.slots[index].live() && d.slots[index].expired(ms))
     }
 
     pub(in crate::native) fn target_sealed(&self) -> bool {
@@ -229,22 +250,31 @@ impl State {
     }
 
     pub(super) fn trim_delivery(&mut self) -> Outcome<()> {
+        let keep_receipts = self.ms147();
         if let Some(d) = self.delivery.as_mut() {
             let upper = d
                 .history
                 .last()
                 .map_or(Position(0), |v| v.delivery_sequence);
-            d.trim(crate::native::subscription::now()?, upper)?;
+            d.trim(crate::native::subscription::now()?, upper, keep_receipts)?;
         }
         Ok(())
     }
 
     pub(super) fn activate_delivery(&mut self, ms: u64) -> Outcome<()> {
+        let keep_receipts = self.ms147();
         if let Some(d) = self.delivery.as_mut()
             && d.target == Target::View
         {
             if d.slots.iter().any(|s| s.live() && !s.expired(ms)) {
                 return Err("prior stream still protected".into());
+            }
+            if keep_receipts {
+                for slot in &mut d.slots {
+                    if slot.live() {
+                        slot.status = Status::Expired;
+                    }
+                }
             }
             d.history.clear();
             self.advance_delivery(ms)?;
@@ -253,6 +283,7 @@ impl State {
     }
 
     pub(in crate::native) fn advance_delivery(&mut self, ms: u64) -> Outcome<()> {
+        let keep_receipts = self.ms147();
         let d = self.delivery.as_ref().ok_or("missing delivery state")?;
         if self.images.len() > self.source_limit() {
             return Err("delivery image capacity".into());
@@ -262,11 +293,11 @@ impl State {
                 .history
                 .last()
                 .map_or(Position(0), |v| v.delivery_sequence);
-            return self
-                .delivery
-                .as_mut()
-                .ok_or("missing delivery")?
-                .trim(ms, upper);
+            return self.delivery.as_mut().ok_or("missing delivery")?.trim(
+                ms,
+                upper,
+                keep_receipts,
+            );
         }
         let pos = Position(self.sequence.0);
         let physical = Generation(if d.target == Target::View {
@@ -287,7 +318,7 @@ impl State {
         };
         v.validate(d.target)?;
         let d = self.delivery.as_mut().ok_or("missing delivery")?;
-        d.trim(ms, pos)?;
+        d.trim(ms, pos, keep_receipts)?;
         if d.history.len() >= 4 {
             return Err("retained too many versions".into());
         }
@@ -383,6 +414,7 @@ impl State {
             if s.generation.0 == 0
                 || s.generation.0 > s.request.0
                 || s.action == Action::None
+                || s.action == Action::Acquire && !self.ms147()
                 || s.created > d.ms
                 || s.renewed > d.ms
                 || s.selected.0 == 0
@@ -390,7 +422,10 @@ impl State {
                 || s.cursor > upper
                 || s.status == Status::Snapshot && (s.selected != s.cursor || s.acknowledged)
                 || s.status == Status::Tail && !s.acknowledged
-                || s.live() && (s.expired(d.ms) || d.find(s.cursor).is_err())
+                || s.live()
+                    && ((!self.ms147() && s.expired(d.ms))
+                        || d.find(s.cursor).is_err()
+                        || upper.0.checked_sub(s.cursor.0).is_none_or(|lag| lag > 3))
             {
                 return Err("invalid protected position".into());
             }
@@ -489,15 +524,27 @@ impl State {
                 {
                     expected.status = Status::Expired;
                 }
-                if new != expected {
+                // Older selections retired timed-out slots. The revised writer
+                // can keep the same protected receipt up to the normal lag limit.
+                let retained = self.ms147()
+                    && !activated
+                    && !revoked
+                    && new == old
+                    && upper
+                        .0
+                        .checked_sub(old.cursor.0)
+                        .is_some_and(|lag| lag <= 3);
+                if new != expected && !retained {
                     return false;
                 }
             } else if new.request < old.request
                 || new.generation < old.generation
                 || new.cursor < old.cursor
                 || new.created < old.created
-                || new.renewed < old.renewed
-                || kind == "delivery" && old.transition(new.action, upper, b.ms) != Some(new)
+                || new.renewed < old.renewed && !(self.ms147() && new.generation > old.generation)
+                || kind == "delivery"
+                    && old.transition(new.action, upper, b.ms, false) != Some(new)
+                    && !(self.ms147() && old.transition(new.action, upper, b.ms, true) == Some(new))
             {
                 return false;
             }
@@ -507,14 +554,25 @@ impl State {
 }
 
 impl Slot {
-    fn transition(mut self, action: Action, upper: Position, ms: u64) -> Option<Self> {
-        let active = self.live() && !self.expired(ms);
+    fn transition(
+        mut self,
+        action: Action,
+        upper: Position,
+        ms: u64,
+        immutable: bool,
+    ) -> Option<Self> {
+        let active = self.live() && (immutable || !self.expired(ms));
         match action {
-            Action::Register
-                if !active && (self.generation.0 == 0 || ms.checked_sub(self.created)? >= 5000) =>
+            Action::Register | Action::Acquire
+                if (action == Action::Acquire && immutable
+                    || action == Action::Register && !active)
+                    && (self.generation.0 == 0 || ms.checked_sub(self.created)? >= 5000) =>
             {
                 self.generation.0 = self.generation.0.checked_add(1)?;
                 self.created = ms;
+                if action == Action::Acquire {
+                    self.renewed = 0;
+                }
                 self.cursor = upper;
                 self.selected = upper;
                 self.acknowledged = false;
@@ -531,7 +589,9 @@ impl Slot {
                 self.status = Status::Tail;
             }
             Action::Renew
-                if active && (self.renewed == 0 || ms.checked_sub(self.renewed)? >= 5000) =>
+                if !immutable
+                    && active
+                    && (self.renewed == 0 || ms.checked_sub(self.renewed)? >= 5000) =>
             {
                 self.renewed = ms
             }

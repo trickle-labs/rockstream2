@@ -13,11 +13,22 @@ fn start(plan: &crate::Plan) -> Outcome<(State, Engine<'_>)> {
 }
 
 fn start_target(plan: &crate::Plan, target: Target) -> Outcome<(State, Engine<'_>)> {
+    start_target_profile(plan, target, false)
+}
+
+fn start_target_profile(
+    plan: &crate::Plan,
+    target: Target,
+    ms147: bool,
+) -> Outcome<(State, Engine<'_>)> {
     subscription::test_key();
     let mut s = State::new_overlap(SOURCE.into(), 5);
     s.init_application(rock_sql::ApplicationQuery::Left);
     s.init_delivery("test")?;
     s.delivery.as_mut().unwrap().target = target;
+    if ms147 {
+        s.init_ms147()?;
+    }
     let (_, schemas) = crate::w1g_profile()?;
     let mut engine = Engine {
         sales: JoinCountEngine::new(plan, DELIVERY_LIMITS).unwrap(),
@@ -931,4 +942,63 @@ impl State {
     pub(in crate::native) fn test_view_target(&mut self) {
         self.delivery.as_mut().unwrap().target = Target::View;
     }
+}
+
+#[test]
+fn cold_pending_resolution_preserves_ack_after_legacy_slot_time() -> Outcome<()> {
+    use crate::native::state::lifecycle::{Control::Build, Reason};
+
+    let (plan, _) = crate::w1g_profile()?;
+    let (mut s, _) = start_target_profile(&plan, Target::Sales, true)?;
+    let ms = subscription::now()?;
+    let registration = command(&mut s, "sub 0 0 1 register", ms, true)?;
+    let mut token = registration["token"].as_str().unwrap().to_owned();
+    for kind in ["begin", "rows", "end"] {
+        let result = command(&mut s, &format!("sub 0 1 0 pull {token}"), ms, false)?;
+        assert_eq!(result["kind"], kind);
+        token = result["token"].as_str().unwrap().to_owned();
+    }
+    let pin = command(&mut s, "protect 1", ms, true)?;
+    s.select(Build(1, 0, SourceEnd(1)), 1)?;
+    s.control_batch()?;
+    let ack = format!("sub 0 1 2 ack {token}");
+    assert_eq!(
+        command(&mut s, &ack, subscription::now()?, false)?["status"],
+        "pending"
+    );
+
+    // Age the sealed pre-loss observation while keeping its slot live at
+    // that recorded time. The independent pin still has 55 seconds left.
+    let d = s.delivery.as_mut().unwrap();
+    d.ms = ms - 65_000;
+    d.slots[0].created = ms - 120_000;
+    let mut encoded_pin = serde_json::to_value(&d.pin)?;
+    encoded_pin["created"] = json!(d.ms);
+    d.pin = serde_json::from_value(encoded_pin)?;
+    let prior = recover(&s)?;
+
+    // Resume may settle an expired Build before accepting the first retry.
+    s.abort_view(Reason::Timeout)?;
+    s.control_batch()?;
+    let mut cold = recover(&s)?;
+    assert!(cold.matches_control(&prior));
+    assert_eq!(
+        command(&mut cold, "protected 1", subscription::now()?, false)?,
+        pin
+    );
+    let (denied, wrote) = cold.delivery_request_at(
+        &format!("sub 0 1 0 pull {token}"),
+        subscription::now()?,
+        true,
+    )?;
+    assert!(!wrote);
+    assert_eq!(denied["error"], "RS_CURSOR_EXPIRED");
+    let (finished, wrote) = cold.delivery_request_at(&ack, subscription::now()?, true)?;
+    assert_eq!(finished, json!({"status":"acked"}));
+    assert!(wrote);
+    assert_eq!(
+        cold.delivery_request_at(&ack, subscription::now()?, true)?,
+        (finished, false)
+    );
+    Ok(())
 }

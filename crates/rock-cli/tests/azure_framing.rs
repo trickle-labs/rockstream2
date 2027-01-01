@@ -25,6 +25,8 @@ async fn read_response(response: &'static [u8]) -> object_store::Result<Vec<u8>>
                 Err(error) => panic!("accept failed: {error}"),
             }
         };
+        // macOS inherits nonblocking mode from the listener, bypassing the read timeout.
+        stream.set_nonblocking(false).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();

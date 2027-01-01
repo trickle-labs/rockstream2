@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static KEY: OnceLock<hmac::Key> = OnceLock::new();
 
@@ -133,6 +133,93 @@ pub(super) fn now() -> Outcome<u64> {
     Ok(ms)
 }
 
+const GRANT_LIFETIME: Duration = Duration::from_secs(60);
+
+fn grant_time() -> Outcome<Duration> {
+    use rustix::time::{ClockId, DynamicClockId, clock_gettime_dynamic};
+
+    // Linux's monotonic clock excludes suspension. Darwin's includes it.
+    let clock = if cfg!(target_os = "macos") {
+        DynamicClockId::Known(ClockId::Monotonic)
+    } else {
+        #[cfg(target_os = "linux")]
+        {
+            DynamicClockId::Boottime
+        }
+        #[cfg(not(target_os = "linux"))]
+        return Err("no suspend-aware subscription clock".into());
+    };
+    let ticks = clock_gettime_dynamic(clock)?;
+    let nanos = u32::try_from(ticks.tv_nsec)?;
+    if nanos >= 1_000_000_000 {
+        return Err("invalid subscription clock".into());
+    }
+    Ok(Duration::new(u64::try_from(ticks.tv_sec)?, nanos))
+}
+
+#[derive(Clone, Copy)]
+struct Grant {
+    generation: u64,
+    deadline: Duration,
+}
+
+#[derive(Default)]
+pub(super) struct Grants {
+    epoch: u64,
+    last: Duration,
+    uncertain: bool,
+    slots: [Option<Grant>; 3],
+}
+
+impl Grants {
+    fn sample(&mut self, epoch: u64, sample: Outcome<Duration>) {
+        if self.epoch != epoch {
+            *self = Self {
+                epoch,
+                ..Self::default()
+            };
+        }
+        let sample = sample.ok().filter(|now| {
+            !self.uncertain && *now >= self.last && now.checked_add(GRANT_LIFETIME).is_some()
+        });
+        if let Some(now) = sample {
+            self.last = now;
+        } else {
+            self.uncertain = true;
+            self.slots.fill(None);
+        }
+    }
+
+    pub(super) fn reliable(&self) -> bool {
+        self.epoch != 0 && !self.uncertain
+    }
+
+    pub(super) fn valid(&self, index: usize, generation: u64) -> bool {
+        self.reliable()
+            && self.slots[index]
+                .is_some_and(|grant| grant.generation == generation && self.last < grant.deadline)
+    }
+
+    fn select(&mut self, index: usize, generation: u64) -> Outcome<()> {
+        let deadline = self
+            .last
+            .checked_add(GRANT_LIFETIME)
+            .ok_or("subscription clock overflow")?;
+        let slot = self
+            .slots
+            .get_mut(index)
+            .ok_or("invalid subscription slot")?;
+        if slot.is_some_and(|grant| grant.generation >= generation) {
+            return Err("subscription generation already granted".into());
+        }
+        *slot = Some(Grant {
+            generation,
+            deadline,
+        });
+        Ok(())
+    }
+}
+
 // After the terminal write only a new ordinary grant may pay for the
 // checkpoint. Never refresh this grant during a pending build.
 pub(super) async fn barrier(a: &Authority) -> Outcome<()> {
@@ -146,8 +233,28 @@ pub(super) async fn barrier(a: &Authority) -> Outcome<()> {
     a.check()
 }
 
+pub(super) fn sample_grants(a: &Authority, s: &mut State) {
+    if s.ms147() {
+        s.subscription_grants.sample(a.epoch, grant_time());
+    }
+}
+
 pub(super) async fn request(a: &Authority, s: &mut State, cmd: &str) -> Outcome<Value> {
-    let (result, changed) = s.delivery_request(cmd, now()?)?;
+    request_with_clock(a, s, cmd, grant_time).await
+}
+
+pub(super) async fn request_with_clock(
+    a: &Authority,
+    s: &mut State,
+    cmd: &str,
+    mut clock: impl FnMut() -> Outcome<Duration>,
+) -> Outcome<Value> {
+    a.check()?;
+    let immutable = s.ms147() && cmd.starts_with("sub ");
+    if immutable {
+        s.subscription_grants.sample(a.epoch, clock());
+    }
+    let (result, changed) = s.delivery_request_at(cmd, now()?, immutable)?;
     if changed {
         if !a.admit_ms147_control()? {
             return Err("MS-147 recovery version reserve".into());
@@ -166,11 +273,32 @@ pub(super) async fn request(a: &Authority, s: &mut State, cmd: &str) -> Outcome<
     if serde_json::to_vec(&result)?.len() > 8192 {
         return Err("delivery frame capacity".into());
     }
-    if result.get("token").is_some() {
+    if immutable && result["status"] == "registered" {
+        let index = cmd
+            .split(' ')
+            .nth(1)
+            .ok_or("missing subscription slot")?
+            .parse::<usize>()?;
+        let generation = result["generation"]
+            .as_u64()
+            .ok_or("missing subscription generation")?;
+        if changed {
+            s.subscription_grants.select(index, generation)?;
+        }
+        s.subscription_grants.sample(a.epoch, clock());
+        if !s.subscription_grants.valid(index, generation) {
+            let (expired, changed) = s.delivery_request_at(cmd, now()?, true)?;
+            if changed || expired["error"] != "RS_CURSOR_EXPIRED" {
+                return Err("inconsistent subscription expiry".into());
+            }
+            return Ok(expired);
+        }
+    }
+    if !immutable && result.get("token").is_some() {
         let release = now()?;
         if !s.check_release(cmd, release)? {
             // Re-evaluate only the same read or exact registration retry, now expired.
-            let (expired, changed) = s.delivery_request(cmd, release)?;
+            let (expired, changed) = s.delivery_request_at(cmd, release, false)?;
             if changed || expired["error"] != "RS_CURSOR_EXPIRED" {
                 return Err("inconsistent delivery expiry".into());
             }
@@ -203,12 +331,13 @@ const _: () = {
     assert!(2 * DELIVERY_LIMITS.output_rows + 512 + 384 <= LIMITS.output_rows);
 };
 
-use std::time::{Duration, Instant};
-
 /// Ready acknowledgements stay private and unconfirmed until an ordinary
 /// grant pays for them. A crash loses only the hint. The client retries.
 #[derive(Default)]
 pub(super) struct Turns {
+    // A crash can lose a pending Ack or its durable reply. Carry the possible
+    // obligation through lag 0..2, never across a new registration.
+    recovered: [Option<u64>; 3],
     ready: [Option<String>; 3],
     grace: [Option<Instant>; 3],
     graced: [Option<u64>; 3],
@@ -235,6 +364,18 @@ fn ack_identity(cmd: &str) -> Outcome<(usize, u64)> {
 }
 
 impl Turns {
+    pub(super) fn on_ready(s: &State) -> Self {
+        let mut turns = Self::default();
+        if s.ms147() {
+            turns.recovered = s.live_generations();
+        }
+        turns
+    }
+
+    fn awaiting_retry(&self, s: &State, index: usize) -> bool {
+        self.recovered[index].is_some() && self.recovered[index] == s.live_generations()[index]
+    }
+
     pub(super) async fn handle(
         &mut self,
         a: &Authority,
@@ -263,13 +404,16 @@ impl Turns {
         } else {
             cmd
         };
+        if s.ms147() && cmd.ends_with(" register") && self.ready.iter().any(Option::is_some) {
+            self.settle(a, s).await?;
+        }
         let revision = s.delivery_revision();
         let started = Instant::now();
         let result = request(a, s, cmd).await?;
         if s.delivery_revision() != revision {
             self.exclude_blocking_turn(started, Instant::now())?;
         }
-        if result["status"] == "acked" {
+        if result["status"] == "acked" && (!s.ms147() || s.delivery_revision() != revision) {
             let (index, request_id) = ack_identity(cmd)?;
             self.acknowledged(s, index, request_id, Instant::now(), now()?)?;
         }
@@ -289,28 +433,59 @@ impl Turns {
         Ok(json!({"status":"pending"}))
     }
 
-    pub(super) async fn settle(&mut self, a: &Authority, s: &mut State) -> Outcome<()> {
+    pub(super) async fn settle(&mut self, a: &Authority, s: &mut State) -> Outcome<bool> {
         if s.pending() {
-            return Ok(());
+            return Ok(false);
         }
         let mut acknowledged = [false; 3];
+        let blocked = (s.ms147() && self.ready.iter().any(Option::is_some)).then(Instant::now);
         for index in 0..self.ready.len() {
             if let Some(ack) = self.ready[index].take() {
+                let revision = s.delivery_revision();
                 let result = request(a, s, &ack).await?;
                 if result["status"] == "acked" {
                     let (ack_slot, request_id) = ack_identity(&ack)?;
                     if ack_slot != index {
                         return Err("invalid acknowledgement slot".into());
                     }
-                    acknowledged[index] = self.observe_ack(s, index, request_id, now()?)?;
+                    if !s.ms147() || revision != s.delivery_revision() {
+                        acknowledged[index] = self.observe_ack(s, index, request_id, now()?)?;
+                    }
                 } else if result["error"].is_null() {
                     return Err("unresolved delivery control".into());
                 }
             }
         }
+        if let Some(start) = blocked {
+            self.exclude_blocking_turn(start, Instant::now())?;
+        }
+        // Pending resolution can itself publish a terminal batch. Only an
+        // ordinary checkpoint can make the retry window serviceable.
+        if self.recovered.iter().any(Option::is_some) {
+            let mut checkpoint = false;
+            let ms = now()?;
+            for (i, arm) in acknowledged.iter_mut().enumerate() {
+                if !self.awaiting_retry(s, i) {
+                    self.recovered[i] = None;
+                } else {
+                    let lag_three = s.lag_three(i, ms)?;
+                    if lag_three || s.sealed_retirement_due(i, ms) {
+                        self.recovered[i] = None;
+                        *arm = true;
+                        checkpoint |= lag_three;
+                    }
+                }
+            }
+            if checkpoint {
+                let start = Instant::now();
+                bounded("cold acknowledgement admission", barrier(a)).await?;
+                self.exclude_blocking_turn(start, Instant::now())?;
+            }
+        }
         // Another durable acknowledgement may block this owner for longer than
         // the response window. No subscriber can pull until all writes return.
-        self.start_grace(acknowledged, Instant::now())
+        self.start_grace(acknowledged, Instant::now())?;
+        Ok(acknowledged.contains(&true))
     }
 
     // Only serviceable time counts toward the response opportunity. Lease
@@ -344,6 +519,7 @@ impl Turns {
             .graced
             .get_mut(index)
             .ok_or("bad acknowledgement slot")?;
+        self.recovered[index] = None;
         let newly_seen = *graced != Some(request_id);
         *graced = Some(request_id);
         if newly_seen {
@@ -371,13 +547,20 @@ impl Turns {
         Ok(())
     }
 
+    pub(super) fn protecting_retirement(&self, s: &State, at: Instant) -> bool {
+        self.responding(at)
+            || s.target_sealed() && (0..self.recovered.len()).any(|i| self.awaiting_retry(s, i))
+    }
+
     pub(super) fn responding(&self, at: Instant) -> bool {
         self.grace.iter().flatten().any(|until| at < *until)
     }
 
     pub(super) fn input_allowed(&mut self, s: &State, at: Instant, ms: u64) -> Outcome<bool> {
         for (index, until) in self.grace.iter_mut().enumerate() {
-            if until.is_some_and(|t| at < t) && s.lag_three(index, ms)? {
+            if until.is_some_and(|t| at < t)
+                && (s.lag_three(index, ms)? || s.sealed_retirement_due(index, ms))
+            {
                 return Ok(false);
             }
             *until = None;
@@ -391,14 +574,25 @@ impl Turns {
         }
         if s.pending() {
             for (index, held) in self.ready.iter().enumerate() {
-                if held.is_some() && s.lag_three(index, now()?)? {
+                if (held.is_some() || self.awaiting_retry(s, index))
+                    && s.lag_three(index, now()?)?
+                {
                     online::cancel(a, s, super::state::lifecycle::Reason::Capacity).await?;
                     break;
                 }
             }
         }
-        self.settle(a, s).await?;
-        self.input_allowed(s, Instant::now(), now()?)
+        let armed = self.settle(a, s).await?;
+        self.after_settle(s, armed, Instant::now())
+    }
+
+    pub(super) fn after_settle(&mut self, s: &State, armed: bool, at: Instant) -> Outcome<bool> {
+        // Settlement can create grace after the inbox poll. Even if we
+        // resume past its deadline, poll once more before crossing it.
+        if armed && s.ms147() {
+            return Ok(false);
+        }
+        self.input_allowed(s, at, now()?)
     }
 }
 
@@ -431,4 +625,29 @@ fn later_commit_does_not_consume_first_subscribers_response_window() -> Outcome<
 #[cfg(test)]
 pub(super) fn test_view_target() {
     TARGET.set(Target::View).unwrap();
+}
+
+#[test]
+fn immutable_grant_clock_loss_is_sticky_within_incarnation() -> Outcome<()> {
+    let mut grants = Grants::default();
+    let sample = |seconds| Ok(Duration::from_secs(seconds));
+    grants.sample(1, sample(50));
+    grants.select(0, 7)?;
+    assert!(grants.valid(0, 7));
+    grants.sample(1, sample(110));
+    assert!(!grants.valid(0, 7));
+
+    // A healthy value after a regression or failure cannot resume access.
+    for bad in [sample(109), Err("lost elapsed clock".into())] {
+        grants.sample(1, bad);
+        grants.sample(1, sample(200));
+        assert!(!grants.reliable());
+        assert!(!grants.valid(0, 7));
+    }
+    for (epoch, now) in [(2, 0), (3, 1_000_000)] {
+        grants.sample(epoch, sample(now));
+        assert!(grants.reliable());
+        assert!(!grants.valid(0, 7));
+    }
+    Ok(())
 }

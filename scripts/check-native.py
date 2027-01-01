@@ -55,7 +55,7 @@ def equal(actual, expected):
 
 
 @contextmanager
-def postgres(root, separate_admin=False, bounded=False, *, timestamps=False):
+def postgres(root, separate_admin=False, bounded=False, *, timestamps=False, on_failure=None):
     data = root / "pg"
     env = {"PATH": os.environ["PATH"], "LC_ALL": "C", "TZ": "UTC"}
     ctl = ["pg_ctl", "-D", data, "-w", "-t", "20", "-s"]
@@ -111,6 +111,10 @@ log_temp_files = -1
                            preexec_fn=bound_pg_file_size if bounded else None)
 
         yield sql, restart
+    except BaseException as error:
+        if on_failure is not None:
+            on_failure(error)
+        raise
     finally:
         if (data / "postmaster.pid").exists():
             subprocess.run([*ctl, "-m", "fast", "stop"], env=env, timeout=25, check=True,
@@ -174,13 +178,17 @@ def drain(sql, cut):
         time.sleep(0.01)
 
 
-def line(pipe):
+def line(pipe, on_response=None):
     signal.alarm(20)
     try:
         message = pipe.readline(65536)
     finally:
         signal.alarm(0)
+    if on_response is not None:
+        on_response(message)
     if not message.endswith("\n"):
+        if on_response is not None:
+            raise RuntimeError("missing or truncated response")
         raise RuntimeError(f"missing or truncated response {message!r}")
     return message.rstrip("\n")
 
@@ -300,7 +308,7 @@ class Run:
             def ask(command=None):
                 if command:
                     print(command, file=child.stdin, flush=True)
-                body=line(child.stdout)
+                body=line(child.stdout, getattr(self, "ms151_response_observer", None))
                 if getattr(self,"case",None)=="ms140":
                     self.wire_bytes=(len(command.encode())+1 if command else 0,len(body.encode())+1)
                 return json.loads(body)
@@ -479,6 +487,104 @@ def retained_slot(run):
         check(ask, oracle(run.sql, latest))
     run.inspect(oracle(run.sql, latest))
     print("healthy retained slot applied offline B and suppressed lost-feedback replay", latest)
+
+
+def schedule_handoff(run, child):
+    equal(line(child.stderr), "HIT handoff-after-final-scan")
+    seed = run.seed()
+    seed_expected = oracle(run.sql, seed)
+    x = run.change("UPDATE customers SET region='South' WHERE customer_id=1;")
+    x_expected = oracle(run.sql, x)
+    equal(confirmed(run.sql), seed)
+    print("continue", file=child.stdin, flush=True)
+
+    equal(line(child.stderr), "HIT handoff-after-stream-start")
+    equal(run.sql("SELECT active FROM pg_replication_slots WHERE slot_name='wfslot'"), "t")
+    y = run.change("UPDATE orders SET amount=25 WHERE order_id=102;")
+    y_expected = oracle(run.sql, y)
+    if not seed < x < y:
+        raise AssertionError(f"handoff commit order {seed}, {x}, {y}")
+    equal(confirmed(run.sql), seed)
+
+    def skipped_x(script):
+        return run.sql(f"""
+            BEGIN;
+            UPDATE customers SET region='North' WHERE customer_id=1;
+            {script};
+            ROLLBACK;
+        """)
+
+    if (seed_expected[0]["rows"] == x_expected[0]["rows"]
+            or x_expected[0]["rows"] == y_expected[0]["rows"]
+            or oracle(skipped_x, y)[0]["rows"] == y_expected[0]["rows"]):
+        raise AssertionError("handoff cuts or skipped-X control were not distinguishing")
+    print("continue", file=child.stdin, flush=True)
+    return seed, x, y, seed_expected, x_expected, y_expected
+
+
+def snapshot_handoff_recovery(run):
+    with run.process("init", fault="handoff-after", kill=True) as (ask, child):
+        seed, x, y, _, x_expected, y_expected = schedule_handoff(run, child)
+        equal(ask(), {"ready": seed})
+        equal(line(child.stderr), "HIT after")
+        equal(confirmed(run.sql), seed)
+
+    run.drain()
+    run.inspect(x_expected)
+    with run.process(fault="redeliver") as (ask, child):
+        equal(ask(), {"ready": x})
+        equal(line(child.stderr), f"HIT duplicate {x} {len(run.cuts) - 1}")
+        drain(run.sql, y)
+        check(ask, y_expected)
+        deleted = run.change("DELETE FROM orders WHERE order_id=101;")
+        drain(run.sql, deleted)
+        deleted_expected = oracle(run.sql, deleted)
+        check(ask, deleted_expected)
+        stats = ask("stats")
+        equal((stats["cut"], stats["floor"], stats["receipts"], stats["sequence"]),
+              (deleted, deleted, 1, len(run.cuts)))
+    run.inspect(deleted_expected)
+    print("snapshot-to-live S-X-Y, durable X, redelivery and distinguishing deletion passed",
+          seed, x, y, deleted)
+
+
+def snapshot_handoff_uninterrupted(run):
+    with run.process("init", fault="handoff") as (ask, child):
+        seed, x, y, seed_expected, x_expected, y_expected = schedule_handoff(run, child)
+        equal(ask(), {"ready": seed})
+        drain(run.sql, y)
+        check(ask, y_expected)
+        stats = ask("stats")
+        equal((stats["cut"], stats["floor"], stats["receipts"], stats["sequence"]),
+              (y, y, 1, len(run.cuts)))
+    run.inspect(y_expected)
+
+    with run.process() as (ask, _):
+        equal(ask(), {"ready": y})
+        reset = run.change("""
+            UPDATE customers SET region='North' WHERE customer_id=1;
+            UPDATE orders SET amount=20 WHERE order_id=102;
+        """)
+        drain(run.sql, reset)
+        reset_expected = oracle(run.sql, reset)
+        check(ask, reset_expected)
+        equal((reset_expected[0]["rows"], reset_expected[1]["rows"]),
+              (seed_expected[0]["rows"], seed_expected[1]["rows"]))
+        control_x = run.change("UPDATE customers SET region='South' WHERE customer_id=1;")
+        drain(run.sql, control_x)
+        control_x_expected = oracle(run.sql, control_x)
+        check(ask, control_x_expected)
+        equal((control_x_expected[0]["rows"], control_x_expected[1]["rows"]),
+              (x_expected[0]["rows"], x_expected[1]["rows"]))
+        control_y = run.change("UPDATE orders SET amount=25 WHERE order_id=102;")
+        drain(run.sql, control_y)
+        control_y_expected = oracle(run.sql, control_y)
+        check(ask, control_y_expected)
+        equal((control_y_expected[0]["rows"], control_y_expected[1]["rows"]),
+              (y_expected[0]["rows"], y_expected[1]["rows"]))
+    run.inspect(control_y_expected)
+    print("uninterrupted handoff and post-ready S-X-Y control passed", seed, x, y,
+          reset, control_x, control_y)
 
 
 def idle_invalidated_slot(run):
@@ -1033,13 +1139,15 @@ def idle(run, cut):
 @contextmanager
 def scenario(binary, store, label, separate_admin=False, bounded=False):
     print("scenario", label)
-    bucket_ctx = (
-        store.bucket(request_limit=16384, cleanup_reserve=64)
-        if label == "live"
-        else store.bucket()
-    )
+    if label == "live":
+        bucket_ctx = store.bucket(request_limit=16384, cleanup_reserve=64)
+    elif label in ("ms148", "ms148-extended"):
+        bucket_ctx = store.bucket(profile=label)
+    else:
+        bucket_ctx = store.bucket()
     with (bucket_ctx as bucket, tempfile.TemporaryDirectory(dir="/private/tmp") as name,
-          postgres(Path(name), separate_admin, bounded, timestamps=label=="ms140") as (sql, restart)):
+          postgres(Path(name), separate_admin, bounded,
+                   timestamps=label in ("ms140", "ms148", "ms148-extended")) as (sql, restart)):
         yield Run(binary, Path(name), sql, bucket), restart
         peak = bucket.stats()
         print("inventory", label, peak)
@@ -1047,12 +1155,26 @@ def scenario(binary, store, label, separate_admin=False, bounded=False):
             raise AssertionError("physical storage limit")
 
 
+def handoff_cases(binary, store):
+    with scenario(binary, store, "handoff recovery") as (run, _):
+        snapshot_handoff_recovery(run)
+    with scenario(binary, store, "handoff uninterrupted") as (run, _):
+        snapshot_handoff_uninterrupted(run)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
-    binary = parser.parse_args().binary.resolve(strict=True)
+    parser.add_argument("--handoff", action="store_true")
+    args = parser.parse_args()
+    binary = args.binary.resolve(strict=True)
     signal.signal(signal.SIGALRM, timeout)
+    if args.handoff:
+        with silo() as store:
+            handoff_cases(binary, store)
+        raise SystemExit(0)
     with silo() as store:
+        handoff_cases(binary, store)
         with scenario(binary, store, "dropped slot") as (run, _):
             dropped_slot(run)
         with scenario(binary, store, "replication permission", separate_admin=True) as (run, _):

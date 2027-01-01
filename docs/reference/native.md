@@ -323,6 +323,69 @@ some controls and preserve their terminal reservation. Consult the
 [full admission and recovery contract](../planning/ms140.md#admission-and-cold-recovery)
 for the complete bounds and failure actions.
 
+### MS-147 immutable subscription access
+
+For `ms147-v1/`, the [MS-148 contract](../planning/ms148.md#incarnation-bound-subscription-grants)
+supersedes the renewable lease rules above. The writer issues a grant for up
+to 60 elapsed seconds. The deadline is fixed at acquisition. Restart, recovery,
+ownership transfer, retirement or uncertain elapsed time can end access sooner.
+Subscription validity across an incarnation change needs no clock continuity.
+The supervised clock and original seal inputs still apply to independently
+timed durable obligations and store verification.
+
+Use the same authenticated `register` command to acquire a new subscription.
+Start at generation 0, request 1. To reacquire after access ends, use the last
+selected generation and the next request number. Inspect `status` on your last
+known generation, or retry an ambiguous registration with its original
+generation and request. An exact retry recovers the original binding only
+while its grant is valid. The `RS_CURSOR_EXPIRED` response gives the selected
+generation and request for an expired status or registration retry. A minimum
+of five seconds between acquisitions per slot still applies. `renew` returns
+`{"error":"renew unsupported"}` without consuming a request number.
+
+A fresh registration returns a new binding and the snapshot handle for the
+current complete result. Start a fresh staging bag, apply the complete snapshot
+in one transaction and commit its cursor before acknowledging. Use only the
+new binding for subsequent signed edits. The [reference fixture](../../scripts/native_ms148_ack.py)
+uses a separate SQLite application image per generation. Intervening events
+may be missing between the last old acknowledgement and the new snapshot.
+
+If you already received a complete unit, retain its signed end receipt and
+retry the exact acknowledgement when needed, including after a worker loss.
+This can settle the protected old unit while it is still retained. It grants
+no new reads. Finish any such acknowledgement you need before explicitly
+replacing the slot. Reacquisition retires the old position and stale
+generations cannot acknowledge the replacement. Independent `protect` pins
+keep their own retirement rules. Supported stores are opened in place and old
+renewable handles have no active grant after upgrade.
+
+## MS-149 regional Sales dashboard
+
+[MS-149](../planning/implementation-plan.md)
+is a [formally accepted local dogfood example](https://github.com/trickle-labs/rockstream2/issues/858#issuecomment-8178826360) tracked in [#858](https://github.com/trickle-labs/rockstream2/issues/858).
+Use a prepared macOS host with Docker Desktop running and its socket accessible
+to the launch process. Confirm access with `docker info` before launching; a
+sandbox that cannot reach the socket will fail preflight before creating a
+fixture. Stop on that failure and use the documented prepared host rather than
+weakening fixture checks or changing socket permissions.
+Build the debug binary with the publication test gate, then launch the disposable
+PostgreSQL 18.7 / pinned Silo demonstration:
+
+```sh
+cargo build --package rock-cli --locked --offline --features test-publication-gate
+python3 -Bu scripts/native_ms149_dashboard.py target/debug/rockstream
+```
+
+The driver prepares only its fresh source fixture, then prints the committed
+SQLite Sales bag and source position through seed, four transactions, a client
+reopen, and supervised writer replacement. PostgreSQL expectations and the Q4
+`EXISTS` companion check stay in the external fixture. Normal exit verifies
+subscription-slot retirement and removes the disposable Silo and PostgreSQL
+resources. If the driver reports uncertain fixture custody or a failed cleanup,
+preserve its redacted output and follow the fixture reconciliation instructions;
+do not reuse or manually clear that fixture. This example is not a deployment
+or production qualification.
+
 ## Experimental MS-140 sales retention
 
 This earlier sales-only experiment is historical; the application profile above supersedes its scope.
@@ -377,6 +440,20 @@ for normal, high-tail and low-tail recovery. Unstaged owner rows are rejected;
 the continuation changes in the same durable owner flush as the verified drain.
 [Replacement](../design/consistency-and-storage.md#explicit-source-replacement-ms-110-proposal)
 remains disabled.
+
+**MS-147 installations under MS-148.** Use the [revised allocations and
+recovery procedure](../planning/ms148.md#ms-148-resource-contract) for
+`ms147-v1/`. The earlier numerical grants below describe the older profiles.
+An operator must establish exclusive control, exclude all prior senders and
+confirm completion or suppression of their mutations before each new command.
+A stopped process and a clean listing cannot establish this. Pause while
+finality or time continuity is uncertain. Under restored service use the
+existing verified open and eligible drain paths. Never remove objects by hand.
+Budget supervised service at 1,024 remaining versions, 384 objects or 80 MiB,
+and earlier for a pending Build. Settlement and timely intervention require
+supervision. An uninterrupted writer can refuse further work. See the [measured service
+intervals and exclusions](../../evidence/ms148/sustained.md). Keep the separate
+hold on Renew selected at or after expiry.
 
 The [admission ledger](../../crates/rock-cli/src/native/recovery_budget.rs)
 counts every outgoing HTTP attempt through close, including background

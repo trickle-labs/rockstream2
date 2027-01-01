@@ -109,7 +109,7 @@ impl State {
         let d = self.delivery.as_ref().ok_or("missing delivery")?;
         let mut acknowledged = [None; 3];
         for (cut, slot) in acknowledged.iter_mut().zip(d.slots) {
-            if slot.live() && slot.acknowledged && !slot.expired(ms) {
+            if slot.live() && slot.acknowledged && (self.ms147() || !slot.expired(ms)) {
                 *cut = Some(d.find(slot.cursor)?.cut);
             }
         }
@@ -135,6 +135,7 @@ impl State {
             return refuse("invalid pin");
         };
         let sealed = self.target_sealed();
+        let keep_receipts = self.ms147();
         let d = self.delivery.as_mut().ok_or("missing delivery")?;
         if ms < d.ms {
             return Err("delivery clock regression".into());
@@ -178,7 +179,7 @@ impl State {
                 .revision
                 .checked_add(1)
                 .ok_or("delivery revision overflow")?;
-            d.trim(ms, upper)?;
+            d.trim(ms, upper, keep_receipts)?;
         }
         if op == "release" {
             return Ok((json!({"status":"released","id":n}), changed));

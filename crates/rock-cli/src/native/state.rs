@@ -287,7 +287,7 @@ pub(super) fn amount(cents: i64) -> Outcome<Decimal> {
     Ok(Decimal::new(ty, cents.into()).map_err(|_| "amount overflow")?)
 }
 
-type Sale = (String, i64, String);
+type Sale = (String, i64, i128);
 fn sale(row: &rock_core::Row) -> Outcome<Sale> {
     let [Value::Text(region), Value::BigInt(n), Value::Numeric(sum)] = row.values() else {
         return Err("unexpected sales shape".into());
@@ -299,7 +299,7 @@ fn sale(row: &rock_core::Row) -> Outcome<Sale> {
         .try_coefficient()
         .and_then(|v| v.to_i128())
         .ok_or("sales sum range")?;
-    Ok((region.clone(), *n, cents.to_string()))
+    Ok((region.clone(), *n, cents))
 }
 
 impl Engine<'_> {
@@ -433,6 +433,8 @@ pub(super) struct State {
     lifecycle: Option<lifecycle::Lifecycle>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delivery: Option<delivery::Delivery>,
+    #[serde(skip)]
+    pub(in crate::native) subscription_grants: super::subscription::Grants,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     direct: Option<direct::Direct>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -708,6 +710,14 @@ impl State {
         self.overlap.as_ref().is_some_and(|o| o.r3_failed.is_some())
     }
 
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    pub(super) fn ms148_receipt(&self) -> serde_json::Value {
+        serde_json::json!({
+            "receipt": self.receipt, "rows": self.images.len(), "bytes": self.live_source_bytes,
+            "wal_rows": self.wal_rows, "batch_rows": self.batch_rows,
+        })
+    }
+
     pub(super) fn batch_rows(&self) -> usize {
         self.batch_rows
     }
@@ -750,7 +760,7 @@ impl State {
         &self.receipt.2
     }
 
-    pub(super) fn validate_boundary(&self) -> Outcome<()> {
+    pub(super) fn validate_boundary(&self) -> Outcome<SourceEnd> {
         let (lsn, xid, changes) = &self.receipt;
         // Before hydration only the binding inside a native head is available.
         let source = self.binding_source().unwrap_or(&self.source);
@@ -792,7 +802,8 @@ impl State {
         if self.delivering() {
             Self::check_delivery_notes(changes)?;
         }
-        Self::validate_mutations(changes, initial, !initial && self.mapping_version() == 2)
+        Self::validate_mutations(changes, initial, !initial && self.mapping_version() == 2)?;
+        Ok(SourceEnd(snapshot))
     }
 
     fn check_delivery_notes(changes: &[Change]) -> Outcome<()> {
@@ -993,6 +1004,7 @@ impl State {
                     continue;
                 }
                 let (region, n, cents) = sale(r)?;
+                let cents = cents.to_string();
                 engine.counters.result(0, 1)?;
                 let k = format!("S{region}");
                 if sign < 0 {
@@ -1117,12 +1129,11 @@ impl State {
                 let mut changes = Vec::new();
                 let mut overflow = false;
                 for (row, weight) in delta {
-                    let (region, _, value) = sale(row)?;
-                    let cents = value.parse::<i128>()?;
+                    let (region, _, cents) = sale(row)?;
                     if *weight == 1 && !(-9999..=9999).contains(&cents) {
                         overflow = true;
                     }
-                    changes.push((region, value, *weight));
+                    changes.push((region, cents.to_string(), *weight));
                 }
                 if overflow {
                     o.r3_failed = Some(tx.lsn);
@@ -1156,6 +1167,7 @@ impl State {
                     engine.counters.result(3, 1)?;
                     engine.counters.result(4, 1)?;
                     let (region, count, cents) = sale(row)?;
+                    let cents = cents.to_string();
                     if *weight == -1 {
                         if o.r4.remove(&region) != Some(count)
                             || o.r5.remove(&region) != Some(cents)
@@ -1502,7 +1514,10 @@ impl State {
             engine.counters.charge_read_work(direct::RECEIPT_WORK)?;
         }
         state.restore_binding(owner.as_deref())?;
-        state.validate_boundary()?;
+        let seed = state.validate_boundary()?;
+        if state.binding.is_none() && !state.unbound_cuts_fit(seed) {
+            return Err("inconsistent frozen cuts".into());
+        }
         state.verify(engine)?;
         state.restore_view()?;
         if state.delivering() {
@@ -1608,7 +1623,27 @@ impl State {
 
     fn verify(&self, engine: &mut Engine<'_>) -> Outcome<()> {
         engine.counters.recovery(self.images.len(), 0)?;
+        // INV-07: a first failure requires a healthy parent. Count net
+        // changes so repeated edits to one order cancel within the receipt.
+        let check_orders = self.binding.is_none() && self.failed == Some(self.cut);
+        let check_r3 = self.binding.is_none()
+            && self
+                .overlap
+                .as_ref()
+                .is_some_and(|o| o.r3_failed == Some(self.cut));
+        let invalid_order = |row: &Option<Row>| {
+            i64::from(matches!(row, Some(Row::O(_, _, n)) if !(-9999..=9999).contains(n)))
+        };
+        let mut added_overflows = 0i64;
+        let mut changed = false;
         for change in &self.receipt.2 {
+            if check_orders {
+                added_overflows = added_overflows
+                    .checked_add(invalid_order(&change.new))
+                    .and_then(|n| n.checked_sub(invalid_order(&change.old)))
+                    .ok_or("order overflow count")?;
+            }
+            changed |= check_r3 && change.old != change.new;
             engine.counters.recovery(
                 usize::from(change.new.is_some()) + usize::from(change.old.is_some()),
                 0,
@@ -1650,7 +1685,13 @@ impl State {
             }
         }
         let mut orders = 0usize;
+        let mut order_overflows = 0i64;
         for (id, _, n) in self.order_images() {
+            if check_orders && !(-9999..=9999).contains(&n) {
+                order_overflows = order_overflows
+                    .checked_add(1)
+                    .ok_or("order overflow count")?;
+            }
             orders = orders.checked_add(1).ok_or("order count overflow")?;
             if self.ms147 && orders > MS147_MAX_ORDERS {
                 return Err("MS-147 order capacity".into());
@@ -1664,7 +1705,12 @@ impl State {
         }
         let valid = match self.failed {
             None => self.orders_cut == self.cut && orders == self.paired.len(),
-            Some(lsn) => self.orders_cut.0 > 0 && self.valid_failure(false, self.orders_cut, lsn),
+            Some(lsn) => {
+                self.orders_cut.0 > 0
+                    && self.valid_failure(false, self.orders_cut, lsn)
+                    && (!check_orders
+                        || (order_overflows > 0 && order_overflows == added_overflows))
+            }
         };
         if !valid {
             return Err("inconsistent order group".into());
@@ -1685,10 +1731,12 @@ impl State {
         if actual.len() != self.sales.len() {
             return Err("sales count".into());
         }
+        let mut sales_overflow = false;
         for (row, w) in actual {
             engine.counters.recovery(0, 1)?;
             let (region, n, cents) = sale(&row)?;
-            if w != 1 || self.sales.get(&region) != Some(&(n, cents)) {
+            sales_overflow |= check_r3 && !(-9999..=9999).contains(&cents);
+            if w != 1 || self.sales.get(&region) != Some(&(n, cents.to_string())) {
                 return Err("inconsistent sales cut".into());
             }
         }
@@ -1727,6 +1775,8 @@ impl State {
                     Some(failed) => {
                         (o.r3_cut.0 != 0 || o.r3.is_empty())
                             && self.valid_failure(true, o.r3_cut, failed)
+                            // An identity receipt cannot cause a new regional overflow.
+                            && (!check_r3 || (changed && sales_overflow))
                     }
                 };
                 if !valid {
@@ -1756,7 +1806,7 @@ impl State {
                     let (region, count, cents) = sale(&row)?;
                     if w != 1
                         || r4.insert(region.clone(), count).is_some()
-                        || r5.insert(region, cents).is_some()
+                        || r5.insert(region, cents.to_string()).is_some()
                     {
                         return Err("invalid filtered recovery".into());
                     }
@@ -1841,6 +1891,14 @@ mod tests {
         head["receipt"] = json!([1, 2, vec![change; 33]]);
         assert!(serde_json::from_value::<State>(head.clone()).is_err());
 
+        let binding = json!({"source":"a:1","mapping":1,"gaps":[],
+            "orders":null,"r3":null,"future_required":true});
+        let error = match serde_json::from_value::<Binding>(binding) {
+            Ok(_) => return Err("unsupported binding field accepted".into()),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("future_required"), "{error}");
+
         let gap = json!({"request":{"installation":"x","parent":"x","cut":1,
             "epoch":1,"operation":"x"},"sequence":1,"mapping":1,
             "reason":"missing","seed":1});
@@ -1922,6 +1980,83 @@ mod tests {
                 .to_string(),
             "receipt parent"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restore_rejects_unknown_receipt_fields_without_rewriting_head() -> Outcome<()> {
+        let store = Arc::new(InMemory::new());
+        let db = Db::open("future-receipt", store).await?;
+        let (plan, schemas) = w1g_profile()?;
+        let mut engine = fresh(&plan, &schemas);
+        let mut state = State::new("a:1".into());
+        let seed = transaction(
+            1,
+            vec![
+                insert(Row::C(1, "N".into())),
+                insert(Row::O(1, 1, 5_000)),
+                insert(Row::O(2, 9, 1_000)),
+            ],
+        );
+        db.write(state.apply(&mut engine, &seed)?)
+            .await?
+            .await_durable()
+            .await?;
+        assert_eq!(state.read("sales")["rows"], json!([["N", 1, "5000"]]));
+
+        let mut recovered_engine = fresh(&plan, &schemas);
+        let mut resumed = State::restore(&db, &mut recovered_engine).await?;
+        let distinguish = transaction(2, vec![update(Row::O(2, 9, 1_000), Row::O(2, 1, 1_000))]);
+        db.write(resumed.apply(&mut recovered_engine, &distinguish)?)
+            .await?
+            .await_durable()
+            .await?;
+        assert_eq!(resumed.read("sales")["rows"], json!([["N", 2, "6000"]]));
+
+        let current = db.get(b"0head").await?.ok_or("missing head")?;
+        let mut verify_engine = fresh(&plan, &schemas);
+        let verified = State::restore(&db, &mut verify_engine).await?;
+        assert_eq!(verified.read("sales")["rows"], json!([["N", 2, "6000"]]));
+
+        let marker = b"\"old\":{\"O\":[2,9,1000]},\"new\":{\"O\":[2,1,1000]}}";
+        let start = current
+            .windows(marker.len())
+            .position(|window| window == marker)
+            .ok_or("receipt marker")?;
+        let end = start + marker.len() - 1;
+        let field = b",\"future_required\":true";
+        let mut future = Vec::with_capacity(current.len() + field.len());
+        future.extend_from_slice(&current[..end]);
+        future.extend_from_slice(field);
+        future.extend_from_slice(&current[end..]);
+        assert_eq!(&future[..end], &current[..end]);
+        assert_eq!(&future[end + field.len()..], &current[end..]);
+        db.put(b"0head", future.clone()).await?;
+        let mut scan = db.scan(..).await?;
+        let mut before = Vec::new();
+        while let Some(entry) = scan.next().await? {
+            before.push((entry.key.to_vec(), entry.value.to_vec()));
+        }
+
+        let result = State::restore(&db, &mut fresh(&plan, &schemas)).await;
+        assert!(result.is_err());
+        assert_eq!(db.get(b"0head").await?.as_deref(), Some(future.as_slice()));
+        let mut scan = db.scan(..).await?;
+        let mut after = Vec::new();
+        while let Some(entry) = scan.next().await? {
+            after.push((entry.key.to_vec(), entry.value.to_vec()));
+        }
+        assert_eq!(before, after);
+        db.close().await?;
+
+        let empty = Db::open("empty-receipt", Arc::new(InMemory::new())).await?;
+        let result = State::restore(&empty, &mut fresh(&plan, &schemas)).await;
+        assert_eq!(
+            result.err().ok_or("empty store restored")?.to_string(),
+            "missing head"
+        );
+        assert!(empty.get(b"0head").await?.is_none());
+        empty.close().await?;
         Ok(())
     }
 
@@ -2035,6 +2170,348 @@ mod tests {
         let live = transaction(3, vec![insert(Row::C(2, "S".into()))]);
         next.apply_bound(&mut engine, &live, &id, 1)?;
         assert_eq!(&engine.counters.json()["replacement"], usage);
+        Ok(())
+    }
+
+    fn fresh_overlap<'a>(
+        plan: &'a rock_algebra::Plan,
+        schemas: &[RelationSchema; 2],
+    ) -> Engine<'a> {
+        let mut engine = fresh(plan, schemas);
+        engine.filtered = Some(JoinCountEngine::new(plan, LIMITS).unwrap());
+        engine
+    }
+
+    #[tokio::test]
+    async fn frozen_cuts_must_fit_one_source_history() -> Outcome<()> {
+        let (plan, schemas) = w1g_profile()?;
+        let order = |n| Row::O(1, 1, n);
+        let change = |end, old, new| transaction(end, vec![update(order(old), order(new))]);
+        let mut seed = transaction(
+            10,
+            vec![
+                insert(Row::C(1, "N".into())),
+                insert(order(4000)),
+                insert(Row::O(2, 1, 4000)),
+            ],
+        );
+        seed.xid = 0;
+        for (amount, good, failed) in [(10000, 10, 20), (7000, 20, 30)] {
+            let store = Arc::new(InMemory::new());
+            let db = Db::open("frozen-cuts", store.clone()).await?;
+            let mut state = State::new_overlap("a:10".into(), 5);
+            let mut engine = fresh_overlap(&plan, &schemas);
+            for tx in [
+                &seed,
+                &change(20, 4000, amount),
+                &change(30, amount, 10000),
+                &change(40, 10000, -100),
+            ] {
+                db.write(state.apply(&mut engine, tx)?)
+                    .await?
+                    .await_durable()
+                    .await?;
+            }
+            db.close().await?;
+            let db = Db::open("frozen-cuts", store).await?;
+            let mut cold = fresh_overlap(&plan, &schemas);
+            let mut recovered = State::restore_overlap(&db, &mut cold, 5).await?;
+            assert_eq!(recovered.read("sales")["rows"], json!([["N", 2, "3900"]]));
+            assert_eq!(recovered.read("r5")["rows"], json!([["N", "4000"]]));
+            let prior = if good == 10 { 4000 } else { 7000 };
+            let assert_frozen = |s: &State| {
+                assert_eq!(
+                    s.read("r3 stale"),
+                    json!({"cut":10,"failed":20,"status":"quarantined","definition":1,
+                           "error_code":"22003","rows":[["N","8000"]]})
+                );
+                assert_eq!(
+                    s.read("orders stale"),
+                    json!({"cut":good,"failed":failed,"status":"quarantined","definition":1,
+                           "error_code":"22003","rows":[[1,prior,prior],[2,4000,4000]]})
+                );
+            };
+            assert_frozen(&recovered);
+            db.write(recovered.apply(&mut cold, &change(50, -100, 200))?)
+                .await?
+                .await_durable()
+                .await?;
+            let mut recovered =
+                State::restore_overlap(&db, &mut fresh_overlap(&plan, &schemas), 5).await?;
+            assert_eq!(recovered.read("sales")["rows"], json!([["N", 2, "4200"]]));
+            assert_eq!(recovered.read("r5")["rows"], json!([["N", "4200"]]));
+            assert_frozen(&recovered);
+
+            if good == 20 {
+                // Two pre-seed results, a pair spanning the orders cut, then six
+                // distinct required ends (10/20/30/31/40/50) in five commits.
+                let mut errors = Vec::new();
+                for (cut, failure) in [(9, 10), (9, 20), (10, 25), (31, 40)] {
+                    let overlap = recovered.overlap.as_mut().unwrap();
+                    overlap.r3_cut = SourceEnd(cut);
+                    overlap.r3_failed = Some(SourceEnd(failure));
+                    db.put(b"0head", recovered.encode_head()?).await?;
+                    let result =
+                        State::restore_overlap(&db, &mut fresh_overlap(&plan, &schemas), 5).await;
+                    errors.push(match result {
+                        Ok(state) => state.read("r3 stale").to_string(),
+                        Err(e) => e.to_string(),
+                    });
+                }
+                assert_eq!(errors, ["inconsistent frozen cuts"; 4]);
+            }
+            db.close().await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn current_cut_overflow_must_be_new_to_the_receipt() -> Outcome<()> {
+        let (plan, schemas) = w1g_profile()?;
+        let order = |n| Row::O(1, 1, n);
+        let mut errors = Vec::new();
+        for sales in [false, true] {
+            // Unmatched order for the orders-only failure. Two in-range orders
+            // for the R3-only failure. Only the failure date will be changed.
+            let db = Db::open("continued-overflow", Arc::new(InMemory::new())).await?;
+            let mut state = State::new_overlap("a:1".into(), 5);
+            let mut engine = fresh_overlap(&plan, &schemas);
+            let mut seed = vec![insert(order(0))];
+            if sales {
+                seed.extend([insert(Row::C(1, "N".into())), insert(Row::O(2, 1, 5000))]);
+            }
+            let limit = if sales { 4999 } else { 9999 };
+            let bad = limit + 1;
+            let change = |a, b| update(order(a), order(b));
+            for tx in [
+                transaction(1, seed),
+                transaction(10, vec![change(0, limit)]),
+                transaction(
+                    20,
+                    vec![change(limit, bad), change(bad, limit), change(limit, bad)],
+                ),
+                transaction(30, vec![change(bad, if sales { bad } else { 11000 })]),
+            ] {
+                db.write(state.apply(&mut engine, &tx)?)
+                    .await?
+                    .await_durable()
+                    .await?;
+                let mut cold =
+                    State::restore_overlap(&db, &mut fresh_overlap(&plan, &schemas), 5).await?;
+                if tx.lsn.0 < 20 {
+                    continue;
+                }
+                let failure = if sales {
+                    &mut cold.overlap.as_mut().unwrap().r3_failed
+                } else {
+                    &mut cold.failed
+                };
+                assert_eq!(*failure, Some(SourceEnd(20)));
+                if tx.lsn.0 == 30 {
+                    *failure = Some(tx.lsn);
+                    db.put(b"0head", cold.encode_head()?).await?;
+                    let result =
+                        State::restore_overlap(&db, &mut fresh_overlap(&plan, &schemas), 5).await;
+                    errors.push(match result {
+                        Ok(s) => s
+                            .read(if sales { "r3 stale" } else { "orders stale" })
+                            .to_string(),
+                        Err(e) => e.to_string(),
+                    });
+                }
+            }
+            db.close().await?;
+        }
+        assert_eq!(errors, ["inconsistent order group", "inconsistent r3"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn current_cut_overflow_requires_an_out_of_range_final_amount() -> Outcome<()> {
+        let (plan, schemas) = w1g_profile()?;
+        let db = Db::open("current-overflow", Arc::new(InMemory::new())).await?;
+        let mut engine = fresh_overlap(&plan, &schemas);
+        let mut state = State::new_overlap("a:1".into(), 5);
+        let mut errors = Vec::new();
+        for tx in [
+            transaction(1, vec![]),
+            transaction(
+                2,
+                vec![
+                    insert(Row::C(1, "E".into())),
+                    insert(Row::C(2, "W".into())),
+                    insert(Row::O(1, 1, 9999)),
+                    insert(Row::O(2, 2, -9999)),
+                ],
+            ),
+            transaction(
+                3,
+                vec![
+                    update(Row::O(1, 1, 9999), Row::O(1, 1, 10000)),
+                    update(Row::O(1, 1, 10000), Row::O(1, 1, 9999)),
+                ],
+            ),
+        ] {
+            db.write(state.apply(&mut engine, &tx)?)
+                .await?
+                .await_durable()
+                .await?;
+            let mut recovered =
+                State::restore_overlap(&db, &mut fresh_overlap(&plan, &schemas), 5).await?;
+            if tx.lsn == SourceEnd(2) {
+                continue;
+            }
+            if tx.lsn == SourceEnd(3) {
+                // The transient 100.00 is gone. Both casts fit at the only
+                // visible boundary, and the prior result rows are identical.
+                assert_eq!(
+                    recovered.read("orders")["rows"],
+                    json!([[1, 9999, 9999], [2, -9999, -9999]])
+                );
+                assert_eq!(
+                    recovered.read("r3")["rows"],
+                    json!([["E", "9999"], ["W", "-9999"]])
+                );
+                recovered.orders_cut = SourceEnd(2);
+                recovered.failed = Some(tx.lsn);
+                db.put(b"0head", recovered.encode_head()?).await?;
+                errors.push(
+                    State::restore_overlap(&db, &mut fresh_overlap(&plan, &schemas), 5)
+                        .await
+                        .err()
+                        .map(|e| e.to_string()),
+                );
+                recovered.orders_cut = tx.lsn;
+                recovered.failed = None;
+            } else {
+                assert_eq!(recovered.read("r3")["rows"], json!([]));
+            }
+            let overlap = recovered.overlap.as_mut().unwrap();
+            overlap.r3_cut = SourceEnd(tx.lsn.0 - 1);
+            overlap.r3_failed = Some(tx.lsn);
+            db.put(b"0head", recovered.encode_head()?).await?;
+            errors.push(
+                State::restore_overlap(&db, &mut fresh_overlap(&plan, &schemas), 5)
+                    .await
+                    .err()
+                    .map(|e| e.to_string()),
+            );
+            db.put(b"0head", state.encode_head()?).await?;
+        }
+        db.close().await?;
+        assert_eq!(
+            errors,
+            [
+                "inconsistent r3",
+                "inconsistent order group",
+                "inconsistent r3"
+            ]
+            .map(|s| Some(s.to_owned()))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn final_order_delete_and_key_reuse_survive_cold_restore() -> Outcome<()> {
+        let store = Arc::new(InMemory::new());
+        let db = Db::open("final-delete-reuse", store.clone()).await?;
+        let (plan, schemas) = w1g_profile()?;
+        let mut engine = fresh(&plan, &schemas);
+        let mut state = State::new("a:1".into());
+        let seed = transaction(
+            1,
+            vec![
+                insert(Row::C(1, "North".into())),
+                insert(Row::C(2, "South".into())),
+                insert(Row::O(7, 1, 100)),
+            ],
+        );
+        db.write(state.apply(&mut engine, &seed)?)
+            .await?
+            .await_durable()
+            .await?;
+
+        let wrong_intermediate = transaction(
+            2,
+            vec![
+                update(Row::O(7, 1, 100), Row::O(7, 2, 200)),
+                Change {
+                    note: None,
+                    old: Some(Row::O(7, 2, 201)),
+                    new: None,
+                },
+            ],
+        );
+        let durable_head = db.get(b"0head").await?.ok_or("missing durable head")?;
+        let mut cold = fresh(&plan, &schemas);
+        let mut rejected = State::restore(&db, &mut cold).await?;
+        assert_eq!(
+            rejected
+                .apply(&mut cold, &wrong_intermediate)
+                .err()
+                .ok_or("wrong intermediate preimage accepted")?
+                .to_string(),
+            "wrong old image"
+        );
+        assert_eq!(
+            db.get(b"0head").await?.as_deref(),
+            Some(durable_head.as_ref())
+        );
+
+        let update_then_delete = transaction(
+            2,
+            vec![
+                update(Row::O(7, 1, 100), Row::O(7, 2, 200)),
+                Change {
+                    note: None,
+                    old: Some(Row::O(7, 2, 200)),
+                    new: None,
+                },
+            ],
+        );
+        let mut cold = fresh(&plan, &schemas);
+        let mut state = State::restore(&db, &mut cold).await?;
+        assert_eq!(state.read("orders")["rows"], json!([[7, 100, 100]]));
+        assert_eq!(state.read("sales")["rows"], json!([["North", 1, "100"]]));
+        db.write(state.apply(&mut cold, &update_then_delete)?)
+            .await?
+            .await_durable()
+            .await?;
+        assert_eq!(state.read("orders")["rows"], json!([]));
+        assert_eq!(state.read("sales")["rows"], json!([]));
+        db.close().await?;
+
+        let db = Db::open("final-delete-reuse", store.clone()).await?;
+        let mut cold = fresh(&plan, &schemas);
+        let mut state = State::restore(&db, &mut cold).await?;
+        assert_eq!(state.read("orders")["rows"], json!([]));
+        assert_eq!(state.read("sales")["rows"], json!([]));
+        let reuse = transaction(3, vec![insert(Row::O(7, 3, 300))]);
+        db.write(state.apply(&mut cold, &reuse)?)
+            .await?
+            .await_durable()
+            .await?;
+        assert_eq!(state.read("orders")["rows"], json!([[7, 300, 300]]));
+        assert_eq!(state.read("sales")["rows"], json!([]));
+        db.close().await?;
+
+        let db = Db::open("final-delete-reuse", store.clone()).await?;
+        let mut cold = fresh(&plan, &schemas);
+        let mut state = State::restore(&db, &mut cold).await?;
+        assert_eq!(state.read("orders")["rows"], json!([[7, 300, 300]]));
+        assert_eq!(state.read("sales")["rows"], json!([]));
+        let move_into_group = transaction(4, vec![update(Row::O(7, 3, 300), Row::O(7, 2, 300))]);
+        db.write(state.apply(&mut cold, &move_into_group)?)
+            .await?
+            .await_durable()
+            .await?;
+        db.close().await?;
+
+        let db = Db::open("final-delete-reuse", store).await?;
+        let state = State::restore(&db, &mut fresh(&plan, &schemas)).await?;
+        assert_eq!(state.read("orders")["rows"], json!([[7, 300, 300]]));
+        assert_eq!(state.read("sales")["rows"], json!([["South", 1, "300"]]));
+        db.close().await?;
         Ok(())
     }
 

@@ -134,8 +134,21 @@ identified a [committed prefix counterexample](evidence/ms148/prefix.md) after a
 The [repair](evidence/ms148/prefix.md#compatibility-repair) covers both private constructors.
 Run the gated selector for drain, writable recovery and subscriber continuation and the
 `ms147_` tests for pending, multiplicity and real overflow. The G2 `privateBuild`
-model checks order and interruption. Affected promotion remains on hold pending
-the separate resource and supervision proof.
+model checks order and interruption. Check the [MS-148 supervised histories](evidence/ms148/sustained.md)
+against the [resource contract](docs/planning/ms148.md#ms-148-resource-contract).
+Retain the independent [late Renew counterexample](evidence/ms148/sustained.md#cold-interruptions).
+
+**MS-148 immutable grants.** The [closeout matrix](docs/planning/ms148.md#closeout-verification-matrix)
+links the [verified upgrade and continuation](evidence/ms148/README.md#immutable-subscription-correction).
+The [serialized owner](crates/rock-cli/src/native/subscription.rs) checks elapsed time, writer and subscription
+generation before authorizing access. Expiry at equality or lost clock continuity fails closed.
+The [protocol](crates/rock-cli/src/native/state/delivery/protocol.rs) protects independently signed
+acknowledgements and rejects stale access. The [bounded model](models/g2/README.md#ms-148-immutable-subscription-grants)
+and focused native results cover INV-02/04–07/09 at the changed grant boundary.
+The [cold live history](scripts/native_ms148_ack.py) exercises PI-01 on existing objects with
+PostgreSQL 18.7 and pinned Silo. The [maintainer accepted MS-148](https://github.com/trickle-labs/rockstream2/issues/773#issuecomment-8164068114) at
+`3ebef967e712fde12fdf1343b9470b2a70a74025` with [applicable main checks and qualification evidence](https://github.com/trickle-labs/rockstream2/issues/773#issuecomment-8164036776).
+Legacy renewal retains its recorded scope.
 
 ## 3. Production architecture for deterministic verification
 

@@ -8,8 +8,8 @@ repo=$(CDPATH= cd -- "$models/../.." && pwd)
 QUINT_HOME=${QUINT_HOME:-${XDG_CACHE_HOME:-${HOME:?}/.cache}/rockstream/quint}
 export QUINT_HOME
 APALACHE_VERSION=0.63.0 "$repo/scripts/ensure-apalache-cache.sh"
-test "$("$quint" --version)" = "0.35.0" || {
-    echo "expected Quint 0.35.0" >&2
+test "$("$quint" --version)" = "0.35.1-rockstream.2" || {
+    echo "expected Quint 0.35.1-rockstream.2" >&2
     exit 1
 }
 work=$(mktemp -d)
@@ -113,6 +113,14 @@ trap 'rm -rf "$work"' EXIT
         test -s "delivery-${case}Test.json" || { echo "missing delivery case: $case" >&2; exit 1; }
     done
     "$quint" run "$models/delivery.qnt" --backend typescript --invariant safe \
+        --max-samples 1000 --max-steps 20 --seed 557 --verbosity 1
+    "$quint" test "$models/delivery.qnt" --main immutableGrant --backend typescript --seed 557 \
+        --out-itf 'immutableGrant-{test}.json'
+    for case in exactGrantExpiry delayedGrant delayedAck coldAckAndReacquire coldAckBeforeEviction stickyClockLoss \
+        lateRenewMutant restoreGrantMutant dropReceiptMutant; do
+        test -s "immutableGrant-${case}Test.json" || { echo "missing immutable grant case: $case" >&2; exit 1; }
+    done
+    "$quint" run "$models/delivery.qnt" --main immutableGrant --backend typescript --invariant safe \
         --max-samples 1000 --max-steps 20 --seed 557 --verbosity 1
     "$quint" test "$models/branch.qnt" --backend typescript --seed 557 --out-itf '{test}.json'
     test -s ambiguousDivergenceTest.json || { echo "missing B0 ambiguous divergence trace" >&2; exit 1; }

@@ -469,6 +469,24 @@ fn proven_loss(status: &str) -> Result<&'static str> {
     }
 }
 
+fn discard_request_slot(name: &str, base: Option<u64>) -> Result<()> {
+    require(fresh_slot(name), "invalid request slot")?;
+    let mut sql = Connection::connect(false)?;
+    match status(&mut sql, name)?.as_str() {
+        "missing" => return Ok(()),
+        "present" => (),
+        _ => return Err("request slot is not safe to discard".into()),
+    }
+    if let Some(base) = base {
+        let [confirmed] = sql.one(&format!(
+            "SELECT confirmed_flush_lsn FROM pg_replication_slots WHERE slot_name='{name}'"
+        ))?;
+        require(lsn(&confirmed)? == base, "request slot cut changed")?;
+    }
+    sql.query(&format!("SELECT pg_drop_replication_slot('{name}')"))?;
+    require(status(&mut sql, name)? == "missing", "request slot cleanup")
+}
+
 fn lag_bytes(lag: &str) -> Result<u64> {
     let bytes = lag.parse::<u64>().map_err(msg)?;
     require(bytes <= 32 * 1024 * 1024, "source retention limit")?;
@@ -894,18 +912,28 @@ pub(super) struct Source {
     pending: VecDeque<u64>,
     pub(super) peak_queued: usize,
 }
+pub(super) enum SnapshotPhase {
+    CustomerScanComplete,
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    SnapshotComplete,
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    StreamStarted,
+}
+
 impl Source {
     pub(super) fn incarnation(&self) -> &str {
         &self.identity
     }
 
-    pub(super) fn bootstrap(pause: impl FnOnce() -> Result<()>) -> Result<(Source, Tx, String)> {
+    pub(super) fn bootstrap(
+        pause: impl FnMut(SnapshotPhase) -> Result<()>,
+    ) -> Result<(Source, Tx, String)> {
         Self::snapshot(false, "wfslot", None, super::NativeFormat::Legacy, pause)
     }
 
     pub(super) fn bootstrap_native_for_format(
         format: super::NativeFormat,
-        pause: impl FnOnce() -> Result<()>,
+        pause: impl FnMut(SnapshotPhase) -> Result<()>,
     ) -> Result<(Source, Tx, String)> {
         Self::snapshot(true, "wfslot", None, format, pause)
     }
@@ -915,7 +943,7 @@ impl Source {
         slot_name: &str,
         prior: Option<&str>,
         format: super::NativeFormat,
-        pause: impl FnOnce() -> Result<()>,
+        mut pause: impl FnMut(SnapshotPhase) -> Result<()>,
     ) -> Result<(Source, Tx, String)> {
         let mut setup = Startup::connect(slot_name, native)?;
         let query = if let Some(prior) = prior {
@@ -937,64 +965,82 @@ impl Source {
         let [name, point, snapshot, plugin] = setup.repl.one(&format!(
             "CREATE_REPLICATION_SLOT {slot_name} LOGICAL pgoutput EXPORT_SNAPSHOT"
         ))?;
-        require(
-            name == slot_name
-                && plugin == "pgoutput"
-                && !snapshot.is_empty()
-                && snapshot.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'),
-            "snapshot identity",
-        )?;
-        let base = lsn(&point)?;
-        require(base > 0 && base >= setup.flush, "snapshot point")?;
-        let version = setup.mapping;
-        let mut id = format!("{}:{slot_name}:{base}", setup.origin);
-        if native {
-            id = format!("ms110:{version}:{id}");
-            binding(&id)?;
-        } else {
-            require(id.is_ascii() && id.len() <= 300, "source identity size")?;
+        // This successful CREATE reply, not the deterministic name, proves ownership.
+        let owned_slot = native && prior.is_some() && name == slot_name && plugin == "pgoutput";
+        let cleanup_base = lsn(&point).ok();
+        let result = (move || -> Result<(Source, Tx, String)> {
+            require(
+                name == slot_name
+                    && plugin == "pgoutput"
+                    && !snapshot.is_empty()
+                    && snapshot.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'),
+                "snapshot identity",
+            )?;
+            let base = lsn(&point)?;
+            require(base > 0 && base >= setup.flush, "snapshot point")?;
+            let version = setup.mapping;
+            let mut id = format!("{}:{slot_name}:{base}", setup.origin);
+            if native {
+                id = format!("ms110:{version}:{id}");
+                binding(&id)?;
+            } else {
+                require(id.is_ascii() && id.len() <= 300, "source identity size")?;
+            }
+            setup
+                .sql
+                .query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")?;
+            setup
+                .sql
+                .query(&format!("SET TRANSACTION SNAPSHOT '{snapshot}'"))?;
+            let ms147 = format == super::NativeFormat::Ms147;
+            let mut tx = Tx {
+                xid: 0,
+                lsn: SourceEnd(base),
+                bytes: 0,
+                changes: Vec::with_capacity(if ms147 { MS147_ROWS } else { ROWS }),
+            };
+            // Read one too many so a full source cannot silently become a prefix.
+            let customer_limit = (if ms147 { MS147_ROWS } else { ROWS }) + 1;
+            let order_limit = (if ms147 { MS147_ORDER_ROWS } else { ROWS }) + 1;
+            let customers_sql = format!(
+                "SELECT customer_id, CASE WHEN octet_length(region)<=32 THEN region END
+                 FROM public.customers ORDER BY customer_id LIMIT {customer_limit}"
+            );
+            let customers = if ms147 {
+                setup.sql.query_bounded(
+                    &customers_sql,
+                    MS147_ROWS,
+                    MS147_WIRE_BYTES,
+                    MS147_ROWS + 32,
+                )?
+            } else {
+                setup.sql.query(&customers_sql)?
+            };
+            append_snapshot_for_format(&mut tx, 0, customers, format)?;
+            pause(SnapshotPhase::CustomerScanComplete)?;
+            let orders_sql = format!(
+                "SELECT order_id, customer_id, amount::text
+                 FROM public.orders ORDER BY order_id LIMIT {order_limit}"
+            );
+            let orders = setup.sql.query(&orders_sql)?;
+            append_snapshot_for_format(&mut tx, 1, orders, format)?;
+            setup.sql.query("COMMIT")?;
+            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+            pause(SnapshotPhase::SnapshotComplete)?;
+            let src = setup.stream(id.clone(), base, base, version)?;
+            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+            pause(SnapshotPhase::StreamStarted)?;
+            Ok((src, tx, id))
+        })();
+        match result {
+            Err(error) if owned_slot => {
+                discard_request_slot(slot_name, cleanup_base).map_err(|cleanup| {
+                    format!("{error}; failed to clean unselected replacement slot: {cleanup}")
+                })?;
+                Err(error)
+            }
+            result => result,
         }
-        setup
-            .sql
-            .query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")?;
-        setup
-            .sql
-            .query(&format!("SET TRANSACTION SNAPSHOT '{snapshot}'"))?;
-        let ms147 = format == super::NativeFormat::Ms147;
-        let mut tx = Tx {
-            xid: 0,
-            lsn: SourceEnd(base),
-            bytes: 0,
-            changes: Vec::with_capacity(if ms147 { MS147_ROWS } else { ROWS }),
-        };
-        // Read one too many so a full source cannot silently become a prefix.
-        let customer_limit = (if ms147 { MS147_ROWS } else { ROWS }) + 1;
-        let order_limit = (if ms147 { MS147_ORDER_ROWS } else { ROWS }) + 1;
-        let customers_sql = format!(
-            "SELECT customer_id, CASE WHEN octet_length(region)<=32 THEN region END
-             FROM public.customers ORDER BY customer_id LIMIT {customer_limit}"
-        );
-        let customers = if ms147 {
-            setup.sql.query_bounded(
-                &customers_sql,
-                MS147_ROWS,
-                MS147_WIRE_BYTES,
-                MS147_ROWS + 32,
-            )?
-        } else {
-            setup.sql.query(&customers_sql)?
-        };
-        append_snapshot_for_format(&mut tx, 0, customers, format)?;
-        pause()?;
-        let orders_sql = format!(
-            "SELECT order_id, customer_id, amount::text
-             FROM public.orders ORDER BY order_id LIMIT {order_limit}"
-        );
-        let orders = setup.sql.query(&orders_sql)?;
-        append_snapshot_for_format(&mut tx, 1, orders, format)?;
-        setup.sql.query("COMMIT")?;
-        let src = setup.stream(id.clone(), base, base, version)?;
-        Ok((src, tx, id))
     }
 
     // The caller owns exclusion, the exact-parent check, loss at the
@@ -1002,7 +1048,7 @@ impl Source {
     pub(super) fn replacement_snapshot(
         prior: &str,
         slot_name: &str,
-        pause: impl FnOnce() -> Result<()>,
+        pause: impl FnMut(SnapshotPhase) -> Result<()>,
     ) -> Result<(Source, Tx, String)> {
         Self::snapshot(
             true,
@@ -1196,6 +1242,10 @@ impl Source {
                 .map_err(msg)?;
         }
         self.conn.send(Some(b'd'), &payload)?;
+        #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+        if self.confirmed.is_none() && super::step_source_enabled() {
+            eprintln!("HIT ms148-source-sent {lsn}");
+        }
         if deadline.is_some() {
             self.conn
                 .socket
@@ -1438,6 +1488,9 @@ mod tests {
 
     #[test]
     fn exact_images_and_commit_boundary() {
+        assert_eq!(cents("90071992547409.93"), Ok(9007199254740993));
+        assert_eq!(cents("90071992547409.92"), Ok(9007199254740992));
+        assert_eq!(cents("-90071992547409.92"), Ok(-9007199254740992));
         assert_eq!(cents("-9999999999999999.99"), Ok(-999999999999999999));
         for val in ["NaN", "11.010", "1.0", "10000000000000000.00"] {
             assert!(cents(val).is_err());
@@ -1625,6 +1678,102 @@ mod tests {
             body.extend_from_slice(field.as_bytes());
         }
         write_pg_frame(stream, b'D', &body);
+    }
+
+    fn queue_active_slot_and_catalog(sql: &mut UnixStream) {
+        let mut reply = |rows: &[&[&str]]| {
+            for row in rows {
+                write_data_row(sql, row);
+            }
+            write_pg_frame(sql, b'C', b"SELECT\0");
+            write_pg_frame(sql, b'Z', b"I");
+        };
+        reply(&[&["active"]]);
+        reply(&[&["0/A", "0/9", "3", "4"]]);
+        reply(&[&["4", "3"]]);
+        reply(&[
+            &["1", "customers", "1", "customer_id", "20", "-1", "2"],
+            &["1", "customers", "2", "region", "25", "-1", "2"],
+            &["2", "orders", "1", "order_id", "20", "-1", "3"],
+            &["2", "orders", "2", "customer_id", "20", "-1", "3"],
+            &["2", "orders", "3", "amount", "1700", "1179654", "3"],
+        ]);
+        reply(&[&["9", "2", "t"]]);
+    }
+
+    #[test]
+    fn native_feedback_rechecks_slot_owner_after_takeover() {
+        fn connection(pid: u32) -> (Connection, UnixStream) {
+            let (socket, peer) = UnixStream::pair().unwrap();
+            socket.set_write_timeout(Some(LIMIT)).unwrap();
+            peer.set_write_timeout(Some(LIMIT)).unwrap();
+            peer.set_read_timeout(Some(LIMIT)).unwrap();
+            (
+                Connection {
+                    socket,
+                    pid,
+                    buf: [0; BYTES + 30],
+                    used: 0,
+                },
+                peer,
+            )
+        }
+
+        // Replay one attempt at a time against the same post-takeover slot
+        // (PID 3). Exclusion of real predecessors remains a supervisor duty.
+        for pid in [2, 3] {
+            for (confirmed, keepalive) in [(None, false), (Some(10), false), (Some(10), true)] {
+                let (control, mut sql) = connection(1);
+                let (conn, mut peer) = connection(pid);
+                queue_active_slot_and_catalog(&mut sql);
+                let mut source = Source {
+                    identity: "ms110:1:9:2:postgres:4:wfpub:3:1:2:wfslot:10".into(),
+                    catalog_mapping: 1,
+                    slot_name: "wfslot".into(),
+                    control,
+                    conn,
+                    decoder: Decoder {
+                        mapping: 1,
+                        latest: 12,
+                        replay: confirmed.is_none(),
+                        seen: [confirmed.is_some(); 2],
+                        ..decoder()
+                    },
+                    confirmed,
+                    peak_queued: 1,
+                    pending: VecDeque::from([12]),
+                };
+                let result = if keepalive {
+                    write_pg_frame(&mut peer, b'd', b"k\0\0\0\0\0\0\0\x0d\0\0\0\0\0\0\0\0\x01");
+                    source.next(0).map(|tx| assert!(tx.is_none()))
+                } else {
+                    let deadline = confirmed.is_none().then(|| Instant::now() + LIMIT);
+                    source.ack(SourceEnd(12), deadline)
+                };
+                if pid == 2 {
+                    assert_eq!(result, Err("slot active, unavailable or ahead".into()));
+                } else {
+                    result.unwrap();
+                    let mut frame = [0; 39];
+                    peer.read_exact(&mut frame).unwrap();
+                    assert_eq!(&frame[..6], b"d\0\0\0\x26r");
+                    let end = if keepalive { 10_u64 } else { 12_u64 };
+                    for offset in [6, 14, 22] {
+                        assert_eq!(&frame[offset..offset + 8], &end.to_be_bytes());
+                    }
+                    assert_eq!(frame[38], 0);
+                }
+                if pid == 2 || keepalive {
+                    assert_eq!(source.confirmed, confirmed);
+                    assert_eq!(source.pending, [12]);
+                } else {
+                    assert_eq!(source.confirmed, Some(12));
+                    assert!(source.pending.is_empty());
+                }
+                drop(source);
+                assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+            }
+        }
     }
 
     #[test]

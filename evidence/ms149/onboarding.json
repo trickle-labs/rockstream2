@@ -1,0 +1,16 @@
+{
+  "source_revision": "d5dba345e7df37b93f6f29824d9265bef921c7e2",
+  "source_tree_sha256": "76726a9d31accabe8ff5a2db99ec9495db00ac58152338eaf72d9d47ff6d32c4",
+  "binary_sha256": "c9c1e01f24b3b0d5ee98aae49c158175ec771198275f9c331413b24d25878633",
+  "environment": "macOS 27.2.1 arm64; Python 3.9.6; Cargo 1.101.0; Docker Desktop 29.10.1",
+  "checkout_clean": true,
+  "clone_seconds": 12.694,
+  "offline_gated_build_seconds": 58.783,
+  "checkout_to_binary_ready_seconds": 71.838,
+  "launch_to_first_display_seconds": 4.845325542,
+  "commands": [
+    "git clone --branch codex/ms149-dogfood --single-branch https://github.com/trickle-labs/rockstream2.git",
+    "cargo build --package rock-cli --locked --offline --features test-publication-gate",
+    "python3 -Bu scripts/native_ms149_dashboard.py target/debug/rockstream"
+  ]
+}

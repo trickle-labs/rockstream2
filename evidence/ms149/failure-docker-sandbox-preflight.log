@@ -1,0 +1,16 @@
+Traceback (most recent call last):
+  File "/private/tmp/ms149-clean-checkouts/candidate-434325259c8d4a5a821a0d7bbfb9d367/scripts/native_ms149_dashboard.py", line 339, in <module>
+    main()
+  File "/private/tmp/ms149-clean-checkouts/candidate-434325259c8d4a5a821a0d7bbfb9d367/scripts/native_ms149_dashboard.py", line 324, in main
+    check_exclusion()
+  File "/private/tmp/ms149-clean-checkouts/candidate-434325259c8d4a5a821a0d7bbfb9d367/scripts/native_ms145_diagnostic.py", line 1115, in check_exclusion
+    with lock_fixture(), endpoint_ctx, socket.socket() as owner:
+  File "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/contextlib.py", line 117, in __enter__
+    return next(self.gen)
+  File "/private/tmp/ms149-clean-checkouts/candidate-434325259c8d4a5a821a0d7bbfb9d367/scripts/native_lifecycle_fixture.py", line 68, in local_endpoint
+    check_daemon()
+  File "/private/tmp/ms149-clean-checkouts/candidate-434325259c8d4a5a821a0d7bbfb9d367/scripts/native_lifecycle_fixture.py", line 51, in check_daemon
+    if docker("info", "--format", "{{.ID}} {{.OperatingSystem}} {{.ServerVersion}}") != expected:
+  File "/private/tmp/ms149-clean-checkouts/candidate-434325259c8d4a5a821a0d7bbfb9d367/scripts/native_lifecycle_fixture.py", line 45, in docker
+    raise RuntimeError("Docker command failed")
+RuntimeError: Docker command failed

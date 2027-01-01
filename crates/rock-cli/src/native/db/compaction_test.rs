@@ -1,6 +1,6 @@
 use super::*;
 use async_trait::async_trait;
-use futures_util::stream::BoxStream;
+use futures_util::{StreamExt, stream::BoxStream};
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStoreExt,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as StoreResult,
@@ -22,19 +22,132 @@ use std::{
 
 const PATH: &str = "ms120-v1/online";
 
+#[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::native) enum Seven {
+    Capture,
+    Fence,
+    Claim,
+    Clean,
+    Delay,
+    Reject(usize),
+}
+
 #[derive(Default)]
-struct CountPuts {
+pub(in crate::native) struct CountPuts {
     inner: Arc<InMemory>,
     non_wal_puts: AtomicUsize,
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    seven: Option<Seven>,
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    pub(in crate::native) hits: AtomicUsize,
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    pub(in crate::native) captured: std::sync::Mutex<Option<InMemory>>,
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    pub(in crate::native) held: tokio::sync::Notify,
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    pub(in crate::native) release: tokio::sync::Notify,
     delay: std::sync::atomic::AtomicBool,
     inventory_lists: AtomicUsize,
     fail_list: AtomicUsize,
+    fail_after_prefix_list: AtomicUsize,
     directory_lists: AtomicUsize,
     deletes: Arc<AtomicUsize>,
     refuse_deletes: std::sync::atomic::AtomicBool,
 }
 
 impl CountPuts {
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    pub(in crate::native) fn seven(inner: Arc<InMemory>, mode: Seven) -> Arc<Self> {
+        Arc::new(Self {
+            seven: Some(mode),
+            ..Self::track(inner)
+        })
+    }
+
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    async fn seven_put(
+        &self,
+        mode: Seven,
+        path: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> StoreResult<PutResult> {
+        let jobs = path.as_ref().ends_with(".compactions");
+        let fence = path.as_ref().contains("/wal/") && payload.content_length() == 0;
+        let output = path.as_ref().contains("/compacted/") && payload.content_length() > 64 << 10;
+        let reject = |cause: &'static str| object_store::Error::Generic {
+            store: "counted-in-memory",
+            source: slatedb_common::retry::NonRetryable(cause.into()).into(),
+        };
+        match mode {
+            Seven::Fence if fence => {
+                self.hits.fetch_add(1, Ordering::SeqCst);
+                eprintln!("FAULT rejected fence {path}");
+                return Err(reject("fence unavailable"));
+            }
+            Seven::Claim if jobs && self.hits.fetch_add(1, Ordering::SeqCst) >= 2 => {
+                eprintln!("DELAYED no-effect {path}");
+                self.held.notify_one();
+                tokio::time::timeout(Duration::from_secs(12), self.release.notified())
+                    .await
+                    .expect("claim release deadline");
+                return Err(reject("job claim unavailable"));
+            }
+            Seven::Reject(n) if output && self.hits.fetch_add(1, Ordering::SeqCst) < n => {
+                eprintln!("FAULT rejected output {path}");
+                return Err(object_store::Error::NotSupported {
+                    source: "injected output rejection".into(),
+                });
+            }
+            Seven::Delay if output && self.hits.fetch_add(1, Ordering::SeqCst) == 0 => {
+                eprintln!("FAULT delayed output {path}");
+                tokio::time::sleep(Duration::from_millis(5200)).await;
+                eprintln!("RELEASE output {path}");
+            }
+            _ => (),
+        }
+        let result = self
+            .inner
+            .put_opts(path, payload, opts)
+            .await
+            .inspect_err(|e| {
+                eprintln!("STORE failed {path} {e}");
+            })?;
+        // Keep the Scheduled cut or the last jobs history before startup GC.
+        if jobs
+            && match mode {
+                Seven::Capture => {
+                    self.delay.load(Ordering::SeqCst)
+                        && self.hits.fetch_add(1, Ordering::SeqCst) == 1
+                }
+                Seven::Clean | Seven::Delay | Seven::Reject(_) => true,
+                _ => false,
+            }
+        {
+            *self.captured.lock().unwrap() = Some(self.inner.fork());
+        }
+        Ok(result)
+    }
+
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    pub(in crate::native) fn track(inner: Arc<InMemory>) -> Self {
+        Self {
+            inner,
+            ..Default::default()
+        }
+    }
+
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    pub(in crate::native) fn arm(&self) {
+        self.delay.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+    pub(in crate::native) fn delayed(&self) -> bool {
+        !self.delay.load(Ordering::SeqCst)
+    }
+
     fn charge(&self, path: &Path) {
         if !path.as_ref().split('/').any(|part| part == "wal") {
             self.non_wal_puts.fetch_add(1, Ordering::Relaxed);
@@ -62,6 +175,10 @@ impl ObjectStore for CountPuts {
         opts: PutOptions,
     ) -> StoreResult<PutResult> {
         self.charge(path);
+        #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+        if let Some(mode) = self.seven {
+            return self.seven_put(mode, path, payload, opts).await;
+        }
         self.inner.put_opts(path, payload, opts).await
     }
     async fn put_multipart_opts(
@@ -101,12 +218,16 @@ impl ObjectStore for CountPuts {
         if prefix.is_none() {
             let list = self.inventory_lists.fetch_add(1, Ordering::Relaxed) + 1;
             if list == self.fail_list.load(Ordering::Relaxed) {
-                return Box::pin(futures_util::stream::once(async {
+                let error = futures_util::stream::once(async {
                     Err(object_store::Error::Generic {
                         store: "in-memory",
                         source: "inventory unavailable".into(),
                     })
-                }));
+                });
+                if list == self.fail_after_prefix_list.load(Ordering::Relaxed) {
+                    return Box::pin(self.inner.list(prefix).take(1).chain(error));
+                }
+                return Box::pin(error);
             }
         } else {
             self.directory_lists.fetch_add(1, Ordering::Relaxed);
@@ -138,7 +259,7 @@ async fn legacy_writer(store: Arc<CountPuts>) -> Outcome<Authority> {
     settings.compactor_options = None;
     let db = Db::builder(path, store.clone())
         .with_settings(settings)
-        .with_expected_epoch(0)
+        .with_epoch_claim(slatedb::config::EpochClaim::ExpectCurrent(0))
         .build()
         .await?;
     Ok(Authority {
@@ -148,6 +269,10 @@ async fn legacy_writer(store: Arc<CountPuts>) -> Outcome<Authority> {
         path: path.into(),
         format: super::super::NativeFormat::Legacy,
         budget: None,
+        #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+        startup_versions: None,
+        #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+        startup_compacted: Vec::new(),
         version_ledger: None,
         through: 0,
         continuation: Default::default(),
@@ -286,7 +411,7 @@ async fn legacy_idle_monitor_rechecks_pressure_before_claiming_relief() -> Outco
 
 #[tokio::test]
 async fn legacy_idle_monitor_requires_inventory_before_and_after_pressure_gc() -> Outcome<()> {
-    for failed in [1, 2] {
+    for (failed, after_prefix) in [(1, false), (2, false), (2, true)] {
         let store = Arc::new(CountPuts::default());
         let writer = legacy_writer(store.clone()).await?;
         let mut monitor = Maintenance::default();
@@ -294,7 +419,13 @@ async fn legacy_idle_monitor_requires_inventory_before_and_after_pressure_gc() -
         let directories = store.directory_lists.load(Ordering::Relaxed);
         fill_objects(&writer, 256).await?;
         let lists = store.inventory_lists.load(Ordering::Relaxed);
-        store.fail_list.store(lists + failed, Ordering::Relaxed);
+        let failing_list = lists + failed;
+        store.fail_list.store(failing_list, Ordering::Relaxed);
+        if after_prefix {
+            store
+                .fail_after_prefix_list
+                .store(failing_list, Ordering::Relaxed);
+        }
         let error = writer.monitor(&mut monitor).await.unwrap_err();
         assert!(
             error.to_string().contains("inventory unavailable"),

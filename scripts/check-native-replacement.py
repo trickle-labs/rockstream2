@@ -79,6 +79,28 @@ def record(event, **values):
     print(json.dumps(dict(event=event, ns=time.monotonic_ns(), **values)), flush=True)
 
 
+MS140_EXIT_GUARDS = (
+    "verified WAL or writer epoch requires exclusive native drain",
+    "invalid online compaction", "invalid online binding", "delivery clock uncertain",
+    "publication coverage", "activation deadline", "delivery image capacity",
+    "snapshot count", "snapshot order count", "MS-147 recovery version reserve",
+    "MS-147 WAL identifier reserve", "MS-147 sequence identifier reserve",
+    "storage pressure", "identifier reserve", "compaction stalled", "replay reserve",
+    "postgres row count", "sales output capacity", "source capacity",
+    "MS-147 seed row capacity", "MS-147 order capacity", "wrong store identity",
+    "discontinuous selected head",
+)
+
+
+def ms151_stderr_classification(data):
+    raw = data if isinstance(data, bytes) else data.encode("utf-8", "replace")
+    sample = raw[:4096]
+    text = sample.decode("utf-8", "replace")
+    guard = next((name for name in MS140_EXIT_GUARDS if name in text), None)
+    return {"classification": "empty" if not data else "recognized" if guard else "unknown",
+            "guard": guard, "captured_bytes": len(sample), "truncated": len(raw) > len(sample)}
+
+
 def require(condition, message):
     if not condition:
         raise AssertionError(message)
@@ -227,7 +249,8 @@ class Run(base.Run):
         self.request = None
         self.reason = "missing"
         self.started = time.monotonic()
-        self.deadline = self.started + 180
+        self.max_seconds = self.bucket.max_seconds
+        self.deadline = self.started + self.max_seconds
         self.workers = 0
         self.previous = run.bucket.stats()
         self.expected_failed_deletes = 0
@@ -235,7 +258,7 @@ class Run(base.Run):
         self.sql = self.bounded_sql
         self.last_drain_reconciled = False
         self.low_sentinel_drained = False
-        self.max_workers = 21 if self.case == "settle" else 20
+        self.max_workers = 21 if self.case == "settle" else self.bucket.max_workers
         self.bucket.set_deadline(self.deadline)
 
     def bounded_sql(self, script):
@@ -325,52 +348,188 @@ class Run(base.Run):
             ) as child:
                 if self.case == "ms140":
                     self.worker_pid = child.pid
-                deadline_hit = threading.Event()
 
-                def kill_group():
+                def sample_child_poll():
+                    try:
+                        return child.poll(), None
+                    except Exception as error:
+                        return None, error
+
+                telemetry_failures = []
+                telemetry_lock = threading.Lock()
+
+                def record_observed(event, **fields):
+                    try:
+                        record(event, **fields)
+                        return True
+                    except Exception as error:
+                        with telemetry_lock:
+                            telemetry_failures.append({
+                                "event": event, "error_type": type(error).__name__
+                            })
+                        return False
+
+                def report_telemetry_failures():
+                    with telemetry_lock:
+                        failures = list(telemetry_failures)
+                    if failures and record_observed("observability_write_failure", failures=failures):
+                        with telemetry_lock:
+                            del telemetry_failures[:len(failures)]
+
+                if getattr(self, "ms151_observability", False):
+                    poll_state, poll_error = sample_child_poll()
+                    child_started_recorded = record_observed(
+                        "child_started", mode=mode, pid=child.pid,
+                        poll_state="unavailable" if poll_error else
+                        "running" if poll_state is None else "exited",
+                        returncode=poll_state,
+                        poll_error_type=type(poll_error).__name__ if poll_error else None)
+                    report_telemetry_failures()
+                else:
+                    child_started_recorded = True
+                deadline_hit = threading.Event()
+                failure_lock = threading.Lock()
+                first_failure = [None]
+
+                def record_failure(phase, error_type, poll_state):
+                    with failure_lock:
+                        event = "first_failure" if first_failure[0] is None else "subsequent_failure"
+                        if first_failure[0] is None:
+                            first_failure[0] = (phase, error_type)
+                    record(event, phase=phase, error_type=error_type, poll_state=poll_state)
+
+                def kill_group(reason):
+                    if getattr(self, "ms151_observability", False):
+                        poll_before, poll_before_error = sample_child_poll()
+                    else:
+                        poll_before, poll_before_error = child.poll(), None
+                    outcome = "not_attempted"
                     try:
                         os.killpg(child.pid, signal.SIGKILL)
+                        outcome = "sent"
                     except ProcessLookupError:
-                        pass
+                        outcome = "process_group_absent"
                     except PermissionError:
                         # macOS returns EPERM when signaling a process group whose
                         # leader has already entered zombie/exit before wait() reaps it.
+                        outcome = "permission_denied"
                         try:
                             child.wait(timeout=1)
                         except subprocess.TimeoutExpired:
                             raise
+                        outcome = "already_exited"
+                    except OSError as error:
+                        outcome = f"error_{error.errno}"
+                        raise
+                    finally:
+                        if getattr(self, "ms151_observability", False):
+                            poll_after, poll_after_error = sample_child_poll()
+                            fields = {"phase": reason, "signal": "SIGKILL", "pid": child.pid,
+                                      "poll_before": poll_before, "poll_before_error_type":
+                                      type(poll_before_error).__name__ if poll_before_error else None,
+                                      "poll_before_state": "unavailable" if poll_before_error else
+                                      "running" if poll_before is None else "exited",
+                                      "outcome": outcome, "poll_after": poll_after,
+                                      "poll_after_error_type": type(poll_after_error).__name__
+                                      if poll_after_error else None,
+                                      "poll_after_state": "unavailable" if poll_after_error else
+                                      "running" if poll_after is None else "exited"}
+                            if reason == "watchdog":
+                                record_observed("signal_attempt", **fields)
+                            else:
+                                record("signal_attempt", **fields)
+                    return outcome
 
                 def expire_group():
                     deadline_hit.set()
-                    kill_group()
+                    if getattr(self, "ms151_observability", False):
+                        poll_state, poll_error = sample_child_poll()
+                        record_observed("watchdog_expired", mode=mode, pid=child.pid,
+                                        poll_state="unavailable" if poll_error else
+                                        "running" if poll_state is None else "exited",
+                                        returncode=poll_state,
+                                        poll_error_type=type(poll_error).__name__ if poll_error else None,
+                                        deadline_ns=int(self.deadline * 1_000_000_000))
+                        try:
+                            record_failure("watchdog", "TimeoutError",
+                                           "unavailable" if poll_error else
+                                           "running" if poll_state is None else poll_state)
+                        except Exception as error:
+                            with telemetry_lock:
+                                telemetry_failures.append({
+                                    "event": "watchdog_failure", "error_type": type(error).__name__
+                                })
+                    try:
+                        kill_group("watchdog")
+                    except BaseException as error:
+                        if getattr(self, "ms151_observability", False):
+                            record_observed("cleanup_failure", phase="watchdog_signal",
+                                            error_type=type(error).__name__)
+                    if getattr(self, "ms151_observability", False):
+                        report_telemetry_failures()
 
                 timer = threading.Timer(max(0, self.deadline - time.monotonic()), expire_group)
                 timer.daemon = True
                 timer.start()
+                primary_failure = None
                 try:
+                    if not child_started_recorded:
+                        raise RuntimeError("MS-151 child-start observation could not be recorded")
                     yield child
+                except BaseException as error:
+                    primary_failure = error
+                    if getattr(self, "ms151_observability", False):
+                        poll_state, poll_error = sample_child_poll()
+                        try:
+                            record_failure("worker", type(error).__name__,
+                                           "unavailable" if poll_error else
+                                           "running" if poll_state is None else poll_state)
+                        except Exception as telemetry_error:
+                            with telemetry_lock:
+                                telemetry_failures.append({
+                                    "event": "worker_failure", "error_type": type(telemetry_error).__name__
+                                })
+                            report_telemetry_failures()
+                    raise
                 finally:
                     timer.cancel()
                     if self.case == "ms140":
                         self.worker_pid = None
-                    if child.poll() is None:
-                        kill_group()
-                    child.wait(timeout=5)
-                    if self.case == "ms140" and child.returncode and child.stderr and not child.stderr.closed:
-                        diagnostic = child.stderr.read(4096)
-                        guard = next((name for name in (
-                            "verified WAL or writer epoch requires exclusive native drain",
-                            "invalid online compaction", "invalid online binding",
-                            "delivery clock uncertain", "publication coverage",
-                            "activation deadline", "delivery image capacity",
-                            "snapshot count", "snapshot order count",
-                            "postgres row count", "sales output capacity",
-                            "source capacity", "MS-147 seed row capacity",
-                            "MS-147 order capacity",
-                            "wrong store identity", "discontinuous selected head",
-                        ) if name in diagnostic), None)
-                        self.last_exit_guard = guard
-                        record("ms140_exit", mode=mode, worker=self.workers, code=child.returncode, guard=guard)
+                    cleanup_error = None
+                    try:
+                        if child.poll() is None:
+                            kill_group("cleanup")
+                        elif getattr(self, "ms151_observability", False):
+                            record("cleanup_signal_skipped", mode=mode, pid=child.pid,
+                                   poll_state="exited", returncode=child.poll())
+                        child.wait(timeout=5)
+                    except BaseException as error:
+                        cleanup_error = error
+                        if getattr(self, "ms151_observability", False):
+                            record("cleanup_failure", phase="worker_wait", error_type=type(error).__name__,
+                                   poll_state=child.poll(), returncode=child.returncode)
+                        else:
+                            raise
+                    if (self.case == "ms140" and child.poll() is not None
+                            and (child.returncode or getattr(self, "ms151_observability", False))
+                            and child.stderr and not child.stderr.closed):
+                        if getattr(self, "ms151_observability", False):
+                            try:
+                                diagnostic = child.stderr.read(4097)
+                                record("stderr_classification", returncode=child.returncode,
+                                       **ms151_stderr_classification(diagnostic))
+                            except Exception as error:
+                                record("stderr_classification", classification="unavailable",
+                                       error_type=type(error).__name__)
+                        elif child.returncode:
+                            diagnostic = child.stderr.read(4096)
+                            guard = next((name for name in MS140_EXIT_GUARDS if name in diagnostic), None)
+                            self.last_exit_guard = guard
+                            record("ms140_exit", mode=mode, worker=self.workers,
+                                   code=child.returncode, guard=guard)
+                    if getattr(self, "ms151_observability", False):
+                        record("child_exit", mode=mode, pid=child.pid, poll_state=child.poll(),
+                               returncode=child.returncode, watchdog_fired=deadline_hit.is_set())
                     if self.case != "ms140" and child.returncode and child.stderr and not child.stderr.closed:
                         try:
                             text = child.stderr.read(4096)
@@ -380,17 +539,33 @@ class Run(base.Run):
                             pass
                     # Darwin reports bytes; Linux reports KiB. This cumulative maximum
                     # conservatively includes workers that exited before this context.
-                    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
-                    peak = usage.ru_maxrss
-                    if os.uname().sysname == "Linux":
-                        peak *= 1024
-                    record("child_high_water", cumulative_peak_rss_bytes=peak,
-                           cumulative_child_cpu_seconds=usage.ru_utime + usage.ru_stime)
-                    require(0 < peak <= 384 << 20, "child RSS over recovery limit")
-                    require(
-                        not deadline_hit.is_set() and time.monotonic() < self.deadline,
-                        "fixture wall-clock deadline",
-                    )
+                    try:
+                        usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+                        peak = usage.ru_maxrss
+                        if os.uname().sysname == "Linux":
+                            peak *= 1024
+                        if getattr(self, "ms151_observability", False):
+                            record("supervisor_reaped_children_cumulative",
+                                   rss_high_water_bytes=peak,
+                                   cpu_seconds=usage.ru_utime + usage.ru_stime,
+                                   scope="all reaped supervisor children since start; includes unrelated children")
+                        else:
+                            record("child_high_water", cumulative_peak_rss_bytes=peak,
+                                   cumulative_child_cpu_seconds=usage.ru_utime + usage.ru_stime)
+                        require(0 < peak <= 384 << 20, "child RSS over recovery limit")
+                        require(
+                            not deadline_hit.is_set() and time.monotonic() < self.deadline,
+                            "fixture wall-clock deadline",
+                        )
+                    except BaseException as error:
+                        if getattr(self, "ms151_observability", False):
+                            record("post_cleanup_failure", error_type=type(error).__name__)
+                        if (primary_failure is None and cleanup_error is None) or not getattr(
+                                self, "ms151_observability", False):
+                            raise
+                    if cleanup_error is not None and (primary_failure is None or not getattr(
+                            self, "ms151_observability", False)):
+                        raise cleanup_error
 
     @contextmanager
     def process(self, *args, **kwargs):
@@ -426,6 +601,7 @@ class Run(base.Run):
         self.last_drain_reconciled = True
         self.check_budget()
         stats = self.bucket.stats()
+        limits = self.bucket.request_budget
         postgres_disk = self.check_postgres_disk()
         previous_transport_total = self.previous.get("transport_failure_total", 0)
         record(
@@ -444,21 +620,21 @@ class Run(base.Run):
             postgres_disk=postgres_disk,
         )
         require(
-            stats["peak_count"] < 768 and stats["peak_bytes"] < 48 << 20 and stats["requests"] <= 8192,
+            stats["peak_count"] < 768 and stats["peak_bytes"] < 48 << 20 and stats["requests"] <= limits.request_limit,
             "object or attempt budget",
         )
         require(
-            sum(op["requests"] for op in stats["wire_operations"].values()) <= 8192,
+            sum(op["requests"] for op in stats["wire_operations"].values()) <= limits.request_limit,
             "wire attempt budget",
         )
         equal(stats["wire_handler_iterations"], 0)
         equal(stats["operations_inflight"], 0)
         require(
-            stats["request_budget"]["total"] <= 8192
-            and stats["request_budget"]["product"] <= 8072
-            and stats["request_budget"]["control"] <= 120
-            and stats["request_budget"]["control"] - stats["request_budget"]["cleanup"] <= 88
-            and stats["request_budget"]["cleanup"] <= 32
+            stats["request_budget"]["total"] <= limits.request_limit
+            and stats["request_budget"]["product"] <= limits.product_limit
+            and stats["request_budget"]["control"] <= limits.control_limit
+            and stats["request_budget"]["control"] - stats["request_budget"]["cleanup"] <= limits.control_limit - limits.cleanup_reserve
+            and stats["request_budget"]["cleanup"] <= limits.cleanup_reserve
             and stats["failed_deletes"] == self.expected_failed_deletes,
             "request or deletion budget",
         )
@@ -472,13 +648,14 @@ class Run(base.Run):
             "fixture budget",
         )
         stats = self.bucket.stats()
+        limits = self.bucket.request_budget
         require(
             stats["peak_count"] < 768
             and stats["peak_bytes"] < 48 << 20
-            and stats["request_budget"]["total"] <= 8192
-            and stats["request_budget"]["product"] <= 8072
-            and stats["request_budget"]["control"] <= 120
-            and stats["request_budget"]["cleanup"] <= 32,
+            and stats["request_budget"]["total"] <= limits.request_limit
+            and stats["request_budget"]["product"] <= limits.product_limit
+            and stats["request_budget"]["control"] <= limits.control_limit
+            and stats["request_budget"]["cleanup"] <= limits.cleanup_reserve,
             "physical or request budget",
         )
 
@@ -613,7 +790,7 @@ class Run(base.Run):
         )
         return self.capture(cut, source, 1, gap, prior, mapping=mapping)
 
-    def change(self, prior, dml, keys, freeze=False, mapping=1):
+    def change(self, prior, dml, keys, freeze=False, mapping=1, *, writer=None):
         self.check_budget()
         def notes():
             return json.loads(
@@ -623,7 +800,7 @@ class Run(base.Run):
         before = notes() if mapping == 2 else None
         start = self.sql("SELECT pg_current_wal_insert_lsn()")
         require(re.fullmatch(r"[0-9A-F]+/[0-9A-F]+", start), "invalid WAL position")
-        cut = base.commit(self.sql, dml)
+        cut = base.commit(self.sql if writer is None else writer, dml)
         require(cut > prior["cut"], "regressing commit")
         xid = int(
             self.sql(f"""
@@ -1154,6 +1331,141 @@ def interrupted(run, fault):
             c = run.change(s, C, [("C", 2), ("C", 3), ("O", 103), ("O", 104)])
             run.observe(ask, c)
         run.inspect(c)
+
+
+def snapshot_timeout(run):
+    a = setup(run)
+    prepare(run, a, B.format(hidden=-2))
+    timeout_setting = "idle_in_transaction_session_timeout"
+
+    def configure(command, expected):
+        run.sql(command)
+        equal(run.sql("SELECT pg_reload_conf()"), "t")
+        equal(run.sql("SHOW " + timeout_setting), expected)
+
+    configure("ALTER SYSTEM SET idle_in_transaction_session_timeout = '1s'", "1s")
+    log = run.root / "postgres.log"
+    log_offset = log.stat().st_size
+    try:
+        with run.process(
+            "resnapshot", fault="snapshot", error="Broken pipe"
+        ) as (_, child):
+            gate(child, "snapshot")
+            activity_sql = """
+                SELECT coalesce(json_agg(json_build_object('pid',pid,'query',query) ORDER BY pid),'[]')
+                FROM pg_stat_activity
+                WHERE application_name='rockstream' AND state LIKE 'idle in transaction%'
+                  AND position('public.customers' in query)>0
+            """
+            importing = json.loads(run.sql(activity_sql))
+            equal(len(importing), 1)
+            pid = importing[0]["pid"]
+            require(
+                not select.select([child.stdout], [], [], 0)[0],
+                "READY during timed-out snapshot",
+            )
+            deadline = time.monotonic() + 5
+            timeout_lines = []
+            log_lines = []
+            remaining = importing
+            while time.monotonic() < deadline:
+                log_lines = log.read_bytes()[log_offset:].decode("utf-8", "replace").splitlines()
+                timeout_lines = [line for line in log_lines if "idle-in-transaction timeout" in line]
+                remaining = json.loads(run.sql(activity_sql))
+                if timeout_lines and not remaining:
+                    break
+                time.sleep(0.05)
+            record(
+                "timeout_observation",
+                importer_pid=pid,
+                server_log_tail=log_lines[-10:],
+                remaining_importers=remaining,
+            )
+            require(
+                any(re.search(
+                    rf"\[{pid}\] FATAL:\s+terminating connection due to idle-in-transaction timeout",
+                    line,
+                )
+                    for line in timeout_lines)
+                and not remaining,
+                "PostgreSQL importer timeout not observed",
+            )
+            record("importer_timeout", server_log=timeout_lines[-1], importing_backend=pid)
+            try:
+                print("continue", file=child.stdin, flush=True)
+            except BrokenPipeError:
+                require(child.poll() is not None, "snapshot worker closed input while still running")
+        orphan_slot = run.slot
+        equal(run.sql("SELECT count(*) FROM pg_replication_slots"), "0")
+        record("request_slot_cleanup", slot=orphan_slot, status="absent")
+    finally:
+        configure("ALTER SYSTEM RESET idle_in_transaction_session_timeout", "0")
+
+    orphan_slot = run.slot
+    request = run.request
+    with run.process("resnapshot", error="stale replacement request"):
+        pass
+    equal(run.sql("SELECT count(*) FROM pg_replication_slots"), "0")
+    record("same_operation_retry", request=request, error="stale replacement request")
+
+    epoch = run.inspect(a)
+    fresh_request(run, a, epoch)
+    require(run.request["operation"] != request["operation"], "fresh retry reused operation")
+    record("fresh_operation_retry", operation=run.request["operation"], slot=run.slot,
+           disposition="explicit retry after automatic owned-slot cleanup")
+    with run.process("resnapshot", fault="snapshot") as (ask, child):
+        gate(child, "snapshot")
+        seed = run.snapshot(a)
+        concurrent = run.change(seed, "UPDATE orders SET amount=25 WHERE order_id=102;", [("O", 102)])
+        print("continue", file=child.stdin, flush=True)
+        marker, value = base.line(child.stderr).split(" ", 1)
+        equal(marker, "SEEDED")
+        actual = json.loads(value)
+        equal(verify_inspection(actual, seed, run.count), run.request["epoch"] + 1)
+        run.feedback(seed["cut"])
+        equal(ask("continue"), {"ready": seed["cut"]})
+        run.observe(ask, concurrent)
+    run.inspect(concurrent)
+
+
+def lost_seed_reply(run):
+    prior = setup(run)
+    prepare(run, prior, B.format(hidden=-2))
+    with run.process(
+        "resnapshot", fault="handoff-lostreply", error="test lost seed commit reply"
+    ) as (_, child):
+        gate(child, "handoff-after-final-scan")
+        seed = run.snapshot(prior)
+        x = run.change(seed, "UPDATE customers SET region='East' WHERE customer_id=1;", [("C", 1)])
+        require(seed["cut"] < x["cut"], "X after replacement snapshot")
+        print("continue", file=child.stdin, flush=True)
+
+        gate(child, "handoff-after-stream-start")
+        status = run.slot_status()
+        equal([status["active"], status["confirmed"]], [True, seed["cut"]])
+        y = run.change(x, "UPDATE orders SET amount=25 WHERE order_id=102;", [("O", 102)])
+        require(x["cut"] < y["cut"], "Y after X")
+        print("continue", file=child.stdin, flush=True)
+        gate(child, "handoff-seed-reply-lost")
+
+    run.inspect(seed)
+    status = run.slot_status()
+    equal([status["active"], status["confirmed"]], [False, seed["cut"]])
+
+    with run.process(fault="after", kill=True) as (ask, child):
+        equal(ask(), {"ready": seed["cut"]})
+        gate(child, "after")
+        equal(run.slot_status()["confirmed"], seed["cut"])
+    run.inspect(x)
+    with run.process(fault="redeliver") as (ask, child):
+        equal(ask(), {"ready": x["cut"]})
+        equal(base.line(child.stderr), f"HIT duplicate {x['cut']} {x['sequence']}")
+        run.observe(ask, y)
+        deleted = run.change(y, "DELETE FROM orders WHERE order_id=101;", [("O", 101)])
+        run.observe(ask, deleted)
+    run.inspect(deleted)
+    record("lost_seed_commit_reply", seed=seed["cut"], x=x["cut"], y=y["cut"],
+           deletion=deleted["cut"], resolution="cold object inspection selected complete replacement")
 
 
 def replacement_guard(run, name):
@@ -1866,9 +2178,9 @@ def record_fixture_pin(run, case, source_revision, source_tree_sha256, binary_sh
         silo=silo,
         bucket=run.bucket.name,
         starting_inventory=starting_inventory,
-        max_workers=20,
-        max_seconds=180,
-        max_requests=8192,
+        max_workers=run.max_workers,
+        max_seconds=run.max_seconds,
+        max_requests=run.bucket.request_budget.request_limit,
         object_ceiling=768,
         byte_ceiling=48 << 20,
         outbound_egress="permitted by dedicated bridge; not filtered or measured",
@@ -3151,6 +3463,106 @@ def reject_ddl(run, name):
     unchanged(run, a)
 
 
+def schema_cycle(run):
+    a = setup(run, healthy=True)
+    rows_a = images(run.sql)
+    to_b = "UPDATE orders SET amount=13 WHERE order_id=102;"
+    to_a = "UPDATE orders SET amount=21 WHERE order_id=102;"
+    keys = [("O", 102)]
+
+    # The same row changes must succeed under A across a worker restart.
+    with run.process() as (ask, _):
+        equal(ask(), {"ready": a["cut"]})
+        moved = run.change(a, to_b, keys)
+        run.observe(ask, moved)
+    run.inspect(moved)
+    with run.process() as (ask, _):
+        equal(ask(), {"ready": moved["cut"]})
+        reset = run.change(moved, to_a, keys)
+        run.observe(ask, reset)
+    run.inspect(reset)
+    equal(images(run.sql), rows_a)
+
+    # Record the same row updates under A -> B -> A for retained-WAL replay.
+    equal(run.sql("SELECT relreplident FROM pg_class WHERE oid='public.orders'::regclass"), "f")
+    run.sql("ALTER TABLE orders REPLICA IDENTITY DEFAULT;")
+    equal(run.sql("SELECT relreplident FROM pg_class WHERE oid='public.orders'::regclass"), "d")
+    b_start = run.sql("SELECT pg_current_wal_insert_lsn()")
+    b_cut = base.commit(run.sql, to_b)
+    b_xid = int(run.sql(f"""
+        SELECT xid FROM pg_get_wal_records_info('{b_start}',pg_current_wal_flush_lsn())
+        WHERE end_lsn-'0/0'={b_cut} AND resource_manager='Transaction' AND record_type='COMMIT'
+    """))
+    run.sql("ALTER TABLE orders REPLICA IDENTITY FULL;")
+    equal(run.sql("SELECT relreplident FROM pg_class WHERE oid='public.orders'::regclass"), "f")
+    final_a_start = run.sql("SELECT pg_current_wal_insert_lsn()")
+    final_a_cut = base.commit(run.sql, to_a)
+    final_a_xid = int(run.sql(f"""
+        SELECT xid FROM pg_get_wal_records_info('{final_a_start}',pg_current_wal_flush_lsn())
+        WHERE end_lsn-'0/0'={final_a_cut} AND resource_manager='Transaction' AND record_type='COMMIT'
+    """))
+    require(reset["cut"] < b_cut < final_a_cut, "schema-cycle WAL order")
+    equal(images(run.sql), rows_a)
+    equal(run.slot_status()["confirmed"], reset["cut"])
+    require(not run.slot_status()["active"], "schema-cycle worker still active")
+
+    frames = json.loads(
+        run.sql("""
+        SELECT coalesce(
+            json_agg(json_build_object('lsn',lsn-'0/0','xid',xid,'data',encode(data,'hex'))
+                ORDER BY lsn),
+            '[]'
+        )
+        FROM pg_logical_slot_peek_binary_changes('wfslot',NULL,NULL,
+            'proto_version','1','publication_names','wfpub')
+        WHERE get_byte(data,0)=82
+    """)
+    )
+    order_relations = []
+    for message in frames:
+        frame = bytes.fromhex(message["data"])
+        require(frame.startswith(b"R"), "invalid retained relation frame")
+        schema_end = frame.find(b"\0", 5)
+        require(schema_end >= 5, "missing retained relation namespace")
+        table_start = schema_end + 1
+        table_end = frame.find(b"\0", table_start)
+        require(table_end >= table_start, "missing retained relation name")
+        if frame[5:schema_end] == b"public" and frame[table_start:table_end] == b"orders":
+            identity_at = table_end + 1
+            require(identity_at < len(frame), "missing retained relation identity")
+            order_relations.append(
+                dict(message, identity=chr(frame[identity_at]))
+            )
+    record(
+        "retained_schema_cycle",
+        durable_cut=reset["cut"],
+        replica_identity_b_start=b_start,
+        replica_identity_b_cut=b_cut,
+        replica_identity_b_xid=b_xid,
+        final_a_start=final_a_start,
+        final_a_cut=final_a_cut,
+        final_a_xid=final_a_xid,
+        confirmed=run.slot_status()["confirmed"],
+        catalog_replica_identity=run.sql(
+            "SELECT relreplident FROM pg_class WHERE oid='public.orders'::regclass"
+        ),
+        relation_frames=frames,
+        orders_relation_frames=order_relations,
+    )
+    require(
+        any(frame["identity"] == "d" and frame["xid"] == str(b_xid) for frame in order_relations),
+        "retained B relation identity frame not visible",
+    )
+    require(
+        any(frame["identity"] == "f" and frame["xid"] == str(final_a_xid) for frame in order_relations),
+        "retained final A relation identity frame not visible",
+    )
+    with run.process(error="relation identity") as (ask, _):
+        equal(ask(), {"ready": reset["cut"]})
+    unchanged(run, reset)
+    print("A->B->A retained replica identity refused at the prior cut", reset["cut"], b_cut, final_a_cut)
+
+
 def reject_stream(run, name):
     a = setup(run, healthy=True)
     dml, reason = STREAM[name]
@@ -3343,6 +3755,7 @@ PINNED = ("admission",) + RECOVERY + PHYSICAL
 INVALIDATED = ("idle_timeout", "wal_removed")
 CASES = (
     "settle",
+    "handoff-lostreply",
     *INVALIDATED,
     *TWINS,
     *FAULTS,
@@ -3355,6 +3768,8 @@ CASES = (
     "bytes16385",
     "auth",
     "note",
+    "schema-cycle",
+    "snapshot-timeout",
     *DDL,
     *STREAM,
 )
@@ -3691,6 +4106,8 @@ def main():
             continuation(run, -2 if name.endswith("a") else -7, repeat=name == "twin5a")
         elif name == "settle":
             settlement(run)
+        elif name == "handoff-lostreply":
+            lost_seed_reply(run)
         elif name in INVALIDATED:
             invalidated(run, name)
         elif name in FAULTS:
@@ -3742,6 +4159,10 @@ def main():
             authentication(run)
         elif name == "note":
             additive(run)
+        elif name == "schema-cycle":
+            schema_cycle(run)
+        elif name == "snapshot-timeout":
+            snapshot_timeout(run)
         elif name in DDL:
             reject_ddl(run, name)
         elif name in STREAM:

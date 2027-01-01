@@ -20,7 +20,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
+      - name: Classify the exact integration revision
+        if: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
+        id: scope
+        timeout-minutes: 1
+        run: |
+          mode="$(python3 -B scripts/select-fast.py)" || mode=full
+          case "$mode" in docs|full) ;; *) mode=full ;; esac
+          echo "Verification scope: $mode"
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
       - name: Install pinned advisory scanner
+        if: ${{ steps.scope.outputs.mode != 'docs' }}
         timeout-minutes: 2
         shell: bash
         run: |
@@ -32,5 +43,6 @@ jobs:
           mkdir "$RUNNER_TEMP/audit-tool"
           tar -xzf "$archive" -C "$RUNNER_TEMP/audit-tool" --strip-components=1 "$release/cargo-audit"
           test -x "$RUNNER_TEMP/audit-tool/cargo-audit"
-      - name: Audit all Cargo and G2 npm lockfiles
+      - name: Audit all Cargo and npm lockfiles
+        if: ${{ steps.scope.outputs.mode != 'docs' }}
         run: python3 scripts/audit-dependencies.py "$RUNNER_TEMP/audit-tool/cargo-audit"
