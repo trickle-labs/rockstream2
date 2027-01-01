@@ -1,0 +1,255 @@
+{
+  "continuation": {
+    "cut_debits": [
+      {
+        "cut": 9,
+        "expected_wal_rows": 4,
+        "wal_rows": 4
+      },
+      {
+        "cut": 10,
+        "expected_wal_rows": 4,
+        "wal_rows": 4
+      },
+      {
+        "cut": 11,
+        "expected_wal_rows": 4,
+        "wal_rows": 4
+      }
+    ],
+    "final_cut": 11,
+    "post_cut9_r": 7133,
+    "post_recovery_wal_rows": 12,
+    "pre_activate_r": 7145
+  },
+  "cumulative_dispatch": {
+    "after_close": {
+      "store_meter": {
+        "delete_calls": 7,
+        "delete_failed": 0,
+        "delete_ok": 7,
+        "get_bytes": 343472,
+        "get_calls": 555,
+        "get_failed": 479,
+        "get_ok": 76,
+        "list_calls": 20,
+        "list_delim_calls": 0,
+        "list_delim_errors": 0,
+        "list_delim_objects": 0,
+        "list_delim_prefixes": 0,
+        "list_entries": 498,
+        "list_errors": 0,
+        "put_bytes": 185941,
+        "put_calls": 37,
+        "put_failed": 0,
+        "put_ok": 37
+      },
+      "witness": {
+        "budget_pools": {
+          "514873032720": {
+            "attempts": 618,
+            "budget_id": 514873032720,
+            "calls": 4043,
+            "cleanup_gc_compactions_puts": 0,
+            "cleanup_gc_manifest_puts": 0,
+            "cleanup_manifest_puts": 0,
+            "confirmed_bytes": 185941,
+            "confirmed_objects": 37,
+            "control": false,
+            "control_denied": false,
+            "dispatched_bytes": 185941,
+            "dispatched_objects": 37,
+            "ordinary_spent": 12,
+            "peak_dispatched_bytes": 185941,
+            "peak_dispatched_objects": 37,
+            "put_bytes": 6206972,
+            "put_objects": 100,
+            "remaining_ids": 18446744073709551615,
+            "startup_complete": true,
+            "work_denied": false
+          }
+        },
+        "delete_allowed": 7,
+        "delete_refused": 0,
+        "put_attempted_bytes": 185941,
+        "put_attempts": 37,
+        "put_charge_accepted": 37,
+        "put_charge_denied": 0,
+        "put_confirmed": 37,
+        "put_confirmed_bytes": 185941,
+        "put_control_attempts": 2,
+        "put_error_classes": {},
+        "put_forwarded": 37,
+        "put_forwarded_bytes": 185941,
+        "put_precheck_refusals": 0,
+        "put_retried_paths": {},
+        "put_retries": 0,
+        "put_terminal_failed": 0,
+        "put_terminal_ok": 37,
+        "put_work_attempts": 35,
+        "read_list_denials": 0,
+        "version_reserved_delta": 12,
+        "version_reserved_events": 3
+      }
+    },
+    "before_close": {
+      "store_meter": {
+        "delete_calls": 7,
+        "delete_failed": 0,
+        "delete_ok": 7,
+        "get_bytes": 343472,
+        "get_calls": 554,
+        "get_failed": 478,
+        "get_ok": 76,
+        "list_calls": 20,
+        "list_delim_calls": 0,
+        "list_delim_errors": 0,
+        "list_delim_objects": 0,
+        "list_delim_prefixes": 0,
+        "list_entries": 498,
+        "list_errors": 0,
+        "put_bytes": 185251,
+        "put_calls": 36,
+        "put_failed": 0,
+        "put_ok": 36
+      },
+      "witness": {
+        "budget_pools": {
+          "514873032720": {
+            "attempts": 614,
+            "budget_id": 514873032720,
+            "calls": 4047,
+            "cleanup_gc_compactions_puts": 0,
+            "cleanup_gc_manifest_puts": 0,
+            "cleanup_manifest_puts": 0,
+            "confirmed_bytes": 185251,
+            "confirmed_objects": 36,
+            "control": false,
+            "control_denied": false,
+            "dispatched_bytes": 185251,
+            "dispatched_objects": 36,
+            "ordinary_spent": 11,
+            "peak_dispatched_bytes": 185251,
+            "peak_dispatched_objects": 36,
+            "put_bytes": 6207662,
+            "put_objects": 101,
+            "remaining_ids": 18446744073709551615,
+            "startup_complete": true,
+            "work_denied": false
+          }
+        },
+        "delete_allowed": 7,
+        "delete_refused": 0,
+        "put_attempted_bytes": 185251,
+        "put_attempts": 36,
+        "put_charge_accepted": 36,
+        "put_charge_denied": 0,
+        "put_confirmed": 36,
+        "put_confirmed_bytes": 185251,
+        "put_control_attempts": 2,
+        "put_error_classes": {},
+        "put_forwarded": 36,
+        "put_forwarded_bytes": 185251,
+        "put_precheck_refusals": 0,
+        "put_retried_paths": {},
+        "put_retries": 0,
+        "put_terminal_failed": 0,
+        "put_terminal_ok": 36,
+        "put_work_attempts": 34,
+        "read_list_denials": 0,
+        "version_reserved_delta": 12,
+        "version_reserved_events": 3
+      }
+    }
+  },
+  "customer_padding_count": 1019,
+  "deadlines": {
+    "activation_deadline_ms": 20000,
+    "delayed_get_fired": true,
+    "open_deadline_ms": 12000
+  },
+  "expected_rows": 1024,
+  "image_generator": "ms148_windows::source_images (n - 5)",
+  "logical_work": {
+    "spendable_budget": 1789226154,
+    "spendable_margin": 1012663358,
+    "total_budget": 2000000000,
+    "total_margin_unadjusted": 1223437204,
+    "total_work_spent": 776562796,
+    "unavailable_reserve": 210773846,
+    "work_before_activate": 766566576
+  },
+  "new_epoch": 2,
+  "oracle": "ms148_windows::check_ms148_lineage + check_ms148_state",
+  "os_peak_rss": {
+    "bytes": 41058304,
+    "limit_bytes": 402653184,
+    "source": "/usr/bin/time -l maximum resident set size (rusage.ru_maxrss bytes)",
+    "within_limit": true
+  },
+  "physical_inventory": {
+    "hard_byte_limit": 268435456,
+    "hard_object_limit": 2560,
+    "note": "Point-in-time InMemory store listing; distinct from cumulative dispatch below.",
+    "post_activate": {
+      "bytes": 354024,
+      "objects": 57
+    },
+    "post_close": {
+      "bytes": 453180,
+      "objects": 75
+    },
+    "post_cut9": {
+      "bytes": 452490,
+      "objects": 74
+    },
+    "pre_open": {
+      "bytes": 267763,
+      "objects": 45
+    }
+  },
+  "prior_epoch": 1,
+  "protected_pin_preserved": true,
+  "restored_rows": 1024,
+  "rows": 1024,
+  "sampled_rss_bytes": {
+    "after_activate": 40681472,
+    "after_close": 40910848,
+    "after_cut9": 40845312,
+    "before_activate": 40583168,
+    "before_open": 39256064,
+    "limit_bytes": 402653184,
+    "note": "Actual OS peak RSS (rusage.ru_maxrss) is recorded by isolated parent runner via /usr/bin/time -l.",
+    "peak_sampled": 40910848
+  },
+  "simulated_tokio_activated_ms": 13240,
+  "simulated_tokio_closed_ms": 17530,
+  "simulated_tokio_opened_ms": 7968,
+  "subsequent_merge": {
+    "after_merge_compacted_runs": 1,
+    "after_merge_compacted_sst_ids": [
+      "01MB9GBZSPBB11F0M1KQ9JQS61"
+    ],
+    "after_merge_l0_len": 0,
+    "after_merge_manifest_id": 23,
+    "before_merge_compacted_runs": 1,
+    "before_merge_compacted_sst_ids": [
+      "01MB9GBVRBCEYC8HHPNPKHW7E3"
+    ],
+    "before_merge_l0_len": 1,
+    "before_merge_manifest_id": 18,
+    "compacted_sst_changed": true,
+    "completed": true,
+    "manifest_transitioned": true,
+    "pre_open_compacted_runs": 1,
+    "pre_open_compacted_sst_ids": [
+      "01MB9GBEBCX6CM9W4RTYK2PFE6"
+    ],
+    "pre_open_l0_len": 4,
+    "pre_open_manifest_id": 13
+  },
+  "tokio_time_paused": true,
+  "wall_elapsed_activated_ms": 78,
+  "wall_elapsed_closed_ms": 132,
+  "wall_elapsed_opened_ms": 16
+}

@@ -1237,3 +1237,99 @@ async fn ms153a1_r_suite() -> Outcome<()> {
     }
     Ok(())
 }
+
+/// Isolated single-process R14 execution (1,024 rows) measuring actual OS peak RSS
+/// (`rusage.ru_maxrss` via `/usr/bin/time -l` on macOS without unsafe code or new deps).
+#[tokio::test]
+#[ignore = "MS-153A.1 v8 isolated R14 (1,024 rows) with OS peak RSS"]
+async fn ms153a1_r14_isolated() -> Outcome<()> {
+    if std::env::var_os("ROCKSTREAM_MS147_ENV_CHILD").is_none() {
+        return with_ms147_env(
+            concat!(module_path!(), "::ms153a1_r14_isolated")
+                .split_once("::")
+                .unwrap()
+                .1,
+            |child| {
+                let mut cmd = child("ms153a1_r14_isolated");
+                if let Some(dir) = std::env::var_os("MS153A1_TRACE_DIR") {
+                    cmd.env("MS153A1_TRACE_DIR", dir);
+                }
+                cmd.arg("--ignored");
+                let out = if cfg!(target_os = "macos") {
+                    let mut timed = std::process::Command::new("/usr/bin/time");
+                    timed.arg("-l").arg(cmd.get_program()).args(cmd.get_args());
+                    timed.env_clear();
+                    for (k, v) in cmd.get_envs() {
+                        if let Some(val) = v {
+                            timed.env(k, val);
+                        }
+                    }
+                    timed.output()?
+                } else {
+                    cmd.output()?
+                };
+                let report = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                print!("{report}");
+                eprint!("{stderr}");
+                if !out.status.success() || !report.contains("1 passed") {
+                    return Err(
+                        format!("ms153a1_r14_isolated child {}: {report}", out.status).into(),
+                    );
+                }
+                let os_peak_rss_bytes: Option<u64> = if cfg!(target_os = "macos") {
+                    stderr.lines().find_map(|line| {
+                        let trimmed = line.trim();
+                        if trimmed.ends_with("maximum resident set size") {
+                            trimmed.split_whitespace().next()?.parse::<u64>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                };
+                if cfg!(target_os = "macos") {
+                    let peak = os_peak_rss_bytes.ok_or(
+                        "failed to parse macOS /usr/bin/time -l maximum resident set size",
+                    )?;
+                    assert!(
+                        peak < 384 * 1024 * 1024,
+                        "R14 actual OS peak RSS {peak} bytes >= 384 MiB limit"
+                    );
+                }
+                if let Some(base) =
+                    std::env::var_os("MS153A1_TRACE_DIR").map(std::path::PathBuf::from)
+                {
+                    let summary_path = base.join("r14_isolated_summary.json");
+                    if summary_path.exists() {
+                        let mut val: Value =
+                            serde_json::from_slice(&std::fs::read(&summary_path)?)?;
+                        val["os_peak_rss"] = json!({
+                            "bytes": os_peak_rss_bytes,
+                            "limit_bytes": 384 * 1024 * 1024,
+                            "source": if cfg!(target_os = "macos") {
+                                "/usr/bin/time -l maximum resident set size (rusage.ru_maxrss bytes)"
+                            } else {
+                                "unavailable_on_non_macos"
+                            },
+                            "within_limit": os_peak_rss_bytes.map(|b| b < 384 * 1024 * 1024),
+                        });
+                        std::fs::write(&summary_path, serde_json::to_vec_pretty(&val)?)?;
+                    }
+                }
+                Ok(())
+            },
+        );
+    }
+    let res = r_suite::run_r14_isolated().await?;
+    eprintln!("MS153A1_R14_ISOLATED: {res}");
+    if let Some(base) = std::env::var_os("MS153A1_TRACE_DIR").map(std::path::PathBuf::from) {
+        std::fs::create_dir_all(&base)?;
+        std::fs::write(
+            base.join("r14_isolated_summary.json"),
+            serde_json::to_vec_pretty(&res)?,
+        )?;
+    }
+    Ok(())
+}
