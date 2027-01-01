@@ -283,7 +283,10 @@ pub(in crate::native) struct GateHandle {
 }
 
 impl GateHandle {
-    pub(in crate::native) async fn wait_arrival(&self, timeout: Duration) -> Option<(u64, String, String)> {
+    pub(in crate::native) async fn wait_arrival(
+        &self,
+        timeout: Duration,
+    ) -> Option<(u64, String, String)> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let notified = self.gate.arrived_notify.notified();

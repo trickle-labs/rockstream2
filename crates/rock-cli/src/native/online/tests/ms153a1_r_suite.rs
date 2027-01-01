@@ -205,15 +205,24 @@ pub(super) async fn run_r_and_l4_l5_histories() -> Outcome<Value> {
         .scope(fb_raw.clone(), async {
             let mut cold_e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
             let cold_a = open(&mut cold_e, false).await?;
-            let mut cold_s = State::restore_overlap_ms146(&cold_a.db, &mut cold_e, 5, FORMAT).await?;
+            let mut cold_s =
+                State::restore_overlap_ms146(&cold_a.db, &mut cold_e, 5, FORMAT).await?;
             assert_eq!(cold_s.cut, SourceEnd(2));
             assert_eq!(cold_s.read("sales")["rows"], json!(sales_rows(2)));
             assert_eq!(cold_a.ledger_remaining(), l4_left);
             // L5: reoffering already-accepted exact cut 2 is an idempotent no-op (Ok, zero rows, single debit R = 8,149).
             let dup = tx(2, vec![upd(changing(1), changing(2))]);
             let _dup_batch = cold_s.apply_bound(&mut cold_e, &dup, SOURCE, 1)?;
-            assert_eq!(cold_s.batch_rows(), 0, "duplicate cut 2 must produce zero batch rows");
-            assert_eq!(cold_s.wal_rows(), 0, "duplicate cut 2 must produce zero WAL rows");
+            assert_eq!(
+                cold_s.batch_rows(),
+                0,
+                "duplicate cut 2 must produce zero batch rows"
+            );
+            assert_eq!(
+                cold_s.wal_rows(),
+                0,
+                "duplicate cut 2 must produce zero WAL rows"
+            );
             assert_eq!(cold_s.cut, SourceEnd(2));
             assert_eq!(cold_s.read("sales")["rows"], json!(sales_rows(2)));
             assert_eq!(cold_a.ledger_remaining(), Some(8_149));
@@ -290,8 +299,7 @@ pub(super) async fn run_r_and_l4_l5_histories() -> Outcome<Value> {
         .await?
         .ok_or("missing R13 compactions")?;
     assert!(
-        !r13_manifest.compacted().is_empty()
-            && r13_jobs.recent_compactions().all(|j| !j.active()),
+        !r13_manifest.compacted().is_empty() && r13_jobs.recent_compactions().all(|j| !j.active()),
         "R13 expects compacted run 0 with zero active jobs"
     );
     let mut r13_ids = crate::native::db::inherited::CompactedIds::new();
