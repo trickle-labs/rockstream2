@@ -160,6 +160,18 @@ class Ms147HarnessTests(unittest.TestCase):
                 {1: (0, 5, 4), 2: (10,), 3: (20, 21, 25, 26)},
                 recovery_deadline_offset_s=25,
             )
+        # Recovery deadline <= restart offset is invalid.
+        with self.assertRaises(ValueError):
+            ms147.validate_immutable_grant_schedule(
+                {1: (0, 1), 2: (10,), 3: (20, 21, 33, 34)},
+                recovery_deadline_offset_s=21,
+            )
+        # Recovery deadline > D1 offset is invalid.
+        with self.assertRaises(ValueError):
+            ms147.validate_immutable_grant_schedule(
+                {1: (0, 1), 2: (10,), 3: (20, 21, 33, 34)},
+                recovery_deadline_offset_s=34,
+            )
 
     def test_verify_renew_unsupported_preserves_state_and_rejects_success(self):
         events = []
@@ -192,6 +204,15 @@ class Ms147HarnessTests(unittest.TestCase):
         # A production reply reporting renewed MUST fail the MS-148 negative control.
         with self.assertRaises(AssertionError):
             ms147.verify_renew_unsupported(lambda _cmd: {'status': 'renewed'}, client)
+
+        # A refused renew that unexpectedly mutates request state MUST fail closed.
+        class MutatingClient(MockClient):
+            def mutate(self, _ask, _op):
+                self.request += 1
+                return {'error': 'renew unsupported'}
+
+        with self.assertRaises(AssertionError):
+            ms147.verify_renew_unsupported(lambda _cmd: {'error': 'renew unsupported'}, MutatingClient())
 
     def test_reacquire_after_restart_enforces_expiry_throttle_and_old_token_refusal(self):
         events = []
@@ -277,6 +298,131 @@ class Ms147HarnessTests(unittest.TestCase):
                 mock_ask, BadBindingClient(), {'cut': 9}, prior_registration_ns=0,
                 sleep_fn=mock_sleep, now_ns_fn=lambda: 10_000_000_000,
             )
+
+        # Negative controls: unexpected pull/gen/req/old-token responses must fail closed.
+        class ActiveOldPullClient(MockClient):
+            def pull(self, _ask, _token):
+                return {'status': 'current'}
+
+        with self.assertRaises(AssertionError):
+            ms147.reacquire_after_restart(
+                mock_ask, ActiveOldPullClient(), {'cut': 9}, prior_registration_ns=0,
+                sleep_fn=mock_sleep, now_ns_fn=lambda: 10_000_000_000,
+            )
+
+        class BadGenClient(MockClient):
+            def register(self, _ask):
+                self.generation += 2
+                self.request += 1
+                self.binding = 'bind-2'
+
+        with self.assertRaises(AssertionError):
+            ms147.reacquire_after_restart(
+                mock_ask, BadGenClient(), {'cut': 9}, prior_registration_ns=0,
+                sleep_fn=mock_sleep, now_ns_fn=lambda: 10_000_000_000,
+            )
+
+        class BadReqClient(MockClient):
+            def register(self, _ask):
+                self.generation += 1
+                self.request += 2
+                self.binding = 'bind-2'
+
+        with self.assertRaises(AssertionError):
+            ms147.reacquire_after_restart(
+                mock_ask, BadReqClient(), {'cut': 9}, prior_registration_ns=0,
+                sleep_fn=mock_sleep, now_ns_fn=lambda: 10_000_000_000,
+            )
+
+        with self.assertRaises(AssertionError):
+            ms147.reacquire_after_restart(
+                lambda _cmd: {'status': 'unexpected'},
+                MockClient(),
+                {'cut': 9},
+                prior_registration_ns=0,
+                sleep_fn=mock_sleep,
+                now_ns_fn=lambda: 10_000_000_000,
+            )
+
+        def bad_old_token_ask(cmd):
+            if cmd == 'app 0 cred 1 0 pull tok-1':
+                return {'error': 'invalid identity'}
+            return {'status': 'unexpected'}
+
+        with self.assertRaises(AssertionError):
+            ms147.reacquire_after_restart(
+                bad_old_token_ask,
+                MockClient(),
+                {'cut': 9},
+                prior_registration_ns=0,
+                sleep_fn=mock_sleep,
+                now_ns_fn=lambda: 10_000_000_000,
+            )
+
+    def test_reacquire_with_real_app_subscription_isolates_sqlite_per_generation(self):
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gen1_dir = root / 'client'
+            gen1_dir.mkdir(mode=0o700)
+            os.chmod(gen1_dir, 0o700)
+            events = []
+            client = ms147.ms145.AppSubscription(0, 'cred', gen1_dir, lambda e, **kw: events.append((e, kw)))
+            try:
+                def init_ask(_cmd):
+                    return {'status': 'registered', 'generation': 1, 'token': 'tok-1', 'binding': 'bind-1'}
+
+                client.register(init_ask)
+                self.assertIsNotNone(client.client)
+                gen1_client = client.client
+
+                # Negative control: reusing gen-1 directory with a new binding raises binding mismatch.
+                with self.assertRaisesRegex(ValueError, 'registration binding mismatch'):
+                    ms147.ms145.AppClient(str(gen1_dir), 'bind-2', ('sales',))
+
+                # Reacquire via reacquire_after_restart with directory_root isolates gen-2 cleanly.
+                registered = [False]
+
+                def restart_ask(cmd):
+                    if cmd == 'app 0 cred 1 0 pull tok-1':
+                        if not registered[0]:
+                            return {'error': 'RS_CURSOR_EXPIRED', 'generation': 1, 'request': 1}
+                        return {'error': 'invalid identity'}
+                    if cmd == 'app 0 cred 1 2 register':
+                        registered[0] = True
+                        return {'status': 'registered', 'generation': 2, 'token': 'tok-2', 'binding': 'bind-2'}
+                    if cmd == 'app 0 cred 2 0 pull tok-1':
+                        return {'error': 'invalid frame'}
+                    raise AssertionError(f'unexpected command: {cmd}')
+
+                # Avoid unit/ack wire framing here; test directory isolation & gen-1 close.
+                orig_unit = client.unit
+                client.unit = lambda _ask, state, snapshot=False: setattr(client, 'token', 'tok-2-end')
+                client.ack = lambda _ask: None
+                try:
+                    ms147.reacquire_after_restart(
+                        restart_ask,
+                        client,
+                        {'cut': 9},
+                        prior_registration_ns=0,
+                        record=lambda e, **kw: events.append((e, kw)),
+                        directory_root=root,
+                        sleep_fn=lambda _s: None,
+                        now_ns_fn=lambda: 10_000_000_000,
+                    )
+                finally:
+                    client.unit = orig_unit
+
+                self.assertEqual(client.generation, 2)
+                self.assertEqual(client.binding, 'bind-2')
+                self.assertEqual(Path(client.directory), root / 'client-gen-2')
+                self.assertTrue((root / 'client-gen-2' / 'application.sqlite3').exists())
+                # Confirm gen-1 SQLite connection was closed.
+                with self.assertRaises(Exception):
+                    _ = gen1_client.cursor
+            finally:
+                client.close()
 
     def test_cli_recovery_closeout_and_no_stale_renew_calls(self):
         parser = ms147.build_parser()

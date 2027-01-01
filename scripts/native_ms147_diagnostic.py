@@ -278,6 +278,7 @@ def reacquire_after_restart(
     arm=None,
     pair=None,
     window=None,
+    directory_root=None,
     sleep_fn=time.sleep,
     now_ns_fn=time.monotonic_ns,
 ):
@@ -297,6 +298,17 @@ def reacquire_after_restart(
     if elapsed_ns < ACQUISITION_THROTTLE_NS:
         wait_s = (ACQUISITION_THROTTLE_NS - elapsed_ns) / 1_000_000_000
         sleep_fn(wait_s)
+
+    # Close the prior generation's SQLite client and isolate the new generation
+    # in a fresh private 0o700 directory so AppClient never hits binding mismatch
+    # or reuses stale staging state (docs/reference/native.md).
+    if getattr(client, 'client', None) is not None:
+        client.close()
+    if directory_root is not None:
+        next_dir = Path(directory_root) / f'client-gen-{old_generation + 1}'
+        next_dir.mkdir(mode=0o700)
+        os.chmod(next_dir, 0o700)
+        client.directory = str(next_dir)
 
     client.register(ask)
     new_registration_ns = now_ns_fn()
@@ -878,6 +890,7 @@ def exercise_fixture(run, base, proof, arm, pair, fail_startup_list=False):
                                 arm=arm,
                                 pair=pair,
                                 window=window,
+                                directory_root=app_tmp,
                             )
                             detected_ns = time.monotonic_ns()
                             detected_wall_ns = time.time_ns()
@@ -885,7 +898,7 @@ def exercise_fixture(run, base, proof, arm, pair, fail_startup_list=False):
                             d1_deadline_ns = origin_ns + RECOVERY_DEADLINE_OFFSET_S * 1_000_000_000
                             require(
                                 recovery_completed_ns < d1_deadline_ns,
-                                'cold recovery and B delivery exceeded 33.0 s D1 deadline',
+                                'cold recovery and post-restart snapshot reacquisition exceeded 33.0 s D1 deadline',
                             )
                             record(
                                 'ms147_delivery',
