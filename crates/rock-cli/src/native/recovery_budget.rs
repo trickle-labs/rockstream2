@@ -1518,6 +1518,22 @@ impl Budget {
         }))
     }
 
+    /// Read-only pool headroom snapshot for MS-153A.2 observation funding precheck.
+    /// Does not mutate pools, grant capacity, or refresh inventory.
+    #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+    pub(super) fn observe_headroom(&self) -> Outcome<(usize, usize, usize, u64, bool, bool)> {
+        self.check()?;
+        let ledger = self.ledger.lock().map_err(|_| "storage accounting")?;
+        Ok((
+            ledger.work.calls,
+            ledger.control.calls,
+            ledger.work.puts.objects,
+            ledger.work.puts.bytes,
+            ledger.work_denied,
+            ledger.control_denied,
+        ))
+    }
+
     pub(super) fn reserve_builder(&self) -> Outcome<()> {
         let mut ledger = self.ledger.lock().map_err(|_| "storage accounting")?;
         let ids = ledger.ids.as_mut().ok_or("missing identifier admission")?;

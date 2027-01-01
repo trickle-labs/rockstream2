@@ -20,6 +20,10 @@ mod ms153a0;
 mod ms153a1;
 
 #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+#[path = "ms153a2.rs"]
+mod ms153a2;
+
+#[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
 #[path = "ms153a_preventive.rs"]
 mod ms153a_preventive;
 

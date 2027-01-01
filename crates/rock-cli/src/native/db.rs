@@ -1297,6 +1297,133 @@ tokio::task_local! {
     pub(in crate::native) static PRE_GC_GATE: PreGcGate;
 }
 
+/// MS-153A.2 version-barrier mode. Observe-only; installation is not enabled in A.2.
+#[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum VersionBarrierMode {
+    #[default]
+    Disabled,
+    Observe,
+}
+
+/// Attempt-scoped binding captured before an MS-153A.2 observation attempt.
+#[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct VersionBarrierBinding {
+    pub path: String,
+    pub format: super::NativeFormat,
+    pub epoch: u64,
+    pub ledger_generation: u64,
+    pub ledger_remaining: usize,
+    pub canonical_head: Vec<u8>,
+    pub source_cut: Option<u64>,
+    pub held_offer_fingerprint: String,
+    pub pending_at_entry: bool,
+    pub has_active_grant: bool,
+    pub has_protected_delivery: bool,
+    pub has_reader_pin: bool,
+    pub unresolved_submission: bool,
+}
+
+/// Exhaustive outcome classification for MS-153A.2 observe-only barrier.
+#[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(super) enum VersionBarrierOutcome {
+    Disabled,
+    Ineligible {
+        reason: &'static str,
+    },
+    Unfunded {
+        reason: &'static str,
+    },
+    Stale {
+        reason: &'static str,
+    },
+    InvalidEvidence {
+        reason: &'static str,
+    },
+    Observed {
+        would_admit: bool,
+        reason: &'static str,
+    },
+}
+
+/// Structured report emitted by `Authority::try_observe_version_barrier`.
+#[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+#[derive(Clone, Debug, serde::Serialize)]
+pub(super) struct VersionBarrierReport {
+    pub outcome: VersionBarrierOutcome,
+    pub q_seq: Option<u64>,
+    pub manifest_id: Option<u64>,
+    pub compactions_id: Option<u64>,
+    pub replay_after_wal_id: Option<u64>,
+    pub suffix_files: Option<usize>,
+    pub l0_count: Option<usize>,
+    pub active_jobs: Option<bool>,
+    pub checkpoint_count: Option<usize>,
+    pub verified_seq: Option<u64>,
+    pub expected_head_matches: Option<bool>,
+    pub candidate_remaining: Option<usize>,
+    pub gain: Option<i64>,
+    pub ledger_before: Option<(u64, usize)>,
+    pub ledger_after: Option<(u64, usize)>,
+    pub flushed: bool,
+    pub metadata_reads: u8,
+    pub final_manifest_id: Option<u64>,
+    pub final_compactions_id: Option<u64>,
+    pub elapsed_ms: u64,
+    pub work_budget: usize,
+    pub work_spent: usize,
+    pub work_margin: usize,
+    pub calls_before: Option<(usize, usize)>,
+    pub calls_after: Option<(usize, usize)>,
+}
+
+/// Minimum physical call headroom required before attempting an A.2 observation
+/// (3x manifest+compactions+WAL paging up to 4 pages + up to 128 selected SST GETs + overhead).
+#[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+pub(super) const MS153A2_MIN_WORK_CALLS: usize = 256;
+#[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+pub(super) const MS153A2_MIN_CONTROL_CALLS: usize = 16;
+/// Complete wall-clock deadline for an MS-153A.2 observation episode.
+#[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+pub(super) const MS153A2_OBSERVE_DEADLINE: Duration = Duration::from_secs(12);
+
+#[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+async fn scan_observe_wal_suffix(
+    store: &dyn ObjectStore,
+    wal_prefix: &object_store::path::Path,
+    wal_limit: usize,
+    replay_after: u64,
+    counters: &mut super::counters::Counters,
+) -> Outcome<usize> {
+    use futures_util::TryStreamExt;
+    let mut list = store.list(Some(wal_prefix));
+    let mut seen: usize = 0;
+    let mut suffix: usize = 0;
+    while let Some(item) = list.try_next().await? {
+        seen = seen
+            .checked_add(1)
+            .filter(|&n| n <= wal_limit)
+            .ok_or("observe WAL listing bound exceeded")?;
+        counters.charge_read_work(1024)?;
+        let name = item
+            .location
+            .filename()
+            .and_then(|s| s.strip_suffix(".sst"))
+            .ok_or("invalid WAL filename")?;
+        let id = name.parse::<u64>()?;
+        if id == 0 || item.location.as_ref() != format!("{wal_prefix}/{id:020}.sst") {
+            return Err("non-canonical WAL path".into());
+        }
+        if id > replay_after {
+            suffix = suffix.checked_add(1).ok_or("WAL suffix overflow")?;
+        }
+    }
+    Ok(suffix)
+}
+
 impl Authority {
     pub(super) fn c4b_requirement(&self) -> Option<&C4bRequirement> {
         self.c4b.as_ref()
@@ -1306,6 +1433,676 @@ impl Authority {
         self.version_ledger
             .as_ref()
             .and_then(|l| l.lock().ok().map(|g| g.remaining()))
+    }
+
+    #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+    pub(super) fn ledger_snapshot(&self) -> Option<(u64, usize)> {
+        self.version_ledger
+            .as_ref()
+            .and_then(|l| l.lock().ok().map(|g| g.snapshot()))
+    }
+
+    #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+    pub(super) fn set_test_version_ledger(&self, remaining: usize) -> Outcome<()> {
+        let ledger = self
+            .version_ledger
+            .as_ref()
+            .ok_or("missing version ledger")?;
+        let mut guard = ledger.lock().map_err(|_| "version ledger")?;
+        *guard = recovery_tail::ProfileVersionLedger::from_verified(remaining)?;
+        Ok(())
+    }
+
+    #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+    pub(super) fn budget_observe_headroom(&self) -> Value {
+        match self.budget.as_ref().map(Budget::observe_headroom) {
+            Some(Ok((wc, cc, objs, bytes, wd, cd))) => json!({
+                "work_calls": wc,
+                "control_calls": cc,
+                "work_put_objects": objs,
+                "work_put_bytes": bytes,
+                "work_denied": wd,
+                "control_denied": cd,
+            }),
+            Some(Err(e)) => json!({"error": e.to_string()}),
+            None => Value::Null,
+        }
+    }
+
+    /// Observe-only MS-153A.2 version barrier. Never modifies the ledger or grants credit.
+    #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+    pub(super) async fn try_observe_version_barrier(
+        &self,
+        mode: VersionBarrierMode,
+        binding: &VersionBarrierBinding,
+    ) -> VersionBarrierReport {
+        let budget = match recovery_tail::ms153a2_observe_work_bound() {
+            Ok(b) => b,
+            Err(_) => {
+                let snap = self.ledger_snapshot();
+                return VersionBarrierReport {
+                    outcome: VersionBarrierOutcome::InvalidEvidence {
+                        reason: "observe work bound overflow",
+                    },
+                    q_seq: None,
+                    manifest_id: None,
+                    compactions_id: None,
+                    replay_after_wal_id: None,
+                    suffix_files: None,
+                    l0_count: None,
+                    active_jobs: None,
+                    checkpoint_count: None,
+                    verified_seq: None,
+                    expected_head_matches: None,
+                    candidate_remaining: None,
+                    gain: None,
+                    ledger_before: snap,
+                    ledger_after: snap,
+                    flushed: false,
+                    metadata_reads: 0,
+                    final_manifest_id: None,
+                    final_compactions_id: None,
+                    elapsed_ms: 0,
+                    work_budget: 0,
+                    work_spent: 0,
+                    work_margin: 0,
+                    calls_before: None,
+                    calls_after: None,
+                };
+            }
+        };
+        self.try_observe_version_barrier_with_budget(mode, binding, budget)
+            .await
+    }
+
+    /// Internal entry point allowing exact / one-short funding controls.
+    #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+    pub(super) async fn try_observe_version_barrier_with_budget(
+        &self,
+        mode: VersionBarrierMode,
+        binding: &VersionBarrierBinding,
+        work_budget: usize,
+    ) -> VersionBarrierReport {
+        let started = tokio::time::Instant::now();
+        let ledger_before = self.ledger_snapshot();
+        let mut report = VersionBarrierReport {
+            outcome: VersionBarrierOutcome::Disabled,
+            q_seq: None,
+            manifest_id: None,
+            compactions_id: None,
+            replay_after_wal_id: None,
+            suffix_files: None,
+            l0_count: None,
+            active_jobs: None,
+            checkpoint_count: None,
+            verified_seq: None,
+            expected_head_matches: None,
+            candidate_remaining: None,
+            gain: None,
+            ledger_before,
+            ledger_after: ledger_before,
+            flushed: false,
+            metadata_reads: 0,
+            final_manifest_id: None,
+            final_compactions_id: None,
+            elapsed_ms: 0,
+            work_budget,
+            work_spent: 0,
+            work_margin: work_budget,
+            calls_before: None,
+            calls_after: None,
+        };
+        if matches!(mode, VersionBarrierMode::Disabled) {
+            return report;
+        }
+        // Fail closed immediately if live version ledger evidence is unavailable.
+        let Some(ledger_before) = ledger_before else {
+            report.outcome = VersionBarrierOutcome::InvalidEvidence {
+                reason: "version ledger unavailable",
+            };
+            return report;
+        };
+        // Validate held-offer identity, source cut, and canonical head bytes.
+        if binding.held_offer_fingerprint.is_empty()
+            || !matches!(binding.source_cut, Some(cut) if cut > 0)
+            || binding.canonical_head.is_empty()
+        {
+            report.outcome = VersionBarrierOutcome::InvalidEvidence {
+                reason: "invalid held offer or source cut binding",
+            };
+            return report;
+        }
+        // 1. Check authority health, exclusive ownership, fresh writer, and eligibility.
+        if self.check().is_err() {
+            report.outcome = VersionBarrierOutcome::InvalidEvidence {
+                reason: "authority unhealthy",
+            };
+            return report;
+        }
+        if self.format != super::NativeFormat::Ms147
+            || binding.format != super::NativeFormat::Ms147
+            || self.path.starts_with("ms147-v1/direct-")
+        {
+            report.outcome = VersionBarrierOutcome::Ineligible {
+                reason: "unsupported profile or direct path",
+            };
+            return report;
+        }
+        if binding.path != self.path || binding.epoch != self.epoch {
+            report.outcome = VersionBarrierOutcome::Stale {
+                reason: "stale path or writer epoch binding",
+            };
+            return report;
+        }
+        if self.epoch != 1 || self.c4b.is_some() {
+            report.outcome = VersionBarrierOutcome::Ineligible {
+                reason: "non-fresh writer or inherited reconciliation",
+            };
+            return report;
+        }
+        if binding.ledger_generation != ledger_before.0
+            || binding.ledger_remaining != ledger_before.1
+        {
+            report.outcome = VersionBarrierOutcome::Stale {
+                reason: "stale ledger generation or balance",
+            };
+            return report;
+        }
+        if ledger_before.1 >= recovery_tail::MS147_MAX_ORDINARY_DATA_VERSIONS {
+            report.outcome = VersionBarrierOutcome::Ineligible {
+                reason: "ordinary version guard not refused",
+            };
+            return report;
+        }
+        if binding.pending_at_entry {
+            report.outcome = VersionBarrierOutcome::Ineligible {
+                reason: "pending build at turn entry",
+            };
+            return report;
+        }
+        if binding.unresolved_submission {
+            report.outcome = VersionBarrierOutcome::Ineligible {
+                reason: "unresolved submission",
+            };
+            return report;
+        }
+        if binding.has_active_grant || binding.has_protected_delivery || binding.has_reader_pin {
+            report.outcome = VersionBarrierOutcome::Ineligible {
+                reason: "unsupported protection or active grant state",
+            };
+            return report;
+        }
+
+        // 2. Prospective funding check (work budget + read-only physical pool headroom).
+        let required_work = match recovery_tail::ms153a2_observe_work_bound() {
+            Ok(w) => w,
+            Err(_) => {
+                report.outcome = VersionBarrierOutcome::InvalidEvidence {
+                    reason: "observe work bound overflow",
+                };
+                return report;
+            }
+        };
+        if work_budget < required_work {
+            report.outcome = VersionBarrierOutcome::Unfunded {
+                reason: "insufficient observe work budget",
+            };
+            return report;
+        }
+        let mut observe_counters = super::counters::Counters::with_work_budget(work_budget);
+        observe_counters.begin_work();
+        if let Some(budget) = &self.budget {
+            match budget.observe_headroom() {
+                Ok((work_calls, ctrl_calls, work_objs, _work_bytes, work_denied, ctrl_denied)) => {
+                    report.calls_before = Some((work_calls, ctrl_calls));
+                    if work_denied
+                        || ctrl_denied
+                        || work_calls < MS153A2_MIN_WORK_CALLS
+                        || ctrl_calls < MS153A2_MIN_CONTROL_CALLS
+                        || work_objs == 0
+                    {
+                        report.outcome = VersionBarrierOutcome::Unfunded {
+                            reason: "insufficient physical pool headroom",
+                        };
+                        return report;
+                    }
+                }
+                Err(_) => {
+                    report.outcome = VersionBarrierOutcome::InvalidEvidence {
+                        reason: "budget check failed",
+                    };
+                    return report;
+                }
+            }
+        }
+
+        let finish_work = |report: &mut VersionBarrierReport,
+                           counters: &super::counters::Counters| {
+            let spent = counters.work_spent();
+            report.work_spent = spent;
+            report.work_margin = work_budget.saturating_sub(spent);
+        };
+        let finish_calls = |report: &mut VersionBarrierReport, auth: &Authority| {
+            if let Some(budget) = &auth.budget
+                && let Ok((wc, cc, _, _, _, _)) = budget.observe_headroom()
+            {
+                report.calls_after = Some((wc, cc));
+            }
+        };
+
+        // 3. Capture Q = db.snapshot()?.seq() and drop snapshot promptly.
+        let q_seq = match self.db.snapshot() {
+            Ok(snap) => {
+                let seq = snap.seq();
+                drop(snap);
+                seq
+            }
+            Err(_) => {
+                report.outcome = VersionBarrierOutcome::InvalidEvidence {
+                    reason: "snapshot seq failed",
+                };
+                finish_work(&mut report, &observe_counters);
+                finish_calls(&mut report, self);
+                return report;
+            }
+        };
+        report.q_seq = Some(q_seq);
+
+        let admin = Admin::builder(self.path.clone(), self.store.clone()).build();
+        let wal_prefix = object_store::path::Path::from(format!("{}/wal", self.path));
+        let wal_limit = recovery_tail::inventory_limit(&self.path).objects;
+
+        // 4. Read fresh remote M0 and jobs0 + complete canonical WAL listing.
+        if observe_counters
+            .charge_read_work(inherited::CLASSIFY_WORK)
+            .is_err()
+        {
+            report.outcome = VersionBarrierOutcome::Unfunded {
+                reason: "classify work exhausted",
+            };
+            finish_work(&mut report, &observe_counters);
+            finish_calls(&mut report, self);
+            return report;
+        }
+        let mut m0 = match admin.read_manifest(None).await {
+            Ok(Some(m)) => m,
+            _ => {
+                report.outcome = VersionBarrierOutcome::InvalidEvidence {
+                    reason: "missing or unreadable remote manifest",
+                };
+                finish_work(&mut report, &observe_counters);
+                finish_calls(&mut report, self);
+                return report;
+            }
+        };
+        let mut jobs0 = match admin.read_compactions(None).await {
+            Ok(Some(j)) => j,
+            _ => {
+                report.outcome = VersionBarrierOutcome::InvalidEvidence {
+                    reason: "missing or unreadable remote compactions",
+                };
+                finish_work(&mut report, &observe_counters);
+                finish_calls(&mut report, self);
+                return report;
+            }
+        };
+        report.metadata_reads = report.metadata_reads.saturating_add(1);
+        let mut suffix0 = match scan_observe_wal_suffix(
+            self.store.as_ref(),
+            &wal_prefix,
+            wal_limit,
+            m0.replay_after_wal_id(),
+            &mut observe_counters,
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(_) => {
+                report.outcome = VersionBarrierOutcome::InvalidEvidence {
+                    reason: "incomplete or invalid initial WAL listing",
+                };
+                finish_work(&mut report, &observe_counters);
+                finish_calls(&mut report, self);
+                return report;
+            }
+        };
+
+        // 5. Prefer already flushed boundary; allow at most one optional flush.
+        if m0.last_l0_seq() < q_seq || suffix0 > 0 {
+            if started.elapsed() >= MS153A2_OBSERVE_DEADLINE {
+                report.outcome = VersionBarrierOutcome::Unfunded {
+                    reason: "observe deadline exceeded",
+                };
+                report.elapsed_ms =
+                    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                finish_work(&mut report, &observe_counters);
+                finish_calls(&mut report, self);
+                return report;
+            }
+            if observe_counters
+                .charge_read_work(inherited::CLASSIFY_WORK)
+                .is_err()
+            {
+                report.outcome = VersionBarrierOutcome::Unfunded {
+                    reason: "post-flush classify work exhausted",
+                };
+                report.elapsed_ms =
+                    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                finish_work(&mut report, &observe_counters);
+                finish_calls(&mut report, self);
+                return report;
+            }
+            if self.flush().await.is_err() {
+                report.outcome = VersionBarrierOutcome::InvalidEvidence {
+                    reason: "optional flush failed",
+                };
+                finish_work(&mut report, &observe_counters);
+                finish_calls(&mut report, self);
+                return report;
+            }
+            report.flushed = true;
+            m0 = match admin.read_manifest(None).await {
+                Ok(Some(m)) => m,
+                _ => {
+                    report.outcome = VersionBarrierOutcome::InvalidEvidence {
+                        reason: "missing manifest after optional flush",
+                    };
+                    finish_work(&mut report, &observe_counters);
+                    finish_calls(&mut report, self);
+                    return report;
+                }
+            };
+            jobs0 = match admin.read_compactions(None).await {
+                Ok(Some(j)) => j,
+                _ => {
+                    report.outcome = VersionBarrierOutcome::InvalidEvidence {
+                        reason: "missing compactions after optional flush",
+                    };
+                    finish_work(&mut report, &observe_counters);
+                    finish_calls(&mut report, self);
+                    return report;
+                }
+            };
+            report.metadata_reads = report.metadata_reads.saturating_add(1);
+            suffix0 = match scan_observe_wal_suffix(
+                self.store.as_ref(),
+                &wal_prefix,
+                wal_limit,
+                m0.replay_after_wal_id(),
+                &mut observe_counters,
+            )
+            .await
+            {
+                Ok(s) => s,
+                Err(_) => {
+                    report.outcome = VersionBarrierOutcome::InvalidEvidence {
+                        reason: "incomplete or invalid post-flush WAL listing",
+                    };
+                    finish_work(&mut report, &observe_counters);
+                    finish_calls(&mut report, self);
+                    return report;
+                }
+            };
+        }
+
+        report.manifest_id = Some(m0.id());
+        report.compactions_id = Some(jobs0.id());
+        report.replay_after_wal_id = Some(m0.replay_after_wal_id());
+        report.suffix_files = Some(suffix0);
+        report.l0_count = Some(m0.l0().len());
+        let active_jobs = jobs0.recent_compactions().any(|job| job.active());
+        report.active_jobs = Some(active_jobs);
+        report.checkpoint_count = Some(m0.checkpoints().len());
+
+        // Check producer and layout conditions on M0 / jobs0.
+        if m0.writer_epoch() != self.epoch {
+            report.outcome = VersionBarrierOutcome::InvalidEvidence {
+                reason: "manifest writer epoch mismatch",
+            };
+            finish_work(&mut report, &observe_counters);
+            finish_calls(&mut report, self);
+            return report;
+        }
+        if !m0.checkpoints().is_empty() {
+            report.outcome = VersionBarrierOutcome::Ineligible {
+                reason: "checkpoints present",
+            };
+            finish_work(&mut report, &observe_counters);
+            finish_calls(&mut report, self);
+            return report;
+        }
+        if m0.l0().len() >= ONLINE_L0 {
+            report.outcome = VersionBarrierOutcome::Stale {
+                reason: "four or more L0s",
+            };
+            finish_work(&mut report, &observe_counters);
+            finish_calls(&mut report, self);
+            return report;
+        }
+        if active_jobs || jobs0.compactor_epoch() > m0.compactor_epoch() {
+            report.outcome = VersionBarrierOutcome::Stale {
+                reason: "active compaction job or compactor epoch ahead",
+            };
+            finish_work(&mut report, &observe_counters);
+            finish_calls(&mut report, self);
+            return report;
+        }
+        if m0.last_l0_seq() != q_seq {
+            report.outcome = VersionBarrierOutcome::Stale {
+                reason: "manifest last_l0_seq != Q",
+            };
+            finish_work(&mut report, &observe_counters);
+            finish_calls(&mut report, self);
+            return report;
+        }
+        if suffix0 != 0 {
+            report.outcome = VersionBarrierOutcome::Stale {
+                reason: "non-empty WAL replay suffix",
+            };
+            finish_work(&mut report, &observe_counters);
+            finish_calls(&mut report, self);
+            return report;
+        }
+
+        // 6. Single metered canonical verification with expected-head byte equality.
+        let (verified, candidate, head_matches) =
+            match recovery_tail::verify_with_versions_and_head(
+                self.store.clone(),
+                &self.path,
+                &m0,
+                Some(&mut observe_counters),
+                Some(&binding.canonical_head),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => {
+                    report.outcome = VersionBarrierOutcome::InvalidEvidence {
+                        reason: "canonical verification failed",
+                    };
+                    finish_work(&mut report, &observe_counters);
+                    finish_calls(&mut report, self);
+                    return report;
+                }
+            };
+        report.verified_seq = Some(verified.seq);
+        report.expected_head_matches = head_matches;
+        report.suffix_files = Some(verified.files);
+        if verified.files != 0 {
+            report.outcome = VersionBarrierOutcome::Stale {
+                reason: "non-empty verified replay suffix",
+            };
+            finish_work(&mut report, &observe_counters);
+            finish_calls(&mut report, self);
+            return report;
+        }
+        if verified.seq != q_seq
+            || verified.epoch != self.epoch
+            || verified.ownerless_fences != 0
+            || head_matches != Some(true)
+        {
+            report.outcome = VersionBarrierOutcome::InvalidEvidence {
+                reason: "verified seq, epoch, fences, or head mismatch",
+            };
+            finish_work(&mut report, &observe_counters);
+            finish_calls(&mut report, self);
+            return report;
+        }
+
+        // 7. Re-read remote M1, jobs1, and complete canonical WAL listing; require unchanged.
+        if observe_counters
+            .charge_read_work(inherited::CLASSIFY_WORK)
+            .is_err()
+        {
+            report.outcome = VersionBarrierOutcome::Unfunded {
+                reason: "post classify work exhausted",
+            };
+            finish_work(&mut report, &observe_counters);
+            finish_calls(&mut report, self);
+            return report;
+        }
+        let m1 = match admin.read_manifest(None).await {
+            Ok(Some(m)) => m,
+            _ => {
+                report.outcome = VersionBarrierOutcome::InvalidEvidence {
+                    reason: "missing final remote manifest",
+                };
+                finish_work(&mut report, &observe_counters);
+                finish_calls(&mut report, self);
+                return report;
+            }
+        };
+        let jobs1 = match admin.read_compactions(None).await {
+            Ok(Some(j)) => j,
+            _ => {
+                report.outcome = VersionBarrierOutcome::InvalidEvidence {
+                    reason: "missing final remote compactions",
+                };
+                finish_work(&mut report, &observe_counters);
+                finish_calls(&mut report, self);
+                return report;
+            }
+        };
+        report.metadata_reads = report.metadata_reads.saturating_add(1);
+        report.final_manifest_id = Some(m1.id());
+        report.final_compactions_id = Some(jobs1.id());
+        let suffix1 = match scan_observe_wal_suffix(
+            self.store.as_ref(),
+            &wal_prefix,
+            wal_limit,
+            m1.replay_after_wal_id(),
+            &mut observe_counters,
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(_) => {
+                report.outcome = VersionBarrierOutcome::InvalidEvidence {
+                    reason: "incomplete or invalid final WAL listing",
+                };
+                finish_work(&mut report, &observe_counters);
+                finish_calls(&mut report, self);
+                return report;
+            }
+        };
+        if m1.id() != m0.id()
+            || jobs1.id() != jobs0.id()
+            || m1.last_l0_seq() != m0.last_l0_seq()
+            || m1.replay_after_wal_id() != m0.replay_after_wal_id()
+            || m1.l0().len() != m0.l0().len()
+            || suffix1 != 0
+            || jobs1.recent_compactions().any(|job| job.active())
+            || !m1.checkpoints().is_empty()
+        {
+            report.outcome = VersionBarrierOutcome::Stale {
+                reason: "metadata or WAL changed during observation",
+            };
+            finish_work(&mut report, &observe_counters);
+            finish_calls(&mut report, self);
+            return report;
+        }
+        let final_q = match self.db.snapshot() {
+            Ok(snap) => {
+                let s = snap.seq();
+                drop(snap);
+                s
+            }
+            Err(_) => {
+                report.outcome = VersionBarrierOutcome::InvalidEvidence {
+                    reason: "final snapshot seq failed",
+                };
+                finish_work(&mut report, &observe_counters);
+                finish_calls(&mut report, self);
+                return report;
+            }
+        };
+        let Some(ledger_after) = self.ledger_snapshot() else {
+            report.ledger_after = None;
+            report.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            report.outcome = VersionBarrierOutcome::InvalidEvidence {
+                reason: "version ledger unavailable after observation",
+            };
+            finish_work(&mut report, &observe_counters);
+            finish_calls(&mut report, self);
+            return report;
+        };
+        report.ledger_after = Some(ledger_after);
+        report.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if started.elapsed() >= MS153A2_OBSERVE_DEADLINE {
+            report.outcome = VersionBarrierOutcome::Unfunded {
+                reason: "observe deadline exceeded",
+            };
+            finish_work(&mut report, &observe_counters);
+            finish_calls(&mut report, self);
+            return report;
+        }
+        if self.check().is_err() {
+            report.outcome = VersionBarrierOutcome::InvalidEvidence {
+                reason: "authority lost during observation",
+            };
+            finish_work(&mut report, &observe_counters);
+            finish_calls(&mut report, self);
+            return report;
+        }
+        if final_q != q_seq || ledger_after != ledger_before {
+            report.outcome = VersionBarrierOutcome::Stale {
+                reason: "Q or ledger changed during observation",
+            };
+            finish_work(&mut report, &observe_counters);
+            finish_calls(&mut report, self);
+            return report;
+        }
+
+        // 8. Classify result without modifying the ledger (observe only!).
+        report.candidate_remaining = Some(candidate);
+        let gain = i64::try_from(candidate)
+            .ok()
+            .zip(i64::try_from(ledger_before.1).ok())
+            .and_then(|(c, r)| c.checked_sub(r));
+        report.gain = gain;
+        if candidate < ledger_before.1 {
+            report.outcome = VersionBarrierOutcome::InvalidEvidence {
+                reason: "candidate below live ledger balance",
+            };
+        } else if candidate == ledger_before.1 {
+            report.outcome = VersionBarrierOutcome::Observed {
+                would_admit: false,
+                reason: "equal balance",
+            };
+        } else if candidate < recovery_tail::MS147_MAX_ORDINARY_DATA_VERSIONS {
+            report.outcome = VersionBarrierOutcome::Observed {
+                would_admit: false,
+                reason: "insufficient gain",
+            };
+        } else {
+            report.outcome = VersionBarrierOutcome::Observed {
+                would_admit: true,
+                reason: "useful candidate observed without installation",
+            };
+        }
+        finish_work(&mut report, &observe_counters);
+        finish_calls(&mut report, self);
+        report
     }
 
     pub(super) fn ms110(&self) -> bool {
