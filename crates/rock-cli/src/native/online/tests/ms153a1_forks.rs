@@ -460,6 +460,50 @@ pub(super) async fn run_c4a_c4b_real_forks() -> Outcome<Value> {
         })
         .await?;
 
+    // R4: fork C4b BEFORE recovery, simulate mid-verification failure (exhausted meter),
+    // verify no readiness and unchanged ledger, then recover cleanly from untouched `c4b_child`.
+    let r4_fork = Arc::new(c4b_child.fork());
+    MEMORY
+        .scope(r4_fork.clone(), async {
+            let mut r4_e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+            let r4_a = open(&mut r4_e, false).await?;
+            let mut cap = r4_a
+                .c4b_requirement()
+                .map(|_| recovery_tail::RawRestoreCapture::new());
+            let mut r4_s = State::restore_overlap_ms146_with_capture(
+                &r4_a.db,
+                &mut r4_e,
+                Some(5),
+                FORMAT,
+                cap.as_mut(),
+            )
+            .await?;
+            let pre_r = r4_a.ledger_remaining();
+            r4_a.commit_with_wal_rows(slatedb::WriteBatch::new(), BatchKind::Owner, 0, 0)
+                .await?;
+            r4_a.activate().await?;
+            r4_s.set_owner_sequence(r4_a.db.snapshot()?.seq());
+            let capture = cap.ok_or("R4 missing C4b capture")?;
+            let mut exhausted = Counters::with_work_budget(0);
+            exhausted.begin_work();
+            let err = r4_a
+                .verify_c4b_and_startup_collect(&capture, &mut exhausted)
+                .await
+                .expect_err("R4 exhausted meter during C4b verification must fail");
+            assert!(
+                err.to_string().contains("work limit"),
+                "R4 unexpected error: {err}"
+            );
+            assert_eq!(
+                r4_a.ledger_remaining(),
+                pre_r,
+                "R4 failed verification must not alter ledger R"
+            );
+            r4_a.close().await?;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        })
+        .await?;
+
     // Recover C4b cold from object storage only (exercises real RawRestoreCapture + verify_c4b_and_startup_collect when OutputAlreadySelected!).
     let c4b_used_specialized = MEMORY
         .scope(c4b_child.clone(), async {
@@ -513,5 +557,6 @@ pub(super) async fn run_c4a_c4b_real_forks() -> Outcome<Value> {
         "c4a_disposition": format!("{c4a_disp:?}"),
         "c4b_disposition": format!("{c4b_disp:?}"),
         "c4b_used_specialized_verifier": c4b_used_specialized,
+        "r4_mid_verification_failure": "pass",
     }))
 }
