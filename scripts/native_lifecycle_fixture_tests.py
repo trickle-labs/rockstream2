@@ -330,11 +330,15 @@ class FixtureTests(unittest.TestCase):
                   patch.object(fixture, "check_daemon"),
                   patch.object(fixture, "cleanup", side_effect=RuntimeError("cleanup failure")),
                   patch.object(fixture.replacement, "record") as record):
-                with self.assertRaisesRegex(RuntimeError, "cleanup failure"):
+                with self.assertRaisesRegex(RuntimeError, "raw diagnostics suppressed"):
                     with fixture.fixture("a" * 40, "b" * 64, binary, digest, 0, "case"):
                         self.fail("setup should fail")
                 events = [(call.args[0], call.kwargs) for call in record.call_args_list]
                 self.assertNotIn("cleanup_verified", [event for event, _ in events])
+                self.assertIn("first_failure", [event for event, _ in events])
+                cleanup_failure = next(fields for event, fields in events if event == "cleanup_failure")
+                self.assertEqual(cleanup_failure["kind"], "RuntimeError")
+                self.assertEqual(cleanup_failure["first_failure_kind"], "RuntimeError")
                 self.assertEqual(next(fields["stage"] for event, fields in events
                                       if event == "reconciliation_required"), "cleanup")
 

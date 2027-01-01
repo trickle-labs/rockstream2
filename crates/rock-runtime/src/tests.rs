@@ -1046,18 +1046,17 @@ fn pinned_read_allocation_ladder_matches_exact_cut() {
         });
         assert_eq!(observed(actual.as_ref().unwrap()), expected_result);
         measurements.push(allocation);
-        eprintln!(
-            "pinned-read populated-groups={unrelated_count}: allocation total={} B, current={} B, peak={} B",
-            allocation.bytes_total, allocation.bytes_current, allocation.bytes_max
-        );
+        eprintln!("pinned-read populated-groups={unrelated_count}: allocation={allocation:?}");
     }
+    // allocation-counter reports thread-local net deltas; deallocating a prior allocation can
+    // offset live output, so bound cumulative allocation traffic instead.
     assert!(
         measurements
             .iter()
-            .all(|allocation| allocation.bytes_current > 0)
+            .all(|allocation| allocation.bytes_total > 0)
     );
+    assert!(measurements[2].count_total <= measurements[1].count_total * 20);
     assert!(measurements[2].bytes_total <= measurements[1].bytes_total * 20);
-    assert!(measurements[2].bytes_max <= measurements[1].bytes_max * 20);
 }
 
 #[tokio::test]
