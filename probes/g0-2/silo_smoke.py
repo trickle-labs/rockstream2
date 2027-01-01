@@ -814,6 +814,21 @@ def main():
                                          "silo_w1g_accepts_publishes_and_recovers", "--", "--ignored", "--exact"],
                                         timeout=460, env=cli_env, capture_output=True)
             validate_cli_smoke_result(cli_result)
+            list_bucket = "g2-cli-list-contract"
+            list_base = f"http://127.0.0.1:{PORT}/{list_bucket}"
+            created = request("PUT", base=list_base)
+            expect(created[0], 200, "create isolated CLI list-contract bucket")
+            for object_id in range(1_001):
+                key = f"/ms147-v1/list-contract/compacted/{object_id:026X}.sst"
+                uploaded = request("PUT", key, b"x", base=list_base)
+                expect(uploaded[0], 200, f"seed list-contract object {object_id}")
+            cli_env["ROCKSTREAM_SILO_BUCKET"] = list_bucket
+            list_test = "native::recovery_dispatch::tests::pinned_silo_list_metadata_passes_the_budgeted_connector"
+            list_result = subprocess.run(
+                ["cargo", "test", "-p", "rock-cli", "--locked", list_test, "--", "--ignored", "--exact"],
+                timeout=460, env=cli_env, capture_output=True,
+            )
+            validate_cli_smoke_result(list_result, list_test)
             crash_bucket = "g2-cli-crash"
             created = request("PUT", base=f"http://127.0.0.1:{PORT}/{crash_bucket}")
             expect(created[0], 200, "create isolated CLI crash bucket")
@@ -850,6 +865,7 @@ def main():
         print(json.dumps({"result": "pass", "image": IMAGE,
                           "slatedb_recovery": "pass" if len(sys.argv) == 2 else "not run",
                           "cli_silo_w1g": "pass" if len(sys.argv) == 2 else "not run",
+                          "budgeted_dispatch_list_pagination": "pass" if len(sys.argv) == 2 else "not run",
                           "cli_silo_pending_crash": "pass" if len(sys.argv) == 2 else "not run",
                           "postgres_silo_w1g_replay": "pass" if len(sys.argv) == 2 else "not run",
                           "postgres_source_evidence": postgres_source_evidence,

@@ -8,11 +8,22 @@ use object_store::{
         HttpResponse, HttpResponseBody, HttpService,
     },
 };
+use serde::Deserialize;
 use slatedb_common::retry::NonRetryable;
-use std::{fmt::Debug, io, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    fmt::Debug,
+    io,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 // Match the Silo proxy's per-request and per-response ceilings.
 pub(super) const BODY_BYTES: usize = 2 << 20;
+const S3_LIST_NS: &str = "http://s3.amazonaws.com/doc/2006-03-01/";
+type ListScope = [u8; 32];
+type ListToken = [u8; 32];
+type ListPages = HashMap<ListScope, HashMap<ListToken, Option<ListToken>>>;
 
 #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,6 +167,7 @@ pub(super) fn store(
             authority: format!("127.0.0.1:{port}"),
             bucket: format!("/{bucket}"),
             charge,
+            list_pages: Arc::default(),
         })
         .build()
         .map_err(|_| "Silo object-store configuration failed")?;
@@ -168,6 +180,7 @@ struct Dispatch {
     authority: String,
     bucket: String,
     charge: Arc<dyn Charge>,
+    list_pages: Arc<Mutex<ListPages>>,
 }
 
 impl HttpConnector for Dispatch {
@@ -176,16 +189,126 @@ impl HttpConnector for Dispatch {
     }
 }
 
-fn denied(charge: &dyn Charge) -> HttpError {
-    charge.deny();
+fn refused() -> HttpError {
     HttpError::new(
         HttpErrorKind::InvalidRequest,
         NonRetryable(Box::new(io::Error::other("Silo dispatch refused"))),
     )
 }
 
+fn denied(charge: &dyn Charge) -> HttpError {
+    charge.deny();
+    refused()
+}
+
+fn limited(body: HttpResponseBody, charge: Arc<dyn Charge>) -> HttpResponseBody {
+    HttpResponseBody::new(Limited::new(body, BODY_BYTES).map_err(move |error| {
+        match error.downcast::<HttpError>() {
+            Ok(error) => *error,
+            Err(_) => denied(charge.as_ref()),
+        }
+    }))
+}
+
+#[derive(Debug)]
+enum RequestClass<'a> {
+    Other(Option<(&'a str, u64)>),
+    List {
+        scope: [u8; 32],
+        token: Option<String>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ListContent {
+    key: String,
+    size: u64,
+    last_modified: chrono::DateTime<chrono::Utc>,
+    #[serde(rename = "ETag")]
+    e_tag: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ListPage {
+    #[serde(rename = "IsTruncated")]
+    truncated: bool,
+    #[serde(rename = "KeyCount")]
+    key_count: u64,
+    #[serde(rename = "Contents", default)]
+    contents: Vec<ListContent>,
+    #[serde(rename = "CommonPrefixes", default)]
+    common_prefixes: Vec<serde::de::IgnoredAny>,
+    #[serde(rename = "NextContinuationToken")]
+    next_token: Option<String>,
+}
+
+fn has_single_list_document(body: &[u8]) -> bool {
+    use quick_xml::events::Event;
+    use quick_xml::name::ResolveResult;
+
+    let mut reader = quick_xml::reader::NsReader::from_reader(body);
+    let mut depth = 0usize;
+    let mut root_seen = false;
+    loop {
+        match reader.read_resolved_event() {
+            Ok((namespace, Event::Start(element))) => {
+                if !matches!(namespace, ResolveResult::Bound(value) if value.as_ref() == S3_LIST_NS)
+                {
+                    return false;
+                }
+                if depth == 0 {
+                    if root_seen || element.name().local_name().as_ref() != "ListBucketResult" {
+                        return false;
+                    }
+                    root_seen = true;
+                }
+                let Some(next) = depth.checked_add(1) else {
+                    return false;
+                };
+                depth = next;
+            }
+            Ok((namespace, Event::Empty(element))) => {
+                if !matches!(namespace, ResolveResult::Bound(value) if value.as_ref() == S3_LIST_NS)
+                {
+                    return false;
+                }
+                if depth == 0 {
+                    if root_seen || element.name().local_name().as_ref() != "ListBucketResult" {
+                        return false;
+                    }
+                    root_seen = true;
+                }
+            }
+            Ok((_, Event::End(_))) => {
+                let Some(next) = depth.checked_sub(1) else {
+                    return false;
+                };
+                depth = next;
+            }
+            Ok((_, Event::Text(text))) if depth == 0 => {
+                if !text.as_ref().chars().all(char::is_whitespace) {
+                    return false;
+                }
+            }
+            Ok((_, Event::CData(_))) if depth == 0 => return false,
+            Ok((_, Event::DocType(_))) if root_seen => return false,
+            Ok((_, Event::Eof)) => return root_seen && depth == 0,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+}
+
+fn digest(value: &str) -> [u8; 32] {
+    ring::digest::digest(&ring::digest::SHA256, value.as_bytes())
+        .as_ref()
+        .try_into()
+        .expect("SHA-256 digest length")
+}
+
 impl Dispatch {
-    fn classify<'a>(&self, request: &'a HttpRequest) -> Result<Option<(&'a str, u64)>, HttpError> {
+    fn classify<'a>(&self, request: &'a HttpRequest) -> Result<RequestClass<'a>, HttpError> {
         let reject = || denied(self.charge.as_ref());
         let uri = request.uri();
         let headers = request.headers();
@@ -207,8 +330,27 @@ impl Dispatch {
                 && headers
                     .get("content-type")
                     .is_some_and(|v| v == "application/xml");
-            return if suffix.is_empty() && (list || delete) {
-                Ok(None)
+            return if suffix.is_empty() && list {
+                let mut scope = uri.path().to_owned();
+                let mut list_scope = form_urlencoded::Serializer::new(String::new());
+                let mut token = None;
+                for (key, value) in form_urlencoded::parse(query.as_bytes()) {
+                    if key == "continuation-token" {
+                        if token.replace(value.into_owned()).is_some() {
+                            return Err(reject());
+                        }
+                    } else {
+                        list_scope.append_pair(&key, &value);
+                    }
+                }
+                scope.push('?');
+                scope.push_str(&list_scope.finish());
+                Ok(RequestClass::List {
+                    scope: digest(&scope),
+                    token,
+                })
+            } else if suffix.is_empty() && delete {
+                Ok(RequestClass::Other(None))
             } else {
                 Err(reject())
             };
@@ -223,7 +365,7 @@ impl Dispatch {
             return Err(reject());
         }
         match method {
-            "GET" | "HEAD" | "DELETE" if len == 0 => Ok(None),
+            "GET" | "HEAD" | "DELETE" if len == 0 => Ok(RequestClass::Other(None)),
             "PUT" => {
                 let mut lengths = headers.get_all("content-length").iter();
                 let declared = lengths
@@ -233,17 +375,75 @@ impl Dispatch {
                 if declared != Some(len) || lengths.next().is_some() {
                     return Err(reject());
                 }
-                Ok(Some((key, u64::try_from(len).map_err(|_| reject())?)))
+                Ok(RequestClass::Other(Some((
+                    key,
+                    u64::try_from(len).map_err(|_| reject())?,
+                ))))
             }
             _ => Err(reject()),
         }
+    }
+
+    fn validate_list(&self, body: &[u8], token: Option<&str>, scope: ListScope) -> bool {
+        if !has_single_list_document(body) {
+            return false;
+        }
+        let Ok(page) = quick_xml::de::from_reader::<_, ListPage>(body) else {
+            return false;
+        };
+        if !page.common_prefixes.is_empty() {
+            return false;
+        }
+        if page.contents.iter().any(|entry| {
+            let _ = (&entry.size, &entry.last_modified, &entry.e_tag);
+            object_store::path::Path::parse(&entry.key).is_err()
+        }) {
+            return false;
+        }
+        let Ok(entries) = u64::try_from(page.contents.len()) else {
+            return false;
+        };
+        if entries != page.key_count {
+            return false;
+        }
+        let next = page.next_token.filter(|value| !value.is_empty());
+        if page.truncated != next.is_some()
+            || next.as_deref().is_some_and(|next| token == Some(next))
+        {
+            return false;
+        }
+        let Some(token) = token else {
+            return true;
+        };
+        let incoming = digest(token);
+        let outgoing = next.as_deref().map(digest);
+        let Ok(mut pages) = self.list_pages.lock() else {
+            return false;
+        };
+        let transitions = pages.entry(scope).or_default();
+        if let Some(previous) = transitions.get(&incoming) {
+            return previous == &outgoing;
+        }
+        let mut cursor = outgoing;
+        while let Some(current) = cursor {
+            if current == incoming {
+                return false;
+            }
+            cursor = transitions.get(&current).copied().flatten();
+        }
+        transitions.insert(incoming, outgoing);
+        true
     }
 }
 
 #[async_trait]
 impl HttpService for Dispatch {
     async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
-        let put = self.classify(&request)?;
+        let class = self.classify(&request)?;
+        let (put, list) = match class {
+            RequestClass::Other(put) => (put, None),
+            RequestClass::List { scope, token } => (None, Some((scope, token))),
+        };
         if !self.charge.charge(put) {
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
             {
@@ -262,7 +462,14 @@ impl HttpService for Dispatch {
                     put.map_or(0, |(_, n)| n),
                 );
             }
-            return Err(denied(self.charge.as_ref()));
+            return Err(refused());
+        }
+        if let Some((scope, None)) = &list {
+            // shortcut: the supported owner path serializes same-scope walks; add traversal IDs if that changes.
+            self.list_pages
+                .lock()
+                .map_err(|_| denied(self.charge.as_ref()))?
+                .remove(scope);
         }
         let put_bytes = put.map(|(_, n)| n);
         // Errors and cancellation never refund an attempt or confirm a write.
@@ -288,14 +495,18 @@ impl HttpService for Dispatch {
         {
             charge.confirmed(bytes);
         }
-        Ok(response.map(|body| {
-            HttpResponseBody::new(Limited::new(body, BODY_BYTES).map_err(move |error| {
-                match error.downcast::<HttpError>() {
-                    Ok(error) => *error,
-                    Err(_) => denied(charge.as_ref()),
+        let body = match list {
+            Some((scope, token)) if response.status().is_success() => {
+                let (parts, body) = response.into_parts();
+                let bytes = limited(body, charge).bytes().await?;
+                if !self.validate_list(&bytes, token.as_deref(), scope) {
+                    return Err(denied(self.charge.as_ref()));
                 }
-            }))
-        }))
+                return Ok(HttpResponse::from_parts(parts, bytes.into()));
+            }
+            _ => response.map(|body| limited(body, charge)),
+        };
+        Ok(body)
     }
 }
 
@@ -340,27 +551,35 @@ mod tests {
         }
     }
 
-    #[derive(Debug)]
+    #[derive(Clone, Debug)]
     enum Reply {
         Status(u16),
         Pending,
         Lost,
         Oversized,
+        OversizedChunked,
         OversizedHeader,
         Exact,
+        Xml(String),
+        Chunked(String),
     }
     use Reply::*;
 
     #[derive(Debug)]
     struct Script {
         calls: Arc<AtomicUsize>,
-        replies: &'static [Reply],
+        replies: Arc<[Reply]>,
+        requests: Arc<Mutex<Vec<String>>>,
     }
 
     #[async_trait]
     impl HttpService for Script {
         async fn call(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
             let reply = &self.replies[self.calls.fetch_add(1, Ordering::SeqCst)];
+            self.requests
+                .lock()
+                .unwrap()
+                .push(format!("{} {}", req.method(), req.uri()));
             let body: HttpResponseBody = match reply {
                 Pending => return std::future::pending().await,
                 Lost => {
@@ -370,18 +589,47 @@ mod tests {
                     ));
                 }
                 Oversized => vec![0; BODY_BYTES + 1].into(),
+                OversizedChunked => {
+                    use http_body::Frame;
+                    use http_body_util::StreamBody;
+
+                    let frames = futures_util::stream::iter((0..=BODY_BYTES / 1024).map(|_| {
+                        Ok::<_, HttpError>(Frame::data(bytes::Bytes::from(vec![0; 1024])))
+                    }));
+                    HttpResponseBody::new(StreamBody::new(frames))
+                }
                 Exact => vec![0; BODY_BYTES].into(),
+                Xml(xml) => xml.clone().into(),
+                Chunked(xml) => {
+                    use http_body::Frame;
+                    use http_body_util::StreamBody;
+
+                    let chunks = xml
+                        .as_bytes()
+                        .chunks(7)
+                        .map(bytes::Bytes::copy_from_slice)
+                        .collect::<Vec<_>>();
+                    let frames = futures_util::stream::iter(
+                        chunks
+                            .into_iter()
+                            .map(|bytes| Ok::<_, HttpError>(Frame::data(bytes))),
+                    );
+                    HttpResponseBody::new(StreamBody::new(frames))
+                }
                 _ if req.method() == "POST" => {
                     format!("<DeleteResult><Deleted><Key>{WAL}</Key></Deleted></DeleteResult>")
                         .into()
                 }
                 _ if req.method() == "GET" => {
-                    let token = if req.uri().query().unwrap().contains("continuation-token") {
-                        ""
+                    let page = if req.uri().query().unwrap().contains("continuation-token=") {
+                        "<KeyCount>0</KeyCount><IsTruncated>false</IsTruncated>"
                     } else {
-                        "<NextContinuationToken>next</NextContinuationToken>"
+                        "<KeyCount>0</KeyCount><IsTruncated>true</IsTruncated><NextContinuationToken>next</NextContinuationToken>"
                     };
-                    format!("<ListBucketResult>{token}</ListBucketResult>").into()
+                    format!(
+                        "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">{page}</ListBucketResult>"
+                    )
+                    .into()
                 }
                 _ => Vec::new().into(),
             };
@@ -401,19 +649,475 @@ mod tests {
         }
     }
 
-    fn fixture(replies: &'static [Reply]) -> (Dispatch, Arc<Ledger>, Arc<AtomicUsize>) {
+    fn fixture(replies: &[Reply]) -> (Dispatch, Arc<Ledger>, Arc<AtomicUsize>) {
         let calls = Arc::new(AtomicUsize::new(0));
         let charge = Arc::new(Ledger::default());
         let client = Dispatch {
             inner: HttpClient::new(Script {
                 calls: calls.clone(),
-                replies,
+                replies: replies.to_vec().into(),
+                requests: Arc::new(Mutex::new(Vec::new())),
             }),
             authority: "127.0.0.1:9000".into(),
             bucket: "/test".into(),
             charge: charge.clone(),
+            list_pages: Arc::default(),
         };
         (client, charge, calls)
+    }
+
+    fn scripted_store(replies: &[Reply]) -> (impl ObjectStore, Arc<Ledger>, Arc<AtomicUsize>) {
+        let (client, charge, calls) = fixture(replies);
+        let store = crate::silo_builder(9000, "test", 1)
+            .unwrap()
+            .with_http_connector(client)
+            .build()
+            .unwrap();
+        (store, charge, calls)
+    }
+
+    #[derive(Debug)]
+    struct MeteredBudget {
+        budget: super::super::recovery_budget::Budget,
+        attempts: AtomicUsize,
+    }
+
+    impl Charge for MeteredBudget {
+        fn charge(&self, put: Option<(&str, u64)>) -> bool {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            Charge::charge(&self.budget, put)
+        }
+
+        fn confirmed(&self, bytes: u64) {
+            Charge::confirmed(&self.budget, bytes);
+        }
+
+        fn deny(&self) {
+            Charge::deny(&self.budget);
+        }
+    }
+
+    fn list_page(entries: &[(String, u64)], truncated: bool, token: Option<&str>) -> String {
+        let contents = entries
+            .iter()
+            .map(|(key, bytes)| {
+                format!(
+                    "<Contents><Key>{key}</Key><LastModified>2027-01-01T00:00:00.000Z</LastModified><ETag>&quot;etag&quot;</ETag><Size>{bytes}</Size></Contents>"
+                )
+            })
+            .collect::<String>();
+        let token = token.map_or_else(String::new, |token| {
+            format!(
+                "<NextContinuationToken>{}</NextContinuationToken>",
+                token.replace('&', "&amp;")
+            )
+        });
+        format!(
+            "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><KeyCount>{}</KeyCount><IsTruncated>{truncated}</IsTruncated>{token}{contents}</ListBucketResult>",
+            entries.len()
+        )
+    }
+
+    async fn cleanup_decision(
+        known_objects: usize,
+        visible: &[(String, u64)],
+        final_truncated: bool,
+    ) -> (
+        Result<super::super::recovery_budget::Cost, String>,
+        Result<(), String>,
+        Vec<String>,
+        usize,
+        usize,
+    ) {
+        use super::super::recovery_budget::{Budget, LOW_DRAIN_TAIL};
+
+        const PATH: &str = "ms147-v1/test";
+        const FIRST_TOKEN: &str = "opaque+/&one";
+        const SECOND_TOKEN: &str = "opaque+/&two";
+        let pages = [
+            list_page(&visible[..1000], true, Some(FIRST_TOKEN)),
+            list_page(&visible[1000..2000], true, Some(SECOND_TOKEN)),
+            list_page(&visible[2000..], final_truncated, None),
+        ];
+        let calls = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let budget = Budget::new(PATH);
+        let charge = Arc::new(MeteredBudget {
+            budget: budget.clone(),
+            attempts: AtomicUsize::new(0),
+        });
+        let client = Dispatch {
+            inner: HttpClient::new(Script {
+                calls: calls.clone(),
+                replies: pages.into_iter().map(Xml).collect::<Vec<_>>().into(),
+                requests: requests.clone(),
+            }),
+            authority: "127.0.0.1:9000".into(),
+            bucket: "/test".into(),
+            charge: charge.clone(),
+            list_pages: Arc::default(),
+        };
+        let store = crate::silo_builder(9000, "test", 1)
+            .unwrap()
+            .with_http_connector(client)
+            .build()
+            .unwrap();
+        let inventory = super::super::db::inventory_cost_for_test(&store, PATH)
+            .await
+            .map_err(|error| error.to_string());
+        let decision = match &inventory {
+            Ok(inventory) => budget
+                .cleanup_stage(
+                    *inventory,
+                    LOW_DRAIN_TAIL,
+                    66,
+                    true,
+                    0,
+                    false,
+                    false,
+                    false,
+                    super::super::recovery_tail::Continuation::Low,
+                    LOW_DRAIN_TAIL,
+                )
+                .map_err(|error| error.to_string()),
+            Err(error) => Err(error.clone()),
+        };
+        println!(
+            "MS153_DECISION known={known_objects} inventory={:?} listed_pages={} charged_attempts={} cleanup={}",
+            inventory,
+            calls.load(Ordering::SeqCst),
+            charge.attempts.load(Ordering::SeqCst),
+            if decision.is_ok() {
+                "granted"
+            } else {
+                "refused"
+            },
+        );
+        (
+            inventory,
+            decision,
+            requests.lock().unwrap().clone(),
+            calls.load(Ordering::SeqCst),
+            charge.attempts.load(Ordering::SeqCst),
+        )
+    }
+
+    #[tokio::test]
+    async fn contradictory_list_cannot_authorize_the_cleanup_boundary() {
+        use super::super::recovery_budget::Cost;
+
+        let complete: Vec<_> = (0..2_556)
+            .map(|id| (format!("ms147-v1/test/compacted/{id:026X}.sst"), 1))
+            .collect();
+        let (small_inventory, small, small_requests, small_pages, small_charges) =
+            cleanup_decision(2_555, &complete[..2_555], false).await;
+        assert_eq!(
+            small_inventory,
+            Ok(Cost {
+                objects: 2_555,
+                bytes: 2_555
+            })
+        );
+        assert!(small.is_ok());
+        assert_eq!(small_pages, 3);
+        assert_eq!(small_charges, small_pages);
+
+        let (full_inventory, full, full_requests, full_pages, full_charges) =
+            cleanup_decision(2_556, &complete, false).await;
+        assert_eq!(
+            full_inventory,
+            Ok(Cost {
+                objects: 2_556,
+                bytes: 2_556
+            })
+        );
+        assert_eq!(
+            full.as_ref().err().map(String::as_str),
+            Some("recovery reserve")
+        );
+        assert_eq!(full_pages, 3);
+        assert_eq!(full_charges, full_pages);
+
+        let (short_inventory, short, short_requests, short_pages, short_charges) =
+            cleanup_decision(2_556, &complete[..2_555], true).await;
+        assert!(short_inventory.is_err());
+        assert_eq!(
+            short.as_ref().err().map(|error| error.as_str()),
+            short_inventory.as_ref().err().map(String::as_str)
+        );
+        assert_eq!(short_pages, 3, "the SDK must not synthesize another page");
+        assert_eq!(short_charges, short_pages);
+
+        let token1 = "continuation-token=opaque%2B%2F%26one";
+        let token2 = "continuation-token=opaque%2B%2F%26two";
+        for requests in [&small_requests, &full_requests, &short_requests] {
+            assert_eq!(requests.len(), 3);
+            assert!(requests[0].starts_with("GET http://127.0.0.1:9000/test?"));
+            assert!(
+                requests[1].contains(token1),
+                "first token: {:?}",
+                requests[1]
+            );
+            assert!(
+                requests[2].contains(token2),
+                "second token: {:?}",
+                requests[2]
+            );
+        }
+        assert!(
+            short.is_err(),
+            "known 2,556-object inventory ended normally at 2,555 and cleanup was granted"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the pinned local Silo fixture"]
+    async fn pinned_silo_list_metadata_passes_the_budgeted_connector() {
+        use super::super::recovery_budget::Budget;
+        use std::collections::BTreeSet;
+
+        let port = std::env::var("ROCKSTREAM_SILO_PORT")
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        let bucket = std::env::var("ROCKSTREAM_SILO_BUCKET").unwrap();
+        let path = "ms147-v1/list-contract";
+        let charge = Arc::new(MeteredBudget {
+            budget: Budget::new(path),
+            attempts: AtomicUsize::new(0),
+        });
+        let store = super::store(port, &bucket, charge.clone()).unwrap();
+        let entries = store.list(None).try_collect::<Vec<_>>().await.unwrap();
+        let actual = entries
+            .iter()
+            .map(|entry| entry.location.to_string())
+            .collect::<BTreeSet<_>>();
+        let expected = (0..1_001)
+            .map(|object_id| format!("{path}/compacted/{object_id:026X}.sst"))
+            .collect::<BTreeSet<_>>();
+
+        assert_eq!(
+            entries.len(),
+            expected.len(),
+            "duplicate Silo listing entry"
+        );
+        assert_eq!(actual, expected);
+        assert!(entries.iter().all(|entry| entry.size == 1));
+        assert_eq!(charge.attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn successful_list_pages_require_consistent_metadata() {
+        let invalid = [
+            format!("<ListBucketResult xmlns=\"{S3_LIST_NS}\"><KeyCount>0</KeyCount></ListBucketResult>"),
+            format!("<ListBucketResult xmlns=\"{S3_LIST_NS}\"><IsTruncated>false</IsTruncated></ListBucketResult>"),
+            format!("<ListBucketResult xmlns=\"{S3_LIST_NS}\"><KeyCount>1</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>"),
+            format!("<ListBucketResult xmlns=\"{S3_LIST_NS}\"><KeyCount>0</KeyCount><IsTruncated>true</IsTruncated></ListBucketResult>"),
+            format!("<ListBucketResult xmlns=\"{S3_LIST_NS}\"><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated><NextContinuationToken>stale</NextContinuationToken></ListBucketResult>"),
+            format!("<ListBucketResult xmlns=\"{S3_LIST_NS}\"><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated><IsTruncated>true</IsTruncated></ListBucketResult>"),
+            format!("<ListBucketResult xmlns=\"{S3_LIST_NS}\"><KeyCount>0</KeyCount><IsTruncated>sometimes</IsTruncated></ListBucketResult>"),
+            format!("<ListBucketResult xmlns=\"{S3_LIST_NS}\"><KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><CommonPrefixes><Prefix>hidden/</Prefix></CommonPrefixes></ListBucketResult>"),
+            format!("<WrongRoot xmlns=\"{S3_LIST_NS}\"><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></WrongRoot>"),
+            format!("<ListBucketResult xmlns=\"{S3_LIST_NS}\"><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult><Another/>"),
+            format!("<ListBucketResult xmlns=\"{S3_LIST_NS}\"><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>trailing text"),
+            format!("<ListBucketResult xmlns=\"{S3_LIST_NS}\">"),
+            format!("<ListBucketResult xmlns=\"{S3_LIST_NS}\"><KeyCount xmlns=\"urn:not-s3\">0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>"),
+            "<ListBucketResult><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>".into(),
+            "<ListBucketResult xmlns=\"urn:not-s3\"><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>".into(),
+        ];
+        for page in invalid {
+            let replies = [Xml(page.clone())];
+            let (store, charge, calls) = scripted_store(&replies);
+            let error = store.list(None).try_next().await.unwrap_err();
+            assert!(!should_retry(&error), "invalid metadata retried: {page}");
+            assert!(charge.denied.load(Ordering::SeqCst), "not denied: {page}");
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "dispatch count: {page}");
+            assert_eq!(charge.attempts.lock().unwrap().len(), 1, "charge: {page}");
+        }
+    }
+
+    #[tokio::test]
+    async fn list_pages_reject_nonprogress_and_multi_page_cycles() {
+        let cycles = [
+            vec![
+                Xml(list_page(&[], true, Some("a"))),
+                Xml(list_page(&[], true, Some("a"))),
+            ],
+            vec![
+                Xml(list_page(&[], true, Some("a"))),
+                Xml(list_page(&[], true, Some("b"))),
+                Xml(list_page(&[], true, Some("a"))),
+            ],
+        ];
+        for replies in cycles {
+            let expected = replies.len();
+            let (store, charge, calls) = scripted_store(&replies);
+            let error = store.list(None).try_next().await.unwrap_err();
+            assert!(!should_retry(&error));
+            assert!(charge.denied.load(Ordering::SeqCst));
+            assert_eq!(calls.load(Ordering::SeqCst), expected);
+            assert_eq!(charge.attempts.lock().unwrap().len(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn independent_list_walks_do_not_share_continuation_history() {
+        let replies = [
+            Xml(list_page(&[], true, Some("a"))),
+            Xml(list_page(&[], false, None)),
+            Xml(list_page(&[], true, Some("a"))),
+            Xml(list_page(&[], true, Some("b"))),
+            Xml(list_page(&[], false, None)),
+        ];
+        let (client, _, calls) = fixture(&replies);
+        let store = crate::silo_builder(9000, "test", 1)
+            .unwrap()
+            .with_http_connector(client)
+            .build()
+            .unwrap();
+        assert!(
+            store
+                .list(None)
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .list(None)
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    async fn valid_chunked_list_and_chunked_response_limit_are_enforced() {
+        let object = (
+            "ms110-v3/test/compacted/00000000000000000000000001.sst".into(),
+            1,
+        );
+        let replies = [Chunked(list_page(&[object], false, None))];
+        let (store, _, calls) = scripted_store(&replies);
+        let listed = store.list(None).try_collect::<Vec<_>>().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let replies = [OversizedChunked];
+        let (store, charge, calls) = scripted_store(&replies);
+        let error = store.list(None).try_next().await.unwrap_err();
+        assert!(!should_retry(&error));
+        assert!(charge.denied.load(Ordering::SeqCst));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(charge.attempts.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn invalid_work_pool_listing_latches_both_pools_before_mutations_dispatch() {
+        use super::super::recovery_budget::{Budget, Cost};
+
+        const PATH: &str = "ms147-v1/test";
+        let control = Budget::new(PATH);
+        let work = control
+            .clone()
+            .activate(Cost::default(), 64, false, u64::MAX, 64, false)
+            .unwrap();
+        let replies = [Xml(format!(
+            "<ListBucketResult xmlns=\"{S3_LIST_NS}\"><KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><Contents/></ListBucketResult>"
+        ))];
+        let calls = Arc::new(AtomicUsize::new(0));
+        let work_client = Dispatch {
+            inner: HttpClient::new(Script {
+                calls: calls.clone(),
+                replies: replies.to_vec().into(),
+                requests: Arc::new(Mutex::new(Vec::new())),
+            }),
+            authority: "127.0.0.1:9000".into(),
+            bucket: "/test".into(),
+            charge: Arc::new(work.clone()),
+            list_pages: Arc::default(),
+        };
+        let work_store = crate::silo_builder(9000, "test", 1)
+            .unwrap()
+            .with_http_connector(work_client)
+            .build()
+            .unwrap();
+        let gc_list_error = work_store.list(None).try_next().await;
+        assert!(gc_list_error.is_err());
+        drop(gc_list_error); // A collector may swallow this error and continue.
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(control.check().is_err());
+        assert!(work.check().is_err());
+        let before = work.before_list().unwrap();
+        assert!(work.refresh(before, Cost::default(), None).is_err());
+        assert!(
+            work.refresh_pending(before, Cost::default(), u64::MAX, 0, 0)
+                .is_err()
+        );
+
+        let mutation_calls = Arc::new(AtomicUsize::new(0));
+        let control_client = Dispatch {
+            inner: HttpClient::new(Script {
+                calls: mutation_calls.clone(),
+                replies: Arc::from([]),
+                requests: Arc::new(Mutex::new(Vec::new())),
+            }),
+            authority: "127.0.0.1:9000".into(),
+            bucket: "/test".into(),
+            charge: Arc::new(control),
+            list_pages: Arc::default(),
+        };
+        let key = "test/ms147-v1/test/manifest/00000000000000000001.manifest";
+        assert!(control_client.call(request("PUT", key, 1)).await.is_err());
+        assert!(
+            control_client
+                .call(request("DELETE", key, 0))
+                .await
+                .is_err()
+        );
+        let mut multi_delete = request("POST", "test?delete", 0);
+        multi_delete
+            .headers_mut()
+            .insert("content-type", "application/xml".parse().unwrap());
+        assert!(control_client.call(multi_delete).await.is_err());
+        assert_eq!(mutation_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn invalid_control_pool_listing_prevents_activation() {
+        use super::super::recovery_budget::{Budget, Cost};
+
+        const PATH: &str = "ms147-v1/test";
+        let budget = Budget::new(PATH);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let client = Dispatch {
+            inner: HttpClient::new(Script {
+                calls: calls.clone(),
+                replies: vec![Xml(list_page(&[], true, None))].into(),
+                requests: Arc::new(Mutex::new(Vec::new())),
+            }),
+            authority: "127.0.0.1:9000".into(),
+            bucket: "/test".into(),
+            charge: Arc::new(budget.clone()),
+            list_pages: Arc::default(),
+        };
+        let store = crate::silo_builder(9000, "test", 1)
+            .unwrap()
+            .with_http_connector(client)
+            .build()
+            .unwrap();
+
+        assert!(store.list(None).try_next().await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(budget.check().is_err());
+        assert!(
+            budget
+                .activate(Cost::default(), 64, false, u64::MAX, 64, false)
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -481,11 +1185,13 @@ mod tests {
         let client = Dispatch {
             inner: HttpClient::new(Script {
                 calls: calls.clone(),
-                replies: &REPLIES,
+                replies: REPLIES.to_vec().into(),
+                requests: Arc::new(Mutex::new(Vec::new())),
             }),
             authority: "127.0.0.1:9000".into(),
             bucket: "/test".into(),
             charge: Arc::new(budget.clone()),
+            list_pages: Arc::default(),
         };
         let store = crate::silo_builder(9000, "test", 1)
             .unwrap()
@@ -537,11 +1243,13 @@ mod tests {
         let oversized_client = Dispatch {
             inner: HttpClient::new(Script {
                 calls: oversized_calls.clone(),
-                replies: &OVERSIZED_REPLIES,
+                replies: OVERSIZED_REPLIES.to_vec().into(),
+                requests: Arc::new(Mutex::new(Vec::new())),
             }),
             authority: "127.0.0.1:9000".into(),
             bucket: "/test".into(),
             charge: Arc::new(oversized_budget.clone()),
+            list_pages: Arc::default(),
         };
         let oversized_store = crate::silo_builder(9000, "test", 1)
             .unwrap()

@@ -2842,7 +2842,8 @@ impl Charge for Budget {
 
     fn deny(&self) {
         if let Ok(mut ledger) = self.ledger.lock() {
-            ledger.deny(self.control);
+            // Invalid dispatch or response evidence invalidates both pools sharing this ledger.
+            ledger.deny(true);
         }
     }
 
