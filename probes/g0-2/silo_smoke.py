@@ -865,6 +865,7 @@ def main():
         print(json.dumps({"result": "pass", "image": IMAGE,
                           "slatedb_recovery": "pass" if len(sys.argv) == 2 else "not run",
                           "cli_silo_w1g": "pass" if len(sys.argv) == 2 else "not run",
+                          "budgeted_dispatch_list_pagination": "pass" if len(sys.argv) == 2 else "not run",
                           "cli_silo_pending_crash": "pass" if len(sys.argv) == 2 else "not run",
                           "postgres_silo_w1g_replay": "pass" if len(sys.argv) == 2 else "not run",
                           "postgres_source_evidence": postgres_source_evidence,

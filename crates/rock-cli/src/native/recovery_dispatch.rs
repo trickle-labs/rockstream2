@@ -873,7 +873,8 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires the pinned local Silo fixture"]
     async fn pinned_silo_list_metadata_passes_the_budgeted_connector() {
-        use super::super::recovery_budget::{Budget, Cost};
+        use super::super::recovery_budget::Budget;
+        use std::collections::BTreeSet;
 
         let port = std::env::var("ROCKSTREAM_SILO_PORT")
             .unwrap()
@@ -886,16 +887,17 @@ mod tests {
             attempts: AtomicUsize::new(0),
         });
         let store = super::store(port, &bucket, charge.clone()).unwrap();
+        let entries = store.list(None).try_collect::<Vec<_>>().await.unwrap();
+        let actual = entries
+            .iter()
+            .map(|entry| entry.location.to_string())
+            .collect::<BTreeSet<_>>();
+        let expected = (0..1_001)
+            .map(|object_id| format!("{path}/compacted/{object_id:026X}.sst"))
+            .collect::<BTreeSet<_>>();
 
-        assert_eq!(
-            super::super::db::inventory_cost_for_test(store.as_ref(), path)
-                .await
-                .unwrap(),
-            Cost {
-                objects: 1_001,
-                bytes: 1_001,
-            }
-        );
+        assert_eq!(actual, expected);
+        assert!(entries.iter().all(|entry| entry.size == 1));
         assert_eq!(charge.attempts.load(Ordering::SeqCst), 2);
     }
 
