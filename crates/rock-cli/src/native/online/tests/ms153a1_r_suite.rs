@@ -7,9 +7,17 @@
 //! - L4: distinct pre-feedback cut (stop after durability, before modeled feedback; cold recover + corr + 32)
 //! - L5: distinct lost-feedback cut (send modeled feedback, lose reply; cold recover + dup + corr + 32)
 use super::*;
-use crate::native::recovery_dispatch::MEMORY;
-use object_store::memory::InMemory;
+use crate::native::recovery_dispatch::{BudgetPoolObs, MEMORY, WITNESS, Witness};
+use futures_util::{TryStreamExt, stream::BoxStream};
+use object_store::{
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as StoreResult,
+    memory::InMemory, path::Path as StorePath,
+};
 use slatedb::admin::Admin;
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 fn seed_32_changes() -> Vec<Change> {
@@ -368,6 +376,467 @@ pub(super) async fn run_r_and_l4_l5_histories() -> Outcome<Value> {
     }))
 }
 
+const R14_TOTAL_WORK_BUDGET: usize = MS147_RECOVERY_WORK;
+const R14_UNAVAILABLE_RESERVE: usize = 210_773_846;
+const R14_SPENDABLE_WORK_BUDGET: usize = R14_TOTAL_WORK_BUDGET - R14_UNAVAILABLE_RESERVE;
+
+/// Test-only MS-148 `Witness` capturing cumulative PUT attempts, confirmations, failures,
+/// retries, background vs control activity, deletions, read/list denials, and per-pool
+/// `BudgetPoolObs` snapshots for R14 without modifying `recovery_dispatch.rs`.
+#[derive(Debug, Default)]
+struct R14Witness {
+    next_id: AtomicU64,
+    inner: Mutex<R14WitnessState>,
+}
+
+#[derive(Debug, Default)]
+struct R14WitnessState {
+    put_attempts: u64,
+    put_attempted_bytes: u64,
+    put_precheck_refusals: u64,
+    put_charge_accepted: u64,
+    put_charge_denied: u64,
+    put_forwarded: u64,
+    put_forwarded_bytes: u64,
+    put_confirmed: u64,
+    put_confirmed_bytes: u64,
+    put_terminal_ok: u64,
+    put_terminal_failed: u64,
+    put_error_classes: BTreeMap<String, u64>,
+    put_attempts_by_path: BTreeMap<String, u64>,
+    put_work_attempts: u64,
+    put_control_attempts: u64,
+    delete_allowed: u64,
+    delete_refused: u64,
+    read_list_denials: u64,
+    version_reserved_events: u64,
+    version_reserved_delta: u64,
+    pools: BTreeMap<usize, BudgetPoolObs>,
+    pool_peak_dispatched_objects: BTreeMap<usize, u64>,
+    pool_peak_dispatched_bytes: BTreeMap<usize, u64>,
+}
+
+impl R14Witness {
+    fn snapshot(&self) -> Value {
+        let s = self.inner.lock().unwrap();
+        let retries: u64 = s
+            .put_attempts_by_path
+            .values()
+            .filter(|&&c| c > 1)
+            .map(|&c| c - 1)
+            .sum();
+        let retried_paths: BTreeMap<String, u64> = s
+            .put_attempts_by_path
+            .iter()
+            .filter(|(_, c)| **c > 1)
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        let pools_json: BTreeMap<String, Value> = s
+            .pools
+            .iter()
+            .map(|(id, obs)| {
+                let peak_obj = s.pool_peak_dispatched_objects.get(id).copied().unwrap_or(0);
+                let peak_bytes = s.pool_peak_dispatched_bytes.get(id).copied().unwrap_or(0);
+                (
+                    id.to_string(),
+                    json!({
+                        "budget_id": obs.budget_id,
+                        "control": obs.control,
+                        "calls": obs.calls,
+                        "put_objects": obs.put_objects,
+                        "put_bytes": obs.put_bytes,
+                        "attempts": obs.attempts,
+                        "dispatched_objects": obs.dispatched_objects,
+                        "dispatched_bytes": obs.dispatched_bytes,
+                        "peak_dispatched_objects": peak_obj,
+                        "peak_dispatched_bytes": peak_bytes,
+                        "confirmed_objects": obs.confirmed_objects,
+                        "confirmed_bytes": obs.confirmed_bytes,
+                        "cleanup_manifest_puts": obs.cleanup_manifest_puts,
+                        "cleanup_gc_manifest_puts": obs.cleanup_gc_manifest_puts,
+                        "cleanup_gc_compactions_puts": obs.cleanup_gc_compactions_puts,
+                        "ordinary_spent": obs.ordinary_spent,
+                        "remaining_ids": obs.remaining_ids,
+                        "startup_complete": obs.startup_complete,
+                        "work_denied": obs.work_denied,
+                        "control_denied": obs.control_denied,
+                    }),
+                )
+            })
+            .collect();
+        json!({
+            "put_attempts": s.put_attempts,
+            "put_attempted_bytes": s.put_attempted_bytes,
+            "put_precheck_refusals": s.put_precheck_refusals,
+            "put_charge_accepted": s.put_charge_accepted,
+            "put_charge_denied": s.put_charge_denied,
+            "put_forwarded": s.put_forwarded,
+            "put_forwarded_bytes": s.put_forwarded_bytes,
+            "put_confirmed": s.put_confirmed,
+            "put_confirmed_bytes": s.put_confirmed_bytes,
+            "put_terminal_ok": s.put_terminal_ok,
+            "put_terminal_failed": s.put_terminal_failed,
+            "put_error_classes": s.put_error_classes,
+            "put_retries": retries,
+            "put_retried_paths": retried_paths,
+            "put_work_attempts": s.put_work_attempts,
+            "put_control_attempts": s.put_control_attempts,
+            "delete_allowed": s.delete_allowed,
+            "delete_refused": s.delete_refused,
+            "read_list_denials": s.read_list_denials,
+            "version_reserved_events": s.version_reserved_events,
+            "version_reserved_delta": s.version_reserved_delta,
+            "budget_pools": pools_json,
+        })
+    }
+}
+
+impl Witness for R14Witness {
+    fn begin_put_attempt(
+        &self,
+        path: &str,
+        bytes: u64,
+        _opts: &PutOptions,
+        _payload: &PutPayload,
+    ) -> Option<u64> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut s = self.inner.lock().unwrap();
+        s.put_attempts += 1;
+        s.put_attempted_bytes = s.put_attempted_bytes.saturating_add(bytes);
+        *s.put_attempts_by_path.entry(path.to_owned()).or_insert(0) += 1;
+        Some(id)
+    }
+
+    fn record_put_precheck_refusal(
+        &self,
+        _attempt_id: u64,
+        _path: &str,
+        _bytes: u64,
+        _reason: &str,
+    ) {
+        self.inner.lock().unwrap().put_precheck_refusals += 1;
+    }
+
+    fn record_put_charge_decision(
+        &self,
+        _attempt_id: u64,
+        control: bool,
+        _path: &str,
+        _bytes: u64,
+        accepted: bool,
+        _already_denied: bool,
+        _before: BudgetPoolObs,
+        after: BudgetPoolObs,
+    ) {
+        let mut s = self.inner.lock().unwrap();
+        if accepted {
+            s.put_charge_accepted += 1;
+        } else {
+            s.put_charge_denied += 1;
+        }
+        if control {
+            s.put_control_attempts += 1;
+        } else {
+            s.put_work_attempts += 1;
+        }
+        let bid = after.budget_id;
+        s.pool_peak_dispatched_objects
+            .entry(bid)
+            .and_modify(|v| *v = (*v).max(after.dispatched_objects))
+            .or_insert(after.dispatched_objects);
+        s.pool_peak_dispatched_bytes
+            .entry(bid)
+            .and_modify(|v| *v = (*v).max(after.dispatched_bytes))
+            .or_insert(after.dispatched_bytes);
+        s.pools.insert(bid, after);
+    }
+
+    fn record_put_forward(&self, _attempt_id: u64, _path: &str, bytes: u64) {
+        let mut s = self.inner.lock().unwrap();
+        s.put_forwarded += 1;
+        s.put_forwarded_bytes = s.put_forwarded_bytes.saturating_add(bytes);
+    }
+
+    fn record_put_confirm(
+        &self,
+        _attempt_id: u64,
+        budget_id: usize,
+        _control: bool,
+        bytes: u64,
+        _before_objects: u64,
+        _before_bytes: u64,
+        _after_objects: u64,
+        _after_bytes: u64,
+        _denied: bool,
+    ) {
+        let mut s = self.inner.lock().unwrap();
+        s.put_confirmed += 1;
+        s.put_confirmed_bytes = s.put_confirmed_bytes.saturating_add(bytes);
+        if let Some(obs) = s.pools.get_mut(&budget_id) {
+            obs.confirmed_objects = obs.confirmed_objects.saturating_add(1);
+            obs.confirmed_bytes = obs.confirmed_bytes.saturating_add(bytes);
+        }
+    }
+
+    fn record_put_terminal(&self, _attempt_id: u64, ok: bool, error_class: Option<&str>) {
+        let mut s = self.inner.lock().unwrap();
+        if ok {
+            s.put_terminal_ok += 1;
+        } else {
+            s.put_terminal_failed += 1;
+            let cls = error_class.unwrap_or("Unknown").to_owned();
+            *s.put_error_classes.entry(cls).or_insert(0) += 1;
+        }
+    }
+
+    fn record_read_list_denial(&self, _op: &str, _path: Option<&str>, _reason: &str) {
+        self.inner.lock().unwrap().read_list_denials += 1;
+    }
+
+    fn record_delete_admission(&self, _path: &str, allowed: bool, _reason: Option<&str>) {
+        let mut s = self.inner.lock().unwrap();
+        if allowed {
+            s.delete_allowed += 1;
+        } else {
+            s.delete_refused += 1;
+        }
+    }
+
+    fn record_version_reserved(
+        &self,
+        _before: usize,
+        delta: usize,
+        _after: usize,
+        accepted: bool,
+        _error: Option<&str>,
+    ) {
+        if accepted {
+            let mut s = self.inner.lock().unwrap();
+            s.version_reserved_events += 1;
+            s.version_reserved_delta += delta as u64;
+        }
+    }
+
+    fn record_version_submitted(&self, _expected_seq: Option<u64>) {}
+
+    fn record_version_handle(
+        &self,
+        _expected_seq: Option<u64>,
+        _handle_seq: Option<u64>,
+        _error: Option<&str>,
+    ) {
+    }
+
+    fn record_version_durable(&self, _seq: u64, _error: Option<&str>) {}
+
+    fn record_version_caller_outcome(&self, _seq: u64, _ok: bool, _error: Option<&str>) {}
+}
+
+/// Test-only `ObjectStore` meter below `Charged` counting every forwarded PUT, GET, LIST,
+/// `list_with_delimiter`, and DELETE plus transferred bytes and errors.
+#[derive(Debug)]
+struct R14StoreMeter {
+    inner: Arc<db::compaction_test::CountPuts>,
+    put_calls: AtomicUsize,
+    put_ok: AtomicUsize,
+    put_failed: AtomicUsize,
+    put_bytes: AtomicU64,
+    get_calls: AtomicUsize,
+    get_ok: AtomicUsize,
+    get_failed: AtomicUsize,
+    get_bytes: AtomicU64,
+    list_calls: AtomicUsize,
+    list_entries: Arc<AtomicU64>,
+    list_errors: Arc<AtomicUsize>,
+    list_delim_calls: AtomicUsize,
+    list_delim_objects: AtomicU64,
+    list_delim_prefixes: AtomicU64,
+    list_delim_errors: AtomicUsize,
+    delete_calls: Arc<AtomicUsize>,
+    delete_ok: Arc<AtomicUsize>,
+    delete_failed: Arc<AtomicUsize>,
+}
+
+impl R14StoreMeter {
+    fn new(inner: Arc<db::compaction_test::CountPuts>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            put_calls: AtomicUsize::new(0),
+            put_ok: AtomicUsize::new(0),
+            put_failed: AtomicUsize::new(0),
+            put_bytes: AtomicU64::new(0),
+            get_calls: AtomicUsize::new(0),
+            get_ok: AtomicUsize::new(0),
+            get_failed: AtomicUsize::new(0),
+            get_bytes: AtomicU64::new(0),
+            list_calls: AtomicUsize::new(0),
+            list_entries: Arc::new(AtomicU64::new(0)),
+            list_errors: Arc::new(AtomicUsize::new(0)),
+            list_delim_calls: AtomicUsize::new(0),
+            list_delim_objects: AtomicU64::new(0),
+            list_delim_prefixes: AtomicU64::new(0),
+            list_delim_errors: AtomicUsize::new(0),
+            delete_calls: Arc::new(AtomicUsize::new(0)),
+            delete_ok: Arc::new(AtomicUsize::new(0)),
+            delete_failed: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+
+    fn snapshot(&self) -> Value {
+        json!({
+            "put_calls": self.put_calls.load(Ordering::Relaxed),
+            "put_ok": self.put_ok.load(Ordering::Relaxed),
+            "put_failed": self.put_failed.load(Ordering::Relaxed),
+            "put_bytes": self.put_bytes.load(Ordering::Relaxed),
+            "get_calls": self.get_calls.load(Ordering::Relaxed),
+            "get_ok": self.get_ok.load(Ordering::Relaxed),
+            "get_failed": self.get_failed.load(Ordering::Relaxed),
+            "get_bytes": self.get_bytes.load(Ordering::Relaxed),
+            "list_calls": self.list_calls.load(Ordering::Relaxed),
+            "list_entries": self.list_entries.load(Ordering::Relaxed),
+            "list_errors": self.list_errors.load(Ordering::Relaxed),
+            "list_delim_calls": self.list_delim_calls.load(Ordering::Relaxed),
+            "list_delim_objects": self.list_delim_objects.load(Ordering::Relaxed),
+            "list_delim_prefixes": self.list_delim_prefixes.load(Ordering::Relaxed),
+            "list_delim_errors": self.list_delim_errors.load(Ordering::Relaxed),
+            "delete_calls": self.delete_calls.load(Ordering::Relaxed),
+            "delete_ok": self.delete_ok.load(Ordering::Relaxed),
+            "delete_failed": self.delete_failed.load(Ordering::Relaxed),
+        })
+    }
+}
+
+impl std::fmt::Display for R14StoreMeter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("r14-store-meter")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for R14StoreMeter {
+    async fn put_opts(
+        &self,
+        location: &StorePath,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> StoreResult<PutResult> {
+        let bytes = u64::try_from(payload.content_length()).unwrap_or(0);
+        self.put_calls.fetch_add(1, Ordering::Relaxed);
+        self.put_bytes.fetch_add(bytes, Ordering::Relaxed);
+        match self.inner.put_opts(location, payload, opts).await {
+            Ok(res) => {
+                self.put_ok.fetch_add(1, Ordering::Relaxed);
+                Ok(res)
+            }
+            Err(err) => {
+                self.put_failed.fetch_add(1, Ordering::Relaxed);
+                Err(err)
+            }
+        }
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &StorePath,
+        opts: PutMultipartOptions,
+    ) -> StoreResult<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(&self, location: &StorePath, opts: GetOptions) -> StoreResult<GetResult> {
+        self.get_calls.fetch_add(1, Ordering::Relaxed);
+        match self.inner.get_opts(location, opts).await {
+            Ok(res) => {
+                let bytes = res.range.end.saturating_sub(res.range.start);
+                self.get_ok.fetch_add(1, Ordering::Relaxed);
+                self.get_bytes.fetch_add(bytes, Ordering::Relaxed);
+                Ok(res)
+            }
+            Err(err) => {
+                self.get_failed.fetch_add(1, Ordering::Relaxed);
+                Err(err)
+            }
+        }
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, StoreResult<StorePath>>,
+    ) -> BoxStream<'static, StoreResult<StorePath>> {
+        let calls_ok = self.delete_calls.clone();
+        let ok = self.delete_ok.clone();
+        let calls_err = self.delete_calls.clone();
+        let failed = self.delete_failed.clone();
+        Box::pin(
+            self.inner
+                .delete_stream(locations)
+                .map_ok(move |p| {
+                    calls_ok.fetch_add(1, Ordering::Relaxed);
+                    ok.fetch_add(1, Ordering::Relaxed);
+                    p
+                })
+                .map_err(move |e| {
+                    calls_err.fetch_add(1, Ordering::Relaxed);
+                    failed.fetch_add(1, Ordering::Relaxed);
+                    e
+                }),
+        )
+    }
+
+    fn list(&self, prefix: Option<&StorePath>) -> BoxStream<'static, StoreResult<ObjectMeta>> {
+        self.list_calls.fetch_add(1, Ordering::Relaxed);
+        let entries = self.list_entries.clone();
+        let errors = self.list_errors.clone();
+        Box::pin(
+            self.inner
+                .list(prefix)
+                .map_ok(move |meta| {
+                    entries.fetch_add(1, Ordering::Relaxed);
+                    meta
+                })
+                .map_err(move |err| {
+                    errors.fetch_add(1, Ordering::Relaxed);
+                    err
+                }),
+        )
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&StorePath>) -> StoreResult<ListResult> {
+        self.list_delim_calls.fetch_add(1, Ordering::Relaxed);
+        match self.inner.list_with_delimiter(prefix).await {
+            Ok(res) => {
+                self.list_delim_objects
+                    .fetch_add(res.objects.len() as u64, Ordering::Relaxed);
+                self.list_delim_prefixes
+                    .fetch_add(res.common_prefixes.len() as u64, Ordering::Relaxed);
+                Ok(res)
+            }
+            Err(err) => {
+                self.list_delim_errors.fetch_add(1, Ordering::Relaxed);
+                Err(err)
+            }
+        }
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &StorePath,
+        to: &StorePath,
+        opts: CopyOptions,
+    ) -> StoreResult<()> {
+        self.inner.copy_opts(from, to, opts).await
+    }
+
+    async fn rename_opts(
+        &self,
+        from: &StorePath,
+        to: &StorePath,
+        opts: RenameOptions,
+    ) -> StoreResult<()> {
+        self.inner.rename_opts(from, to, opts).await
+    }
+}
+
 /// Sample current process resident set size (bytes) using safe std command invocation
 /// (no unsafe code, no new dependencies). Returns `None` if unavailable.
 fn sample_rss_bytes() -> Option<u64> {
@@ -463,8 +932,10 @@ async fn run_r14_largest_recovery_and_delayed_get() -> Outcome<Value> {
         .await?;
 
     let probe2 = Arc::new(CountPuts::track(child.clone()));
+    let meter2 = R14StoreMeter::new(probe2.clone());
+    let witness2 = Arc::new(R14Witness::default());
     let summary = MEMORY
-        .scope(probe2.clone(), async {
+        .scope(meter2.clone(), WITNESS.scope(witness2.clone(), async {
             let mut engine = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
             let (pre_open_objects, pre_open_bytes) = r14_exposure(&child).await?;
             let rss_before_open = sample_rss_bytes();
@@ -509,31 +980,48 @@ async fn run_r14_largest_recovery_and_delayed_get() -> Outcome<Value> {
             let input9 = tx(9, vec![upd(changing(8), changing(9))]);
             let batch9 = s.apply_bound(&mut engine, &input9, SOURCE, 1)?;
             let wal9 = s.wal_rows();
+            assert_eq!(wal9, 4, "R14 cut 9 independent expected folded WAL debit is 4");
             a.commit_with_wal_rows(batch9, BatchKind::Data, s.batch_rows(), wal9)
                 .await?;
             assert_eq!(s.cut, SourceEnd(9));
             assert_eq!(s.read("sales")["rows"], json!(sales_rows(9)));
             assert_eq!(subscription::request(&a, &mut s, "protected 1").await?, pin);
             let final_r = a.ledger_remaining();
+            assert_eq!(final_r, pre_activate_r.map(|r| r - wal9));
             let total_work = engine.counters.work_spent();
             let (post_cut9_objects, post_cut9_bytes) = r14_exposure(&child).await?;
             let rss_after_cut9 = sample_rss_bytes();
-            let peak_rss = [
+            let witness_before_close = witness2.snapshot();
+            let store_before_close = meter2.snapshot();
+            a.close().await?;
+            let sim_closed_ms = sim_start.elapsed().as_millis();
+            let wall_closed_ms = wall_start.elapsed().as_millis();
+            let (post_close_objects, post_close_bytes) = r14_exposure(&child).await?;
+            let rss_after_close = sample_rss_bytes();
+            let peak_sampled_rss = [
                 rss_before_open,
                 rss_before_activate,
                 rss_after_activate,
                 rss_after_cut9,
+                rss_after_close,
             ]
             .into_iter()
             .flatten()
             .max();
-            if let Some(peak) = peak_rss {
+            if let Some(peak) = peak_sampled_rss {
                 assert!(
                     peak < 384 * 1024 * 1024,
-                    "R14 peak RSS {peak} >= 384 MiB limit"
+                    "R14 peak sampled RSS {peak} >= 384 MiB limit"
                 );
             }
-            a.close().await?;
+            let witness_after_close = witness2.snapshot();
+            let store_after_close = meter2.snapshot();
+            let spendable_margin = R14_SPENDABLE_WORK_BUDGET
+                .checked_sub(total_work)
+                .ok_or("R14 logical work exceeded spendable budget 1,789,226,154")?;
+            let total_margin_unadjusted = R14_TOTAL_WORK_BUDGET
+                .checked_sub(total_work)
+                .ok_or("R14 logical work exceeded total budget 2,000,000,000")?;
             Ok::<_, Box<dyn std::error::Error>>(json!({
                 "rows": 1024,
                 "prior_epoch": prior_epoch,
@@ -541,43 +1029,63 @@ async fn run_r14_largest_recovery_and_delayed_get() -> Outcome<Value> {
                 "tokio_time_paused": true,
                 "simulated_tokio_opened_ms": sim_opened_ms,
                 "simulated_tokio_activated_ms": sim_activated_ms,
+                "simulated_tokio_closed_ms": sim_closed_ms,
                 "wall_elapsed_opened_ms": wall_opened_ms,
                 "wall_elapsed_activated_ms": wall_activated_ms,
+                "wall_elapsed_closed_ms": wall_closed_ms,
                 "deadlines": {
                     "open_deadline_ms": 12_000,
                     "activation_deadline_ms": 20_000,
                     "delayed_get_fired": delayed_get_fired,
                 },
-                "memory_rss_bytes": {
+                "sampled_rss_bytes": {
                     "before_open": rss_before_open,
                     "before_activate": rss_before_activate,
                     "after_activate": rss_after_activate,
                     "after_cut9": rss_after_cut9,
-                    "peak_observed": peak_rss,
+                    "after_close": rss_after_close,
+                    "peak_sampled": peak_sampled_rss,
                     "limit_bytes": 384 * 1024 * 1024,
+                    "peak_rss_hwm_status": "unavailable_without_unsafe_or_libc; sampled_rss_only",
                 },
-                "physical_dispatch_exposure": {
+                "physical_inventory": {
                     "pre_open": {"objects": pre_open_objects, "bytes": pre_open_bytes},
                     "post_activate": {"objects": post_activate_objects, "bytes": post_activate_bytes},
                     "post_cut9": {"objects": post_cut9_objects, "bytes": post_cut9_bytes},
+                    "post_close": {"objects": post_close_objects, "bytes": post_close_bytes},
                     "hard_object_limit": 2_560,
                     "hard_byte_limit": 256 * 1024 * 1024,
+                    "note": "Point-in-time InMemory store listing; distinct from cumulative dispatch below.",
+                },
+                "cumulative_dispatch": {
+                    "before_close": {
+                        "witness": witness_before_close,
+                        "store_meter": store_before_close,
+                    },
+                    "after_close": {
+                        "witness": witness_after_close,
+                        "store_meter": store_after_close,
+                    },
                 },
                 "logical_work": {
+                    "total_budget": R14_TOTAL_WORK_BUDGET,
+                    "unavailable_reserve": R14_UNAVAILABLE_RESERVE,
+                    "spendable_budget": R14_SPENDABLE_WORK_BUDGET,
                     "work_before_activate": work_before_activate,
                     "total_work_spent": total_work,
-                    "work_budget": MS147_RECOVERY_WORK,
-                    "margin": MS147_RECOVERY_WORK - total_work,
+                    "spendable_margin": spendable_margin,
+                    "total_margin_unadjusted": total_margin_unadjusted,
                 },
                 "continuation": {
                     "pre_activate_r": pre_activate_r,
                     "post_cut9_r": final_r,
                     "cut9_wal_rows": wal9,
+                    "expected_cut9_wal_rows": 4,
                     "final_cut": 9,
                 },
                 "protected_pin_preserved": true,
             }))
-        })
+        }))
         .await?;
     tokio::time::resume();
     Ok(summary)

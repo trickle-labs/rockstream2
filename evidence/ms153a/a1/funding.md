@@ -65,3 +65,9 @@ Proposed additional C4b comparison allowances (from `evidence/ms148/funding.md:2
 - Lifecycle `1,024`: `8,192 - (1,031 + 2,050 + 2,734 + 673 + 12) = 1,692` (`< 2,829` required for second Build).
 - Lifecycle `256`: `8,192 - (263 + 514 + 2,734 + 673 + 12) = 3,996`; physical `136 + 441 + 8 × 120 = 1,537` (`>= 1,536`, refused by strict `< 1,536`).
 - Scope note: Arithmetic reconciliation only; raw MS-148 live trace replay is unavailable in this workspace and marked unknown (no new live campaign executed).
+
+## R14 Corrected Spendable Margin
+
+- Spendable budget: `2,000,000,000 − 210,773,846 = 1,789,226,154`.
+- PR #942 baseline (`5d0598c0`) spendable margin: `1,789,226,154 − 759,696,032 = 1,029,530,122` (prior summary reported unadjusted `2,000,000,000 − 759,696,032 = 1,240,303,968`).
+- Current `r_suite_summary.json` measured run: `1,789,226,154 − 759,695,506 = 1,029,530,648` (unadjusted `1,240,304,494`).

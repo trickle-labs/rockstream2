@@ -45,100 +45,250 @@ async fn physical_exposure(store: &InMemory) -> Outcome<(usize, u64)> {
     Ok((objects, bytes))
 }
 
-/// Pure independent verification of the v8 §5 oracle at `cut`:
-/// checks source identity, cut, mapping, image count, all five base result bags
-/// (`sales`, `r2`, `r3`, `r4`, `r5`) plus `orders`, and ledger balance.
-fn verify_oracle_at_cut(
-    state: &State,
+/// Independently derive the exact folded WAL debit for an order-101 update from
+/// `prev_cut` to `next_cut`, without consulting product `State::wal_rows()`.
+/// - Duplicate/reoffer (`prev_cut == next_cut`): 0 rows
+/// - Same customer (amount change only): 1 O + 1 S + 1 P + 1 `0head` = 4 rows
+/// - Customer/region move (`cut % 32 == 0` or `cut % 32 == 1`): 1 O + 2 S + 1 P + 1 `0head` = 5 rows
+fn expected_folded_wal_debit(prev_cut: u64, next_cut: u64) -> usize {
+    if prev_cut == next_cut {
+        return 0;
+    }
+    let (_, prev_c, _) = orders(prev_cut)[0];
+    let (_, next_c, _) = orders(next_cut)[0];
+    if prev_c == next_c { 4 } else { 5 }
+}
+
+/// Independently construct the exact canonical `(SourceEnd, xid, changes)` receipt at `cut`.
+/// For MS-147 seed (`cut == 1`), `sequence == 1` stores `SeedReceipt` separately and the head
+/// receipt holds an empty change list with `xid == 0`. For every subsequent update (`cut >= 2`),
+/// the receipt carries the exact `xid == cut` and normalized change `[upd(changing(cut-1), changing(cut))]`.
+fn expected_receipt(cut: u64) -> Value {
+    if cut == 1 {
+        json!([1u64, 0u32, []])
+    } else {
+        json!([
+            cut,
+            u32::try_from(cut).expect("cut fits u32 xid"),
+            [upd(changing(cut - 1), changing(cut))]
+        ])
+    }
+}
+
+/// Independently construct the exact canonical source image set at `cut` for the 32-row fixture.
+fn expected_source_images(cut: u64) -> Vec<Value> {
+    let mut rows: Vec<Value> = [Row::C(1, "North".into()), Row::C(2, "South".into())]
+        .into_iter()
+        .chain((9..9 + 32i64 - 5).map(|id| Row::C(id, format!("R{id:031}"))))
+        .chain(orders(cut).map(|(id, c, x)| Row::O(id, c, x)))
+        .map(|r| serde_json::to_value(r).expect("Row serializes"))
+        .collect();
+    rows.sort_by_key(|v| v.to_string());
+    rows
+}
+
+/// Pure fallible v8 §5 oracle checker (used by both live continuation tests and negative controls).
+#[allow(clippy::too_many_arguments)]
+fn check_oracle_at_cut(
+    lin: &Value,
+    bags: &[(&str, &Value)],
+    state_cut: u64,
+    pending_tail_len: Option<usize>,
     cut: u64,
-    expected_images: usize,
+    expected_images: &[Value],
+    expected_source: &str,
+    expected_mapping: u8,
     expected_r: Option<usize>,
     actual_r: Option<usize>,
+    expected_wal_debit: Option<usize>,
+    actual_wal_debit: Option<usize>,
     label: &str,
-) {
-    assert_eq!(state.cut, SourceEnd(cut), "{label}: cut mismatch");
-    let lin = state.lineage();
-    assert_eq!(
-        lin["source"],
-        json!(SOURCE),
-        "{label}: source identity mismatch"
-    );
-    assert_eq!(
-        lin["images"].as_array().map(Vec::len),
-        Some(expected_images),
-        "{label}: image count mismatch"
-    );
-    assert_eq!(lin["cut"], json!(cut), "{label}: lineage cut mismatch");
+) -> Result<(), String> {
+    if state_cut != cut {
+        return Err(format!(
+            "{label}: cut mismatch (expected {cut}, got {state_cut})"
+        ));
+    }
+    if pending_tail_len.is_some() {
+        return Err(format!(
+            "{label}: unexpected pending Build tail ({pending_tail_len:?})"
+        ));
+    }
+    if lin["source"] != json!(expected_source) {
+        return Err(format!(
+            "{label}: source identity mismatch (expected {expected_source:?}, got {})",
+            lin["source"]
+        ));
+    }
+    if lin["orders_source"] != json!(expected_source) {
+        return Err(format!(
+            "{label}: orders_source mismatch (expected {expected_source:?}, got {})",
+            lin["orders_source"]
+        ));
+    }
+    if lin["r3_source"] != json!(expected_source) {
+        return Err(format!(
+            "{label}: r3_source mismatch (expected {expected_source:?}, got {})",
+            lin["r3_source"]
+        ));
+    }
+    if lin["mapping"] != json!(expected_mapping) {
+        return Err(format!(
+            "{label}: mapping mismatch (expected {expected_mapping}, got {})",
+            lin["mapping"]
+        ));
+    }
+    if lin["cut"] != json!(cut) {
+        return Err(format!(
+            "{label}: lineage cut mismatch (expected {cut}, got {})",
+            lin["cut"]
+        ));
+    }
+    let exp_receipt = expected_receipt(cut);
+    if lin["receipt"] != exp_receipt {
+        return Err(format!(
+            "{label}: receipt mismatch (expected {exp_receipt}, got {})",
+            lin["receipt"]
+        ));
+    }
+    if lin["floor"] != json!(cut) {
+        return Err(format!(
+            "{label}: floor mismatch (expected {cut}, got {})",
+            lin["floor"]
+        ));
+    }
+    if !lin["gap"].is_null() {
+        return Err(format!("{label}: unexpected gap ({})", lin["gap"]));
+    }
+    if !lin["gaps"].is_null() && lin["gaps"].as_array().is_some_and(|g| !g.is_empty()) {
+        return Err(format!("{label}: unexpected gaps ({})", lin["gaps"]));
+    }
+    if lin["sequence"].as_u64().is_none_or(|s| s < 1) {
+        return Err(format!(
+            "{label}: invalid ownership sequence ({})",
+            lin["sequence"]
+        ));
+    }
 
-    // 1. Sales (independent calculation from `orders(cut)`)
-    let sales = state.read("sales");
-    assert_eq!(sales["status"], "active", "{label}: sales not active");
-    assert_eq!(sales["cut"], json!(cut), "{label}: sales cut mismatch");
-    assert_eq!(
-        sales["rows"],
-        json!(sales_rows(cut)),
-        "{label}: sales rows mismatch at cut {cut}"
-    );
+    // Exact source image set comparison (not just count).
+    let mut actual_images = lin["images"]
+        .as_array()
+        .cloned()
+        .ok_or_else(|| format!("{label}: missing images array"))?;
+    actual_images.sort_by_key(|v| v.to_string());
+    if actual_images.len() != expected_images.len() {
+        return Err(format!(
+            "{label}: image count mismatch (expected {}, got {})",
+            expected_images.len(),
+            actual_images.len()
+        ));
+    }
+    if actual_images != expected_images {
+        return Err(format!(
+            "{label}: exact source image set mismatch at cut {cut}"
+        ));
+    }
 
-    // 2. Paired orders (independent calculation from `orders(cut)`)
-    let orders_res = state.read("orders");
-    assert_eq!(orders_res["status"], "active", "{label}: orders not active");
-    assert_eq!(
-        orders_res["cut"],
-        json!(cut),
-        "{label}: orders cut mismatch"
-    );
+    // Independently expected result bags: sales, orders, r2, r3, r4, r5.
+    let expected_sales = sales_rows(cut);
     let mut expected_orders: Vec<(i64, i64, i64)> = orders(cut)
         .into_iter()
         .map(|(oid, _cid, cents)| (oid, cents, cents))
         .collect();
     expected_orders.sort_by_key(|(oid, _, _)| *oid);
-    assert_eq!(
-        orders_res["rows"],
-        json!(expected_orders),
-        "{label}: orders rows mismatch at cut {cut}"
-    );
-
-    // 3. Base result bags r2, r3, r4, r5 (exact independent calculation from `sales_rows(cut)`)
-    let expected_sales = sales_rows(cut);
     let expected_counts: Vec<(&'static str, i64)> =
         expected_sales.iter().map(|(r, n, _)| (*r, *n)).collect();
     let expected_sums: Vec<(&'static str, &str)> = expected_sales
         .iter()
         .map(|(r, _, s)| (*r, s.as_str()))
         .collect();
+
+    let bag_map: BTreeMap<&str, &Value> = bags.iter().copied().collect();
+    for (name, expected_rows) in [
+        ("sales", json!(expected_sales)),
+        ("orders", json!(expected_orders)),
+        ("r2", json!(expected_counts)),
+        ("r3", json!(expected_sums)),
+        ("r4", json!(expected_counts)),
+        ("r5", json!(expected_sums)),
+    ] {
+        let val = bag_map
+            .get(name)
+            .ok_or_else(|| format!("{label}: missing result bag {name}"))?;
+        if val["status"] != "active" {
+            return Err(format!("{label}: base bag {name} not active"));
+        }
+        if val["cut"] != json!(cut) {
+            return Err(format!("{label}: base bag {name} cut mismatch"));
+        }
+        if val["rows"] != expected_rows {
+            return Err(format!(
+                "{label}: base bag {name} rows mismatch at cut {cut}"
+            ));
+        }
+    }
+
+    if let Some(exp_wal) = expected_wal_debit
+        && actual_wal_debit != Some(exp_wal)
+    {
+        return Err(format!(
+            "{label}: folded WAL debit mismatch at cut {cut} (expected {exp_wal}, got {actual_wal_debit:?})"
+        ));
+    }
+
+    if let Some(exp_r) = expected_r
+        && actual_r != Some(exp_r)
+    {
+        return Err(format!(
+            "{label}: ledger remaining mismatch at cut {cut} (expected {exp_r}, got {actual_r:?})"
+        ));
+    }
+    Ok(())
+}
+
+/// Pure independent verification of the v8 §5 oracle at `cut`.
+#[allow(clippy::too_many_arguments)]
+fn verify_oracle_at_cut(
+    state: &State,
+    cut: u64,
+    expected_images: &[Value],
+    expected_r: Option<usize>,
+    actual_r: Option<usize>,
+    expected_wal_debit: Option<usize>,
+    actual_wal_debit: Option<usize>,
+    label: &str,
+) {
+    let lin = state.lineage();
+    let sales = state.read("sales");
+    let orders_res = state.read("orders");
     let r2 = state.read("r2");
     let r3 = state.read("r3");
     let r4 = state.read("r4");
     let r5 = state.read("r5");
-    for (name, val, expected_rows) in [
-        ("r2", &r2, json!(expected_counts)),
-        ("r3", &r3, json!(expected_sums)),
-        ("r4", &r4, json!(expected_counts)),
-        ("r5", &r5, json!(expected_sums)),
-    ] {
-        assert_eq!(
-            val["status"], "active",
-            "{label}: base bag {name} not active"
-        );
-        assert_eq!(
-            val["cut"],
-            json!(cut),
-            "{label}: base bag {name} cut mismatch"
-        );
-        assert_eq!(
-            val["rows"], expected_rows,
-            "{label}: base bag {name} rows mismatch at cut {cut}"
-        );
-    }
-
-    if let Some(exp_r) = expected_r {
-        assert_eq!(
-            actual_r,
-            Some(exp_r),
-            "{label}: ledger remaining mismatch at cut {cut}"
-        );
-    }
+    let bags = [
+        ("sales", &sales),
+        ("orders", &orders_res),
+        ("r2", &r2),
+        ("r3", &r3),
+        ("r4", &r4),
+        ("r5", &r5),
+    ];
+    check_oracle_at_cut(
+        &lin,
+        &bags,
+        state.cut.0,
+        state.pending_tail_len(),
+        cut,
+        expected_images,
+        SOURCE,
+        1,
+        expected_r,
+        actual_r,
+        expected_wal_debit,
+        actual_wal_debit,
+        label,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
 }
 
 /// Shared cold object-only recovery + pre-input oracle + optional duplicate reoffer
@@ -258,9 +408,11 @@ async fn recover_and_continue_32_inner(
         verify_oracle_at_cut(
             &cold_s,
             expected_cut,
-            32,
+            &expected_source_images(expected_cut),
             Some(expected_r0),
             cold_a.ledger_remaining(),
+            None,
+            None,
             "pre_input",
         );
         assert!(
@@ -332,13 +484,16 @@ async fn recover_and_continue_32_inner(
             let dup = tx(2, vec![upd(changing(1), changing(2))]);
             let _dup_b = cold_s.apply_bound(&mut cold_e, &dup, SOURCE, 1)?;
             assert_eq!(cold_s.batch_rows(), 0, "duplicate cut 2 must be zero-row");
-            assert_eq!(cold_s.wal_rows(), 0, "duplicate cut 2 must be zero-WAL");
+            let expected_dup_wal = expected_folded_wal_debit(expected_cut, expected_cut);
+            let actual_dup_wal = cold_s.wal_rows();
             verify_oracle_at_cut(
                 &cold_s,
                 expected_cut,
-                32,
+                &expected_source_images(expected_cut),
                 Some(expected_r0),
                 cold_a.ledger_remaining(),
+                Some(expected_dup_wal),
+                Some(actual_dup_wal),
                 "after_dup_cut2",
             );
         }
@@ -350,6 +505,7 @@ async fn recover_and_continue_32_inner(
         };
         let end_cut = correction_cut + 32; // correction + 32 subsequent changes
         let mut running_r = expected_r0;
+        let mut prev_cut = expected_cut;
         for cut in first_cut..=end_cut {
             turns.settle(&cold_a, &mut cold_s).await?;
             assert!(turns.before_input(&cold_a, &mut cold_s).await?);
@@ -357,10 +513,15 @@ async fn recover_and_continue_32_inner(
             bounded("source admission", subscription::barrier(&cold_a)).await?;
             let input = tx(cut, vec![upd(changing(cut - 1), changing(cut))]);
             let batch = cold_s.apply_bound(&mut cold_e, &input, SOURCE, 1)?;
+            let expected_wal = expected_folded_wal_debit(prev_cut, cut);
             let wal = cold_s.wal_rows();
-            total_wal += wal;
+            assert_eq!(
+                wal, expected_wal,
+                "cut {cut}: product wal_rows ({wal}) != independently derived folded WAL debit ({expected_wal})"
+            );
+            total_wal += expected_wal;
             running_r = running_r
-                .checked_sub(wal)
+                .checked_sub(expected_wal)
                 .ok_or("ledger underflow during continuation")?;
             cold_a
                 .commit_with_wal_rows(batch, BatchKind::Data, cold_s.batch_rows(), wal)
@@ -371,23 +532,40 @@ async fn recover_and_continue_32_inner(
             verify_oracle_at_cut(
                 &cold_s,
                 cut,
-                32,
+                &expected_source_images(cut),
                 Some(running_r),
                 cold_a.ledger_remaining(),
+                Some(expected_wal),
+                Some(wal),
                 &format!("cut_{cut}"),
             );
+            prev_cut = cut;
         }
         let final_r = cold_a.ledger_remaining();
         assert_eq!(
             final_r,
             Some(expected_r0 - total_wal),
-            "final ledger R must equal R0 minus sum of post-recovery WAL debits"
+            "final ledger R must equal R0 minus sum of independently derived post-recovery WAL debits"
         );
-        // Final closed-state oracle reconciliation (v8 §5.4).
-        let (final_objects, final_bytes) = physical_exposure(&child).await?;
         assert!(cold_s.pending_tail_len().is_none());
         let final_epoch = cold_a.epoch;
         cold_a.close().await?;
+        // Final closed-state oracle reconciliation strictly AFTER close (v8 §5.4).
+        let (final_objects, final_bytes) = physical_exposure(&child).await?;
+        let closed_manifest = Admin::builder(MS147_PATH, child.clone())
+            .build()
+            .read_manifest(None)
+            .await?
+            .ok_or("missing manifest after close during final closed-state reconciliation")?;
+        let (_closed_v, closed_e0_r) =
+            recovery_tail::verify_with_versions(child.clone(), MS147_PATH, &closed_manifest, None)
+                .await?;
+        if let Some(fr) = final_r {
+            assert!(
+                closed_e0_r >= fr,
+                "final closed-state E0 remaining ({closed_e0_r}) fell below live ledger R ({fr})"
+            );
+        }
         if let Some((rec, br, _, _)) = &recording {
             rec.seal(*br, "pass", final_r)
                 .ok_or("failed sealing child branch")?;
@@ -397,6 +575,7 @@ async fn recover_and_continue_32_inner(
             absorbed_status,
             end_cut,
             final_r,
+            closed_e0_r,
             total_wal,
             final_epoch,
             pre_objects,
@@ -411,6 +590,7 @@ async fn recover_and_continue_32_inner(
         absorbed_post_status,
         final_cut,
         final_r,
+        closed_e0_r,
         total_wal_rows,
         final_epoch,
         pre_objects,
@@ -439,8 +619,13 @@ async fn recover_and_continue_32_inner(
         "changes_after_correction": 32,
         "post_recovery_wal_rows": total_wal_rows,
         "final_r": final_r,
+        "final_closed_e0_r": closed_e0_r,
         "final_epoch": final_epoch,
         "oracle_bags_checked": ["sales", "orders", "r2", "r3", "r4", "r5"],
+        "oracle_source_images_exact": true,
+        "oracle_receipt_mapping_exact": true,
+        "oracle_folded_wal_independent": true,
+        "oracle_final_closed_state_reconciled": true,
         "pre_exposure": {"objects": pre_objects, "bytes": pre_bytes},
         "final_exposure": {"objects": final_objects, "bytes": final_bytes},
     }))
@@ -1578,4 +1763,307 @@ pub(super) async fn run_r7_c4b_pending_build_and_delivery() -> Outcome<Value> {
         })
         .await?;
     Ok(result)
+}
+
+/// Minimal targeted negative controls proving sensitivity of every independent v8 §5
+/// continuation oracle predicate (single-fault mutations on a valid cut-32 baseline).
+#[test]
+fn ms153a1_oracle_negative_controls() {
+    let cut = 32u64;
+    let images = expected_source_images(cut);
+    let expected_wal = expected_folded_wal_debit(31, 32);
+    assert_eq!(expected_wal, 5, "cut 31->32 moves order 101 across regions");
+    assert_eq!(expected_folded_wal_debit(2, 2), 0, "duplicate cut is 0 WAL");
+    assert_eq!(
+        expected_folded_wal_debit(2, 3),
+        4,
+        "same-customer edit is 4 WAL"
+    );
+
+    let sales_expected = sales_rows(cut);
+    let mut orders_expected: Vec<(i64, i64, i64)> = orders(cut)
+        .into_iter()
+        .map(|(oid, _cid, cents)| (oid, cents, cents))
+        .collect();
+    orders_expected.sort_by_key(|(oid, _, _)| *oid);
+    let counts: Vec<(&'static str, i64)> =
+        sales_expected.iter().map(|(r, n, _)| (*r, *n)).collect();
+    let sums: Vec<(&'static str, &str)> = sales_expected
+        .iter()
+        .map(|(r, _, s)| (*r, s.as_str()))
+        .collect();
+
+    let base_lin = json!({
+        "source": SOURCE,
+        "orders_source": SOURCE,
+        "r3_source": SOURCE,
+        "mapping": 1u8,
+        "sequence": 40u64,
+        "cut": cut,
+        "floor": cut,
+        "receipt": expected_receipt(cut),
+        "images": images,
+        "gap": Value::Null,
+        "gaps": Value::Null,
+    });
+    let sales_val = json!({"status": "active", "cut": cut, "rows": sales_expected});
+    let orders_val = json!({"status": "active", "cut": cut, "rows": orders_expected});
+    let r2_val = json!({"status": "active", "cut": cut, "rows": counts});
+    let r3_val = json!({"status": "active", "cut": cut, "rows": sums});
+    let r4_val = json!({"status": "active", "cut": cut, "rows": counts});
+    let r5_val = json!({"status": "active", "cut": cut, "rows": sums});
+    let base_bags = [
+        ("sales", &sales_val),
+        ("orders", &orders_val),
+        ("r2", &r2_val),
+        ("r3", &r3_val),
+        ("r4", &r4_val),
+        ("r5", &r5_val),
+    ];
+
+    // Positive baseline must pass.
+    check_oracle_at_cut(
+        &base_lin,
+        &base_bags,
+        cut,
+        None,
+        cut,
+        &images,
+        SOURCE,
+        1,
+        Some(8_028),
+        Some(8_028),
+        Some(5),
+        Some(5),
+        "positive_baseline",
+    )
+    .expect("valid cut-32 baseline must pass");
+
+    // 1. Wrong source image at equal population (32 rows).
+    let mut bad_lin = base_lin.clone();
+    bad_lin["images"][0] =
+        serde_json::to_value(Row::C(9, "WRONG_REGION_PADDING_00000000000".into())).unwrap();
+    let err = check_oracle_at_cut(
+        &bad_lin,
+        &base_bags,
+        cut,
+        None,
+        cut,
+        &images,
+        SOURCE,
+        1,
+        Some(8_028),
+        Some(8_028),
+        Some(5),
+        Some(5),
+        "neg_image",
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("exact source image set mismatch"),
+        "got: {err}"
+    );
+
+    // 2. Wrong receipt.
+    let mut bad_lin = base_lin.clone();
+    bad_lin["receipt"] = json!(cut - 1);
+    let err = check_oracle_at_cut(
+        &bad_lin,
+        &base_bags,
+        cut,
+        None,
+        cut,
+        &images,
+        SOURCE,
+        1,
+        Some(8_028),
+        Some(8_028),
+        Some(5),
+        Some(5),
+        "neg_receipt",
+    )
+    .unwrap_err();
+    assert!(err.contains("receipt mismatch"), "got: {err}");
+
+    // 3. Wrong mapping version.
+    let mut bad_lin = base_lin.clone();
+    bad_lin["mapping"] = json!(2u8);
+    let err = check_oracle_at_cut(
+        &bad_lin,
+        &base_bags,
+        cut,
+        None,
+        cut,
+        &images,
+        SOURCE,
+        1,
+        Some(8_028),
+        Some(8_028),
+        Some(5),
+        Some(5),
+        "neg_mapping",
+    )
+    .unwrap_err();
+    assert!(err.contains("mapping mismatch"), "got: {err}");
+
+    // 4. Wrong source identity / orders_source / r3_source.
+    let mut bad_lin = base_lin.clone();
+    bad_lin["source"] = json!("wrong-source");
+    let err = check_oracle_at_cut(
+        &bad_lin,
+        &base_bags,
+        cut,
+        None,
+        cut,
+        &images,
+        SOURCE,
+        1,
+        Some(8_028),
+        Some(8_028),
+        Some(5),
+        Some(5),
+        "neg_source",
+    )
+    .unwrap_err();
+    assert!(err.contains("source identity mismatch"), "got: {err}");
+
+    let mut bad_lin = base_lin.clone();
+    bad_lin["orders_source"] = json!("wrong-orders-source");
+    let err = check_oracle_at_cut(
+        &bad_lin,
+        &base_bags,
+        cut,
+        None,
+        cut,
+        &images,
+        SOURCE,
+        1,
+        Some(8_028),
+        Some(8_028),
+        Some(5),
+        Some(5),
+        "neg_orders_source",
+    )
+    .unwrap_err();
+    assert!(err.contains("orders_source mismatch"), "got: {err}");
+
+    let mut bad_lin = base_lin.clone();
+    bad_lin["r3_source"] = json!("wrong-r3-source");
+    let err = check_oracle_at_cut(
+        &bad_lin,
+        &base_bags,
+        cut,
+        None,
+        cut,
+        &images,
+        SOURCE,
+        1,
+        Some(8_028),
+        Some(8_028),
+        Some(5),
+        Some(5),
+        "neg_r3_source",
+    )
+    .unwrap_err();
+    assert!(err.contains("r3_source mismatch"), "got: {err}");
+
+    // 5. Invalid ownership sequence (0).
+    let mut bad_lin = base_lin.clone();
+    bad_lin["sequence"] = json!(0u64);
+    let err = check_oracle_at_cut(
+        &bad_lin,
+        &base_bags,
+        cut,
+        None,
+        cut,
+        &images,
+        SOURCE,
+        1,
+        Some(8_028),
+        Some(8_028),
+        Some(5),
+        Some(5),
+        "neg_seq",
+    )
+    .unwrap_err();
+    assert!(err.contains("invalid ownership sequence"), "got: {err}");
+
+    // 6. Unexpected pending Build tail.
+    let err = check_oracle_at_cut(
+        &base_lin,
+        &base_bags,
+        cut,
+        Some(1),
+        cut,
+        &images,
+        SOURCE,
+        1,
+        Some(8_028),
+        Some(8_028),
+        Some(5),
+        Some(5),
+        "neg_pending",
+    )
+    .unwrap_err();
+    assert!(err.contains("unexpected pending Build tail"), "got: {err}");
+
+    // 7. Wrong folded WAL debit (4 instead of independently derived 5 for cut 31->32).
+    let err = check_oracle_at_cut(
+        &base_lin,
+        &base_bags,
+        cut,
+        None,
+        cut,
+        &images,
+        SOURCE,
+        1,
+        Some(8_028),
+        Some(8_028),
+        Some(5),
+        Some(4),
+        "neg_wal",
+    )
+    .unwrap_err();
+    assert!(err.contains("folded WAL debit mismatch"), "got: {err}");
+
+    // 8. Wrong ledger remaining balance.
+    let err = check_oracle_at_cut(
+        &base_lin,
+        &base_bags,
+        cut,
+        None,
+        cut,
+        &images,
+        SOURCE,
+        1,
+        Some(8_028),
+        Some(8_029),
+        Some(5),
+        Some(5),
+        "neg_ledger",
+    )
+    .unwrap_err();
+    assert!(err.contains("ledger remaining mismatch"), "got: {err}");
+
+    // 9. Wrong result bag (r4).
+    let bad_r4 = json!({"status": "active", "cut": cut, "rows": [("North", 99), ("South", 1)]});
+    let mut bad_bags = base_bags;
+    bad_bags[4] = ("r4", &bad_r4);
+    let err = check_oracle_at_cut(
+        &base_lin,
+        &bad_bags,
+        cut,
+        None,
+        cut,
+        &images,
+        SOURCE,
+        1,
+        Some(8_028),
+        Some(8_028),
+        Some(5),
+        Some(5),
+        "neg_bag",
+    )
+    .unwrap_err();
+    assert!(err.contains("base bag r4 rows mismatch"), "got: {err}");
 }
