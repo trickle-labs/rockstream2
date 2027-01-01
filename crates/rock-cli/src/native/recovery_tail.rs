@@ -1514,6 +1514,167 @@ pub(super) async fn verify_drain_with_work(
     Ok(())
 }
 
+/// Bounded owned raw non-owner image captured during the single restore scan (MS-153A.1 v8 §2).
+/// Never retains slices pinning SSTs. Enforces `MS147_MAX_CAPTURE_ROWS = 2,114`, uniqueness,
+/// and excludes `b"owner"`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct RawRestoreCapture {
+    rows: BTreeMap<Vec<u8>, Vec<u8>>,
+}
+
+impl RawRestoreCapture {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(super) fn record(&mut self, key: &[u8], value: &[u8]) -> Outcome<()> {
+        if key == b"owner" {
+            return Ok(());
+        }
+        if key.is_empty() || key.len() > 128 || value.len() > 96 * 1024 {
+            return Err("raw capture record size bound".into());
+        }
+        if self.rows.contains_key(key) {
+            return Err("duplicate key in raw restore capture".into());
+        }
+        if self.rows.len() >= MS147_MAX_CAPTURE_ROWS {
+            return Err("raw restore capture row limit".into());
+        }
+        self.rows.insert(key.to_vec(), value.to_vec());
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn rows(&self) -> &BTreeMap<Vec<u8>, Vec<u8>> {
+        &self.rows
+    }
+
+    pub(super) fn to_images(&self) -> Outcome<Images> {
+        Ok(self.rows.clone())
+    }
+}
+
+/// Specialized metered C4b verification after owner activation and idle wait,
+/// before startup GC, pending recovery, expiry, admission, or READY (MS-153A.1 v8 §2).
+#[allow(clippy::too_many_arguments)]
+pub(in crate::native) async fn verify_reconciled_activation(
+    store: &dyn ObjectStore,
+    path: &str,
+    manifest: &VersionedManifest,
+    expected_image: &RawRestoreCapture,
+    req: &super::db::C4bRequirement,
+    activated_epoch: u64,
+    expected_continuation: Continuation,
+    expected_ready_tail: u64,
+    current_ledger_remaining: usize,
+    mut work: Option<&mut Counters>,
+) -> Outcome<()> {
+    identity(path, manifest)?;
+    let expected_epoch = req
+        .writer_epoch
+        .checked_add(1)
+        .ok_or("C4b epoch overflow")?;
+    let expected_seq = req
+        .verified_storage_seq
+        .checked_add(1)
+        .ok_or("C4b sequence overflow")?;
+    let expected_replay_after = req
+        .verified_wal_highwater
+        .checked_add(2)
+        .ok_or("C4b replay watermark overflow")?;
+    let expected_next_wal = req
+        .verified_wal_highwater
+        .checked_add(3)
+        .ok_or("C4b next WAL ID overflow")?;
+    if activated_epoch != expected_epoch || manifest.writer_epoch() != expected_epoch {
+        return Err("C4b writer epoch mismatch".into());
+    }
+    if manifest.last_l0_seq() != expected_seq {
+        return Err("C4b selected sequence mismatch".into());
+    }
+    if manifest.replay_after_wal_id() != expected_replay_after {
+        return Err("C4b replay watermark mismatch".into());
+    }
+    if manifest.next_wal_sst_id() != expected_next_wal {
+        return Err("C4b next WAL SST ID mismatch".into());
+    }
+    if manifest.id() <= req.preopen_manifest_id {
+        return Err("C4b post-activation manifest did not advance".into());
+    }
+    // Require empty active WAL suffix by complete metered canonical WAL listing.
+    let wal_limit = inventory_limit(path).objects;
+    let mut wal_seen: usize = 0;
+    let wal_prefix = object_store::path::Path::from(format!("{path}/wal/"));
+    let mut wal_list = store.list(Some(&wal_prefix));
+    while let Some(meta) = wal_list.try_next().await? {
+        wal_seen = wal_seen
+            .checked_add(1)
+            .filter(|&n| n <= wal_limit)
+            .ok_or("C4b WAL suffix listing bound exceeded")?;
+        if let Some(counters) = work.as_deref_mut() {
+            counters.charge_read_work(1_024)?;
+        }
+        let name = meta
+            .location
+            .as_ref()
+            .strip_prefix(&format!("{path}/wal/"))
+            .ok_or("C4b invalid WAL path")?;
+        let id = name
+            .strip_suffix(".sst")
+            .ok_or("C4b malformed WAL filename")?
+            .parse::<u64>()?;
+        if id == 0 || name != format!("{id:020}.sst") {
+            return Err("C4b non-canonical WAL filename".into());
+        }
+        if id > expected_replay_after {
+            return Err("C4b unexpected active WAL suffix".into());
+        }
+    }
+    // Metered selected verification against the captured raw non-owner image.
+    let expected = expected_image.to_images()?;
+    let mut remaining = VERIFY_BYTES;
+    let Selected {
+        epoch,
+        continuation,
+        ready_tail,
+        batch,
+        versions_left,
+        ..
+    } = selected(
+        store,
+        path,
+        manifest,
+        &mut remaining,
+        inventory_limit(path).objects,
+        Some(&expected),
+        &mut work,
+    )
+    .await?;
+    if epoch.0 != expected_epoch
+        || continuation != expected_continuation
+        || ready_tail != expected_ready_tail
+        || !matches!(
+            classify(path, &batch)?,
+            Body::Owner(_, found_cont, found_tail)
+                if found_cont == expected_continuation && found_tail == expected_ready_tail
+        )
+    {
+        return Err("C4b activated owner boundary mismatch".into());
+    }
+    if versions_left < req.preopen_versions_left {
+        return Err("C4b selected capacity regressed".into());
+    }
+    if current_ledger_remaining != req.preopen_versions_left {
+        return Err("C4b ledger changed during reconciliation".into());
+    }
+    Ok(())
+}
+
 // Evidence only. Above 66, only maintenance may consume the verified suffix.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Verified {
@@ -1550,7 +1711,6 @@ impl ProfileVersionLedger {
         Ok(Self { remaining })
     }
 
-    #[cfg(any(test, all(debug_assertions, feature = "test-publication-gate")))]
     pub(in crate::native) fn remaining(&self) -> usize {
         self.remaining
     }

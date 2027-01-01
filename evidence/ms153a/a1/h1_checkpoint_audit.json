@@ -1,0 +1,77 @@
+{
+  "lineage": [
+    {
+      "checkpoints": [],
+      "l0_count": 4,
+      "manifest_rev": 7,
+      "runs": 0
+    },
+    {
+      "checkpoints": [
+        {
+          "has_expire_time": true,
+          "id": "c3c9c930-c9b9-47b0-9088-5dc215b743d9",
+          "manifest_id": 8,
+          "name": null
+        }
+      ],
+      "l0_count": 4,
+      "manifest_rev": 8,
+      "runs": 0
+    },
+    {
+      "checkpoints": [
+        {
+          "has_expire_time": true,
+          "id": "c3c9c930-c9b9-47b0-9088-5dc215b743d9",
+          "manifest_id": 8,
+          "name": null
+        }
+      ],
+      "l0_count": 0,
+      "manifest_rev": 9,
+      "runs": 1
+    },
+    {
+      "checkpoints": [
+        {
+          "has_expire_time": true,
+          "id": "c3c9c930-c9b9-47b0-9088-5dc215b743d9",
+          "manifest_id": 8,
+          "name": null
+        },
+        {
+          "has_expire_time": true,
+          "id": "bc88bb6e-67fb-40b2-8fe6-cf930a5056b5",
+          "manifest_id": 10,
+          "name": "ms153a0-h1-writer"
+        }
+      ],
+      "l0_count": 0,
+      "manifest_rev": 10,
+      "runs": 1
+    }
+  ],
+  "m1_protective": [
+    {
+      "has_expire_time": true,
+      "id": "c3c9c930-c9b9-47b0-9088-5dc215b743d9",
+      "manifest_id": 8
+    }
+  ],
+  "m1_rev": 8,
+  "m3_protective": [
+    {
+      "has_expire_time": true,
+      "id": "c3c9c930-c9b9-47b0-9088-5dc215b743d9",
+      "manifest_id": 8
+    }
+  ],
+  "m3_rev": 10,
+  "m3_run_count": 1,
+  "m_rev": 7,
+  "status": "pass",
+  "writer_checkpoint_uuid": "bc88bb6e-67fb-40b2-8fe6-cf930a5056b5",
+  "writer_has_expire_time": true,
+  "writer_m3_manifest_id": 10
+}

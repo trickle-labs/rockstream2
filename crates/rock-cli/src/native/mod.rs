@@ -703,7 +703,7 @@ async fn start(
         ),
     )
     .await?;
-    let (mut state, mut source, seed) = if fresh {
+    let (mut state, mut source, seed, c4b_capture) = if fresh {
         let (source, tx, id) = if direct {
             (
                 None,
@@ -744,8 +744,11 @@ async fn start(
             state.init_direct(bucket)?;
         }
         let batch = state.apply(&mut engine, &tx)?;
-        (state, source, batch)
+        (state, source, batch, None)
     } else {
+        let mut c4b_capture = authority
+            .c4b_requirement()
+            .map(|_| recovery_tail::RawRestoreCapture::new());
         let state = if let Some(mode) = overlap {
             if let Some(request) = replacement.as_ref() {
                 bounded(
@@ -762,7 +765,13 @@ async fn start(
             } else {
                 bounded(
                     "State::restore",
-                    State::restore_overlap_ms146(&authority.db, &mut engine, mode, format),
+                    State::restore_overlap_ms146_with_capture(
+                        &authority.db,
+                        &mut engine,
+                        Some(mode),
+                        format,
+                        c4b_capture.as_mut(),
+                    ),
                 )
                 .await?
             }
@@ -792,7 +801,7 @@ async fn start(
         {
             return Err("source format mismatch".into());
         }
-        (state, None, slatedb::WriteBatch::new())
+        (state, None, slatedb::WriteBatch::new(), c4b_capture)
     };
     state.check_delivery_time()?;
     // Advance the native replay watermark even on idle replacement. The
@@ -830,7 +839,16 @@ async fn start(
     }
     // Replay and activation are complete. Only an actual post-GC LIST
     // can release old debt before renewing the pending reservation.
-    bounded("startup collection", authority.startup_collect()).await?;
+    if let Some(capture) = c4b_capture {
+        bounded(
+            "C4b verification and startup collection",
+            authority.verify_c4b_and_startup_collect(&capture, &mut engine.counters),
+        )
+        .await?;
+        drop(capture);
+    } else {
+        bounded("startup collection", authority.startup_collect()).await?;
+    }
     online::recover(&authority, &mut state).await?;
     if let Some(request) = replacement
         && !state.selected(&request)?

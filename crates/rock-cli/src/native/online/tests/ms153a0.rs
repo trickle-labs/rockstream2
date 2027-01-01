@@ -7,15 +7,15 @@
 use super::*;
 
 #[path = "ms153a0/checker.rs"]
-mod checker;
+pub(super) mod checker;
 #[path = "ms153a0/controls.rs"]
 mod controls;
 #[path = "ms153a0/histories.rs"]
-mod histories;
+pub(super) mod histories;
 #[path = "ms153a0/oracle.rs"]
 mod oracle;
 #[path = "ms153a0/recorder.rs"]
-mod recorder;
+pub(super) mod recorder;
 
 fn trace_dir() -> Outcome<std::path::PathBuf> {
     let dir = std::env::var_os("MS153A0_TRACE_DIR")

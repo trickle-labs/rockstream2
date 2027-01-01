@@ -1,0 +1,169 @@
+{
+  "c2a_detached_checkpoint": {
+    "after_rev": 6,
+    "before_rev": 5,
+    "checkpoint_id": "7f834e75-335c-4068-ae26-01e0d12a02b5",
+    "manifest_id": 6,
+    "status": "pass"
+  },
+  "c5b_real_store": {
+    "idle_manifest_id": 5,
+    "l0_count": 1,
+    "status": "pass"
+  },
+  "h1_checkpoint_audit": {
+    "lineage": [
+      {
+        "checkpoints": [],
+        "l0_count": 4,
+        "manifest_rev": 7,
+        "runs": 0
+      },
+      {
+        "checkpoints": [
+          {
+            "has_expire_time": true,
+            "id": "c3c9c930-c9b9-47b0-9088-5dc215b743d9",
+            "manifest_id": 8,
+            "name": null
+          }
+        ],
+        "l0_count": 4,
+        "manifest_rev": 8,
+        "runs": 0
+      },
+      {
+        "checkpoints": [
+          {
+            "has_expire_time": true,
+            "id": "c3c9c930-c9b9-47b0-9088-5dc215b743d9",
+            "manifest_id": 8,
+            "name": null
+          }
+        ],
+        "l0_count": 0,
+        "manifest_rev": 9,
+        "runs": 1
+      },
+      {
+        "checkpoints": [
+          {
+            "has_expire_time": true,
+            "id": "c3c9c930-c9b9-47b0-9088-5dc215b743d9",
+            "manifest_id": 8,
+            "name": null
+          },
+          {
+            "has_expire_time": true,
+            "id": "bc88bb6e-67fb-40b2-8fe6-cf930a5056b5",
+            "manifest_id": 10,
+            "name": "ms153a0-h1-writer"
+          }
+        ],
+        "l0_count": 0,
+        "manifest_rev": 10,
+        "runs": 1
+      }
+    ],
+    "m1_protective": [
+      {
+        "has_expire_time": true,
+        "id": "c3c9c930-c9b9-47b0-9088-5dc215b743d9",
+        "manifest_id": 8
+      }
+    ],
+    "m1_rev": 8,
+    "m3_protective": [
+      {
+        "has_expire_time": true,
+        "id": "c3c9c930-c9b9-47b0-9088-5dc215b743d9",
+        "manifest_id": 8
+      }
+    ],
+    "m3_rev": 10,
+    "m3_run_count": 1,
+    "m_rev": 7,
+    "status": "pass",
+    "writer_checkpoint_uuid": "bc88bb6e-67fb-40b2-8fe6-cf930a5056b5",
+    "writer_has_expire_time": true,
+    "writer_m3_manifest_id": 10
+  },
+  "h2a_recapture": {
+    "archive_events": 345,
+    "epoch": 1,
+    "group_handles": [
+      [
+        "01MB91SBSWF5WGH2T6AWYHRBH8"
+      ],
+      [
+        "01MB91SCCTS1J9QJ6KPXXKZQJH"
+      ],
+      [
+        "01MB91SCW599NYV9KQ3CFN4M6E"
+      ]
+    ],
+    "group_job_ids": [
+      "01MB91SBM4MH3CAQEGFSY4Z92G",
+      "01MB91SC3XF20HC0Y8CW6AJH4N",
+      "01MB91SCVM8DM2FWWACQCTSWAD"
+    ],
+    "group_markers": [
+      "01MB91SBC9DCY56D49NQGSRFTS",
+      "01MB91SBWNF1K2BP6CWGDY23P9",
+      "01MB91SCMCQSAWQAMRQ8P7YT3M"
+    ],
+    "group_values": [
+      4,
+      8,
+      12
+    ],
+    "history": "h2a",
+    "j2_id": "01MB91SC3XF20HC0Y8CW6AJH4N",
+    "j2_source_path": "ms147-v1/ms153a0-h2/compactions/00000000000000000012.compactions",
+    "measured_end_ordinal": 317,
+    "peak_trace_bytes": 132939,
+    "status": "pass"
+  },
+  "h2b_recapture": {
+    "fork_ordinal": 318,
+    "history": "h2b",
+    "injected_jobs_rev": 19,
+    "j2_id": "01MB91SC3XF20HC0Y8CW6AJH4N",
+    "j2_persisted_failed": true,
+    "measured_end_ordinal": 339,
+    "sealed_ordinal": 345,
+    "status": "pass"
+  },
+  "l1_l3_accounting": {
+    "l1": {
+      "e0": 39,
+      "r": 8149,
+      "r0": 8153,
+      "sum_b": 4
+    },
+    "l2": {
+      "e0": 39,
+      "r": 8149,
+      "r0": 8153,
+      "sum_b": 4
+    },
+    "l3": {
+      "e0": 43,
+      "r": 8149,
+      "r0": 8149,
+      "sum_b": 0
+    },
+    "status": "pass"
+  },
+  "r8_r12_controls": {
+    "r10": "Object at location ms147-v1/c4b-test/compacted/01MB91SD5C04B4WCN46SKN5XWG.sst not found: No data in memory found. Location: ms147-v1/c4b-test/compacted/01MB91SD5C04B4WCN46SKN5XWG.sst",
+    "r11": "C4b unexpected active WAL suffix",
+    "r12": "replacement work limit",
+    "r8a": "C4b writer epoch mismatch",
+    "r8b": "C4b selected sequence mismatch",
+    "r8c": "C4b replay watermark mismatch",
+    "r8d": "C4b replay watermark mismatch",
+    "status": "pass"
+  },
+  "schema_version": 1
+}

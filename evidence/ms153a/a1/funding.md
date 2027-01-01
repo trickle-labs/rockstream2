@@ -1,0 +1,61 @@
+# MS-153A.1 v8 — Recovery Route Funding & Historical Sensitivities (`funding.md`)
+
+Reused baseline: [`evidence/ms148/funding.md`](../../ms148/funding.md) · Code: `crates/rock-cli/src/native/counters.rs`, `recovery_budget.rs`, `recovery_dispatch.rs`.
+
+## Logical Work Budget (2,000,000,000 Total)
+
+- Total budget: `2,000,000,000`
+- Unavailable reserve: `210,773,846`
+- Spendable construction budget: **`1,789,226,154`**
+- Fixed startup subtotal `F`: **`339,269,010`** (lifecycle `286,531,584` + activation maps `26,438,016` + head allowances `688,128` + cleanup `22,610,918` + delivery `3,000,000` + init `364`). Leaves `1,449,957,144` after `F`.
+- Restore reserve: `27,864,636 + 2 × 198,861,728 =` **`425,588,092`**
+- Stock inventory capture: `2,560 × 1,024 =` **`2,621,440`**
+- Heartbeat recheck including capture: `64 Mi =` **`67,108,864`** (recheck alone `64,487,424`)
+- Wider `P` (33B key + 1,024B value): `563,523,425` (stock) / `563,527,317` (drain)
+- Canonical `P`: `529,164,605` (stock) / `529,168,497` (drain)
+- General selected `Q`: **`248,265,744`** (canonical `216,214,779`)
+- Conditional idle `Q` (3 L0s + 1 run, `h = 4`, `o = 7`): `19,956,872 + 151,507,660 + 50,855 + 1,454,080 + 50,331,648 =` **`223,301,115`** (retained for analysis; general `Q` remains enforced in production).
+
+## Typed Continuation Routes (`Ms147Route`)
+
+Proposed additional C4b comparison allowances (from `evidence/ms148/funding.md:234-257`):
+- Raw capture (`recovery_tail::capture`): `21,436,140`
+- Lookup & equality (`Versions::observe` + `compare`): `33,324,032`
+- Snapshot metadata (`selected`): `45,010,808`
+- **Subtotal:** `99,770,980`
+- With general `Q = 248,265,744`: `348,036,724`
+
+| Route | Required Remaining Before Mutation | Construction Total | Margin vs `1,789,226,154` |
+| --- | ---: | ---: | ---: |
+| `Stock` | `425,588,092` | `1,331,001,967` | **`+458,224,187`** |
+| `Stock` + heartbeat recheck | `425,588,092` | `1,395,489,391` | **`+393,736,763`** |
+| `Drain` (selected `Q`) | `673,853,836` | `1,576,650,163` | **`+212,575,991`** |
+| `Stock` + unrestricted 2nd `P` (rejected) | — | `1,894,525,392` | **`-105,299,238`** |
+| `ReconcileSelected` (general `Q` only) | `673,853,836` | `1,579,267,711` | **`+209,958,443`** |
+| **`ReconcileSelected` (general `Q` + comparison allowances)** | **`773,624,816`** | **`1,679,038,691`** | **`+110,187,463`** |
+
+**Calculation (historical wider sensitivities):**
+- Additional historical sensitivities (`lifecycle depth 82,862,080 + live seed 1,454,080 + cleanup owner 180 + live head 4,989,538 = 89,305,878`, plus `45,010,808` snapshot metadata on `P`):
+  - Wider `P` + general `Q`: margin = **`-24,129,223`**
+  - Wider `P` + conditional idle `Q`: margin = **`+835,406`**
+  - Canonical `P = 529,164,605` (saving `34,358,820`) + general `Q`: margin = **`+10,229,597`**
+- New `classify_inherited` classifier uses bounded fixed-width projections on the already-fetched manifest, jobs, and inventory (negligible relative to the `110,187,463` margin; explicitly priced in `ms153a1_funding`).
+
+## Physical Control & Recovery Grants (Unchanged)
+
+| Pool | PUT Attempts | Bytes |
+| --- | ---: | ---: |
+| Recovery total | `64` | `8 MiB` |
+| Stock work | `54` | `6 MiB` |
+| Startup GC | `4` | `1 MiB` |
+| Fence + owner | `2` | `0.5 MiB` |
+| Exclusive drain work | `12` | `3.5 MiB` |
+| Cleanup (2 independent grants) | `4` each | `0.5 MiB` each |
+| Single request / response cap | — | `2 MiB` each |
+
+## Historical MS-148 Arithmetic Reconciliation
+
+- Ordinary (`32` / `256` / `1,024` images): `1,976` / `1,921` / `1,732` accepted changes; `R = 127` / `125` / `125`.
+- Lifecycle `1,024`: `8,192 - (1,031 + 2,050 + 2,734 + 673 + 12) = 1,692` (`< 2,829` required for second Build).
+- Lifecycle `256`: `8,192 - (263 + 514 + 2,734 + 673 + 12) = 3,996`; physical `136 + 441 + 8 × 120 = 1,537` (`>= 1,536`, refused by strict `< 1,536`).
+- Scope note: Arithmetic reconciliation only; raw MS-148 live trace replay is unavailable in this workspace and marked unknown (no new live campaign executed).

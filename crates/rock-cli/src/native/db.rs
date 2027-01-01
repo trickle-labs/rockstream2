@@ -36,7 +36,7 @@ pub(super) enum BatchKind {
     Drop,
 }
 
-mod inherited;
+pub(super) mod inherited;
 
 const ONLINE_L0: usize = 4;
 const CHECKPOINT_LIFETIME: Duration = Duration::from_secs(2);
@@ -48,6 +48,7 @@ struct Inventory {
     last_wal: u64,
     wal: usize,
     compactions: u64,
+    compacted_ids: inherited::CompactedIds,
 }
 
 async fn inventory(store: &dyn ObjectStore, path: &str) -> Outcome<Inventory> {
@@ -109,7 +110,13 @@ async fn inventory_with_snapshot(
                             && id
                                 .bytes()
                                 .all(|v| v.is_ascii_uppercase() || v.is_ascii_digit())
-                    }) => {}
+                    }) =>
+                {
+                    let sst_id = inherited::parse_ulid_key(
+                        file.strip_suffix(".sst").ok_or("wrong storage key")?,
+                    )?;
+                    total.compacted_ids.record_compacted(sst_id)?;
+                }
                 _ => return Err("unexpected storage object".into()),
             }
         }
@@ -332,6 +339,18 @@ fn precharge_initial_engine(
     Ok(())
 }
 
+/// Transient pre-open C4b binding carried only on nonfresh MS-147 stock open
+/// classified `OutputAlreadySelected` (MS-153A.1 v8 §2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct C4bRequirement {
+    pub(super) job_id: inherited::UlidKey,
+    pub(super) preopen_manifest_id: u64,
+    pub(super) writer_epoch: u64,
+    pub(super) verified_storage_seq: u64,
+    pub(super) verified_wal_highwater: u64,
+    pub(super) preopen_versions_left: usize,
+}
+
 pub(super) struct Authority {
     pub db: Db,
     pub(super) epoch: u64,
@@ -339,6 +358,7 @@ pub(super) struct Authority {
     path: String,
     format: super::NativeFormat,
     budget: Option<Budget>,
+    c4b: Option<C4bRequirement>,
     #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
     startup_versions: Option<(u64, usize)>,
     #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
@@ -368,6 +388,7 @@ struct Prepared {
     expected: u64,
     through: u64,
     continuation: recovery_tail::Continuation,
+    c4b: Option<C4bRequirement>,
     maintenance: Option<(slatedb::VersionedManifest, recovery_tail::Verified)>,
 }
 
@@ -457,6 +478,7 @@ async fn prepare(
     let mut checkpoint_prune_id_needed = false;
     let mut versions_left =
         (format == super::NativeFormat::Ms147).then_some(recovery_tail::ONLINE_VERSIONS);
+    let mut c4b: Option<C4bRequirement> = None;
     let remaining = u64::MAX;
     let mut id_highwater = IdHighwater::new(0, 0, 0, 0, 0, 0, 0);
     #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
@@ -513,10 +535,33 @@ async fn prepare(
             // A valid but different SQL definition must not spend a writer fence.
             verified.check_definition(query)?;
             if format == super::NativeFormat::Ms147 {
+                let disposition =
+                    inherited::classify_inherited(&manifest, &jobs, &total.compacted_ids)?;
+                let route = if drain {
+                    super::counters::Ms147Route::Drain
+                } else if let inherited::InheritedDisposition::OutputAlreadySelected { job_id } =
+                    disposition
+                {
+                    let wal_highwater = manifest
+                        .replay_after_wal_id()
+                        .checked_add(u64::try_from(verified.files)?)
+                        .ok_or("WAL highwater overflow")?;
+                    c4b = Some(C4bRequirement {
+                        job_id,
+                        preopen_manifest_id: manifest.id(),
+                        writer_epoch: manifest.writer_epoch(),
+                        verified_storage_seq: verified.seq,
+                        verified_wal_highwater: wal_highwater,
+                        preopen_versions_left: verified_versions_left,
+                    });
+                    super::counters::Ms147Route::ReconcileSelected
+                } else {
+                    super::counters::Ms147Route::Stock
+                };
                 // Before either offline collection fallback or the epoch claim.
                 evaluation
                     .ok_or("missing recovery meter")?
-                    .check_ms147_continuation(drain)?;
+                    .check_ms147_route(route)?;
                 versions_left = Some(verified_versions_left);
                 #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
                 {
@@ -864,6 +909,7 @@ async fn prepare(
         expected,
         through: last_wal,
         continuation,
+        c4b,
         maintenance,
     })
 }
@@ -1114,6 +1160,16 @@ fn has_pending_checkpoint_prune(manifest: &slatedb::VersionedManifest) -> bool {
 }
 
 impl Authority {
+    pub(super) fn c4b_requirement(&self) -> Option<&C4bRequirement> {
+        self.c4b.as_ref()
+    }
+
+    pub(super) fn ledger_remaining(&self) -> Option<usize> {
+        self.version_ledger
+            .as_ref()
+            .and_then(|l| l.lock().ok().map(|g| g.remaining()))
+    }
+
     pub(super) fn ms110(&self) -> bool {
         self.budget.is_some()
     }
@@ -1143,6 +1199,7 @@ impl Authority {
             expected,
             through,
             continuation,
+            c4b,
             ..
         } = prepare(launch, fresh, overlap, false, evaluation).await?;
         let version_ledger = versions_left
@@ -1170,6 +1227,7 @@ impl Authority {
             path,
             format,
             budget,
+            c4b,
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
             startup_versions: versions_left.map(|n| (startup_manifest, n)),
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
@@ -1509,6 +1567,57 @@ impl Authority {
         if super::online_prefix(&self.path) {
             wait_for_online_gc(&self.path, self.store.clone()).await?;
         }
+        self.collect_idle().await
+    }
+
+    /// Specialized C4b startup path (MS-153A.1 v8 §2): wait for idle, observe
+    /// fresh jobs-first then manifest, run `verify_reconciled_activation` on the
+    /// same command meter, and only then run startup GC.
+    pub(super) async fn verify_c4b_and_startup_collect(
+        &self,
+        expected_image: &recovery_tail::RawRestoreCapture,
+        counters: &mut super::counters::Counters,
+    ) -> Outcome<()> {
+        let req = self.c4b_requirement().ok_or("missing C4b requirement")?;
+        wait_for_online_gc(&self.path, self.store.clone()).await?;
+        let admin = Admin::builder(self.path.clone(), self.store.clone()).build();
+        // Stock ordering: read jobs FIRST, then manifest.
+        let jobs = admin
+            .read_compactions(None)
+            .await?
+            .ok_or("missing C4b post-activation jobs")?;
+        let manifest = admin
+            .read_manifest(None)
+            .await?
+            .ok_or("missing C4b post-activation manifest")?;
+        if jobs.compactor_epoch() > manifest.compactor_epoch()
+            || manifest.l0().len() >= ONLINE_L0
+            || jobs.recent_compactions().any(|job| job.active())
+        {
+            return Err("C4b post-activation metadata not settled".into());
+        }
+        let ready_tail = self
+            .budget
+            .as_ref()
+            .map(Budget::ready_tail)
+            .transpose()?
+            .unwrap_or(0);
+        let ledger_remaining = self
+            .ledger_remaining()
+            .ok_or("missing C4b version ledger")?;
+        recovery_tail::verify_reconciled_activation(
+            self.store.as_ref(),
+            &self.path,
+            &manifest,
+            expected_image,
+            req,
+            self.epoch,
+            self.continuation,
+            ready_tail,
+            ledger_remaining,
+            Some(counters),
+        )
+        .await?;
         self.collect_idle().await
     }
 
@@ -1885,6 +1994,7 @@ impl Authority {
             path: path.into(),
             format,
             budget: Some(budget),
+            c4b: None,
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
             startup_versions: None,
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]

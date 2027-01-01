@@ -4,14 +4,553 @@ use super::{ONLINE_L0, ObjectStore, Outcome, writer_settings};
 use crate::native::{NativeFormat, counters::Counters, recovery_budget::MS147_STOP, subscription};
 use futures_util::TryStreamExt;
 use object_store::ObjectMeta;
+use slatedb::VersionedCompactions;
 use slatedb::compactor::CompactionStatus;
 use slatedb_common::clock::{DefaultSystemClock, SystemClock};
-use std::{sync::Arc, time::Duration};
+use std::{
+    fmt,
+    io::{self, Write},
+    ops::Bound,
+    sync::Arc,
+    time::Duration,
+};
 
 const MAX_OBJECTS: usize = MS147_STOP.objects;
+const MAX_CONTEXT_JSON_BYTES: usize = 64 << 10;
 pub(super) const CAPTURE_WORK: usize = MAX_OBJECTS * 1024;
 const RECHECK_WORK: usize = (64 << 20) - CAPTURE_WORK;
 const IDENTITY_BYTES: usize = 4 << 20;
+
+/// Fixed-width canonical 26-byte ULID representation (zero extra dependency).
+pub(super) type UlidKey = [u8; 26];
+
+pub(in crate::native) fn parse_ulid_key(s: &str) -> Outcome<UlidKey> {
+    let bytes = s.as_bytes();
+    if bytes.len() != 26
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    {
+        return Err("invalid ULID format".into());
+    }
+    let mut key = [0u8; 26];
+    key.copy_from_slice(bytes);
+    Ok(key)
+}
+
+fn ulid_key_from_display(val: impl fmt::Display) -> UlidKey {
+    let s = val.to_string();
+    let mut key = [0u8; 26];
+    let bytes = s.as_bytes();
+    assert_eq!(bytes.len(), 26, "canonical ULID must be 26 bytes");
+    key.copy_from_slice(bytes);
+    key
+}
+
+/// Bounded projection of compacted SST ULIDs gathered during the single LIST traversal.
+#[derive(Clone, Debug, Default)]
+pub(in crate::native) struct CompactedIds {
+    ids: Vec<UlidKey>,
+}
+
+impl CompactedIds {
+    #[cfg(test)]
+    pub(in crate::native) fn new() -> Self {
+        Self {
+            ids: Vec::with_capacity(MAX_OBJECTS),
+        }
+    }
+
+    pub(in crate::native) fn record_compacted(&mut self, id: UlidKey) -> Outcome<()> {
+        if self.ids.len() >= MAX_OBJECTS {
+            return Err("compacted inventory capacity".into());
+        }
+        match self.ids.binary_search(&id) {
+            Ok(_) => Err("duplicate compacted sst object".into()),
+            Err(i) => {
+                self.ids.insert(i, id);
+                Ok(())
+            }
+        }
+    }
+
+    pub(in crate::native) fn contains(&self, id: UlidKey) -> bool {
+        self.ids.binary_search(&id).is_ok()
+    }
+}
+
+/// Pure pre-mutation disposition for nonfresh MS-147 inherited compactions (MS-153A.1 v8 §2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::native) enum InheritedDisposition {
+    Idle,
+    SourcesPresent,
+    OutputAlreadySelected { job_id: UlidKey },
+}
+
+/// Exact first failed predicate returned by [`classify_inherited`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::native) struct InheritedRefusal {
+    pub(super) predicate: &'static str,
+    pub(super) detail: String,
+}
+
+impl InheritedRefusal {
+    fn new(predicate: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            predicate,
+            detail: detail.into(),
+        }
+    }
+}
+
+impl fmt::Display for InheritedRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "inherited refusal ({}): {}", self.predicate, self.detail)
+    }
+}
+
+impl std::error::Error for InheritedRefusal {}
+
+struct BoundedWriter {
+    buf: Vec<u8>,
+    limit: usize,
+}
+
+impl BoundedWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            limit,
+        }
+    }
+}
+
+impl Write for BoundedWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let next = self
+            .buf
+            .len()
+            .checked_add(data.len())
+            .filter(|&n| n <= self.limit)
+            .ok_or_else(|| io::Error::other("bounded context projection exceeded"))?;
+        self.buf.reserve(next - self.buf.len());
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn decode_bound(v: &serde_json::Value) -> Result<Bound<Vec<u8>>, InheritedRefusal> {
+    if v.as_str() == Some("Unbounded") {
+        return Ok(Bound::Unbounded);
+    }
+    let obj = v.as_object().ok_or_else(|| {
+        InheritedRefusal::new("invalid_subcompaction_context", "malformed range bound")
+    })?;
+    let (kind, raw) = if let Some(b) = obj.get("Included") {
+        ("Included", b)
+    } else if let Some(b) = obj.get("Excluded") {
+        ("Excluded", b)
+    } else {
+        return Err(InheritedRefusal::new(
+            "invalid_subcompaction_context",
+            "unknown range bound variant",
+        ));
+    };
+    let arr = raw.as_array().ok_or_else(|| {
+        InheritedRefusal::new("invalid_subcompaction_context", "bound bytes not array")
+    })?;
+    let mut bytes = Vec::with_capacity(arr.len());
+    for item in arr {
+        let n = item
+            .as_u64()
+            .and_then(|x| u8::try_from(x).ok())
+            .ok_or_else(|| {
+                InheritedRefusal::new("invalid_subcompaction_context", "invalid byte in bound")
+            })?;
+        bytes.push(n);
+    }
+    Ok(if kind == "Included" {
+        Bound::Included(bytes)
+    } else {
+        Bound::Excluded(bytes)
+    })
+}
+
+/// Validate subcompaction range coverage without gaps or overlaps using a bounded
+/// `serde::Serialize` projection (no debug parsing, no unbounded JSON, no private APIs).
+fn validate_subcompaction_context(
+    job: &slatedb::compactor::Compaction,
+) -> Result<(), InheritedRefusal> {
+    let Some(ctx) = job.ctx() else {
+        return Ok(());
+    };
+    let mut writer = BoundedWriter::new(MAX_CONTEXT_JSON_BYTES);
+    serde_json::to_writer(&mut writer, ctx).map_err(|e| {
+        InheritedRefusal::new(
+            "invalid_subcompaction_context",
+            format!("context projection failed: {e}"),
+        )
+    })?;
+    let val: serde_json::Value = serde_json::from_slice(&writer.buf).map_err(|e| {
+        InheritedRefusal::new(
+            "invalid_subcompaction_context",
+            format!("context JSON parse failed: {e}"),
+        )
+    })?;
+    let subs = val
+        .get("subcompactions")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| {
+            InheritedRefusal::new(
+                "invalid_subcompaction_context",
+                "missing subcompactions array",
+            )
+        })?;
+    if subs.is_empty() {
+        return Ok(());
+    }
+    let mut expected_start = Bound::Unbounded;
+    for (idx, sub) in subs.iter().enumerate() {
+        let range = sub.get("range").ok_or_else(|| {
+            InheritedRefusal::new(
+                "invalid_subcompaction_context",
+                "missing subcompaction range",
+            )
+        })?;
+        let start = decode_bound(range.get("start").ok_or_else(|| {
+            InheritedRefusal::new("invalid_subcompaction_context", "missing range start")
+        })?)?;
+        let end = decode_bound(range.get("end").ok_or_else(|| {
+            InheritedRefusal::new("invalid_subcompaction_context", "missing range end")
+        })?)?;
+        let status = sub.get("status").and_then(|v| v.as_str()).ok_or_else(|| {
+            InheritedRefusal::new(
+                "invalid_subcompaction_context",
+                "missing subcompaction status",
+            )
+        })?;
+        if status != "InProgress" && status != "Completed" {
+            return Err(InheritedRefusal::new(
+                "invalid_subcompaction_context",
+                format!("unknown subcompaction status {status}"),
+            ));
+        }
+        // Check contiguous coverage without gaps or overlap.
+        let contiguous = match (idx, &expected_start, &start) {
+            (0, Bound::Unbounded, Bound::Unbounded) => true,
+            (_, Bound::Excluded(prev), Bound::Included(curr))
+            | (_, Bound::Included(prev), Bound::Excluded(curr)) => prev == curr,
+            _ => false,
+        };
+        if !contiguous {
+            return Err(InheritedRefusal::new(
+                "invalid_subcompaction_context",
+                format!("range gap or overlap at subcompaction {idx}"),
+            ));
+        }
+        // Non-empty range ordering check.
+        let invalid_range = match (&start, &end) {
+            (Bound::Included(s), Bound::Included(e)) => s > e,
+            (Bound::Included(s), Bound::Excluded(e))
+            | (Bound::Excluded(s), Bound::Included(e))
+            | (Bound::Excluded(s), Bound::Excluded(e)) => s >= e,
+            _ => false,
+        };
+        if invalid_range {
+            return Err(InheritedRefusal::new(
+                "invalid_subcompaction_context",
+                format!("inverted or empty range at subcompaction {idx}"),
+            ));
+        }
+        expected_start = end;
+    }
+    if expected_start != Bound::Unbounded {
+        return Err(InheritedRefusal::new(
+            "invalid_subcompaction_context",
+            "subcompactions do not cover upper unbounded range",
+        ));
+    }
+    Ok(())
+}
+
+/// Pure, bounded pre-mutation classifier for inherited MS-147 compactions (MS-153A.1 v8 §2).
+/// Never performs I/O or mutates state. Checks multiplicity before any set conversion.
+pub(in crate::native) fn classify_inherited(
+    manifest: &slatedb::VersionedManifest,
+    jobs: &VersionedCompactions,
+    compacted_ids: &CompactedIds,
+) -> Result<InheritedDisposition, InheritedRefusal> {
+    if !manifest.initialized() {
+        return Err(InheritedRefusal::new(
+            "manifest_not_initialized",
+            "manifest is not initialized",
+        ));
+    }
+    if !manifest.external_dbs().is_empty() {
+        return Err(InheritedRefusal::new(
+            "external_dbs_present",
+            "manifest references external DBs",
+        ));
+    }
+    if jobs.compactor_epoch() > manifest.compactor_epoch() {
+        return Err(InheritedRefusal::new(
+            "invalid_compactor_epoch",
+            format!(
+                "jobs epoch {} > manifest epoch {}",
+                jobs.compactor_epoch(),
+                manifest.compactor_epoch()
+            ),
+        ));
+    }
+    if manifest.compacted().len() > 1 || manifest.compacted().iter().any(|r| r.id != 0) {
+        return Err(InheritedRefusal::new(
+            "invalid_compacted_runs",
+            "manifest must contain at most one sorted run numbered 0",
+        ));
+    }
+
+    // Validate whole unique view IDs and unique physical SST IDs across L0 and run 0.
+    let mut seen_views: Vec<UlidKey> = Vec::with_capacity(manifest.l0().len() + 8);
+    let mut seen_ssts: Vec<UlidKey> = Vec::with_capacity(manifest.l0().len() + 8);
+    for view in manifest.all_sst_views() {
+        if view.visible_range().is_some() {
+            return Err(InheritedRefusal::new(
+                "projected_view",
+                format!("view {} has visible_range projection", view.id),
+            ));
+        }
+        let vid = ulid_key_from_display(view.id);
+        match seen_views.binary_search(&vid) {
+            Ok(_) => {
+                return Err(InheritedRefusal::new(
+                    "duplicate_view_id",
+                    format!("duplicate view ID {}", view.id),
+                ));
+            }
+            Err(i) => seen_views.insert(i, vid),
+        }
+        let phys = ulid_key_from_display(view.sst.id.value());
+        match seen_ssts.binary_search(&phys) {
+            Ok(_) => {
+                return Err(InheritedRefusal::new(
+                    "duplicate_physical_sst_id",
+                    format!("duplicate physical SST ID {}", view.sst.id.value()),
+                ));
+            }
+            Err(i) => seen_ssts.insert(i, phys),
+        }
+    }
+
+    let mut active = jobs.recent_compactions().filter(|job| job.active());
+    let Some(job) = active.next() else {
+        return Ok(InheritedDisposition::Idle);
+    };
+    if active.next().is_some() {
+        return Err(InheritedRefusal::new(
+            "multiple_active_jobs",
+            "more than one active compaction job present",
+        ));
+    }
+
+    let spec = job.spec();
+    let sources = spec.sources();
+    if !spec.segment().is_empty() || spec.destination() != Some(0) || sources.len() > 8 {
+        return Err(InheritedRefusal::new(
+            "invalid_job_spec",
+            "must have empty segment, destination 0, and <= 8 sources",
+        ));
+    }
+    let mut l0_sources: Vec<UlidKey> = Vec::with_capacity(sources.len());
+    let mut has_run_zero = false;
+    for (idx, src) in sources.iter().enumerate() {
+        match src {
+            slatedb::compactor::SourceId::SstView(vid) if !has_run_zero => {
+                let key = ulid_key_from_display(vid);
+                if l0_sources.contains(&key) {
+                    return Err(InheritedRefusal::new(
+                        "invalid_job_spec",
+                        format!("duplicate source view ID {vid}"),
+                    ));
+                }
+                l0_sources.push(key);
+            }
+            slatedb::compactor::SourceId::SortedRun(0)
+                if !has_run_zero && idx == sources.len() - 1 =>
+            {
+                has_run_zero = true;
+            }
+            _ => {
+                return Err(InheritedRefusal::new(
+                    "invalid_job_spec",
+                    format!("invalid source ordering or ID at index {idx}"),
+                ));
+            }
+        }
+    }
+    if !(ONLINE_L0..=8).contains(&l0_sources.len()) {
+        return Err(InheritedRefusal::new(
+            "invalid_job_spec",
+            format!(
+                "L0 source count {} not in {ONLINE_L0}..=8",
+                l0_sources.len()
+            ),
+        ));
+    }
+
+    // Reject contradictory worker/status combinations.
+    if job.status() == CompactionStatus::Running && job.worker().is_none() {
+        return Err(InheritedRefusal::new(
+            "invalid_worker_status",
+            "Running job must have a worker record",
+        ));
+    }
+    if job.status() == CompactionStatus::Compacted && job.ctx().is_some() {
+        return Err(InheritedRefusal::new(
+            "invalid_worker_status",
+            "Compacted job must have cleared context",
+        ));
+    }
+
+    // Bounded serde::Serialize check on subcompaction context when present.
+    validate_subcompaction_context(job)?;
+
+    // Check presence of J in current manifest L0 list.
+    let present_count = l0_sources
+        .iter()
+        .filter(|vid| {
+            manifest
+                .l0()
+                .iter()
+                .any(|v| ulid_key_from_display(v.id) == **vid)
+        })
+        .count();
+
+    if present_count == l0_sources.len() {
+        // All J present: must match the exact oldest suffix of manifest L0.
+        let l0 = manifest.l0();
+        let start = l0.len().checked_sub(l0_sources.len()).ok_or_else(|| {
+            InheritedRefusal::new("wrong_l0_suffix", "job has more L0 sources than manifest")
+        })?;
+        for (expected, actual) in l0_sources.iter().zip(l0.iter().skip(start)) {
+            if *expected != ulid_key_from_display(actual.id) {
+                return Err(InheritedRefusal::new(
+                    "wrong_l0_suffix",
+                    format!(
+                        "expected L0 suffix {}, got {}",
+                        std::str::from_utf8(expected).unwrap_or("?"),
+                        actual.id
+                    ),
+                ));
+            }
+        }
+        // Existing run 0 must match spec iff present.
+        let manifest_has_run = !manifest.compacted().is_empty();
+        if has_run_zero != manifest_has_run {
+            return Err(InheritedRefusal::new(
+                "run_presence_mismatch",
+                format!("spec has_run_zero={has_run_zero} != manifest has_run={manifest_has_run}"),
+            ));
+        }
+        // Verify all input SSTs and referenced outputs exist in bounded inventory projection.
+        for view in l0.iter().skip(start) {
+            if !compacted_ids.contains(ulid_key_from_display(view.sst.id.value())) {
+                return Err(InheritedRefusal::new(
+                    "missing_input_or_output_object",
+                    format!("missing input L0 SST {}", view.sst.id.value()),
+                ));
+            }
+        }
+        if manifest_has_run {
+            for view in manifest.compacted()[0].sst_views() {
+                if !compacted_ids.contains(ulid_key_from_display(view.sst.id.value())) {
+                    return Err(InheritedRefusal::new(
+                        "missing_input_or_output_object",
+                        format!("missing input run 0 SST {}", view.sst.id.value()),
+                    ));
+                }
+            }
+        }
+        for handle in job.output_ssts() {
+            if !compacted_ids.contains(ulid_key_from_display(handle.id.value())) {
+                return Err(InheritedRefusal::new(
+                    "missing_input_or_output_object",
+                    format!("missing referenced output SST {}", handle.id.value()),
+                ));
+            }
+        }
+        Ok(InheritedDisposition::SourcesPresent)
+    } else if present_count == 0 {
+        // All J absent: only Compacted with exact marker and exact ordered identity output views allowed.
+        if job.status() != CompactionStatus::Compacted {
+            return Err(InheritedRefusal::new(
+                "all_absent_non_compacted_status",
+                format!("all J absent but status is {:?}", job.status()),
+            ));
+        }
+        if manifest
+            .last_compacted_l0_sst_view_id()
+            .map(ulid_key_from_display)
+            != Some(l0_sources[0])
+        {
+            return Err(InheritedRefusal::new(
+                "invalid_compacted_marker",
+                format!(
+                    "marker {:?} != J[0] {}",
+                    manifest.last_compacted_l0_sst_view_id(),
+                    std::str::from_utf8(&l0_sources[0]).unwrap_or("?")
+                ),
+            ));
+        }
+        let Some(run) = manifest.compacted().first() else {
+            return Err(InheritedRefusal::new(
+                "output_mismatch",
+                "all J absent and Compacted but manifest has no run 0",
+            ));
+        };
+        let outputs = job.output_ssts();
+        if run.sst_views().len() != outputs.len() || outputs.is_empty() {
+            return Err(InheritedRefusal::new(
+                "output_mismatch",
+                format!(
+                    "run 0 view count {} != job output count {}",
+                    run.sst_views().len(),
+                    outputs.len()
+                ),
+            ));
+        }
+        for (view, handle) in run.sst_views().iter().zip(outputs.iter()) {
+            if view.id != handle.id.value() || view.visible_range().is_some() || view.sst != *handle
+            {
+                return Err(InheritedRefusal::new(
+                    "output_mismatch",
+                    format!(
+                        "run 0 view {} does not match job output handle {}",
+                        view.id,
+                        handle.id.value()
+                    ),
+                ));
+            }
+            if !compacted_ids.contains(ulid_key_from_display(handle.id.value())) {
+                return Err(InheritedRefusal::new(
+                    "missing_input_or_output_object",
+                    format!("missing selected output SST {}", handle.id.value()),
+                ));
+            }
+        }
+        Ok(InheritedDisposition::OutputAlreadySelected {
+            job_id: ulid_key_from_display(job.id()),
+        })
+    } else {
+        Err(InheritedRefusal::new(
+            "mixed_source_presence",
+            format!("{present_count} of {} L0 sources present", l0_sources.len()),
+        ))
+    }
+}
 
 // Retain the initial LIST only on stock MS147 recovery. Keys have already
 // passed inventory's path checks. Limit variable-length identity data to

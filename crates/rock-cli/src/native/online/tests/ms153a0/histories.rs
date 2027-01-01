@@ -548,7 +548,7 @@ async fn wait_for_run_growth(
 }
 
 /// H2a (natural 3 replacements with values 1..=12) + H2b (single fork, obsolete J2 replay).
-pub(super) async fn run_h2(export_dir: &FsPath) -> Outcome<(Value, Value)> {
+pub(in crate::native) async fn run_h2(export_dir: &FsPath) -> Outcome<(Value, Value)> {
     let rec = Arc::new(Recorder::new("h2"));
     let parent_raw = Arc::new(InMemory::new());
     let parent_store = Arc::new(Store::with_recorder(parent_raw.clone(), 0, rec.clone()));
@@ -584,19 +584,40 @@ pub(super) async fn run_h2(export_dir: &FsPath) -> Outcome<(Value, Value)> {
     for group in 1..=3usize {
         for i in 1..=4usize {
             let val = u8::try_from((group - 1) * 4 + i)?;
-            let h = db
+            rec.record_version_submitted(None);
+            let h = match db
                 .put_with_options(
                     oracle::H2_KEY,
                     [val],
                     &DbPutOpts::default(),
                     &WriteOptions::default(),
                 )
-                .await?;
-            db.flush_with_options(FlushOptions {
-                flush_type: FlushType::MemTable,
-            })
-            .await?;
-            h.await_durable().await?;
+                .await
+            {
+                Ok(h) => {
+                    rec.record_version_handle(None, Some(h.seqnum()), None);
+                    h
+                }
+                Err(err) => {
+                    rec.record_version_handle(None, None, Some(&err.to_string()));
+                    return Err(err.into());
+                }
+            };
+            if let Err(err) = db
+                .flush_with_options(FlushOptions {
+                    flush_type: FlushType::MemTable,
+                })
+                .await
+            {
+                rec.record_version_durable(h.seqnum(), Some(&format!("flush: {err}")));
+                return Err(err.into());
+            }
+            if let Err(err) = h.await_durable().await {
+                rec.record_version_durable(h.seqnum(), Some(&format!("await_durable: {err}")));
+                return Err(err.into());
+            }
+            rec.record_version_durable(h.seqnum(), None);
+            rec.record_version_caller_outcome(h.seqnum(), true, None);
         }
         let (_m, _jobs_rev, marker, run_handles, job_id) = wait_for_run_growth(
             &admin,
