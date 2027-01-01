@@ -5,11 +5,12 @@
       "changes_after_correction": 32,
       "cold_cut": 2,
       "correction_cut": 3,
+      "final_closed_e0_r": 8136,
       "final_cut": 35,
       "final_epoch": 2,
       "final_exposure": {
-        "bytes": 124903,
-        "objects": 87
+        "bytes": 129857,
+        "objects": 90
       },
       "final_r": 8015,
       "oracle_bags_checked": [
@@ -20,9 +21,13 @@
         "r4",
         "r5"
       ],
+      "oracle_final_closed_state_reconciled": true,
+      "oracle_folded_wal_independent": true,
+      "oracle_receipt_mapping_exact": true,
+      "oracle_source_images_exact": true,
       "post_recovery_wal_rows": 134,
       "pre_exposure": {
-        "bytes": 17524,
+        "bytes": 17508,
         "objects": 19
       },
       "r0": 8149,
@@ -38,11 +43,12 @@
       "changes_after_correction": 32,
       "cold_cut": 2,
       "correction_cut": 3,
+      "final_closed_e0_r": 8136,
       "final_cut": 35,
       "final_epoch": 2,
       "final_exposure": {
-        "bytes": 115899,
-        "objects": 77
+        "bytes": 120792,
+        "objects": 80
       },
       "final_r": 8015,
       "oracle_bags_checked": [
@@ -53,9 +59,13 @@
         "r4",
         "r5"
       ],
+      "oracle_final_closed_state_reconciled": true,
+      "oracle_folded_wal_independent": true,
+      "oracle_receipt_mapping_exact": true,
+      "oracle_source_images_exact": true,
       "post_recovery_wal_rows": 134,
       "pre_exposure": {
-        "bytes": 17524,
+        "bytes": 17508,
         "objects": 19
       },
       "r0": 8149,
@@ -74,11 +84,12 @@
     "changes_after_correction": 32,
     "cold_cut": 9,
     "correction_cut": 10,
+    "final_closed_e0_r": 8145,
     "final_cut": 42,
     "final_epoch": 5,
     "final_exposure": {
-      "bytes": 129927,
-      "objects": 78
+      "bytes": 118899,
+      "objects": 75
     },
     "final_r": 8003,
     "oracle_bags_checked": [
@@ -89,10 +100,14 @@
       "r4",
       "r5"
     ],
+    "oracle_final_closed_state_reconciled": true,
+    "oracle_folded_wal_independent": true,
+    "oracle_receipt_mapping_exact": true,
+    "oracle_source_images_exact": true,
     "post_recovery_wal_rows": 134,
     "pre_exposure": {
-      "bytes": 80249,
-      "objects": 66
+      "bytes": 57366,
+      "objects": 41
     },
     "r0": 8137,
     "reoffer_cut2_dup": false,
@@ -100,13 +115,154 @@
     "used_specialized_verifier": false
   },
   "r13_first_job_actually_pruned": true,
-  "r13_first_job_id": "01MB9DNPG3XA07B05TCE3Q9FD0",
+  "r13_first_job_id": "01MB9FDRNP6ZWQGF5P3PNPYRPG",
   "r14_concurrent_resource_accounting": {
     "continuation": {
       "cut9_wal_rows": 4,
+      "expected_cut9_wal_rows": 4,
       "final_cut": 9,
       "post_cut9_r": 7168,
       "pre_activate_r": 7172
+    },
+    "cumulative_dispatch": {
+      "after_close": {
+        "store_meter": {
+          "delete_calls": 7,
+          "delete_failed": 0,
+          "delete_ok": 7,
+          "get_bytes": 256233,
+          "get_calls": 392,
+          "get_failed": 327,
+          "get_ok": 65,
+          "list_calls": 18,
+          "list_delim_calls": 0,
+          "list_delim_errors": 0,
+          "list_delim_objects": 0,
+          "list_delim_prefixes": 0,
+          "list_entries": 375,
+          "list_errors": 0,
+          "put_bytes": 91984,
+          "put_calls": 23,
+          "put_failed": 0,
+          "put_ok": 23
+        },
+        "witness": {
+          "budget_pools": {
+            "501690380816": {
+              "attempts": 439,
+              "budget_id": 501690380816,
+              "calls": 4088,
+              "cleanup_gc_compactions_puts": 0,
+              "cleanup_gc_manifest_puts": 0,
+              "cleanup_manifest_puts": 0,
+              "confirmed_bytes": 91984,
+              "confirmed_objects": 23,
+              "control": false,
+              "control_denied": false,
+              "dispatched_bytes": 91984,
+              "dispatched_objects": 23,
+              "ordinary_spent": 4,
+              "peak_dispatched_bytes": 91984,
+              "peak_dispatched_objects": 23,
+              "put_bytes": 6286778,
+              "put_objects": 108,
+              "remaining_ids": 18446744073709551615,
+              "startup_complete": true,
+              "work_denied": false
+            }
+          },
+          "delete_allowed": 7,
+          "delete_refused": 0,
+          "put_attempted_bytes": 91984,
+          "put_attempts": 23,
+          "put_charge_accepted": 23,
+          "put_charge_denied": 0,
+          "put_confirmed": 23,
+          "put_confirmed_bytes": 91984,
+          "put_control_attempts": 2,
+          "put_error_classes": {},
+          "put_forwarded": 23,
+          "put_forwarded_bytes": 91984,
+          "put_precheck_refusals": 0,
+          "put_retried_paths": {},
+          "put_retries": 0,
+          "put_terminal_failed": 0,
+          "put_terminal_ok": 23,
+          "put_work_attempts": 21,
+          "read_list_denials": 0,
+          "version_reserved_delta": 4,
+          "version_reserved_events": 1
+        }
+      },
+      "before_close": {
+        "store_meter": {
+          "delete_calls": 7,
+          "delete_failed": 0,
+          "delete_ok": 7,
+          "get_bytes": 256232,
+          "get_calls": 386,
+          "get_failed": 322,
+          "get_ok": 64,
+          "list_calls": 18,
+          "list_delim_calls": 0,
+          "list_delim_errors": 0,
+          "list_delim_objects": 0,
+          "list_delim_prefixes": 0,
+          "list_entries": 375,
+          "list_errors": 0,
+          "put_bytes": 87306,
+          "put_calls": 20,
+          "put_failed": 0,
+          "put_ok": 20
+        },
+        "witness": {
+          "budget_pools": {
+            "501690380816": {
+              "attempts": 431,
+              "budget_id": 501690380816,
+              "calls": 4096,
+              "cleanup_gc_compactions_puts": 0,
+              "cleanup_gc_manifest_puts": 0,
+              "cleanup_manifest_puts": 0,
+              "confirmed_bytes": 87306,
+              "confirmed_objects": 20,
+              "control": false,
+              "control_denied": false,
+              "dispatched_bytes": 87306,
+              "dispatched_objects": 20,
+              "ordinary_spent": 1,
+              "peak_dispatched_bytes": 87306,
+              "peak_dispatched_objects": 20,
+              "put_bytes": 6291456,
+              "put_objects": 111,
+              "remaining_ids": 18446744073709551615,
+              "startup_complete": true,
+              "work_denied": false
+            }
+          },
+          "delete_allowed": 7,
+          "delete_refused": 0,
+          "put_attempted_bytes": 87306,
+          "put_attempts": 20,
+          "put_charge_accepted": 20,
+          "put_charge_denied": 0,
+          "put_confirmed": 20,
+          "put_confirmed_bytes": 87306,
+          "put_control_attempts": 2,
+          "put_error_classes": {},
+          "put_forwarded": 20,
+          "put_forwarded_bytes": 87306,
+          "put_precheck_refusals": 0,
+          "put_retried_paths": {},
+          "put_retries": 0,
+          "put_terminal_failed": 0,
+          "put_terminal_ok": 20,
+          "put_work_attempts": 18,
+          "read_list_denials": 0,
+          "version_reserved_delta": 4,
+          "version_reserved_events": 1
+        }
+      }
     },
     "deadlines": {
       "activation_deadline_ms": 20000,
@@ -114,44 +270,56 @@
       "open_deadline_ms": 12000
     },
     "logical_work": {
-      "margin": 1240303968,
-      "total_work_spent": 759696032,
-      "work_before_activate": 756452904,
-      "work_budget": 2000000000
-    },
-    "memory_rss_bytes": {
-      "after_activate": 40370176,
-      "after_cut9": 40370176,
-      "before_activate": 40304640,
-      "before_open": 40140800,
-      "limit_bytes": 402653184,
-      "peak_observed": 40370176
+      "spendable_budget": 1789226154,
+      "spendable_margin": 1029530648,
+      "total_budget": 2000000000,
+      "total_margin_unadjusted": 1240304494,
+      "total_work_spent": 759695506,
+      "unavailable_reserve": 210773846,
+      "work_before_activate": 756452378
     },
     "new_epoch": 2,
-    "physical_dispatch_exposure": {
+    "physical_inventory": {
       "hard_byte_limit": 268435456,
       "hard_object_limit": 2560,
+      "note": "Point-in-time InMemory store listing; distinct from cumulative dispatch below.",
       "post_activate": {
-        "bytes": 267597,
-        "objects": 49
+        "bytes": 346477,
+        "objects": 57
+      },
+      "post_close": {
+        "bytes": 353569,
+        "objects": 61
       },
       "post_cut9": {
-        "bytes": 270012,
-        "objects": 50
+        "bytes": 348891,
+        "objects": 58
       },
       "pre_open": {
-        "bytes": 262141,
+        "bytes": 262109,
         "objects": 45
       }
     },
     "prior_epoch": 1,
     "protected_pin_preserved": true,
     "rows": 1024,
-    "simulated_tokio_activated_ms": 13248,
-    "simulated_tokio_opened_ms": 7976,
+    "sampled_rss_bytes": {
+      "after_activate": 40828928,
+      "after_close": 40878080,
+      "after_cut9": 40845312,
+      "before_activate": 40779776,
+      "before_open": 40648704,
+      "limit_bytes": 402653184,
+      "peak_rss_hwm_status": "unavailable_without_unsafe_or_libc; sampled_rss_only",
+      "peak_sampled": 40878080
+    },
+    "simulated_tokio_activated_ms": 13259,
+    "simulated_tokio_closed_ms": 13259,
+    "simulated_tokio_opened_ms": 7987,
     "tokio_time_paused": true,
-    "wall_elapsed_activated_ms": 76,
-    "wall_elapsed_opened_ms": 11
+    "wall_elapsed_activated_ms": 64,
+    "wall_elapsed_closed_ms": 70,
+    "wall_elapsed_opened_ms": 8
   },
   "r2_cold_cut": 5,
   "r2_r0": 8149,
@@ -161,11 +329,12 @@
       "changes_after_correction": 32,
       "cold_cut": 2,
       "correction_cut": 3,
+      "final_closed_e0_r": 8144,
       "final_cut": 35,
       "final_epoch": 4,
       "final_exposure": {
-        "bytes": 142892,
-        "objects": 108
+        "bytes": 147147,
+        "objects": 111
       },
       "final_r": 8015,
       "oracle_bags_checked": [
@@ -176,9 +345,13 @@
         "r4",
         "r5"
       ],
+      "oracle_final_closed_state_reconciled": true,
+      "oracle_folded_wal_independent": true,
+      "oracle_receipt_mapping_exact": true,
+      "oracle_source_images_exact": true,
       "post_recovery_wal_rows": 134,
       "pre_exposure": {
-        "bytes": 24122,
+        "bytes": 24124,
         "objects": 31
       },
       "r0": 8149,
