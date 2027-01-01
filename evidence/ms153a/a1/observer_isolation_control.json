@@ -1,0 +1,11 @@
+{
+  "negative_unisolated_leaked_events": 6,
+  "positive_isolated_put_attempts": 6,
+  "positive_outer_fork_witness_events": 0,
+  "positive_parent_inventory_unchanged": true,
+  "positive_recorder_branch_unchanged": true,
+  "positive_recorder_events_delta": 0,
+  "positive_recorder_run_reconciled": true,
+  "positive_sealed_ledger_remaining": 8153,
+  "status": "pass"
+}

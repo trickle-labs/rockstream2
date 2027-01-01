@@ -1198,6 +1198,94 @@ async fn ms153a1_real_forks() -> Outcome<()> {
     Ok(())
 }
 
+/// Isolated post-close observer isolation control (positive isolated + negative unisolated leak).
+#[tokio::test]
+#[ignore = "MS-153A.1 v8 verify_post_close_durable observer isolation control"]
+async fn ms153a1_post_close_observer_isolation() -> Outcome<()> {
+    if std::env::var_os("ROCKSTREAM_MS147_ENV_CHILD").is_none() {
+        return with_ms147_env(
+            concat!(module_path!(), "::ms153a1_post_close_observer_isolation")
+                .split_once("::")
+                .unwrap()
+                .1,
+            |child| {
+                let mut cmd = child("ms153a1_post_close_observer_isolation");
+                if let Some(dir) = std::env::var_os("MS153A1_TRACE_DIR") {
+                    cmd.env("MS153A1_TRACE_DIR", dir);
+                }
+                let out = cmd
+                    .arg("--ignored")
+                    .stderr(std::process::Stdio::inherit())
+                    .output()?;
+                let report = String::from_utf8_lossy(&out.stdout);
+                print!("{report}");
+                if !out.status.success() || !report.contains("1 passed") {
+                    return Err(format!(
+                        "ms153a1_post_close_observer_isolation child {}: {report}",
+                        out.status
+                    )
+                    .into());
+                }
+                Ok(())
+            },
+        );
+    }
+    let res = forks::test_post_close_observer_isolation_control().await?;
+    eprintln!("MS153A1_OBSERVER_ISOLATION: {res}");
+    if let Some(base) = std::env::var_os("MS153A1_TRACE_DIR").map(std::path::PathBuf::from) {
+        std::fs::create_dir_all(&base)?;
+        std::fs::write(
+            base.join("observer_isolation_control.json"),
+            serde_json::to_vec_pretty(&res)?,
+        )?;
+    }
+    Ok(())
+}
+
+/// Targeted post-close durable verification for L4/L5, R3, and R13 ONLY (no R14 rerun).
+#[tokio::test]
+#[ignore = "MS-153A.1 v8 targeted L4/L5, R3, and R13 post-close durable verification"]
+async fn ms153a1_l4_l5_r3_r13_post_close() -> Outcome<()> {
+    if std::env::var_os("ROCKSTREAM_MS147_ENV_CHILD").is_none() {
+        return with_ms147_env(
+            concat!(module_path!(), "::ms153a1_l4_l5_r3_r13_post_close")
+                .split_once("::")
+                .unwrap()
+                .1,
+            |child| {
+                let mut cmd = child("ms153a1_l4_l5_r3_r13_post_close");
+                if let Some(dir) = std::env::var_os("MS153A1_TRACE_DIR") {
+                    cmd.env("MS153A1_TRACE_DIR", dir);
+                }
+                let out = cmd
+                    .arg("--ignored")
+                    .stderr(std::process::Stdio::inherit())
+                    .output()?;
+                let report = String::from_utf8_lossy(&out.stdout);
+                print!("{report}");
+                if !out.status.success() || !report.contains("1 passed") {
+                    return Err(format!(
+                        "ms153a1_l4_l5_r3_r13_post_close child {}: {report}",
+                        out.status
+                    )
+                    .into());
+                }
+                Ok(())
+            },
+        );
+    }
+    let res = r_suite::run_l4_l5_r3_r13_post_close_histories().await?;
+    eprintln!("MS153A1_L4_L5_R3_R13_POST_CLOSE: {res}");
+    if let Some(base) = std::env::var_os("MS153A1_TRACE_DIR").map(std::path::PathBuf::from) {
+        std::fs::create_dir_all(&base)?;
+        std::fs::write(
+            base.join("l4_l5_r3_r13_post_close_summary.json"),
+            serde_json::to_vec_pretty(&res)?,
+        )?;
+    }
+    Ok(())
+}
+
 /// Real charged R2/R5/R6 and modeled-feedback L4/L5 continuation histories (MS-153A.1 v8 §4-§5).
 #[tokio::test]
 #[ignore = "MS-153A.1 v8 real charged R2/R5/R6 and L4/L5 histories"]

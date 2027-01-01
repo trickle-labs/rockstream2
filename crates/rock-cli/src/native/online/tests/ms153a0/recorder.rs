@@ -247,7 +247,7 @@ pub(in crate::native) struct TraceEvent {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub(super) struct BranchState {
+pub(in crate::native) struct BranchState {
     pub inventory: BTreeMap<String, ObjectEntry>,
     pub total_bytes: u64,
     pub mutation_gen: u64,
@@ -801,7 +801,7 @@ impl Recorder {
         self.inner.lock().unwrap().payloads.clone()
     }
 
-    pub(super) fn branch_snapshot(&self, branch: u64) -> Option<BranchState> {
+    pub(in crate::native) fn branch_snapshot(&self, branch: u64) -> Option<BranchState> {
         self.inner.lock().unwrap().branches.get(&branch).cloned()
     }
 

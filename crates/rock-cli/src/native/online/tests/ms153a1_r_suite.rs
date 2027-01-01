@@ -30,6 +30,16 @@ fn seed_32_changes() -> Vec<Change> {
 }
 
 pub(super) async fn run_r_and_l4_l5_histories() -> Outcome<Value> {
+    let mut base = run_l4_l5_r3_r13_post_close_histories().await?;
+    let res = run_r14_largest_recovery_and_delayed_get().await?;
+    base["r14_concurrent_resource_accounting"] = res;
+    Ok(base)
+}
+
+/// Runs ONLY the histories lacking post-close durable verification evidence after PR #945
+/// (`L4`, `L5`, `R3`, `R13`, plus the small R2/R5/R6 setup needed to reach R13's actual
+/// terminal pruning) — intentionally does NOT rerun R14 or A.0.
+pub(super) async fn run_l4_l5_r3_r13_post_close_histories() -> Outcome<Value> {
     subscription::configure(QUERY)?;
     assert_eq!(crate::native::native_format(QUERY)?, FORMAT);
 
@@ -353,9 +363,9 @@ pub(super) async fn run_r_and_l4_l5_histories() -> Outcome<Value> {
         })
         .await?;
 
-    let res = run_r14_largest_recovery_and_delayed_get().await?;
     Ok(json!({
         "status": "pass",
+        "r14_rerun": false,
         "r2_cold_cut": 5,
         "r2_r0": r2_r0,
         "r3_owner_wal_recovery": r3_cont,
@@ -364,7 +374,6 @@ pub(super) async fn run_r_and_l4_l5_histories() -> Outcome<Value> {
         "r13_first_job_id": first_job_id,
         "r13_first_job_actually_pruned": r13_pruned,
         "r13_cold_continuation": r13_cold_cont,
-        "r14_concurrent_resource_accounting": res,
         "l4_pre_feedback": {
             "feedback_sent": l4_feedback_sent,
             "continuation": l4_cont,

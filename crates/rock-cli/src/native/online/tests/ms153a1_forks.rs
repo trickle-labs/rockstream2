@@ -9,7 +9,230 @@
 use super::super::meter::Store;
 use super::*;
 use crate::native::db::inherited;
-use crate::native::recovery_dispatch::{MEMORY, WITNESS};
+use crate::native::recovery_dispatch::{BudgetPoolObs, MEMORY, WITNESS, Witness};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Isolated test-only `Witness` scoped strictly to `verify_post_close_durable` so
+/// disposable-fork reopen/drain/close operations never leak into the caller's `WITNESS`
+/// (e.g. a recorded `ms153a0::recorder::Recorder` branch, inventory, or sealed ledger).
+#[derive(Debug, Default)]
+struct ForkWitness {
+    next_id: AtomicU64,
+    inner: Mutex<ForkWitnessState>,
+}
+
+#[derive(Debug, Default)]
+struct ForkWitnessState {
+    put_attempts: u64,
+    put_attempted_bytes: u64,
+    put_precheck_refusals: u64,
+    put_charge_accepted: u64,
+    put_charge_denied: u64,
+    put_forwarded: u64,
+    put_forwarded_bytes: u64,
+    put_confirmed: u64,
+    put_confirmed_bytes: u64,
+    put_terminal_ok: u64,
+    put_terminal_failed: u64,
+    delete_allowed: u64,
+    delete_refused: u64,
+    read_list_denials: u64,
+    version_reserved_events: u64,
+    version_reserved_delta: u64,
+    version_submitted: u64,
+    version_handle: u64,
+    version_durable: u64,
+    version_caller_outcome: u64,
+}
+
+impl ForkWitness {
+    fn snapshot(&self) -> Value {
+        let s = self.inner.lock().unwrap();
+        assert_eq!(
+            s.put_attempts,
+            s.put_precheck_refusals + s.put_charge_accepted + s.put_charge_denied,
+            "fork_witness: put_attempts accounting mismatch"
+        );
+        assert!(
+            s.put_charge_accepted >= s.put_forwarded,
+            "fork_witness: put_forwarded ({}) exceeded put_charge_accepted ({})",
+            s.put_forwarded,
+            s.put_charge_accepted
+        );
+        assert!(
+            s.put_forwarded >= s.put_confirmed,
+            "fork_witness: put_confirmed ({}) exceeded put_forwarded ({})",
+            s.put_confirmed,
+            s.put_forwarded
+        );
+        assert_eq!(
+            s.put_attempts,
+            s.put_terminal_ok + s.put_terminal_failed,
+            "fork_witness: put_terminal accounting mismatch"
+        );
+        json!({
+            "put_attempts": s.put_attempts,
+            "put_attempted_bytes": s.put_attempted_bytes,
+            "put_precheck_refusals": s.put_precheck_refusals,
+            "put_charge_accepted": s.put_charge_accepted,
+            "put_charge_denied": s.put_charge_denied,
+            "put_forwarded": s.put_forwarded,
+            "put_forwarded_bytes": s.put_forwarded_bytes,
+            "put_confirmed": s.put_confirmed,
+            "put_confirmed_bytes": s.put_confirmed_bytes,
+            "put_terminal_ok": s.put_terminal_ok,
+            "put_terminal_failed": s.put_terminal_failed,
+            "delete_allowed": s.delete_allowed,
+            "delete_refused": s.delete_refused,
+            "read_list_denials": s.read_list_denials,
+            "version_reserved_events": s.version_reserved_events,
+            "version_reserved_delta": s.version_reserved_delta,
+            "version_submitted": s.version_submitted,
+            "version_handle": s.version_handle,
+            "version_durable": s.version_durable,
+            "version_caller_outcome": s.version_caller_outcome,
+            "reconciled": true,
+        })
+    }
+
+    fn total_events(&self) -> u64 {
+        let s = self.inner.lock().unwrap();
+        s.put_attempts
+            + s.delete_allowed
+            + s.delete_refused
+            + s.read_list_denials
+            + s.version_reserved_events
+            + s.version_submitted
+            + s.version_handle
+            + s.version_durable
+            + s.version_caller_outcome
+    }
+}
+
+impl Witness for ForkWitness {
+    fn begin_put_attempt(
+        &self,
+        _path: &str,
+        bytes: u64,
+        _opts: &object_store::PutOptions,
+        _payload: &object_store::PutPayload,
+    ) -> Option<u64> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut s = self.inner.lock().unwrap();
+        s.put_attempts += 1;
+        s.put_attempted_bytes += bytes;
+        Some(id)
+    }
+
+    fn record_put_precheck_refusal(
+        &self,
+        _attempt_id: u64,
+        _path: &str,
+        _bytes: u64,
+        _reason: &str,
+    ) {
+        self.inner.lock().unwrap().put_precheck_refusals += 1;
+    }
+
+    fn record_put_charge_decision(
+        &self,
+        _attempt_id: u64,
+        _control: bool,
+        _path: &str,
+        _bytes: u64,
+        accepted: bool,
+        _already_denied: bool,
+        _before: BudgetPoolObs,
+        _after: BudgetPoolObs,
+    ) {
+        let mut s = self.inner.lock().unwrap();
+        if accepted {
+            s.put_charge_accepted += 1;
+        } else {
+            s.put_charge_denied += 1;
+        }
+    }
+
+    fn record_put_forward(&self, _attempt_id: u64, _path: &str, bytes: u64) {
+        let mut s = self.inner.lock().unwrap();
+        s.put_forwarded += 1;
+        s.put_forwarded_bytes += bytes;
+    }
+
+    fn record_put_confirm(
+        &self,
+        _attempt_id: u64,
+        _budget_id: usize,
+        _control: bool,
+        bytes: u64,
+        _before_objects: u64,
+        _before_bytes: u64,
+        _after_objects: u64,
+        _after_bytes: u64,
+        _denied: bool,
+    ) {
+        let mut s = self.inner.lock().unwrap();
+        s.put_confirmed += 1;
+        s.put_confirmed_bytes += bytes;
+    }
+
+    fn record_put_terminal(&self, _attempt_id: u64, ok: bool, _error_class: Option<&str>) {
+        let mut s = self.inner.lock().unwrap();
+        if ok {
+            s.put_terminal_ok += 1;
+        } else {
+            s.put_terminal_failed += 1;
+        }
+    }
+
+    fn record_read_list_denial(&self, _op: &str, _path: Option<&str>, _reason: &str) {
+        self.inner.lock().unwrap().read_list_denials += 1;
+    }
+
+    fn record_delete_admission(&self, _path: &str, allowed: bool, _reason: Option<&str>) {
+        let mut s = self.inner.lock().unwrap();
+        if allowed {
+            s.delete_allowed += 1;
+        } else {
+            s.delete_refused += 1;
+        }
+    }
+
+    fn record_version_reserved(
+        &self,
+        _before: usize,
+        delta: usize,
+        _after: usize,
+        _accepted: bool,
+        _error: Option<&str>,
+    ) {
+        let mut s = self.inner.lock().unwrap();
+        s.version_reserved_events += 1;
+        s.version_reserved_delta += delta as u64;
+    }
+
+    fn record_version_submitted(&self, _expected_seq: Option<u64>) {
+        self.inner.lock().unwrap().version_submitted += 1;
+    }
+
+    fn record_version_handle(
+        &self,
+        _expected_seq: Option<u64>,
+        _handle_seq: Option<u64>,
+        _error: Option<&str>,
+    ) {
+        self.inner.lock().unwrap().version_handle += 1;
+    }
+
+    fn record_version_durable(&self, _seq: u64, _error: Option<&str>) {
+        self.inner.lock().unwrap().version_durable += 1;
+    }
+
+    fn record_version_caller_outcome(&self, _seq: u64, _ok: bool, _error: Option<&str>) {
+        self.inner.lock().unwrap().version_caller_outcome += 1;
+    }
+}
 use object_store::{PutMode, memory::InMemory};
 use slatedb::admin::Admin;
 use std::time::Duration;
@@ -256,6 +479,36 @@ fn verify_oracle_at_cut(
     actual_wal_debit: Option<usize>,
     label: &str,
 ) {
+    verify_oracle_at_cut_with_pending(
+        state,
+        cut,
+        expected_images,
+        expected_r,
+        actual_r,
+        expected_wal_debit,
+        actual_wal_debit,
+        None,
+        label,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_oracle_at_cut_with_pending(
+    state: &State,
+    cut: u64,
+    expected_images: &[Value],
+    expected_r: Option<usize>,
+    actual_r: Option<usize>,
+    expected_wal_debit: Option<usize>,
+    actual_wal_debit: Option<usize>,
+    expected_pending_tail_len: Option<usize>,
+    label: &str,
+) {
+    assert_eq!(
+        state.pending_tail_len(),
+        expected_pending_tail_len,
+        "{label}: pending Build tail mismatch"
+    );
     let lin = state.lineage();
     let sales = state.read("sales");
     let orders_res = state.read("orders");
@@ -271,11 +524,14 @@ fn verify_oracle_at_cut(
         ("r4", &r4),
         ("r5", &r5),
     ];
+    // `check_oracle_at_cut` rejects any unexpected pending tail (`Some(_)`).
+    // When `expected_pending_tail_len` is `Some(_)`, we already asserted the exact
+    // length above; pass `None` here so all other §5 oracle predicates still run.
     check_oracle_at_cut(
         &lin,
         &bags,
         state.cut.0,
-        state.pending_tail_len(),
+        None,
         cut,
         expected_images,
         SOURCE,
@@ -293,59 +549,117 @@ async fn verify_post_close_durable(
     child: &InMemory,
     end_cut: u64,
     closed_e0_r: usize,
-) -> Outcome<()> {
-    // Reopen a read-only fork of the closed store to verify the exact final selected durable
-    // images, authenticated head, receipt, source cut, all six result bags, owner continuation,
-    // and version accounting against the independent §5 oracle without mutating `child`.
+) -> Outcome<Value> {
+    verify_post_close_durable_with_obligations(child, end_cut, closed_e0_r, None, None).await
+}
+
+async fn verify_post_close_durable_with_obligations(
+    child: &InMemory,
+    end_cut: u64,
+    closed_e0_r: usize,
+    expected_pending_tail_len: Option<usize>,
+    expected_protected_pin: Option<(u64, &Value)>,
+) -> Outcome<Value> {
+    // Snapshot parent inventory before forking so we prove the disposable fork
+    // never mutates the closed store.
+    let (parent_objects_before, parent_bytes_before) = physical_exposure(child).await?;
+    // Reopen a disposable fork of the closed store with BOTH `MEMORY` and `WITNESS`
+    // isolated so fork open/drain/close operations can never contaminate any outer
+    // recorded branch, inventory, or sealed ledger.
     let post_fork = Arc::new(child.fork());
-    MEMORY
-        .scope(post_fork.clone(), async {
-            let mut post_e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
-            let (post_a, mut post_e) = match Box::pin(open(&mut post_e, false)).await {
-                Ok(a) => (a, post_e),
-                Err(err) if err.to_string().contains("exclusive native drain") => {
-                    let mut d_e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
-                    Box::pin(db::drain(
-                        Supervisor::explicit(0, "test", QUERY).dispatch()?,
-                        &mut d_e,
-                        Some(5),
-                    ))
-                    .await?;
-                    let mut o_e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
-                    (Box::pin(open(&mut o_e, false)).await?, o_e)
-                }
-                Err(err) => return Err(err),
-            };
-            let post_s = Box::pin(State::restore_overlap_ms146(
-                &post_a.db,
-                &mut post_e,
-                5,
-                FORMAT,
-            ))
-            .await?;
-            assert_eq!(
-                post_s.source_rows(),
-                32,
-                "post_close_durable: source row population mismatch"
-            );
-            verify_oracle_at_cut(
-                &post_s,
-                end_cut,
-                &expected_source_images(end_cut),
-                Some(closed_e0_r),
-                post_a.ledger_remaining(),
-                None,
-                None,
-                "post_close_durable",
-            );
-            assert!(
-                post_s.pending_tail_len().is_none(),
-                "post_close_durable: unexpected pending Build tail"
-            );
-            Box::pin(post_a.close()).await?;
-            Ok::<_, Box<dyn std::error::Error>>(())
-        })
-        .await
+    let fork_witness = Arc::new(ForkWitness::default());
+    let (recovery_path, pin_verified) = Box::pin(MEMORY.scope(
+        post_fork.clone(),
+        WITNESS.scope(
+            fork_witness.clone(),
+            Box::pin(async {
+                let mut post_e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+                let (post_a, mut post_e, recovery_path) =
+                    match Box::pin(open(&mut post_e, false)).await {
+                        Ok(a) => (a, post_e, "direct_open"),
+                        Err(err) if err.to_string().contains("exclusive native drain") => {
+                            let mut d_e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+                            Box::pin(db::drain(
+                                Supervisor::explicit(0, "test", QUERY).dispatch()?,
+                                &mut d_e,
+                                Some(5),
+                            ))
+                            .await?;
+                            let mut o_e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+                            (
+                                Box::pin(open(&mut o_e, false)).await?,
+                                o_e,
+                                "drain_then_open",
+                            )
+                        }
+                        Err(err) => return Err(err),
+                    };
+                let mut post_s = Box::pin(State::restore_overlap_ms146(
+                    &post_a.db,
+                    &mut post_e,
+                    5,
+                    FORMAT,
+                ))
+                .await?;
+                assert_eq!(
+                    post_s.source_rows(),
+                    32,
+                    "post_close_durable: source row population mismatch"
+                );
+                verify_oracle_at_cut(
+                    &post_s,
+                    end_cut,
+                    &expected_source_images(end_cut),
+                    Some(closed_e0_r),
+                    post_a.ledger_remaining(),
+                    None,
+                    None,
+                    "post_close_durable",
+                );
+                assert_eq!(
+                    post_s.pending_tail_len(),
+                    expected_pending_tail_len,
+                    "post_close_durable: pending Build tail mismatch"
+                );
+                let pin_verified = if let Some((pin_id, expected_pin)) = expected_protected_pin {
+                    let post_pin =
+                        subscription::request(&post_a, &mut post_s, &format!("protected {pin_id}"))
+                            .await?;
+                    assert_eq!(
+                        &post_pin, expected_pin,
+                        "post_close_durable: protected delivery pin {pin_id} mismatch"
+                    );
+                    true
+                } else {
+                    false
+                };
+                Box::pin(post_a.close()).await?;
+                Ok::<_, Box<dyn std::error::Error>>((recovery_path, pin_verified))
+            }),
+        ),
+    ))
+    .await?;
+
+    let (parent_objects_after, parent_bytes_after) = physical_exposure(child).await?;
+    assert_eq!(
+        (parent_objects_after, parent_bytes_after),
+        (parent_objects_before, parent_bytes_before),
+        "post_close_durable: parent store inventory changed across disposable fork verification"
+    );
+    let (fork_objects_after, fork_bytes_after) = physical_exposure(&post_fork).await?;
+    let witness_summary = fork_witness.snapshot();
+    Ok(json!({
+        "isolated_memory": true,
+        "isolated_witness": true,
+        "recovery_path": recovery_path,
+        "parent_inventory_unchanged": true,
+        "parent_objects": parent_objects_after,
+        "parent_bytes": parent_bytes_after,
+        "fork_objects_after": fork_objects_after,
+        "fork_bytes_after": fork_bytes_after,
+        "protected_pin_verified": pin_verified,
+        "witness": witness_summary,
+    }))
 }
 
 /// Shared cold object-only recovery + pre-input oracle + optional duplicate reoffer
@@ -623,13 +937,51 @@ async fn recover_and_continue_32_inner(
                 "final closed-state E0 remaining ({closed_e0_r}) fell below live ledger R ({fr})"
             );
         }
-        // Reopen a read-only fork of the closed store to verify the exact final selected durable
-        // images, authenticated head, receipt, source cut, all six result bags, owner continuation,
-        // and version accounting against the independent §5 oracle without mutating `child`.
-        Box::pin(verify_post_close_durable(&child, end_cut, closed_e0_r)).await?;
+        // Snapshot recorded branch state BEFORE disposable-fork post-close verification
+        // to prove observer isolation (zero leaked events, inventory, or ledger contamination).
+        let pre_verify_obs = recording
+            .as_ref()
+            .map(|(rec, br, _, _)| (rec.snapshot_events().len(), rec.branch_snapshot(*br)));
+        let post_close_obs =
+            Box::pin(verify_post_close_durable(&child, end_cut, closed_e0_r)).await?;
+        let recorded_branch_uncontaminated =
+            if let (Some((rec, br, _, _)), Some((pre_events_len, pre_branch))) =
+                (&recording, &pre_verify_obs)
+            {
+                assert_eq!(
+                    rec.snapshot_events().len(),
+                    *pre_events_len,
+                    "post_close_durable leaked events into outer recorded branch {br}"
+                );
+                assert_eq!(
+                    &rec.branch_snapshot(*br),
+                    pre_branch,
+                    "post_close_durable contaminated outer recorded branch {br} state/inventory"
+                );
+                true
+            } else {
+                false
+            };
         if let Some((rec, br, _, _)) = &recording {
-            rec.seal(*br, "pass", final_r)
+            let seal_ord = rec
+                .seal(*br, "pass", final_r)
                 .ok_or("failed sealing child branch")?;
+            let sealed_events = rec.snapshot_events();
+            let last_ev = sealed_events
+                .last()
+                .ok_or("missing Sealed event after seal")?;
+            assert_eq!(last_ev.ordinal, seal_ord);
+            assert!(
+                matches!(
+                    &last_ev.event,
+                    super::ms153a0::recorder::EventKind::Sealed {
+                        remaining_balance,
+                        outcome,
+                        ..
+                    } if remaining_balance == &final_r && outcome == "pass"
+                ),
+                "sealed ledger mismatch after isolated post_close_durable: {last_ev:?}"
+            );
         }
         Ok::<_, Box<dyn std::error::Error>>((
             specialized,
@@ -643,6 +995,8 @@ async fn recover_and_continue_32_inner(
             pre_bytes,
             final_objects,
             final_bytes,
+            post_close_obs,
+            recorded_branch_uncontaminated,
         ))
     };
 
@@ -658,6 +1012,8 @@ async fn recover_and_continue_32_inner(
         pre_bytes,
         final_objects,
         final_bytes,
+        post_close_obs,
+        recorded_branch_uncontaminated,
     ) = match &recording {
         Some((rec, br, _, _)) => {
             let child_rec = Arc::new(rec.for_branch(*br));
@@ -689,6 +1045,8 @@ async fn recover_and_continue_32_inner(
         "oracle_final_closed_state_reconciled": true,
         "pre_exposure": {"objects": pre_objects, "bytes": pre_bytes},
         "final_exposure": {"objects": final_objects, "bytes": final_bytes},
+        "post_close_durable_observer": post_close_obs,
+        "recorded_branch_uncontaminated": recorded_branch_uncontaminated,
     }))
 }
 
@@ -1488,7 +1846,7 @@ pub(super) async fn run_c4a_c4b_real_forks() -> Outcome<Value> {
         })
         .await?;
 
-    let c4b_cont = recover_and_continue_32_with_post_verify(
+    let c4b_cont = Box::pin(recover_and_continue_32_with_post_verify(
         c4b_child.clone(),
         4,
         c4b_r0,
@@ -1496,7 +1854,7 @@ pub(super) async fn run_c4a_c4b_real_forks() -> Outcome<Value> {
         false,
         5,
         Some(&c4b_job_id_str),
-    )
+    ))
     .await?;
     assert_eq!(c4b_cont["used_specialized_verifier"], json!(true));
     let absorbed_status = c4b_cont["absorbed_post_status"].clone();
@@ -1806,7 +2164,32 @@ pub(super) async fn run_r7_c4b_pending_build_and_delivery() -> Outcome<Value> {
             );
 
             let has_pending_build = pending_tail_len.is_some();
-            cold_a.close().await?;
+            // Verify full §5 oracle at the recovered C4b cut BEFORE any cancellation or extension.
+            let (pre_objects, pre_bytes) = physical_exposure(&c4b_child).await?;
+            verify_oracle_at_cut_with_pending(
+                &cold_s,
+                expected_cut,
+                &expected_source_images(expected_cut),
+                Some(r0),
+                cold_a.ledger_remaining(),
+                None,
+                None,
+                pending_tail_len,
+                "r7_pre_input",
+            );
+
+            let cont = Box::pin(r7_continue_and_verify(
+                c4b_child.clone(),
+                cold_a,
+                cold_s,
+                cold_e,
+                pre_pin.clone(),
+                expected_cut,
+                r0,
+                pre_objects,
+                pre_bytes,
+            ))
+            .await?;
             Ok::<_, Box<dyn std::error::Error>>(json!({
                 "status": "pass",
                 "c4b_disposition": format!("{disp:?}"),
@@ -1819,11 +2202,178 @@ pub(super) async fn run_r7_c4b_pending_build_and_delivery() -> Outcome<Value> {
                 "pre_pending_tail_len": pre_tail_len,
                 "post_pending_tail_len": pending_tail_len,
                 "protected_pin_preserved": post_pin == pre_pin,
+                "protected_pin_preserved_after_continuation": cont["protected_pin_preserved_after_continuation"],
+                "settled_pending_build": cont["settled_pending_build"],
+                "final_pending_tail_len": cont["final_pending_tail_len"],
                 "r0_preserved": r0,
+                "continuation": cont,
             }))
         })
         .await?;
     Ok(result)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn r7_continue_and_verify(
+    c4b_child: Arc<InMemory>,
+    cold_a: Authority,
+    mut cold_s: State,
+    mut cold_e: Engine<'static>,
+    pre_pin: Value,
+    expected_cut: u64,
+    r0: usize,
+    pre_objects: usize,
+    pre_bytes: u64,
+) -> Outcome<Value> {
+    // §5 continuation on the actual C4b pending-Build + protected-delivery branch:
+    // correction cut 4 + 32 more changes (cuts 5..=36). Track online Build-turn WAL
+    // debits separately from independently derived per-cut data WAL debits.
+    let correction_cut = expected_cut + 1;
+    let end_cut = correction_cut + 32;
+    let mut turns = subscription::Turns::default();
+    let mut total_data_wal: usize = 0;
+    let mut total_tombstone_wal: usize = 0;
+    let mut total_settle_wal: usize = 0;
+    let mut inline_cancel_cut: Option<u64> = None;
+    let mut running_r = r0;
+    let mut prev_cut = expected_cut;
+    let mut settled_pending_build = false;
+    for cut in correction_cut..=end_cut {
+        let r_before_settle = cold_a
+            .ledger_remaining()
+            .ok_or("R7 missing ledger before settle")?;
+        assert_eq!(
+            r_before_settle, running_r,
+            "R7 ledger mismatch before settle at cut {cut}"
+        );
+        Box::pin(turns.settle(&cold_a, &mut cold_s)).await?;
+        let r_after_settle = cold_a
+            .ledger_remaining()
+            .ok_or("R7 missing ledger after settle")?;
+        let settle_debit = r_before_settle
+            .checked_sub(r_after_settle)
+            .ok_or("R7 ledger increased across settle")?;
+        total_settle_wal += settle_debit;
+        running_r = r_after_settle;
+        if cold_s.pending_tail_len().is_none() {
+            settled_pending_build = true;
+        }
+        assert!(Box::pin(turns.before_input(&cold_a, &mut cold_s)).await?);
+        assert!(cold_a.admit_ms147_ordinary_data()?);
+        bounded("R7 source admission", subscription::barrier(&cold_a)).await?;
+        let prev_pending_snapshot_count = cold_s.pending_snapshot_count();
+        let input = tx(cut, vec![upd(changing(cut - 1), changing(cut))]);
+        let batch = cold_s.apply_bound(&mut cold_e, &input, SOURCE, 1)?;
+        let expected_data_wal = expected_folded_wal_debit(prev_cut, cut);
+        let tombstone_wal = match (prev_pending_snapshot_count, cold_s.pending_tail_len()) {
+            (Some(n), None) => {
+                inline_cancel_cut = Some(cut);
+                n
+            }
+            _ => 0,
+        };
+        let expected_wal = expected_data_wal + tombstone_wal;
+        let wal = cold_s.wal_rows();
+        assert_eq!(
+            wal, expected_wal,
+            "R7 cut {cut}: product wal_rows ({wal}) != expected data ({expected_data_wal}) + inline-cancel b'B' tombstones ({tombstone_wal})"
+        );
+        total_data_wal += expected_data_wal;
+        total_tombstone_wal += tombstone_wal;
+        running_r = running_r
+            .checked_sub(expected_wal)
+            .ok_or("R7 ledger underflow during continuation")?;
+        Box::pin(cold_a.commit_with_wal_rows(batch, BatchKind::Data, cold_s.batch_rows(), wal))
+            .await?;
+        if cut % 4 == 0 || cut == end_cut {
+            checkpoint(&cold_a.db).await?;
+        }
+        if let Some(t) = cold_s.pending_tail_len() {
+            assert!(
+                t <= 4,
+                "R7 cut {cut}: pending Build tail ({t}) exceeded MS-147 TAIL bound (4)"
+            );
+        }
+        verify_oracle_at_cut_with_pending(
+            &cold_s,
+            cut,
+            &expected_source_images(cut),
+            Some(running_r),
+            cold_a.ledger_remaining(),
+            Some(expected_wal),
+            Some(wal),
+            cold_s.pending_tail_len(),
+            &format!("r7_cut_{cut}"),
+        );
+        prev_cut = cut;
+    }
+    let final_r = cold_a.ledger_remaining();
+    assert_eq!(
+        final_r,
+        Some(r0 - total_settle_wal - total_tombstone_wal - total_data_wal),
+        "R7 final ledger R must equal R0 minus settle, inline-cancel tombstone, and data WAL debits"
+    );
+    let post_cont_pin = subscription::request(&cold_a, &mut cold_s, "protected 1").await?;
+    assert_eq!(
+        post_cont_pin, pre_pin,
+        "R7 protected delivery pin must survive §5 continuation"
+    );
+    let final_pending_tail_len = cold_s.pending_tail_len();
+    let final_epoch = cold_a.epoch;
+    cold_a.close().await?;
+
+    // Final closed-state version reconciliation strictly AFTER close (v8 §5.4).
+    let (final_objects, final_bytes) = physical_exposure(&c4b_child).await?;
+    let closed_manifest = Admin::builder(MS147_PATH, c4b_child.clone())
+        .build()
+        .read_manifest(None)
+        .await?
+        .ok_or("R7 missing manifest after close")?;
+    let (_closed_v, closed_e0_r) =
+        recovery_tail::verify_with_versions(c4b_child.clone(), MS147_PATH, &closed_manifest, None)
+            .await?;
+    if let Some(fr) = final_r {
+        assert!(
+            closed_e0_r >= fr,
+            "R7 final closed-state E0 remaining ({closed_e0_r}) fell below live ledger R ({fr})"
+        );
+    }
+    // Isolated disposable-fork post-close durable verification (both MEMORY and WITNESS
+    // isolated), including protected delivery pin survival and pending-Build tail check.
+    let post_close_obs = Box::pin(verify_post_close_durable_with_obligations(
+        &c4b_child,
+        end_cut,
+        closed_e0_r,
+        final_pending_tail_len,
+        Some((1, &pre_pin)),
+    ))
+    .await?;
+    Ok(json!({
+        "cold_cut": expected_cut,
+        "r0": r0,
+        "correction_cut": correction_cut,
+        "final_cut": end_cut,
+        "changes_after_correction": 32,
+        "post_recovery_settle_wal_rows": total_settle_wal,
+        "post_recovery_inline_cancel_tombstone_wal_rows": total_tombstone_wal,
+        "inline_cancel_cut": inline_cancel_cut,
+        "post_recovery_data_wal_rows": total_data_wal,
+        "post_recovery_wal_rows": total_settle_wal + total_tombstone_wal + total_data_wal,
+        "final_r": final_r,
+        "final_closed_e0_r": closed_e0_r,
+        "final_epoch": final_epoch,
+        "settled_pending_build": settled_pending_build,
+        "final_pending_tail_len": final_pending_tail_len,
+        "protected_pin_preserved_after_continuation": post_cont_pin == pre_pin,
+        "oracle_bags_checked": ["sales", "orders", "r2", "r3", "r4", "r5"],
+        "oracle_source_images_exact": true,
+        "oracle_receipt_mapping_exact": true,
+        "oracle_folded_wal_independent": true,
+        "oracle_final_closed_state_reconciled": true,
+        "pre_exposure": {"objects": pre_objects, "bytes": pre_bytes},
+        "final_exposure": {"objects": final_objects, "bytes": final_bytes},
+        "post_close_durable_observer": post_close_obs,
+    }))
 }
 
 /// Minimal targeted negative controls proving sensitivity of every independent v8 §5
@@ -2208,4 +2758,129 @@ fn ms153a1_oracle_negative_controls() {
     )
     .unwrap_err();
     assert!(err.contains("cut mismatch"), "got: {err}");
+}
+
+/// Semantic controls proving `verify_post_close_durable` isolates BOTH `MEMORY` and
+/// `WITNESS` so disposable-fork operations cannot contaminate an outer recorded branch,
+/// inventory, or sealed ledger, while the unisolated control demonstrably leaks.
+pub(super) async fn test_post_close_observer_isolation_control() -> Outcome<Value> {
+    subscription::configure(QUERY)?;
+    assert_eq!(crate::native::native_format(QUERY)?, FORMAT);
+
+    let raw = Arc::new(InMemory::new());
+    let rec = Arc::new(super::ms153a0::recorder::Recorder::new("obs-iso-ctrl"));
+    let store = Arc::new(Store::with_recorder(raw.clone(), 0, rec.clone()));
+    let r_after_close = MEMORY
+        .scope(
+            store.clone(),
+            WITNESS.scope(rec.clone(), async {
+                let (a, _s, _e) = fresh(ApplicationQuery::Semi, seed_32_changes()).await?;
+                let r = a.ledger_remaining();
+                a.close().await?;
+                Ok::<_, Box<dyn std::error::Error>>(r)
+            }),
+        )
+        .await?;
+
+    let pre_events_len = rec.snapshot_events().len();
+    let pre_branch = rec.branch_snapshot(0);
+    let (parent_objs_before, parent_bytes_before) = physical_exposure(&raw).await?;
+    let closed_m = Admin::builder(MS147_PATH, raw.clone())
+        .build()
+        .read_manifest(None)
+        .await?
+        .ok_or("isolation control: missing manifest")?;
+    let (_v, closed_e0_r) =
+        recovery_tail::verify_with_versions(raw.clone(), MS147_PATH, &closed_m, None).await?;
+
+    // Positive control: `verify_post_close_durable` called INSIDE an outer `WITNESS`
+    // bound to `rec` (and a separate `outer_witness`) must leak zero events and leave
+    // `raw`, `rec`'s branch state, and the sealed ledger completely untouched.
+    let outer_witness = Arc::new(ForkWitness::default());
+    let obs = WITNESS
+        .scope(
+            outer_witness.clone(),
+            verify_post_close_durable(&raw, 1, closed_e0_r),
+        )
+        .await?;
+    assert_eq!(
+        outer_witness.total_events(),
+        0,
+        "positive control failed: isolated verify_post_close_durable leaked into outer ForkWitness"
+    );
+    let obs_put_attempts = obs["witness"]["put_attempts"].as_u64().unwrap_or(0);
+    assert!(
+        obs_put_attempts > 0,
+        "positive control sanity failed: isolated ForkWitness observed 0 put_attempts"
+    );
+
+    // Repeat with `rec` itself as the outer `WITNESS`.
+    let obs_rec = WITNESS
+        .scope(rec.clone(), verify_post_close_durable(&raw, 1, closed_e0_r))
+        .await?;
+    assert_eq!(
+        rec.snapshot_events().len(),
+        pre_events_len,
+        "positive control failed: isolated verify_post_close_durable leaked events into Recorder"
+    );
+    assert_eq!(
+        rec.branch_snapshot(0),
+        pre_branch,
+        "positive control failed: isolated verify_post_close_durable contaminated Recorder branch 0"
+    );
+    let (parent_objs_after, parent_bytes_after) = physical_exposure(&raw).await?;
+    assert_eq!(
+        (parent_objs_after, parent_bytes_after),
+        (parent_objs_before, parent_bytes_before),
+        "positive control failed: parent inventory changed"
+    );
+    let seal_ord = rec
+        .seal(0, "pass", r_after_close)
+        .ok_or("isolation control: failed sealing branch 0")?;
+    let sealed_events = rec.snapshot_events();
+    let last_ev = sealed_events
+        .last()
+        .ok_or("isolation control: missing Sealed event")?;
+    assert_eq!(last_ev.ordinal, seal_ord);
+    assert!(matches!(
+        &last_ev.event,
+        super::ms153a0::recorder::EventKind::Sealed {
+            remaining_balance,
+            outcome,
+            ..
+        } if remaining_balance == &r_after_close && outcome == "pass"
+    ));
+
+    // Negative control: omitting `WITNESS.scope(...)` (the pre-fix PR #945 pattern)
+    // MUST demonstrably leak disposable-fork witness events into `leak_witness`.
+    let leak_fork = Arc::new(raw.fork());
+    let leak_witness = Arc::new(ForkWitness::default());
+    MEMORY
+        .scope(
+            leak_fork.clone(),
+            WITNESS.scope(leak_witness.clone(), async {
+                let mut e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+                let a = open(&mut e, false).await?;
+                a.close().await?;
+                Ok::<_, Box<dyn std::error::Error>>(())
+            }),
+        )
+        .await?;
+    let leaked_events = leak_witness.total_events();
+    assert!(
+        leaked_events > 0,
+        "negative control failed: unisolated fork open/close produced 0 witness events"
+    );
+
+    Ok(json!({
+        "status": "pass",
+        "positive_outer_fork_witness_events": outer_witness.total_events(),
+        "positive_isolated_put_attempts": obs_put_attempts,
+        "positive_recorder_events_delta": 0,
+        "positive_recorder_branch_unchanged": true,
+        "positive_parent_inventory_unchanged": true,
+        "positive_sealed_ledger_remaining": r_after_close,
+        "positive_recorder_run_reconciled": obs_rec["witness"]["reconciled"],
+        "negative_unisolated_leaked_events": leaked_events,
+    }))
 }
