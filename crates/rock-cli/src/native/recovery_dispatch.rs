@@ -23,7 +23,18 @@ pub(super) const BODY_BYTES: usize = 2 << 20;
 const S3_LIST_NS: &str = "http://s3.amazonaws.com/doc/2006-03-01/";
 type ListScope = [u8; 32];
 type ListToken = [u8; 32];
-type ListPages = HashMap<ListScope, HashMap<ListToken, Option<ListToken>>>;
+type SequencedRevisions = HashMap<String, u64>;
+pub(super) type RevisionWitnesses = Arc<Mutex<SequencedRevisions>>;
+
+#[derive(Debug, Default)]
+struct ListHistory {
+    transitions: HashMap<ListToken, Option<ListToken>>,
+    revisions: SequencedRevisions,
+    witnesses: Option<SequencedRevisions>,
+}
+
+// shortcut: one same-scope list per execution context; upgrade if a caller polls concurrent list streams.
+type ListPages = HashMap<(ListScope, Option<tokio::task::Id>), ListHistory>;
 
 #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,7 +156,9 @@ tokio::task_local! {
 pub(super) fn store(
     port: u16,
     bucket: &str,
+    path: &str,
     charge: Arc<dyn Charge>,
+    latest_revisions: RevisionWitnesses,
 ) -> super::Outcome<Arc<dyn ObjectStore>> {
     #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
     if port == 0
@@ -169,8 +182,10 @@ pub(super) fn store(
             inner: HttpClient::new(client),
             authority: format!("127.0.0.1:{port}"),
             bucket: format!("/{bucket}"),
+            path: path.to_owned(),
             charge,
             list_pages: Arc::default(),
+            latest_revisions,
         })
         .build()
         .map_err(|_| "Silo object-store configuration failed")?;
@@ -182,8 +197,10 @@ struct Dispatch {
     inner: HttpClient,
     authority: String,
     bucket: String,
+    path: String,
     charge: Arc<dyn Charge>,
     list_pages: Arc<Mutex<ListPages>>,
+    latest_revisions: RevisionWitnesses,
 }
 
 impl HttpConnector for Dispatch {
@@ -215,10 +232,14 @@ fn limited(body: HttpResponseBody, charge: Arc<dyn Charge>) -> HttpResponseBody 
 
 #[derive(Debug)]
 enum RequestClass<'a> {
-    Other(Option<(&'a str, u64)>),
+    Other {
+        key: Option<&'a str>,
+        put: Option<(&'a str, u64)>,
+    },
     List {
         scope: [u8; 32],
         token: Option<String>,
+        prefix: Option<String>,
     },
 }
 
@@ -337,11 +358,17 @@ impl Dispatch {
                 let mut scope = uri.path().to_owned();
                 let mut list_scope = form_urlencoded::Serializer::new(String::new());
                 let mut token = None;
+                let mut prefix = None;
                 for (key, value) in form_urlencoded::parse(query.as_bytes()) {
                     if key == "continuation-token" {
                         if token.replace(value.into_owned()).is_some() {
                             return Err(reject());
                         }
+                    } else if key == "prefix" {
+                        if prefix.replace(value.into_owned()).is_some() {
+                            return Err(reject());
+                        }
+                        list_scope.append_pair(&key, prefix.as_deref().unwrap_or_default());
                     } else {
                         list_scope.append_pair(&key, &value);
                     }
@@ -351,9 +378,13 @@ impl Dispatch {
                 Ok(RequestClass::List {
                     scope: digest(&scope),
                     token,
+                    prefix,
                 })
             } else if suffix.is_empty() && delete {
-                Ok(RequestClass::Other(None))
+                Ok(RequestClass::Other {
+                    key: None,
+                    put: None,
+                })
             } else {
                 Err(reject())
             };
@@ -368,7 +399,10 @@ impl Dispatch {
             return Err(reject());
         }
         match method {
-            "GET" | "HEAD" | "DELETE" if len == 0 => Ok(RequestClass::Other(None)),
+            "GET" | "HEAD" | "DELETE" if len == 0 => Ok(RequestClass::Other {
+                key: Some(key),
+                put: None,
+            }),
             "PUT" => {
                 let mut lengths = headers.get_all("content-length").iter();
                 let declared = lengths
@@ -378,16 +412,22 @@ impl Dispatch {
                 if declared != Some(len) || lengths.next().is_some() {
                     return Err(reject());
                 }
-                Ok(RequestClass::Other(Some((
-                    key,
-                    u64::try_from(len).map_err(|_| reject())?,
-                ))))
+                Ok(RequestClass::Other {
+                    key: Some(key),
+                    put: Some((key, u64::try_from(len).map_err(|_| reject())?)),
+                })
             }
             _ => Err(reject()),
         }
     }
 
-    fn validate_list(&self, body: &[u8], token: Option<&str>, scope: ListScope) -> bool {
+    fn validate_list(
+        &self,
+        body: &[u8],
+        token: Option<&str>,
+        prefix: Option<&str>,
+        scope: ListScope,
+    ) -> bool {
         if !has_single_list_document(body) {
             return false;
         }
@@ -415,38 +455,118 @@ impl Dispatch {
         {
             return false;
         }
-        let Some(token) = token else {
-            return true;
-        };
-        let incoming = digest(token);
-        let outgoing = next.as_deref().map(digest);
+        let walk = (scope, tokio::task::try_id());
         let Ok(mut pages) = self.list_pages.lock() else {
             return false;
         };
-        let transitions = pages.entry(scope).or_default();
-        if let Some(previous) = transitions.get(&incoming) {
-            return previous == &outgoing;
-        }
-        let mut cursor = outgoing;
-        while let Some(current) = cursor {
-            if current == incoming {
-                return false;
+        let history = pages.entry(walk).or_default();
+        let Some(witnesses) = history.witnesses.as_ref() else {
+            return false;
+        };
+        if let Some(token) = token {
+            let incoming = digest(token);
+            let outgoing = next.as_deref().map(digest);
+            if let Some(previous) = history.transitions.get(&incoming) {
+                return previous == &outgoing;
             }
-            cursor = transitions.get(&current).copied().flatten();
+            let mut cursor = outgoing;
+            while let Some(current) = cursor {
+                if current == incoming {
+                    return false;
+                }
+                cursor = history.transitions.get(&current).copied().flatten();
+            }
+            history.transitions.insert(incoming, outgoing);
         }
-        transitions.insert(incoming, outgoing);
+        for entry in &page.contents {
+            if let Some((namespace, revision)) = sequenced_revision(&entry.key, &self.path) {
+                history
+                    .revisions
+                    .entry(namespace.to_owned())
+                    .and_modify(|highest| *highest = (*highest).max(revision))
+                    .or_insert(revision);
+            }
+        }
+        if !page.truncated {
+            let Ok(mut latest) = self.latest_revisions.lock() else {
+                return false;
+            };
+            for (namespace, witnessed) in witnesses {
+                if prefix.is_none_or(|prefix| namespace_in_prefix(namespace, prefix))
+                    && history
+                        .revisions
+                        .get(namespace)
+                        .is_none_or(|listed| listed < witnessed)
+                {
+                    return false;
+                }
+            }
+            for (namespace, revision) in &history.revisions {
+                latest
+                    .entry(namespace.clone())
+                    .and_modify(|highest| *highest = (*highest).max(*revision))
+                    .or_insert(*revision);
+            }
+            pages.remove(&walk);
+        }
         true
     }
+
+    fn remember_revision(&self, key: &str) -> bool {
+        let Some((namespace, revision)) = sequenced_revision(key, &self.path) else {
+            return true;
+        };
+        let Ok(mut latest) = self.latest_revisions.lock() else {
+            return false;
+        };
+        latest
+            .entry(namespace.to_owned())
+            .and_modify(|highest| *highest = (*highest).max(revision))
+            .or_insert(revision);
+        true
+    }
+}
+
+fn sequenced_revision<'a>(key: &'a str, root: &str) -> Option<(&'a str, u64)> {
+    let (namespace, filename) = key.rsplit_once('/')?;
+    let (revision, suffix) = filename.split_once('.')?;
+    let relative = namespace.strip_prefix(root)?.strip_prefix('/')?;
+    if revision.len() != 20
+        || !matches!(
+            (relative, suffix),
+            ("manifest", "manifest") | ("compactions", "compactions")
+        )
+    {
+        return None;
+    }
+    Some((namespace, revision.parse().ok()?))
+}
+
+fn namespace_in_prefix(namespace: &str, prefix: &str) -> bool {
+    let prefix = prefix.trim_end_matches('/');
+    prefix.is_empty()
+        || namespace == prefix
+        || namespace
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 #[async_trait]
 impl HttpService for Dispatch {
     async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
         let class = self.classify(&request)?;
-        let (put, list) = match class {
-            RequestClass::Other(put) => (put, None),
-            RequestClass::List { scope, token } => (None, Some((scope, token))),
+        let (key, put, list) = match class {
+            RequestClass::Other { key, put } => (key, put, None),
+            RequestClass::List {
+                scope,
+                token,
+                prefix,
+            } => (None, None, Some((scope, token, prefix))),
         };
+        let list_task_id = list.as_ref().map(|_| tokio::task::try_id());
+        let observe_key = key
+            .filter(|_| matches!(request.method().as_str(), "GET" | "HEAD" | "PUT"))
+            .map(str::to_owned);
         if !self.charge.charge(put) {
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
             {
@@ -467,18 +587,38 @@ impl HttpService for Dispatch {
             }
             return Err(refused());
         }
-        if let Some((scope, None)) = &list {
-            // shortcut: the supported owner path serializes same-scope walks; add traversal IDs if that changes.
+        if let Some((scope, None, _)) = &list {
+            let witnesses = self
+                .latest_revisions
+                .lock()
+                .map_err(|_| denied(self.charge.as_ref()))?
+                .clone();
+            // Overlapping GETs have no order relative to this listing.
+            let history = ListHistory {
+                witnesses: Some(witnesses),
+                ..ListHistory::default()
+            };
             self.list_pages
                 .lock()
                 .map_err(|_| denied(self.charge.as_ref()))?
-                .remove(scope);
+                .insert((*scope, list_task_id.flatten()), history);
         }
         let put_bytes = put.map(|(_, n)| n);
         // Errors and cancellation never refund an attempt or confirm a write.
         #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
         let deleting = matches!(request.method().as_str(), "DELETE" | "POST");
-        let response = self.inner.execute(request).await?;
+        let response = self.inner.execute(request).await.map_err(|error| {
+            if list.is_some() {
+                denied(self.charge.as_ref())
+            } else {
+                error
+            }
+        })?;
+        // A 206 can contain valid XML for only part of the requested inventory.
+        if list.is_some() && response.status().as_u16() != 200 {
+            return Err(denied(self.charge.as_ref()));
+        }
+        let successful = response.status().is_success();
         #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
         if deleting && response.status().is_success() {
             super::hit("reclaim").map_err(|_| denied(self.charge.as_ref()))?;
@@ -499,16 +639,22 @@ impl HttpService for Dispatch {
             charge.confirmed(bytes);
         }
         let body = match list {
-            Some((scope, token)) if response.status().is_success() => {
+            Some((scope, token, prefix)) => {
                 let (parts, body) = response.into_parts();
-                let bytes = limited(body, charge).bytes().await?;
-                if !self.validate_list(&bytes, token.as_deref(), scope) {
+                let bytes = limited(body, charge)
+                    .bytes()
+                    .await
+                    .map_err(|_| denied(self.charge.as_ref()))?;
+                if !self.validate_list(&bytes, token.as_deref(), prefix.as_deref(), scope) {
                     return Err(denied(self.charge.as_ref()));
                 }
                 return Ok(HttpResponse::from_parts(parts, bytes.into()));
             }
             _ => response.map(|body| limited(body, charge)),
         };
+        if successful && observe_key.is_some_and(|key| !self.remember_revision(&key)) {
+            return Err(denied(self.charge.as_ref()));
+        }
         Ok(body)
     }
 }
@@ -559,10 +705,12 @@ mod tests {
         Status(u16),
         Pending,
         Lost,
+        LostBody,
         Oversized,
         OversizedChunked,
         OversizedHeader,
         Exact,
+        Object(String),
         Xml(String),
         Chunked(String),
     }
@@ -591,6 +739,19 @@ mod tests {
                         io::Error::other("lost reply"),
                     ));
                 }
+                LostBody => {
+                    use http_body::Frame;
+                    use http_body_util::StreamBody;
+
+                    let frames = futures_util::stream::iter([
+                        Ok::<_, HttpError>(Frame::data(bytes::Bytes::from_static(b"<List"))),
+                        Err(HttpError::new(
+                            HttpErrorKind::Interrupted,
+                            io::Error::other("lost list body"),
+                        )),
+                    ]);
+                    HttpResponseBody::new(StreamBody::new(frames))
+                }
                 Oversized => vec![0; BODY_BYTES + 1].into(),
                 OversizedChunked => {
                     use http_body::Frame;
@@ -602,6 +763,7 @@ mod tests {
                     HttpResponseBody::new(StreamBody::new(frames))
                 }
                 Exact => vec![0; BODY_BYTES].into(),
+                Object(body) => body.clone().into(),
                 Xml(xml) => xml.clone().into(),
                 Chunked(xml) => {
                     use http_body::Frame;
@@ -645,6 +807,11 @@ mod tests {
                     .headers_mut()
                     .insert("content-length", (BODY_BYTES + 1).into());
             }
+            if let Object(body) = reply {
+                response
+                    .headers_mut()
+                    .insert("content-length", body.len().into());
+            }
             response
                 .headers_mut()
                 .insert("etag", "\"etag\"".parse().unwrap());
@@ -663,8 +830,10 @@ mod tests {
             }),
             authority: "127.0.0.1:9000".into(),
             bucket: "/test".into(),
+            path: "ms147-v1/test".into(),
             charge: charge.clone(),
             list_pages: Arc::default(),
+            latest_revisions: Arc::default(),
         };
         (client, charge, calls)
     }
@@ -757,8 +926,10 @@ mod tests {
             }),
             authority: "127.0.0.1:9000".into(),
             bucket: "/test".into(),
+            path: "ms147-v1/test".into(),
             charge: charge.clone(),
             list_pages: Arc::default(),
+            latest_revisions: Arc::default(),
         };
         let store = crate::silo_builder(9000, "test", 1)
             .unwrap()
@@ -889,7 +1060,7 @@ mod tests {
             budget: Budget::new(path),
             attempts: AtomicUsize::new(0),
         });
-        let store = super::store(port, &bucket, charge.clone()).unwrap();
+        let store = super::store(port, &bucket, path, charge.clone(), Arc::default()).unwrap();
         let entries = store.list(None).try_collect::<Vec<_>>().await.unwrap();
         let actual = entries
             .iter()
@@ -1018,8 +1189,7 @@ mod tests {
         assert_eq!(charge.attempts.lock().unwrap().len(), 1);
     }
 
-    #[tokio::test]
-    async fn invalid_work_pool_listing_latches_both_pools_before_mutations_dispatch() {
+    async fn assert_failed_work_pool_listing_latches_both_pools(status: u16) {
         use super::super::recovery_budget::{Budget, Cost};
 
         const PATH: &str = "ms147-v1/test";
@@ -1028,20 +1198,24 @@ mod tests {
             .clone()
             .activate(Cost::default(), 64, false, u64::MAX, 64, false)
             .unwrap();
-        let replies = [Xml(format!(
-            "<ListBucketResult xmlns=\"{S3_LIST_NS}\"><KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><Contents/></ListBucketResult>"
-        ))];
+        let replies = if status == 206 {
+            vec![Status(status), Xml(list_page(&[], false, None))]
+        } else {
+            vec![Status(status)]
+        };
         let calls = Arc::new(AtomicUsize::new(0));
         let work_client = Dispatch {
             inner: HttpClient::new(Script {
                 calls: calls.clone(),
-                replies: replies.to_vec().into(),
+                replies: replies.into(),
                 requests: Arc::new(Mutex::new(Vec::new())),
             }),
             authority: "127.0.0.1:9000".into(),
             bucket: "/test".into(),
+            path: "ms147-v1/test".into(),
             charge: Arc::new(work.clone()),
             list_pages: Arc::default(),
+            latest_revisions: Arc::default(),
         };
         let work_store = crate::silo_builder(9000, "test", 1)
             .unwrap()
@@ -1050,6 +1224,7 @@ mod tests {
             .unwrap();
         let gc_list_error = work_store.list(None).try_next().await;
         assert!(gc_list_error.is_err());
+        assert!(!should_retry(gc_list_error.as_ref().unwrap_err()));
         drop(gc_list_error); // A collector may swallow this error and continue.
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(control.check().is_err());
@@ -1070,8 +1245,10 @@ mod tests {
             }),
             authority: "127.0.0.1:9000".into(),
             bucket: "/test".into(),
+            path: "ms147-v1/test".into(),
             charge: Arc::new(control),
             list_pages: Arc::default(),
+            latest_revisions: Arc::default(),
         };
         let key = "test/ms147-v1/test/manifest/00000000000000000001.manifest";
         assert!(control_client.call(request("PUT", key, 1)).await.is_err());
@@ -1090,6 +1267,304 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_work_pool_listing_latches_both_pools_before_mutations_dispatch() {
+        for status in [503, 206] {
+            assert_failed_work_pool_listing_latches_both_pools(status).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn witnessed_manifest_revision_rejects_before_cleanup_dispatch() {
+        use super::super::recovery_budget::{Budget, Cost};
+
+        const NAMESPACE: &str = "ms147-v1/test/manifest";
+        let witness = format!("{NAMESPACE}/00000000000000000504.manifest");
+        let regressed = format!("{NAMESPACE}/00000000000000000500.manifest");
+        let control = Budget::new("ms147-v1/test");
+        let work = control
+            .clone()
+            .activate(Cost::default(), 64, false, u64::MAX, 64, false)
+            .unwrap();
+        let point_calls = Arc::new(AtomicUsize::new(0));
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        let latest_revisions = RevisionWitnesses::default();
+        let point_client = Dispatch {
+            inner: HttpClient::new(Script {
+                calls: point_calls.clone(),
+                replies: vec![Object("manifest 504".into())].into(),
+                requests: Arc::new(Mutex::new(Vec::new())),
+            }),
+            authority: "127.0.0.1:9000".into(),
+            bucket: "/test".into(),
+            path: "ms147-v1/test".into(),
+            charge: Arc::new(work.clone()),
+            list_pages: Arc::default(),
+            latest_revisions: latest_revisions.clone(),
+        };
+        let list_client = Dispatch {
+            inner: HttpClient::new(Script {
+                calls: list_calls.clone(),
+                replies: vec![Xml(list_page(&[(regressed, 1)], false, None))].into(),
+                requests: Arc::new(Mutex::new(Vec::new())),
+            }),
+            authority: "127.0.0.1:9000".into(),
+            bucket: "/test".into(),
+            path: "ms147-v1/test".into(),
+            charge: Arc::new(work.clone()),
+            list_pages: Arc::default(),
+            latest_revisions,
+        };
+        let point_store = crate::silo_builder(9000, "test", 1)
+            .unwrap()
+            .with_http_connector(point_client)
+            .build()
+            .unwrap();
+        let list_store = crate::silo_builder(9000, "test", 1)
+            .unwrap()
+            .with_http_connector(list_client.clone())
+            .build()
+            .unwrap();
+
+        point_store
+            .get(&Path::from(witness))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let error = list_store
+            .list(Some(&Path::from(NAMESPACE)))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err();
+
+        assert!(!should_retry(&error));
+        assert!(control.check().is_err());
+        assert!(work.check().is_err());
+        assert_eq!(point_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(list_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            list_client
+                .call(request(
+                    "DELETE",
+                    &format!("test/{NAMESPACE}/00000000000000000500.manifest"),
+                    0,
+                ))
+                .await
+                .is_err()
+        );
+        assert_eq!(list_calls.load(Ordering::SeqCst), 1, "cleanup reached Silo");
+    }
+
+    #[tokio::test]
+    async fn legitimate_manifest_retirement_keeps_a_newer_revision_visible() {
+        const NAMESPACE: &str = "ms147-v1/test/manifest";
+        let witness = format!("{NAMESPACE}/00000000000000000504.manifest");
+        let successor = format!("{NAMESPACE}/00000000000000000505.manifest");
+        let (store, charge, calls) = scripted_store(&[
+            Object("manifest 504".into()),
+            Xml(list_page(&[(successor, 1)], false, None)),
+        ]);
+
+        store
+            .get(&Path::from(witness))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let listed = store
+            .list(Some(&Path::from(NAMESPACE)))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+
+        assert_eq!(listed.len(), 1);
+        assert!(!charge.denied.load(Ordering::SeqCst));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(charge.attempts.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn compactions_revision_regression_refuses_but_successor_is_valid() {
+        const NAMESPACE: &str = "ms147-v1/test/compactions";
+        for (listed_revision, refused) in [(500, true), (505, false)] {
+            let witness = format!("{NAMESPACE}/00000000000000000504.compactions");
+            let listed = format!("{NAMESPACE}/{listed_revision:020}.compactions");
+            let (store, charge, calls) = scripted_store(&[
+                Object("compactions 504".into()),
+                Xml(list_page(&[(listed, 1)], false, None)),
+            ]);
+            store
+                .get(&Path::from(witness))
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+
+            let result = store
+                .list(Some(&Path::from(NAMESPACE)))
+                .try_collect::<Vec<_>>()
+                .await;
+            assert_eq!(
+                result.is_err(),
+                refused,
+                "listed revision {listed_revision}"
+            );
+            assert_eq!(charge.denied.load(Ordering::SeqCst), refused);
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn overlapping_listing_does_not_contradict_a_later_get_witness() {
+        use tokio::sync::Notify;
+
+        const NAMESPACE: &str = "ms147-v1/test/manifest";
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let charge = Arc::new(Ledger::default());
+        let client = Dispatch {
+            inner: HttpClient::new(OverlappingList {
+                started: started.clone(),
+                release: release.clone(),
+            }),
+            authority: "127.0.0.1:9000".into(),
+            bucket: "/test".into(),
+            path: "ms147-v1/test".into(),
+            charge: charge.clone(),
+            list_pages: Arc::default(),
+            latest_revisions: Arc::default(),
+        };
+        let store = Arc::new(
+            crate::silo_builder(9000, "test", 1)
+                .unwrap()
+                .with_http_connector(client)
+                .build()
+                .unwrap(),
+        );
+        let listing = {
+            let store = store.clone();
+            tokio::spawn(async move {
+                store
+                    .list(Some(&Path::from(NAMESPACE)))
+                    .try_collect::<Vec<_>>()
+                    .await
+            })
+        };
+        started.notified().await;
+        store
+            .get(&Path::from(format!(
+                "{NAMESPACE}/00000000000000000505.manifest"
+            )))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        release.notify_one();
+
+        let listed = listing.await.unwrap().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(!charge.denied.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn concurrent_same_scope_list_walks_keep_separate_page_history() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let charge = Arc::new(Ledger::default());
+        let client = Dispatch {
+            inner: HttpClient::new(ConcurrentLists {
+                starts: AtomicUsize::new(0),
+                first_pages: Arc::new(tokio::sync::Barrier::new(2)),
+                calls: calls.clone(),
+            }),
+            authority: "127.0.0.1:9000".into(),
+            bucket: "/test".into(),
+            path: "ms147-v1/test".into(),
+            charge: charge.clone(),
+            list_pages: Arc::default(),
+            latest_revisions: Arc::default(),
+        };
+        let store = Arc::new(
+            crate::silo_builder(9000, "test", 1)
+                .unwrap()
+                .with_http_connector(client)
+                .build()
+                .unwrap(),
+        );
+        let first = {
+            let store = store.clone();
+            tokio::spawn(async move { store.list(None).try_collect::<Vec<_>>().await })
+        };
+        let second = tokio::spawn(async move { store.list(None).try_collect::<Vec<_>>().await });
+        assert!(first.await.unwrap().unwrap().is_empty());
+        assert!(second.await.unwrap().unwrap().is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert_eq!(charge.attempts.lock().unwrap().len(), 4);
+        assert!(!charge.denied.load(Ordering::SeqCst));
+    }
+
+    #[derive(Debug)]
+    struct OverlappingList {
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl HttpService for OverlappingList {
+        async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+            let body = if request.uri().query().is_some() {
+                self.started.notify_one();
+                self.release.notified().await;
+                list_page(
+                    &[(
+                        "ms147-v1/test/manifest/00000000000000000504.manifest".into(),
+                        1,
+                    )],
+                    false,
+                    None,
+                )
+            } else {
+                "manifest 505".to_owned()
+            };
+            let mut response = HttpResponse::new(body.clone().into());
+            response
+                .headers_mut()
+                .insert("content-length", body.len().into());
+            Ok(response)
+        }
+    }
+
+    #[derive(Debug)]
+    struct ConcurrentLists {
+        starts: AtomicUsize,
+        first_pages: Arc<tokio::sync::Barrier>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl HttpService for ConcurrentLists {
+        async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+            let query = request.uri().query().unwrap_or_default();
+            let token = form_urlencoded::parse(query.as_bytes())
+                .find(|(key, _)| key == "continuation-token")
+                .map(|(_, value)| value.into_owned());
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let body = if token.is_some() {
+                list_page(&[], false, None)
+            } else {
+                let start = self.starts.fetch_add(1, Ordering::SeqCst);
+                self.first_pages.wait().await;
+                let token = if start == 0 { "walk-a" } else { "walk-b" };
+                list_page(&[], true, Some(token))
+            };
+            Ok(HttpResponse::new(body.into()))
+        }
+    }
+
+    #[tokio::test]
     async fn invalid_control_pool_listing_prevents_activation() {
         use super::super::recovery_budget::{Budget, Cost};
 
@@ -1104,8 +1579,10 @@ mod tests {
             }),
             authority: "127.0.0.1:9000".into(),
             bucket: "/test".into(),
+            path: "ms147-v1/test".into(),
             charge: Arc::new(budget.clone()),
             list_pages: Arc::default(),
+            latest_revisions: Arc::default(),
         };
         let store = crate::silo_builder(9000, "test", 1)
             .unwrap()
@@ -1193,8 +1670,10 @@ mod tests {
             }),
             authority: "127.0.0.1:9000".into(),
             bucket: "/test".into(),
+            path: "ms147-v1/test".into(),
             charge: Arc::new(budget.clone()),
             list_pages: Arc::default(),
+            latest_revisions: Arc::default(),
         };
         let store = crate::silo_builder(9000, "test", 1)
             .unwrap()
@@ -1251,8 +1730,10 @@ mod tests {
             }),
             authority: "127.0.0.1:9000".into(),
             bucket: "/test".into(),
+            path: "ms147-v1/test".into(),
             charge: Arc::new(oversized_budget.clone()),
             list_pages: Arc::default(),
+            latest_revisions: Arc::default(),
         };
         let oversized_store = crate::silo_builder(9000, "test", 1)
             .unwrap()
@@ -1276,7 +1757,7 @@ mod tests {
     async fn exhausted_grant_blocks_the_configured_transport() {
         let charge = Arc::new(Ledger::default());
         charge.deny();
-        let store = store(0, "test", charge.clone()).unwrap();
+        let store = store(0, "test", "ms110-v3/test", charge.clone(), Arc::default()).unwrap();
         let error = store
             .put(&Path::from(WAL), Default::default())
             .await
@@ -1373,6 +1854,18 @@ mod tests {
         assert!(!should_retry(&error));
         assert!(charge.denied.load(Ordering::SeqCst));
         assert!(store.list(None).try_next().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn list_transport_and_body_failures_latch_the_budget() {
+        for reply in [Lost, LostBody] {
+            let (store, charge, calls) = scripted_store(&[reply]);
+            let error = store.list(None).try_next().await.unwrap_err();
+            assert!(!should_retry(&error));
+            assert!(charge.denied.load(Ordering::SeqCst));
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(charge.attempts.lock().unwrap().len(), 1);
+        }
     }
 }
 
