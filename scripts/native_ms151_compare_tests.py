@@ -1,4 +1,5 @@
 import unittest
+import native_ms151_compare as ms
 from contextlib import contextmanager, redirect_stdout
 import io
 import hashlib
@@ -650,19 +651,30 @@ class Ms151ComparisonTests(unittest.TestCase):
             self.assertEqual(campaign["status"], "preflight_failed")
             self.assertFalse(campaign["prospective_cadence"]["bounds_approved"])
 
+    @staticmethod
+    def phase_manifest(binary, controls, output, pilot_only, expected=None):
+        return {"cli": {"sha256": hashlib.sha256(binary.read_bytes()).hexdigest()},
+                "execution_scope": "one gated small A/B pilot pair only" if pilot_only else "three confirmation pairs only",
+                "fixture_custody": {"output_directory": str(output)},
+                "source_revision": "a" * 40, "confirmation_order": ms.confirmation_order(),
+                "host": {"load_average": [1], "private_tmp_free_bytes": 123},
+                "supervisor_process_identity": {"start_time": [1, 2]}}
+
+    def complete_arm(self, name, cohort, demand, *_args):
+        result = self.complete_pilot()[int(name.endswith("B"))]["result"]
+        return dict(result, arm_id=name, cohort=cohort, read_demand=demand)
+
     def test_pilot_only_success_records_exactly_one_gated_pair(self):
         with tempfile.TemporaryDirectory() as scratch:
             binary = Path(scratch) / "rockstream"
             binary.write_bytes(b"cli")
-            manifest = {"execution_scope": "pilot-only",
-                        "cli": {"sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}}
             output = Path(scratch) / "pilot"
             with patch("native_ms151_compare.self_check", return_value={}), \
                  patch("native_ms151_compare.CADENCE_BOUNDS", APPROVED_BOUNDS), \
-                 patch("native_ms151_compare.campaign_manifest", return_value=manifest), \
+                 patch("native_ms151_compare.campaign_manifest", side_effect=self.phase_manifest), \
                  patch("native_ms151_compare.verify_pilot", return_value={"passed": True}), \
-                 patch("native_ms151_compare.direct_arm", return_value={"arm": "A"}) as direct, \
-                 patch("native_ms151_compare.native_arm", return_value={"arm": "B"}) as native, \
+                 patch("native_ms151_compare.direct_arm", side_effect=self.complete_arm) as direct, \
+                 patch("native_ms151_compare.native_arm", side_effect=self.complete_arm) as native, \
                  patch("native_ms151_compare.signal.signal"):
                 self.assertEqual(main([str(binary), "--pilot-only", "--output", str(output)]), 0)
             direct.assert_called_once()
@@ -682,11 +694,10 @@ class Ms151ComparisonTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             binary = Path(scratch) / "rockstream"
             binary.write_bytes(b"cli")
-            manifest = {"cli": {"sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}}
             output = Path(scratch) / "pilot"
             with patch("native_ms151_compare.self_check", return_value={}), \
                  patch("native_ms151_compare.CADENCE_BOUNDS", APPROVED_BOUNDS), \
-                 patch("native_ms151_compare.campaign_manifest", return_value=manifest), \
+                 patch("native_ms151_compare.campaign_manifest", side_effect=self.phase_manifest), \
                  patch("native_ms151_compare.direct_arm", side_effect=RuntimeError("cleanup failed")) as direct, \
                  patch("native_ms151_compare.native_arm") as native, \
                  patch("native_ms151_compare.verify_pilot") as gate, \
@@ -705,13 +716,12 @@ class Ms151ComparisonTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             binary = Path(scratch) / "rockstream"
             binary.write_bytes(b"cli")
-            manifest = {"cli": {"sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}}
             output = Path(scratch) / "pilot"
             with patch("native_ms151_compare.self_check", return_value={}), \
                  patch("native_ms151_compare.CADENCE_BOUNDS", APPROVED_BOUNDS), \
-                 patch("native_ms151_compare.campaign_manifest", return_value=manifest), \
-                 patch("native_ms151_compare.direct_arm", return_value={"arm": "A"}), \
-                 patch("native_ms151_compare.native_arm", return_value={"arm": "B"}), \
+                 patch("native_ms151_compare.campaign_manifest", side_effect=self.phase_manifest), \
+                 patch("native_ms151_compare.direct_arm", side_effect=self.complete_arm), \
+                 patch("native_ms151_compare.native_arm", side_effect=self.complete_arm), \
                  patch("native_ms151_compare.verify_pilot", side_effect=AssertionError("deadline failed")), \
                  patch("native_ms151_compare.signal.signal"):
                 self.assertEqual(main([str(binary), "--pilot-only", "--output", str(output)]), 1)
@@ -785,7 +795,13 @@ class Ms151ComparisonTests(unittest.TestCase):
                 self.assertEqual(json.loads(json.dumps(manifest))["supervisor_process_identity"]["path"],
                                  "/python")
                 self.assertEqual(manifest["execution_scope"], "one gated small A/B pilot pair only")
+                self.assertEqual(manifest["read_demands"], [1])
+                self.assertEqual(manifest["confirmation_order"], [list(order) for order in ("AB", "BA", "AB")])
+                self.assertEqual(manifest["primary_pairs"], 3)
+                self.assertEqual(manifest["fairness_control"]["runs"], 0)
                 self.assertEqual(manifest["postgres"]["executables"], pg)
+                with self.assertRaisesRegex(AssertionError, "reviewed CLI"):
+                    campaign_manifest(binary, {}, output, False)
                 self.assertEqual(manifest["cli"]["reviewed_sha256"], expected_sha256)
                 self.assertEqual(manifest["cli"]["build_provenance"]["cargo_lock_sha256"],
                                  hashlib.sha256(b"lock").hexdigest())
@@ -841,57 +857,200 @@ class Ms151ComparisonTests(unittest.TestCase):
             self.assertIsNone(later["indexes"])
             self.assertIsNone(later["plans"])
 
-    def test_default_mode_still_dispatches_frozen_campaign_after_pilot(self):
-        with tempfile.TemporaryDirectory() as scratch:
+    def test_no_implicit_campaign_or_mixed_phases(self):
+        for flags in ([], ["--pilot-only", "--confirm-pilot-sha256", "f" * 64]):
+            with patch.object(ms, "campaign_manifest") as preflight, self.assertRaises(SystemExit):
+                main(["unused", "--output", "unused", *flags])
+            preflight.assert_not_called()
+
+    @contextmanager
+    def passed_pilot(self):
+        with tempfile.TemporaryDirectory() as scratch, redirect_stdout(io.StringIO()), \
+             patch.object(ms, "campaign_manifest", side_effect=self.phase_manifest), \
+             patch.object(ms, "signal"), patch.object(ms, "fairness_control") as fairness:
             binary = Path(scratch) / "rockstream"
             binary.write_bytes(b"cli")
-            manifest = {"cli": {"sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}}
-            output = Path(scratch) / "campaign"
-            calls = []
+            root = Path(scratch) / "pilot"
+            args = [str(binary), "--output", str(root), "--expected-cli-sha256",
+                    hashlib.sha256(binary.read_bytes()).hexdigest()]
+            with patch.object(ms, "direct_arm", side_effect=self.complete_arm), \
+                 patch.object(ms, "native_arm", side_effect=self.complete_arm):
+                self.assertEqual(main([*args, "--pilot-only"]), 0)
+            digest = hashlib.sha256((root / "campaign.json").read_bytes()).hexdigest()
+            yield root, [*args, "--confirm-pilot-sha256", digest]
+            fairness.assert_not_called()
 
-            def complete(_output, attempt_id, _function, *_args):
-                calls.append(attempt_id)
-                arm = self.cadence_arm(attempt_id[-1])
-                return {"id": attempt_id, "status": "complete", "result": arm,
-                        "raw_file": attempt_id + ".jsonl"}
+    def test_confirmation_is_six_fresh_arms_in_frozen_order_once(self):
+        calls = []
 
-            with patch("native_ms151_compare.self_check", return_value={}), \
-                 patch("native_ms151_compare.CADENCE_BOUNDS", APPROVED_BOUNDS), \
-                 patch("native_ms151_compare.campaign_manifest", return_value=manifest), \
-                 patch("native_ms151_compare.run_attempt", side_effect=complete), \
-                 patch("native_ms151_compare.verify_pilot", return_value={"passed": True}), \
-                 patch("native_ms151_compare.signal.signal"):
-                self.assertEqual(main([str(binary), "--output", str(output)]), 0)
-            self.assertEqual(len(calls), 29)
-            campaign = json.loads((output / "campaign.json").read_text())
-            self.assertEqual(campaign["status"], "complete")
-            self.assertEqual(len(campaign["pairs"]), 12)
-            self.assertEqual(len(campaign["fairness_controls"]), 3)
-            self.assertTrue(all(pair["cadence_gate"]["passed"] for pair in campaign["pairs"]))
+        def complete(name, cohort, demand, *args):
+            calls.append((name, cohort, demand))
+            return self.complete_arm(name, cohort, demand, *args)
 
-    def test_default_mode_stops_on_uncomparable_confirmatory_pair(self):
-        with tempfile.TemporaryDirectory() as scratch:
-            binary = Path(scratch) / "rockstream"
+        with self.passed_pilot() as (root, args), patch.object(ms, "native_arm", side_effect=complete), \
+             patch.object(ms, "direct_arm", side_effect=complete):
+            self.assertEqual(main(args), 0)
+            with self.assertRaises(FileExistsError):
+                main(args)
+            self.assertEqual(calls, [(f"small-1read-rep{i}-{arm}", "small", 1)
+                                     for i, order in enumerate(("AB", "BA", "AB"), 1) for arm in order])
+            record = json.loads((root / "confirmation/campaign.json").read_text())
+            self.assertEqual(record["status"], "complete")
+            self.assertTrue(all(pair["pair_gate"]["passed"] for pair in record["pairs"]))
+            self.assertEqual(record["pilot_campaign_sha256"], args[-1])
+            self.assertIsNone(record["pilot"])
+            self.assertEqual(record["fairness_controls"], [])
+            self.assertEqual(hashlib.sha256((root / "campaign.json").read_bytes()).hexdigest(), args[-1])
+
+    def test_confirmation_rejects_stale_or_failed_pilot_before_dispatch(self):
+        for case in ("digest", "log", "identity", "failed", "gate", "missing"):
+            with self.subTest(case=case), self.passed_pilot() as (root, args), \
+                 patch.object(ms, "run_attempt") as attempt:
+                path = root / "campaign.json"
+                old = json.loads(path.read_text())
+                if case == "digest":
+                    args[-1] = "0" * 64
+                elif case == "log":
+                    (root / "pilot-small-1-B.jsonl").write_text("changed")
+                elif case == "missing":
+                    (root / "pilot-small-1-A.jsonl").unlink()
+                else:
+                    if case == "failed":
+                        old["status"] = "pilot_failed"
+                    elif case == "identity":
+                        old["manifest"]["source_revision"] = "d" * 40
+                        (root / "manifest.json").write_text(json.dumps(old["manifest"]))
+                    else:
+                        old["pilot"][0]["result"]["cleanup_seconds"] = 0
+                    path.write_text(json.dumps(old))
+                    args[-1] = hashlib.sha256(path.read_bytes()).hexdigest()
+                self.assertEqual(main(args), 1)
+                attempt.assert_not_called()
+                record = json.loads((root / "confirmation/campaign.json").read_text())
+                self.assertEqual(record["status"], "preflight_failed")
+
+    def test_confirmation_stops_on_first_failed_arm_or_pair(self):
+        for case in ("incomplete", "slot", "cadence", "plan"):
+            def bad(name, *args):
+                result = self.complete_arm(name, *args)
+                if case == "incomplete":
+                    raise RuntimeError("drain failed")
+                if case == "slot":
+                    result["slot_count"] = 1
+                elif case == "cadence":
+                    result.update(self.cadence_arm("A", (50_000_001, 0, 0, 0)))
+                else:
+                    result["setup_postgres"]["plans"][0] = ["different"]
+                return result
+
+            with self.subTest(case=case), self.passed_pilot() as (root, args), \
+                 patch.object(ms, "direct_arm", side_effect=bad) as a, \
+                 patch.object(ms, "native_arm", side_effect=self.complete_arm) as b:
+                self.assertEqual(main(args), 1)
+                self.assertEqual((a.call_count, b.call_count), (1, int(case in ("cadence", "plan"))))
+                record = json.loads((root / "confirmation/campaign.json").read_text())
+                self.assertEqual(len(record["pairs"]), 1)
+                self.assertFalse(record["pairs"][0]["pair_gate"]["passed"])
+                self.assertEqual(record["status"], "primary_incomplete" if case == "incomplete"
+                                 else "primary_inconclusive")
+
+    def test_text_slot_count_and_snapshot_readiness(self):
+        self.assertEqual(ms.checked_slot_count(lambda _: "0"), 0)
+        for bad in ("1", "", "00", None):
+            with self.assertRaises(AssertionError):
+                ms.checked_slot_count(lambda _: bad)
+        for cut, status in ((20, "valid"), (19, "invalid"), (21, "invalid")):
+            record = readiness_response(None, json.dumps({"ready": cut}) + "\n")
+            self.assertEqual(ms.snapshot_readiness(10, 20, [record])["state"], status)
+        with self.assertRaises(AssertionError):
+            ms.snapshot_readiness(21, 20, [])
+
+    def test_producer_spacing_survives_cadence_gate(self):
+        arms = [self.cadence_arm(name, (3, 7, 1, 2)) for name in "AB"]
+        for arm in arms:
+            prior = None
+            for item in arm["transactions"]:
+                item.update(validate_offer_time(item["step"], arm["seed_commit_ack_ns"],
+                                                item["offer_actual_ns"], APPROVED_BOUNDS, prior))
+                prior = item["offer_actual_ns"]
+        self.assertTrue(verify_cadence(arms, APPROVED_BOUNDS)["passed"])
+
+    def test_native_history_uses_slot_snapshot_and_committed_sqlite(self):
+        """Synthetic source and wire, real registration, frame application and display."""
+        from contextlib import nullcontext
+        clock = SimpleNamespace(ns=1000)
+        run = MagicMock()
+        run.ms140_credentials = ["synthetic"]
+        run.slot_status.return_value = {"confirmed": 20}
+        run.sql.return_value = "0"
+        run.bucket.active.return_value = 0
+        run.bucket.stats.return_value = {
+            "operations": {"GET": 2}, "transport_failure_total": 0,
+            "wire_operations": {"GET": {"requests": 1, "request_bytes": 5, "response_bytes": 7}},
+            "peak_count": 1, "peak_bytes": 1, "live_count": 1, "live_bytes": 1}
+        states, frames = [], []
+        previous = []
+        for step, (region, amounts) in enumerate((
+                ("North", [1000]), ("West", [1000, 2000]), ("West", [1000, 1850]),
+                ("West", [1850]), ("West", [1850, 500]))):
+            cut, xid = 20 + step, step
+            images = [{"C": [1, region]}, *({"O": [i, 1, value]} for i, value in enumerate(amounts))]
+            rows = {key: {"status": "active", "rows": value} for key, value in HARDCODED_ROWS[step].items()}
+            states.append(dict(rows, cut=cut, sequence=step + 1, source="synthetic",
+                               lineage={"gap": None, "receipt": [cut, xid, []], "images": images}))
+            sales = [region, len(amounts), str(sum(amounts))]
+            edits = ([previous + [-1]] if previous else []) + [sales + [1]]
+            previous = sales
+            for kind, ordinal, tag in (("begin", 0, "A"), ("rows", 1, "B"), ("end", 2, "e")):
+                frames.append(dict(kind=kind, ordinal=ordinal, token=tag + str(step) * 64, cut=cut,
+                                   sequence=step + 1, xid=xid, binding="synthetic", snapshot=step == 0,
+                                   member="sales" if kind == "rows" else None, last=kind == "rows",
+                                   rows=edits if kind == "rows" else []))
+        run.snapshot.return_value = states[0]
+        run.capture.side_effect = states[1:]
+
+        def ask(command=None):
+            if command is None:
+                run.ms151_response_observer('{"ready":20}\n')
+                return {"ready": 20}
+            if command == "grant 0 1 1":
+                return {"status": "granted", "revision": 1}
+            operation = command.split()[5]
+            if operation == "register":
+                return dict(status="registered", generation=1, token="initial", binding="synthetic")
+            if operation == "ack":
+                return {"status": "acked"}
+            self.assertEqual(operation, "pull")
+            return frames.pop(0)
+
+        run.process.return_value = nullcontext((ask, SimpleNamespace(poll=lambda: None)))
+        seed = dict(cut=10, xid=9, commit_ack_ns=1000, counts={}, begin_ns=1, cut_resolution_seconds=0)
+        changes = [(20 + i, i, 1000 + i * ms.TX_SPACING_NS, 1000 + i * ms.TX_SPACING_NS, 0)
+                   for i in range(1, 5)]
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            binary = Path(tmp) / "cli"
             binary.write_bytes(b"cli")
-            manifest = {"cli": {"sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}}
-            output = Path(scratch) / "campaign"
-            def complete(_output, attempt_id, _function, *_args):
-                offsets = (50_000_001, 0, 0, 0) if attempt_id.endswith("-B") else (0, 0, 0, 0)
-                result = self.cadence_arm(attempt_id[-1], offsets)
-                return {"id": attempt_id, "status": "complete", "result": result,
-                        "raw_file": attempt_id + ".jsonl"}
-            with patch("native_ms151_compare.self_check", return_value={}), \
-                 patch("native_ms151_compare.CADENCE_BOUNDS", APPROVED_BOUNDS), \
-                 patch("native_ms151_compare.campaign_manifest", return_value=manifest), \
-                 patch("native_ms151_compare.run_attempt", side_effect=complete), \
-                 patch("native_ms151_compare.verify_pilot", return_value={"passed": True}), \
-                 patch("native_ms151_compare.signal.signal"):
-                self.assertEqual(main([str(binary), "--output", str(output)]), 1)
-            campaign = json.loads((output / "campaign.json").read_text())
-            self.assertEqual(campaign["status"], "primary_inconclusive")
-            self.assertEqual(len(campaign["pairs"]), 1)
-            self.assertFalse(campaign["pairs"][0]["cadence_gate"]["passed"])
-            self.assertEqual(campaign["fairness_controls"], [])
+            make_dir = tempfile.mkdtemp
+            with patch.object(ms, "fixture", return_value=nullcontext((run, None, None))), \
+                 patch.object(ms.replacement, "source_pin", return_value=("rev", "tree")), \
+                 patch.object(ms, "seed_and_history", return_value=seed), \
+                 patch.object(ms, "source_commit_ack", side_effect=changes), \
+                 patch.object(ms, "process_sample", return_value={}), \
+                 patch.object(ms, "pg_snapshot", return_value={}), \
+                 patch.object(ms.tempfile, "mkdtemp", side_effect=lambda **kw: make_dir(dir=tmp)), \
+                 patch.object(ms, "wait_until", side_effect=lambda ns: setattr(clock, "ns", ns)), \
+                 patch.object(ms.time, "monotonic_ns", side_effect=lambda: clock.ns), \
+                 patch.object(ms.time, "sleep"):
+                result = native_arm("B", "small", 1, binary, hashlib.sha256(b"cli").hexdigest())
+            self.assertEqual(list(Path(tmp).iterdir()), [binary])
+        self.assertEqual((result["seed"]["cut"], result["seed"]["commit_cut"]), (20, 10))
+        self.assertEqual(result["completed_reads"], 5)
+        self.assertEqual(result["slot_count"], 0)
+        self.assertEqual(result["idle_bucket_delta"], {"GET": 0})
+        self.assertEqual(frames, [])
+        self.assertEqual(run.observe.call_count, 5)
+        run.drop.assert_called_once_with(24)
+        self.assertTrue(verify_cadence([self.cadence_arm("A"), result], APPROVED_BOUNDS)["passed"])
 
     def test_delivery_timeout_keeps_elapsed_time(self):
         class Client:
