@@ -1459,6 +1459,14 @@ async fn serve(
                 }
             }
             if !state.pending() {
+                authority
+                    .try_preventive_maintenance(
+                        db::PreventiveMaintenanceMode::Disabled,
+                        &mut maintenance,
+                        state.pending(),
+                        turns.responding(Instant::now()),
+                    )
+                    .await?;
                 if !authority.admit_ms147_ordinary_data()? {
                     return Err("MS-147 recovery version reserve".into());
                 }

@@ -36,6 +36,49 @@ pub(super) enum BatchKind {
     Drop,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum PreventiveMaintenanceMode {
+    #[default]
+    Disabled,
+    Enabled,
+}
+
+pub(super) const PREVENTIVE_DEADLINE: Duration = Duration::from_secs(12);
+const PREVENTIVE_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(super) struct PreventiveReport {
+    pub triggered: bool,
+    pub effective_before_objects: usize,
+    pub effective_before_bytes: u64,
+    pub effective_after_objects: usize,
+    pub effective_after_bytes: u64,
+    pub inventory_before_objects: usize,
+    pub inventory_before_bytes: u64,
+    pub inventory_after_objects: usize,
+    pub inventory_after_bytes: u64,
+    pub checkpoints_before: usize,
+    pub checkpoints_after: usize,
+    pub l0_before: usize,
+    pub l0_after: usize,
+    pub manifest_before: u64,
+    pub manifest_after: u64,
+    pub compactions_before: u64,
+    pub compactions_after: u64,
+    pub ledger_before: Option<usize>,
+    pub ledger_after: Option<usize>,
+    pub polls: usize,
+    pub gc_ran: bool,
+    pub elapsed_ms: u64,
+    pub control_calls_spent: usize,
+    pub control_put_objects_spent: usize,
+    pub control_put_bytes_spent: u64,
+    pub work_calls_spent: usize,
+    pub work_put_objects_spent: usize,
+    pub work_put_bytes_spent: u64,
+    pub settled: bool,
+}
+
 pub(super) mod inherited;
 
 const ONLINE_L0: usize = 4;
@@ -1732,6 +1775,184 @@ impl Authority {
             return self.check();
         }
         self.collect_idle().await
+    }
+
+    // Default-disabled, production-path preventive maintenance episode for
+    // ordinary ms147-v1/ CDC only. Reuses stock compaction, checkpoint expiry,
+    // online_gc_ready, collect_once, and existing Budget/inventory accounting.
+    // Fails closed if unfunded, denied, stalled, over deadline, or unsettled.
+    pub(super) async fn try_preventive_maintenance(
+        &self,
+        mode: PreventiveMaintenanceMode,
+        monitor: &mut Maintenance,
+        has_pending: bool,
+        delivery_responding: bool,
+    ) -> Outcome<Option<PreventiveReport>> {
+        if mode == PreventiveMaintenanceMode::Disabled
+            || self.format != super::NativeFormat::Ms147
+            || has_pending
+            || delivery_responding
+        {
+            return Ok(None);
+        }
+        let Some(budget) = &self.budget else {
+            return Ok(None);
+        };
+        let before = budget.before_list()?;
+        let initial = inventory(self.store.as_ref(), &self.path).await?;
+        self.try_preventive_maintenance_from_inventory(
+            mode,
+            monitor,
+            has_pending,
+            delivery_responding,
+            before,
+            initial,
+            PREVENTIVE_DEADLINE,
+            super::recovery_budget::PREVENTIVE_EPISODE_MAX_POLLS,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn try_preventive_maintenance_from_inventory(
+        &self,
+        mode: PreventiveMaintenanceMode,
+        monitor: &mut Maintenance,
+        has_pending: bool,
+        delivery_responding: bool,
+        before: Cost,
+        initial: Inventory,
+        deadline: Duration,
+        max_polls: usize,
+    ) -> Outcome<Option<PreventiveReport>> {
+        if mode == PreventiveMaintenanceMode::Disabled
+            || self.format != super::NativeFormat::Ms147
+            || has_pending
+            || delivery_responding
+        {
+            return Ok(None);
+        }
+        let Some(budget) = &self.budget else {
+            return Ok(None);
+        };
+        let effective_before = budget.effective_exposure(before, initial.cost)?;
+        if !super::recovery_budget::preventive_due(effective_before) {
+            return Ok(None);
+        }
+        // Prospectively fund one bounded episode inside the active ordinary grant.
+        let headroom = budget.check_preventive_funding(before, initial.cost, max_polls)?;
+        self.check()?;
+        let manifest_view_before = self.db.manifest();
+        monitor.observe(manifest_view_before.clone(), initial.compactions)?;
+        let checkpoints_before = manifest_view_before.checkpoints().len();
+        let l0_before = manifest_view_before.l0().len();
+        let manifest_before = initial.manifest;
+        let compactions_before = initial.compactions;
+        let ledger_before = self.ledger_remaining();
+
+        let started = tokio::time::Instant::now();
+        let mut polls = 0usize;
+        loop {
+            self.check()?;
+            if polls >= max_polls || started.elapsed() >= deadline {
+                return Err("preventive maintenance deadline".into());
+            }
+            polls = polls.checked_add(1).ok_or("preventive poll overflow")?;
+            if online_gc_ready(&self.path, self.store.clone()).await? {
+                break;
+            }
+            monitor.observe(self.db.manifest(), compactions_before)?;
+            let remaining = deadline.saturating_sub(started.elapsed());
+            if remaining.is_zero() || polls >= max_polls {
+                return Err("preventive maintenance deadline".into());
+            }
+            tokio::time::sleep(remaining.min(PREVENTIVE_POLL_INTERVAL)).await;
+        }
+        if started.elapsed() >= deadline {
+            return Err("preventive maintenance deadline".into());
+        }
+
+        // Single stock GC pass within the 4-PUT / 1-MiB GC ceiling.
+        self.check()?;
+        collect_once(&self.path, self.store.clone()).await;
+        self.check()?;
+
+        let after_before = budget.before_list()?;
+        let after = inventory(self.store.as_ref(), &self.path).await?;
+        let effective_after = budget.effective_exposure(after_before, after.cost)?;
+        let manifest_view_after = self.db.manifest();
+        monitor.observe(manifest_view_after.clone(), after.compactions)?;
+        let ledger_after = self.ledger_remaining();
+        if ledger_after != ledger_before {
+            return Err("preventive maintenance mutated version ledger".into());
+        }
+        let (control_calls_after, control_puts_after, work_calls_after, work_puts_after) =
+            budget.pool_snapshot()?;
+        let settled = super::recovery_budget::is_settled(effective_after);
+        let report = PreventiveReport {
+            triggered: true,
+            effective_before_objects: effective_before.objects,
+            effective_before_bytes: effective_before.bytes,
+            effective_after_objects: effective_after.objects,
+            effective_after_bytes: effective_after.bytes,
+            inventory_before_objects: initial.cost.objects,
+            inventory_before_bytes: initial.cost.bytes,
+            inventory_after_objects: after.cost.objects,
+            inventory_after_bytes: after.cost.bytes,
+            checkpoints_before,
+            checkpoints_after: manifest_view_after.checkpoints().len(),
+            l0_before,
+            l0_after: manifest_view_after.l0().len(),
+            manifest_before,
+            manifest_after: after.manifest,
+            compactions_before,
+            compactions_after: after.compactions,
+            ledger_before,
+            ledger_after,
+            polls,
+            gc_ran: true,
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            control_calls_spent: headroom
+                .control_calls
+                .checked_sub(control_calls_after)
+                .ok_or("control calls accounting")?,
+            control_put_objects_spent: headroom
+                .control_puts
+                .objects
+                .checked_sub(control_puts_after.objects)
+                .ok_or("control put objects accounting")?,
+            control_put_bytes_spent: headroom
+                .control_puts
+                .bytes
+                .checked_sub(control_puts_after.bytes)
+                .ok_or("control put bytes accounting")?,
+            work_calls_spent: headroom
+                .work_calls
+                .checked_sub(work_calls_after)
+                .ok_or("work calls accounting")?,
+            work_put_objects_spent: headroom
+                .work_puts
+                .objects
+                .checked_sub(work_puts_after.objects)
+                .ok_or("work put objects accounting")?,
+            work_put_bytes_spent: headroom
+                .work_puts
+                .bytes
+                .checked_sub(work_puts_after.bytes)
+                .ok_or("work put bytes accounting")?,
+            settled,
+        };
+        if !settled {
+            return Err(format!(
+                "preventive maintenance unsettled: objects={} bytes={} checkpoints={} l0={}",
+                effective_after.objects,
+                effective_after.bytes,
+                report.checkpoints_after,
+                report.l0_after
+            )
+            .into());
+        }
+        Ok(Some(report))
     }
 
     async fn collect_idle(&self) -> Outcome<()> {
