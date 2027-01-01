@@ -223,10 +223,50 @@ impl From<SlateError> for RuntimeError {
 struct RuntimeView<'plan> {
     sources: (RelationId, RelationId),
     engine: JoinCountEngine<'plan>,
+    unindexed_bytes: Option<usize>,
     plan_digest: [u8; 32],
     schema: Schema,
     schema_digest: [u8; 32],
     engine_limits: EngineLimits,
+}
+
+impl RuntimeView<'_> {
+    fn apply(&mut self, epoch: Epoch, batch: &SourceBatches) -> Result<(), EngineError> {
+        self.engine.apply(epoch, &batch.0, &batch.1)?;
+        self.unindexed_bytes = self
+            .unindexed_bytes
+            .and_then(|prior| unindexed_bytes(prior, &self.engine));
+        Ok(())
+    }
+}
+
+fn unindexed_bytes(prior: usize, engine: &JoinCountEngine<'_>) -> Option<usize> {
+    if engine.result_indexed() {
+        // The result index already charges backing and a node per distinct row.
+        return Some(0);
+    }
+    engine
+        .output()
+        .iter()
+        .try_fold(prior, |total, (row, weight)| {
+            // Match decode_row's exact lengths, independent of producer capacity.
+            let mut bytes = size_of::<(Row, i64)>().checked_add(size_of_val(row.values()))?;
+            for value in row.values() {
+                let extra = match value {
+                    rock_core::Value::Text(text) => text.len(),
+                    rock_core::Value::Numeric(n) => n
+                        .wide_coefficient()
+                        .map_or(0, |(_, limbs)| size_of_val(limbs)),
+                    _ => 0,
+                };
+                bytes = bytes.checked_add(extra)?;
+            }
+            match weight {
+                1 => total.checked_add(bytes),
+                -1 => total.checked_sub(bytes),
+                _ => unreachable!("an injective aggregate has one result per group"),
+            }
+        })
 }
 
 struct RuntimeGroup<'plan> {
@@ -236,8 +276,21 @@ struct RuntimeGroup<'plan> {
     schema_digest: [u8; 32],
     plan_revision: u64,
     schema_revision: u64,
+    // A pinned read folds every prefix, including cuts selected by older writers.
+    oversized_prefix: bool,
     pending_accepted_at: Option<Instant>,
     last_accept_to_publish_micros: Option<u64>,
+}
+
+impl RuntimeGroup<'_> {
+    fn exceeds_result_limits(&self) -> bool {
+        self.views.values().any(|view| {
+            view.engine.result_row_count() > view.engine_limits.output_rows
+                || view
+                    .unindexed_bytes
+                    .is_none_or(|bytes| bytes > view.engine_limits.bytes)
+        })
+    }
 }
 
 struct PreparedView<'plan> {
@@ -584,6 +637,7 @@ impl<'plan> DurableJoinCount<'plan> {
                     view_id,
                     RuntimeView {
                         sources: prepared.sources,
+                        unindexed_bytes: unindexed_bytes(0, &prepared.engine),
                         engine: prepared.engine,
                         plan_digest: prepared.plan_digest,
                         schema: prepared.schema,
@@ -599,6 +653,7 @@ impl<'plan> DurableJoinCount<'plan> {
                 schema_digest,
                 plan_revision,
                 schema_revision,
+                oversized_prefix: false,
                 pending_accepted_at: None,
                 last_accept_to_publish_micros: None,
             };
@@ -1353,7 +1408,7 @@ impl<'plan> DurableJoinCount<'plan> {
                                 self.poisoned = true;
                                 return Err(RuntimeError::Corrupt);
                             };
-                            view.engine.apply(position, &batch.0, &batch.1).map(|_| ())
+                            view.apply(position, batch)
                         }
                     };
                     if let Err(error) = result {
@@ -1796,6 +1851,25 @@ impl<'plan> DurableJoinCount<'plan> {
         Ok(())
     }
 
+    async fn can_read_group(
+        &self,
+        group_id: PublicationGroupId,
+        published: Epoch,
+    ) -> Result<bool, RuntimeError> {
+        let group = self.views.get(&group_id).ok_or(RuntimeError::Corrupt)?;
+        for view_id in group.views.keys().copied() {
+            let pin = self.pin_view_cut(group_id, view_id, published)?;
+            match pin.read().await {
+                Ok(_) => {}
+                // v11 retains every input. Verify oversized legacy prefixes by replay
+                // through the committed head, never the failing epoch.
+                Err(RuntimeError::ResourceLimit) => return Ok(false),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(true)
+    }
+
     async fn recover_group(
         &mut self,
         group_id: PublicationGroupId,
@@ -1821,27 +1895,22 @@ impl<'plan> DurableJoinCount<'plan> {
         } else {
             self.stage_and_publish(group_id, Epoch(0)).await?;
         }
-        if persisted_quarantine.is_some_and(|quarantine| {
+        let backfill = persisted_quarantine.is_some_and(|quarantine| {
             quarantine.replay_state == rock_meta::ReplayState::BackfillRequired
-        }) {
+        });
+        if let Some(quarantine) = persisted_quarantine {
             let published = self
                 .admission
                 .group_published_upper(group_id)
                 .ok_or(RuntimeError::Corrupt)?;
-            let group = self.views.get(&group_id).ok_or(RuntimeError::Corrupt)?;
-            for view_id in group.views.keys().copied() {
-                self.pin_view_cut(group_id, view_id, published)?
-                    .read()
-                    .await?;
-            }
-            let quarantine = persisted_quarantine.ok_or(RuntimeError::Corrupt)?;
-            return if quarantine.failed_epoch >= published
-                && quarantine.failed_epoch < self.admission.input_head()
+            if quarantine.failed_epoch < published
+                || quarantine.failed_epoch >= self.admission.input_head()
             {
-                Ok(())
-            } else {
-                Err(RuntimeError::Corrupt)
-            };
+                return Err(RuntimeError::Corrupt);
+            }
+            if backfill && self.can_read_group(group_id, published).await? {
+                return Ok(());
+            }
         }
 
         for accepted_input in accepted {
@@ -1868,6 +1937,9 @@ impl<'plan> DurableJoinCount<'plan> {
             if let Err(error) =
                 self.apply_input(group_id, accepted_input.position, &accepted_input.input)
             {
+                if accepted_input.position < published {
+                    return Err(RuntimeError::Engine(Box::new(error)));
+                }
                 let Some(code) = quarantine_code(&error) else {
                     return Err(RuntimeError::Engine(Box::new(error)));
                 };
@@ -1913,6 +1985,14 @@ impl<'plan> DurableJoinCount<'plan> {
                 .find(|publication| publication.upper == upper)
             {
                 self.verify_snapshot(group_id, publication).await?;
+                if group.exceeds_result_limits() {
+                    self.views
+                        .get_mut(&group_id)
+                        .ok_or(RuntimeError::Corrupt)?
+                        .oversized_prefix = true;
+                }
+            } else if upper <= published {
+                return Err(RuntimeError::Corrupt);
             } else {
                 match self.stage_and_publish(group_id, upper).await {
                     Ok(_) => {}
@@ -1925,6 +2005,19 @@ impl<'plan> DurableJoinCount<'plan> {
             .admission
             .group_published_upper(group_id)
             .unwrap_or(Epoch(0));
+        if backfill {
+            let group = self.views.get(&group_id).ok_or(RuntimeError::Corrupt)?;
+            if group
+                .views
+                .values()
+                .any(|view| view.engine.epoch() != published)
+            {
+                return Err(RuntimeError::Corrupt);
+            }
+            if !group.oversized_prefix {
+                return Err(RuntimeError::ResourceLimit);
+            }
+        }
         match self.admission.group_status(group_id) {
             Some(GroupStatus::Active)
                 if self.views[&group_id]
@@ -2127,22 +2220,17 @@ impl<'plan> DurableJoinCount<'plan> {
             publication.schema_digest,
             publication.snapshot_digest,
         );
-        match self.views[&group_id]
-            .db
-            .get(publication.snapshot_key.as_str())
-            .await?
-        {
-            Some(existing) if existing == bytes => {}
-            Some(_) => return Err(RuntimeError::Corrupt),
-            None => {
-                let batch = snapshot_write_batch(publication.snapshot_key.as_str(), bytes);
-                self.views[&group_id]
-                    .db
-                    .write(batch)
-                    .await?
-                    .await_durable()
-                    .await?;
-            }
+        let existing = group.db.get(publication.snapshot_key.as_str()).await?;
+        if existing.as_ref().is_some_and(|stored| stored != &bytes) {
+            return Err(RuntimeError::Corrupt);
+        }
+        // INV-06/07: reconcile pending bytes before quarantining an unreadable prefix.
+        if group.oversized_prefix || group.exceeds_result_limits() {
+            return Err(RuntimeError::ResourceLimit);
+        }
+        if existing.is_none() {
+            let batch = snapshot_write_batch(publication.snapshot_key.as_str(), bytes);
+            group.db.write(batch).await?.await_durable().await?;
         }
         #[cfg(test)]
         if group_id == self.default_group {
@@ -2163,13 +2251,13 @@ impl<'plan> DurableJoinCount<'plan> {
             .get_mut(&group_id)
             .ok_or(EngineError::WrongEpoch)?;
         for view in group.views.values_mut() {
-            let (left, right) = source_changes(
+            let batch = source_changes(
                 input,
                 &self.input_schemas,
                 view.sources,
                 view.engine_limits.input_rows,
             )?;
-            view.engine.apply(epoch, &left, &right).map(|_| ())?;
+            view.apply(epoch, &batch)?;
         }
         Ok(())
     }
@@ -2850,6 +2938,8 @@ impl PinnedResult {
                     )?;
                     rows = snapshot.rows;
                 }
+                // The prior rows already passed this pin's limits.
+                ResultRecord::Delta(delta) if delta.rows.is_empty() => {}
                 ResultRecord::Delta(delta) => {
                     rows =
                         apply_result_delta(rows, delta.rows, self.max_rows, self.max_state_bytes)?;
@@ -2892,130 +2982,92 @@ fn validate_result_state(
 }
 
 fn apply_result_delta(
-    current: Vec<(Row, i64)>,
-    delta: Vec<(Row, i64)>,
+    current: WeightedRows,
+    delta: WeightedRows,
     max_rows: usize,
     max_bytes: usize,
-) -> Result<Vec<(Row, i64)>, RuntimeError> {
-    let mut current = current.into_iter().peekable();
-    let mut delta = delta.into_iter().peekable();
-    let mut result = Vec::new();
-    let mut row_bytes = 0usize;
-
-    fn push(
-        rows: &mut Vec<(Row, i64)>,
-        row_bytes: &mut usize,
-        row: Row,
-        weight: i64,
-        max_rows: usize,
-        max_bytes: usize,
-    ) -> Result<(), RuntimeError> {
-        if rows.len() >= max_rows {
-            return Err(RuntimeError::ResourceLimit);
-        }
-        let next_row_bytes = row_bytes
+) -> Result<WeightedRows, RuntimeError> {
+    // Determine the exact live cardinality before reserving. Spare slots can
+    // otherwise consume the bytes needed by later rows of a fitting result.
+    let mut count = 0usize;
+    let mut backing = 0usize;
+    merge_result_rows(&current, &delta, |(row, _), _| {
+        count = count
+            .checked_add(1)
+            .filter(|n| *n <= max_rows)
+            .ok_or(RuntimeError::ResourceLimit)?;
+        backing = backing
             .checked_add(row.allocated_bytes().ok_or(RuntimeError::ResourceLimit)?)
             .ok_or(RuntimeError::ResourceLimit)?;
-        if rows.len() == rows.capacity() {
-            let next_len = rows
-                .len()
-                .checked_add(1)
-                .ok_or(RuntimeError::ResourceLimit)?;
-            let max_capacity = max_rows.min(
-                max_bytes
-                    .checked_sub(next_row_bytes)
-                    .ok_or(RuntimeError::ResourceLimit)?
-                    / size_of::<(Row, i64)>(),
-            );
-            let target = rows
-                .capacity()
-                .saturating_mul(2)
-                .max(next_len)
-                .min(max_capacity);
-            if target < next_len {
-                return Err(RuntimeError::ResourceLimit);
-            }
-            rows.try_reserve_exact(target - rows.len())
-                .map_err(|_| RuntimeError::ResourceLimit)?;
-        }
-        let vector_bytes = rows
-            .capacity()
+        Ok(())
+    })?;
+    let fits = |slots: usize| {
+        slots
             .checked_mul(size_of::<(Row, i64)>())
-            .ok_or(RuntimeError::ResourceLimit)?;
-        if next_row_bytes
-            .checked_add(vector_bytes)
-            .is_none_or(|bytes| bytes > max_bytes)
-        {
-            return Err(RuntimeError::ResourceLimit);
-        }
-        *row_bytes = next_row_bytes;
+            .and_then(|bytes| bytes.checked_add(backing))
+            .is_some_and(|bytes| bytes <= max_bytes)
+    };
+    if !fits(count) {
+        return Err(RuntimeError::ResourceLimit);
+    }
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(count)
+        .map_err(|_| RuntimeError::ResourceLimit)?;
+    if !fits(rows.capacity()) {
+        return Err(RuntimeError::ResourceLimit);
+    }
+    merge_result_rows(current, delta, |(row, _), weight| {
+        assert!(rows.len() < count);
         rows.push((row, weight));
         Ok(())
-    }
+    })?;
+    assert_eq!(rows.len(), count);
+    Ok(rows)
+}
 
-    while let (Some((current_row, _)), Some((delta_row, _))) = (current.peek(), delta.peek()) {
-        match current_row.cmp(delta_row) {
+fn merge_result_rows<T: std::borrow::Borrow<(Row, i64)>>(
+    current: impl IntoIterator<Item = T>,
+    delta: impl IntoIterator<Item = T>,
+    mut emit: impl FnMut(T, i64) -> Result<(), RuntimeError>,
+) -> Result<(), RuntimeError> {
+    let mut current = current.into_iter().peekable();
+    let mut delta = delta.into_iter().peekable();
+    while let (Some(old), Some(change)) = (current.peek(), delta.peek()) {
+        let (old_row, old_weight) = old.borrow();
+        let (change_row, change_weight) = change.borrow();
+        match old_row.cmp(change_row) {
             Ordering::Less => {
-                let (row, weight) = current.next().ok_or(RuntimeError::Corrupt)?;
-                push(
-                    &mut result,
-                    &mut row_bytes,
-                    row,
-                    weight,
-                    max_rows,
-                    max_bytes,
-                )?;
+                let weight = *old_weight;
+                emit(current.next().ok_or(RuntimeError::Corrupt)?, weight)?;
             }
             Ordering::Greater => {
-                let (row, weight) = delta.next().ok_or(RuntimeError::Corrupt)?;
+                let weight = *change_weight;
                 if weight <= 0 {
                     return Err(RuntimeError::Corrupt);
                 }
-                push(
-                    &mut result,
-                    &mut row_bytes,
-                    row,
-                    weight,
-                    max_rows,
-                    max_bytes,
-                )?;
+                emit(delta.next().ok_or(RuntimeError::Corrupt)?, weight)?;
             }
             Ordering::Equal => {
-                let (row, current_weight) = current.next().ok_or(RuntimeError::Corrupt)?;
-                let (_, delta_weight) = delta.next().ok_or(RuntimeError::Corrupt)?;
-                let weight = i128::from(current_weight)
-                    .checked_add(i128::from(delta_weight))
+                let weight = old_weight
+                    .checked_add(*change_weight)
+                    .filter(|n| *n >= 0)
                     .ok_or(RuntimeError::Corrupt)?;
-                if weight < 0 || weight > i128::from(i64::MAX) {
-                    return Err(RuntimeError::Corrupt);
-                }
+                let row = current.next().ok_or(RuntimeError::Corrupt)?;
+                delta.next().ok_or(RuntimeError::Corrupt)?;
                 if weight > 0 {
-                    push(
-                        &mut result,
-                        &mut row_bytes,
-                        row,
-                        i64::try_from(weight).map_err(|_| RuntimeError::Corrupt)?,
-                        max_rows,
-                        max_bytes,
-                    )?;
+                    emit(row, weight)?;
                 }
             }
         }
     }
-    for (row, weight) in current.chain(delta) {
+    for row in current.chain(delta) {
+        let weight = row.borrow().1;
         if weight <= 0 {
             return Err(RuntimeError::Corrupt);
         }
-        push(
-            &mut result,
-            &mut row_bytes,
-            row,
-            weight,
-            max_rows,
-            max_bytes,
-        )?;
+        emit(row, weight)?;
     }
-    Ok(result)
+    Ok(())
 }
 
 async fn open_fenced_db(

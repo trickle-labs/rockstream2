@@ -322,6 +322,15 @@ impl<'a> JoinCountEngine<'a> {
     pub fn output(&self) -> &[(Row, i64)] {
         self.count.output()
     }
+    /// Distinct rows in the complete result, independent of the last delta.
+    pub fn result_row_count(&self) -> usize {
+        self.count.result_row_count()
+    }
+    /// Each distinct result row is charged to retained state when projection
+    /// can collapse groups. Otherwise output changes have unit weights.
+    pub fn result_indexed(&self) -> bool {
+        self.count.result_indexed()
+    }
     pub fn current_results(&self) -> Result<Vec<(Row, i64)>, Error> {
         self.current_results_bounded(usize::MAX).0
     }

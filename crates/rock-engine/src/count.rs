@@ -599,6 +599,29 @@ impl<'a> CountEngine<'a> {
         &self.output
     }
 
+    pub(super) fn result_row_count(&self) -> usize {
+        if self.indices.is_empty() {
+            1 // Scalar aggregates include Q(empty).
+        } else if self.collapsing {
+            if self.avg_mode {
+                self.avg_results.len()
+            } else {
+                self.results.len()
+            }
+        } else if self.compact_slots {
+            self.compact_slot_groups.len()
+        } else if matches!(self.plan.node(), Node::OrderedAggregates { .. }) {
+            self.slot_groups.len()
+        } else {
+            self.groups.len()
+        }
+    }
+
+    pub(super) fn result_indexed(&self) -> bool {
+        const { assert!(RESULT_NODE >= size_of::<(Row, i64)>()) };
+        self.collapsing
+    }
+
     /// Complete current COUNT/SUM result state, independent of the last delta.
     /// AVG uses a distinct representation and has no row view here.
     pub fn current_results(&self) -> Result<Vec<(Row, i64)>, Error> {
@@ -620,12 +643,13 @@ impl<'a> CountEngine<'a> {
             return Err(Error::UnsupportedPlan);
         }
         budget.bytes(self.retained_bytes()?)?;
+        let row_count = self.result_row_count();
+        if row_count > self.limits.output_rows {
+            return Err(Error::OutputLimit);
+        }
+        let mut rows = Vec::new();
+        budget.reserve(&mut rows, row_count)?;
         if self.collapsing {
-            if self.results.len() > self.limits.output_rows {
-                return Err(Error::OutputLimit);
-            }
-            let mut rows = Vec::new();
-            budget.reserve(&mut rows, self.results.len())?;
             for (row, stored) in &self.results {
                 observe!(visits, 1);
                 charge_result_probe_at_rows(budget, row, self.results.len())?;
@@ -636,12 +660,6 @@ impl<'a> CountEngine<'a> {
 
         // INV-01: an empty scalar aggregate has one visible row but no retained group.
         let empty_scalar = self.indices.is_empty() && self.groups.is_empty();
-        let row_count = if empty_scalar { 1 } else { self.groups.len() };
-        if row_count > self.limits.output_rows {
-            return Err(Error::OutputLimit);
-        }
-        let mut rows = Vec::new();
-        budget.reserve(&mut rows, row_count)?;
         let mut bytes = 0usize;
         if empty_scalar {
             push_output(
