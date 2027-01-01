@@ -11,7 +11,7 @@ test-publication-gate = []
 [dependencies]
 async-trait = "=0.1.92"
 futures-util = "=0.3.34"
-pgwire = { version = "=0.43.0", default-features = false, features = ["server-api"] }
+pgwire = { version = "=0.44.0", default-features = false, features = ["server-api"] }
 rock-core = { path = "../rock-core" }
 rock-meta = { path = "../rock-meta" }
 rock-runtime = { path = "../rock-runtime" }
