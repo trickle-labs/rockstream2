@@ -1904,8 +1904,11 @@ pub(in crate::native) fn ms153a2_observe_work_bound() -> Outcome<usize> {
     let max_wal_list = MS147_STOP.objects;
     let ancillary = 3usize
         .checked_mul(super::db::inherited::CLASSIFY_WORK)
-        .and_then(|n| n.checked_add(3 * max_wal_list * 1024))
-        .and_then(|n| n.checked_add(6 * (2 << 20))) // pre + optional post-flush + final manifest/compactions
+        // Cover all 4 WAL listings (pre, optional post-flush, verify_with_versions_and_head, final).
+        .and_then(|n| n.checked_add(4 * max_wal_list * 1024))
+        // Pre + optional post-flush + final manifest/compactions reads + boundary reads.
+        .and_then(|n| n.checked_add(6 * (2 << 20)))
+        .and_then(|n| n.checked_add(2 * 40)) // gc/manifest.boundary + gc/compactions.boundary
         .and_then(|n| n.checked_add(2 << 20)) // final metadata equality / canonical head copy
         .ok_or("A.2 ancillary overflow")?;
     selected_total
