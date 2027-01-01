@@ -359,8 +359,8 @@ async fn ms153a2_unit_controls() -> Outcome<()> {
             assert!(!r_exact.flushed);
             assert_eq!(r_exact.expected_head_matches, Some(true));
             assert_eq!(r_exact.suffix_files, Some(0));
-            assert_eq!(r_exact.ledger_before, (gen_ref, rem_ref));
-            assert_eq!(r_exact.ledger_after, (gen_ref, rem_ref));
+            assert_eq!(r_exact.ledger_before, Some((gen_ref, rem_ref)));
+            assert_eq!(r_exact.ledger_after, Some((gen_ref, rem_ref)));
             assert_eq!(w.a.ledger_snapshot().unwrap(), (gen_ref, rem_ref));
             assert!(r_exact.work_spent < bound);
             let (_, _, _, _, e_ids) =
@@ -413,6 +413,32 @@ async fn ms153a2_unit_controls() -> Outcome<()> {
             assert_eq!(r_flush.suffix_files, Some(0));
             assert_eq!(r_flush.expected_head_matches, Some(true));
             assert_eq!(w.a.ledger_snapshot().unwrap(), snap2);
+
+            // 10. Invalid held-offer identity / missing source_cut / empty canonical_head fail closed.
+            let mut b_bad_offer = b2.clone();
+            b_bad_offer.held_offer_fingerprint.clear();
+            assert!(matches!(
+                w.a.try_observe_version_barrier(VersionBarrierMode::Observe, &b_bad_offer)
+                    .await
+                    .outcome,
+                VersionBarrierOutcome::InvalidEvidence { .. }
+            ));
+            let mut b_bad_cut = b2.clone();
+            b_bad_cut.source_cut = None;
+            assert!(matches!(
+                w.a.try_observe_version_barrier(VersionBarrierMode::Observe, &b_bad_cut)
+                    .await
+                    .outcome,
+                VersionBarrierOutcome::InvalidEvidence { .. }
+            ));
+            let mut b_bad_head = b2.clone();
+            b_bad_head.canonical_head.clear();
+            assert!(matches!(
+                w.a.try_observe_version_barrier(VersionBarrierMode::Observe, &b_bad_head)
+                    .await
+                    .outcome,
+                VersionBarrierOutcome::InvalidEvidence { .. }
+            ));
 
             w.a.close().await?;
             Ok(())
@@ -553,5 +579,235 @@ async fn ms153a2_matched_32_histories() -> Outcome<()> {
         "observe": observe,
     });
     write_json("summary.json", &summary)?;
+    Ok(())
+}
+
+async fn run_32_preventive_arm(
+    mode: VersionBarrierMode,
+) -> Outcome<(Value, Option<VersionBarrierReport>)> {
+    use crate::native::db::{PreventiveMaintenanceMode, PreventiveReport};
+    let store = Arc::new(Store::default());
+    MEMORY
+        .scope(store.clone(), async {
+            let mut w = seed_writer_32().await?;
+            let mut cut = 1u64;
+            let mut accepted = 0usize;
+            let mut episodes: Vec<PreventiveReport> = Vec::new();
+            let refusal_error: String;
+            loop {
+                match w
+                    .a
+                    .try_preventive_maintenance(
+                        PreventiveMaintenanceMode::Enabled,
+                        &mut w.maintenance,
+                        w.s.pending(),
+                        w.turns.responding(Instant::now()),
+                    )
+                    .await
+                {
+                    Ok(Some(ep)) => {
+                        assert_eq!(ep.ledger_before, ep.ledger_after);
+                        assert!(ep.settled);
+                        assert!(ep.control_put_objects_spent <= 4);
+                        assert!(ep.control_put_bytes_spent <= 1 << 20);
+                        assert!(ep.elapsed_ms <= 12_000);
+                        episodes.push(ep);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        refusal_error = format!("preventive: {err}");
+                        break;
+                    }
+                }
+                w.turns.settle(&w.a, &mut w.s).await?;
+                assert!(w.turns.before_input(&w.a, &mut w.s).await?);
+                if !w.a.admit_ms147_ordinary_data()? {
+                    refusal_error = "MS-147 recovery version reserve".into();
+                    break;
+                }
+                if let Err(err) = bounded("source admission", subscription::barrier(&w.a)).await {
+                    refusal_error = err.to_string();
+                    break;
+                }
+                let next = cut + 1;
+                let input = tx(next, vec![upd(changing(cut), changing(next))]);
+                let batch = w.s.apply_bound(&mut w.e, &input, SOURCE, 1)?;
+                bounded(
+                    "authority.commit",
+                    w.a.commit_with_wal_rows(batch, BatchKind::Data, w.s.batch_rows(), w.s.wal_rows()),
+                )
+                .await?;
+                bounded("source checkpoint", checkpoint(&w.a.db)).await?;
+                check_sales_state(&w.s, next)?;
+                cut = next;
+                accepted += 1;
+                if cut.is_multiple_of(128) {
+                    check_ms148_lineage(&w.s, 32, cut, None);
+                    check_ms148_state(&w.s, 32, cut, 0);
+                }
+            }
+            let (gen_before, rem_before) = w.a.ledger_snapshot().ok_or("missing ledger before")?;
+            let head_bytes = w.s.encode_head()?;
+            let held_cut = cut + 1;
+            let held_fingerprint = format!("cut={held_cut}:order=101");
+            let binding = make_binding(&w.a, head_bytes, Some(cut), &held_fingerprint);
+
+            // Capture terminal metadata state before observe (or for disabled control).
+            let admin = Admin::builder(MS147_PATH, store.clone()).build();
+            let term_manifest = admin
+                .read_manifest(None)
+                .await?
+                .ok_or("missing terminal manifest")?;
+            let term_jobs = admin
+                .read_compactions(None)
+                .await?
+                .ok_or("missing terminal compactions")?;
+            let term_active_jobs = term_jobs.recent_compactions().any(|job| job.active());
+            let term_q = {
+                let snap = w.a.db.snapshot()?;
+                let s = snap.seq();
+                drop(snap);
+                s
+            };
+            let headroom_before = w.a.budget_observe_headroom();
+
+            let report = if matches!(mode, VersionBarrierMode::Observe) {
+                Some(w.a.try_observe_version_barrier(mode, &binding).await)
+            } else {
+                None
+            };
+
+            let (gen_after, rem_after) = w.a.ledger_snapshot().ok_or("missing ledger after")?;
+            assert_eq!((gen_after, rem_after), (gen_before, rem_before));
+
+            let refs = w.a.references().await?;
+            let eligible_after = store.eligible(&refs).await?;
+
+            // Independent identity count E and SQL state reconciliation.
+            let oracle_lineage = check_ms148_lineage(&w.s, 32, cut, None);
+            check_ms148_state(&w.s, 32, cut, 0);
+            check_sales_state(&w.s, cut)?;
+            let (manifest_id, last_l0_seq, l0_count, ckpt_count, e_ids) =
+                independent_selected_identities(store.clone(), MS147_PATH).await?;
+            let independent_candidate = ONLINE_VERSIONS.checked_sub(e_ids.len());
+            let stats = store.stats();
+            let size = store.size();
+            let headroom_after = w.a.budget_observe_headroom();
+            let close_result = w.a.close().await.map_err(|e| e.to_string());
+
+            let summary = json!({
+                "mode": if matches!(mode, VersionBarrierMode::Observe) { "observe_preventive" } else { "control_preventive" },
+                "n": 32,
+                "accepted_ordinary_changes": accepted,
+                "committed_cut": cut,
+                "held_offer_cut": held_cut,
+                "held_offer_fingerprint": held_fingerprint,
+                "first_refusal": refusal_error,
+                "original_refusal_retained": true,
+                "episode_count": episodes.len(),
+                "episodes": episodes,
+                "ledger_before": [gen_before, rem_before],
+                "ledger_after": [gen_after, rem_after],
+                "oracle_sequence": oracle_lineage["sequence"],
+                "terminal_q_seq": term_q,
+                "terminal_manifest_id": term_manifest.id(),
+                "terminal_compactions_id": term_jobs.id(),
+                "terminal_last_l0_seq": term_manifest.last_l0_seq(),
+                "terminal_replay_after_wal_id": term_manifest.replay_after_wal_id(),
+                "terminal_l0_count": term_manifest.l0().len(),
+                "terminal_checkpoint_count": term_manifest.checkpoints().len(),
+                "terminal_active_jobs": term_active_jobs,
+                "terminal_eligible_after": eligible_after,
+                "terminal_verified_remaining": refs["verified_remaining"],
+                "independent_manifest_id": manifest_id,
+                "independent_last_l0_seq": last_l0_seq,
+                "independent_l0_count": l0_count,
+                "independent_checkpoint_count": ckpt_count,
+                "independent_e_count": e_ids.len(),
+                "independent_candidate": independent_candidate,
+                "prospective_retirements": independent_candidate.map(|c| c.saturating_sub(rem_before)),
+                "store_size_at_refusal": [size.0, size.1],
+                "headroom_before_observe": headroom_before,
+                "headroom_after_observe": headroom_after,
+                "store_stats": stats,
+                "close_result": close_result,
+                "report": report,
+            });
+            Ok((summary, report))
+        })
+        .await
+}
+
+#[tokio::test]
+#[ignore = "MS-153A.2 matched 32-image ordinary histories with preventive maintenance enabled"]
+async fn ms153a2_matched_32_preventive_histories() -> Outcome<()> {
+    if std::env::var_os("ROCKSTREAM_MS147_ENV_CHILD").is_none() {
+        return with_ms147_env(
+            concat!(module_path!(), "::ms153a2_matched_32_preventive_histories")
+                .split_once("::")
+                .unwrap()
+                .1,
+            |child| {
+                let mut cmd = child("ms153a2_prev_histories");
+                if let Some(dir) = std::env::var_os("MS153A2_PREVENTIVE_TRACE_DIR") {
+                    cmd.env("MS153A2_PREVENTIVE_TRACE_DIR", dir);
+                }
+                let out = cmd
+                    .arg("--ignored")
+                    .stderr(std::process::Stdio::inherit())
+                    .output()?;
+                let report = String::from_utf8_lossy(&out.stdout);
+                if !out.status.success() || !report.contains("1 passed") {
+                    return Err(format!(
+                        "ms153a2 preventive histories child {}: {report}",
+                        out.status
+                    )
+                    .into());
+                }
+                Ok(())
+            },
+        );
+    }
+    subscription::configure(Some(ApplicationQuery::Semi))?;
+    let (control, _) = run_32_preventive_arm(VersionBarrierMode::Disabled).await?;
+    let (observe, report) = run_32_preventive_arm(VersionBarrierMode::Observe).await?;
+
+    assert_eq!(control["original_refusal_retained"], true);
+    assert_eq!(observe["original_refusal_retained"], true);
+    assert_eq!(control["ledger_before"], control["ledger_after"]);
+    assert_eq!(observe["ledger_before"], observe["ledger_after"]);
+
+    let observe_bound = recovery_tail::ms153a2_observe_work_bound()?;
+    let disposition = match report.as_ref().map(|r| &r.outcome) {
+        Some(VersionBarrierOutcome::Observed {
+            would_admit: true, ..
+        }) => "useful_candidate_observed_no_install",
+        Some(VersionBarrierOutcome::Ineligible {
+            reason: "ordinary version guard not refused",
+        }) => "obstructed_non_version_refusal_before_version_guard",
+        _ => "obstructed_or_ineligible",
+    };
+    let summary = json!({
+        "schema_version": 1,
+        "gate": "MS-153A.2-preventive-32",
+        "disposition": disposition,
+        "authorizes_a3": false,
+        "slatedb": "0.19.0",
+        "object_store": "0.14.3",
+        "observe_work_budget": observe_bound,
+        "provisional_4b_allowance": PROVISIONAL_ALLOWANCE,
+        "unallocated_4b_margin": PROVISIONAL_ALLOWANCE - observe_bound,
+        "control": control,
+        "observe": observe,
+    });
+    let dir = std::env::var_os("MS153A2_PREVENTIVE_TRACE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("evidence/ms153a/a2-preventive"));
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("summary.json");
+    let mut f = std::fs::File::create(&path)?;
+    f.write_all(serde_json::to_string_pretty(&summary)?.as_bytes())?;
+    f.write_all(b"\n")?;
+    eprintln!("MS153A2_PREVENTIVE_DISPOSITION={disposition}");
     Ok(())
 }

@@ -1769,6 +1769,7 @@ impl ProfileVersionLedger {
     }
 
     /// Read-only snapshot of `(generation, remaining)` for MS-153A.2 observation binding.
+    #[cfg(any(test, feature = "test-publication-gate"))]
     pub(in crate::native) fn snapshot(&self) -> (u64, usize) {
         (self.generation, self.remaining)
     }
@@ -1858,14 +1859,17 @@ pub(super) async fn verify_with_work(
         .map(|(verified, _)| verified)
 }
 
+#[cfg(any(test, feature = "test-publication-gate"))]
 const MS147_HEAD_MAP_ITEMS: usize = 5 * 32; // 160: matches preflight::preflight and line 2251.
 
 /// Independently derived worst-case MS-153A.2 observation work bound (empty replay suffix).
 /// Covers: `fetch` (48 MiB), `ONLINE_VERSIONS` non-owner rows, `ONLINE_VERSIONS` owner rows (<=1024 B),
 /// `MS147_MAX_SURVIVING_HEADS` `0head` rows (fixed with `MS147_HEAD_MAP_ITEMS = 160` + 25x per byte
 /// for <=1 MiB head space), `MS147_SEED_CHECK_WORK`, selected head loop comparisons, `head_match_work`,
-/// expected-head byte equality (<=1 MiB across heads), plus ancillary `CLASSIFY_WORK` (pre+post),
-/// WAL listings (pre+post), remote manifest/compactions reads (pre+post), and final metadata equality check.
+/// expected-head byte equality (<=1 MiB across heads), plus ancillary `CLASSIFY_WORK` (pre + optional
+/// post-flush + final), WAL listings (3x `MS147_STOP.objects` * 1024), remote manifest/compactions reads
+/// (3x 2 * 2 MiB), and final metadata equality check.
+#[cfg(any(test, feature = "test-publication-gate"))]
 pub(in crate::native) fn ms153a2_observe_work_bound() -> Outcome<usize> {
     let format = super::NativeFormat::Ms147;
     let fetch_work = usize::try_from(VERIFY_BYTES)?;
@@ -1897,11 +1901,11 @@ pub(in crate::native) fn ms153a2_observe_work_bound() -> Outcome<usize> {
         .and_then(|n| n.checked_add(4usize.checked_mul(head_space)?))
         .and_then(|n| n.checked_add(head_space)) // expected_head byte equality (worst case across all heads)
         .ok_or("A.2 selected total overflow")?;
-    let max_wal_list = MS147_STOP.objects.checked_sub(1).ok_or("A.2 wal limit")?;
-    let ancillary = 2usize
+    let max_wal_list = MS147_STOP.objects;
+    let ancillary = 3usize
         .checked_mul(super::db::inherited::CLASSIFY_WORK)
-        .and_then(|n| n.checked_add(2 * max_wal_list * 1024))
-        .and_then(|n| n.checked_add(4 * (2 << 20))) // pre+post manifest + compactions (<=2 MiB each)
+        .and_then(|n| n.checked_add(3 * max_wal_list * 1024))
+        .and_then(|n| n.checked_add(6 * (2 << 20))) // pre + optional post-flush + final manifest/compactions
         .and_then(|n| n.checked_add(2 << 20)) // final metadata equality / canonical head copy
         .ok_or("A.2 ancillary overflow")?;
     selected_total
@@ -1920,6 +1924,7 @@ pub(super) async fn verify_with_versions(
         .map(|(verified, left, _)| (verified, left))
 }
 
+#[cfg(any(test, feature = "test-publication-gate"))]
 pub(super) async fn verify_with_versions_and_head(
     store: Arc<dyn ObjectStore>,
     path: &str,
@@ -1930,6 +1935,7 @@ pub(super) async fn verify_with_versions_and_head(
     verify_inner_with_head(store, path, manifest, work, expected_head).await
 }
 
+#[cfg(test)]
 async fn verify_inner(
     store: Arc<dyn ObjectStore>,
     path: &str,

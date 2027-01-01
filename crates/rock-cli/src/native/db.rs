@@ -1295,6 +1295,7 @@ tokio::task_local! {
 }
 
 /// MS-153A.2 version-barrier mode. Observe-only; installation is not enabled in A.2.
+#[cfg(any(test, feature = "test-publication-gate"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum VersionBarrierMode {
     #[default]
@@ -1303,6 +1304,7 @@ pub(super) enum VersionBarrierMode {
 }
 
 /// Attempt-scoped binding captured before an MS-153A.2 observation attempt.
+#[cfg(any(test, feature = "test-publication-gate"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct VersionBarrierBinding {
     pub path: String,
@@ -1321,6 +1323,7 @@ pub(super) struct VersionBarrierBinding {
 }
 
 /// Exhaustive outcome classification for MS-153A.2 observe-only barrier.
+#[cfg(any(test, feature = "test-publication-gate"))]
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(super) enum VersionBarrierOutcome {
@@ -1344,6 +1347,7 @@ pub(super) enum VersionBarrierOutcome {
 }
 
 /// Structured report emitted by `Authority::try_observe_version_barrier`.
+#[cfg(any(test, feature = "test-publication-gate"))]
 #[derive(Clone, Debug, serde::Serialize)]
 pub(super) struct VersionBarrierReport {
     pub outcome: VersionBarrierOutcome,
@@ -1359,12 +1363,13 @@ pub(super) struct VersionBarrierReport {
     pub expected_head_matches: Option<bool>,
     pub candidate_remaining: Option<usize>,
     pub gain: Option<i64>,
-    pub ledger_before: (u64, usize),
-    pub ledger_after: (u64, usize),
+    pub ledger_before: Option<(u64, usize)>,
+    pub ledger_after: Option<(u64, usize)>,
     pub flushed: bool,
     pub metadata_reads: u8,
     pub final_manifest_id: Option<u64>,
     pub final_compactions_id: Option<u64>,
+    pub elapsed_ms: u64,
     pub work_budget: usize,
     pub work_spent: usize,
     pub work_margin: usize,
@@ -1373,10 +1378,16 @@ pub(super) struct VersionBarrierReport {
 }
 
 /// Minimum physical call headroom required before attempting an A.2 observation
-/// (pre/post manifest+compactions+WAL listings + single verify + optional flush).
-pub(super) const MS153A2_MIN_WORK_CALLS: usize = 32;
+/// (3x manifest+compactions+WAL paging up to 4 pages + up to 128 selected SST GETs + overhead).
+#[cfg(any(test, feature = "test-publication-gate"))]
+pub(super) const MS153A2_MIN_WORK_CALLS: usize = 256;
+#[cfg(any(test, feature = "test-publication-gate"))]
 pub(super) const MS153A2_MIN_CONTROL_CALLS: usize = 16;
+/// Complete wall-clock deadline for an MS-153A.2 observation episode.
+#[cfg(any(test, feature = "test-publication-gate"))]
+pub(super) const MS153A2_OBSERVE_DEADLINE: Duration = Duration::from_secs(12);
 
+#[cfg(any(test, feature = "test-publication-gate"))]
 async fn scan_observe_wal_suffix(
     store: &dyn ObjectStore,
     wal_prefix: &object_store::path::Path,
@@ -1421,6 +1432,7 @@ impl Authority {
             .and_then(|l| l.lock().ok().map(|g| g.remaining()))
     }
 
+    #[cfg(any(test, feature = "test-publication-gate"))]
     pub(super) fn ledger_snapshot(&self) -> Option<(u64, usize)> {
         self.version_ledger
             .as_ref()
@@ -1455,6 +1467,7 @@ impl Authority {
     }
 
     /// Observe-only MS-153A.2 version barrier. Never modifies the ledger or grants credit.
+    #[cfg(any(test, feature = "test-publication-gate"))]
     pub(super) async fn try_observe_version_barrier(
         &self,
         mode: VersionBarrierMode,
@@ -1463,9 +1476,7 @@ impl Authority {
         let budget = match recovery_tail::ms153a2_observe_work_bound() {
             Ok(b) => b,
             Err(_) => {
-                let snap = self
-                    .ledger_snapshot()
-                    .unwrap_or((binding.ledger_generation, binding.ledger_remaining));
+                let snap = self.ledger_snapshot();
                 return VersionBarrierReport {
                     outcome: VersionBarrierOutcome::InvalidEvidence {
                         reason: "observe work bound overflow",
@@ -1488,6 +1499,7 @@ impl Authority {
                     metadata_reads: 0,
                     final_manifest_id: None,
                     final_compactions_id: None,
+                    elapsed_ms: 0,
                     work_budget: 0,
                     work_spent: 0,
                     work_margin: 0,
@@ -1501,15 +1513,15 @@ impl Authority {
     }
 
     /// Internal entry point allowing exact / one-short funding controls.
+    #[cfg(any(test, feature = "test-publication-gate"))]
     pub(super) async fn try_observe_version_barrier_with_budget(
         &self,
         mode: VersionBarrierMode,
         binding: &VersionBarrierBinding,
         work_budget: usize,
     ) -> VersionBarrierReport {
-        let ledger_before = self
-            .ledger_snapshot()
-            .unwrap_or((binding.ledger_generation, binding.ledger_remaining));
+        let started = tokio::time::Instant::now();
+        let ledger_before = self.ledger_snapshot();
         let mut report = VersionBarrierReport {
             outcome: VersionBarrierOutcome::Disabled,
             q_seq: None,
@@ -1530,6 +1542,7 @@ impl Authority {
             metadata_reads: 0,
             final_manifest_id: None,
             final_compactions_id: None,
+            elapsed_ms: 0,
             work_budget,
             work_spent: 0,
             work_margin: work_budget,
@@ -1537,6 +1550,23 @@ impl Authority {
             calls_after: None,
         };
         if matches!(mode, VersionBarrierMode::Disabled) {
+            return report;
+        }
+        // Fail closed immediately if live version ledger evidence is unavailable.
+        let Some(ledger_before) = ledger_before else {
+            report.outcome = VersionBarrierOutcome::InvalidEvidence {
+                reason: "version ledger unavailable",
+            };
+            return report;
+        };
+        // Validate held-offer identity, source cut, and canonical head bytes.
+        if binding.held_offer_fingerprint.is_empty()
+            || !matches!(binding.source_cut, Some(cut) if cut > 0)
+            || binding.canonical_head.is_empty()
+        {
+            report.outcome = VersionBarrierOutcome::InvalidEvidence {
+                reason: "invalid held offer or source cut binding",
+            };
             return report;
         }
         // 1. Check authority health, exclusive ownership, fresh writer, and eligibility.
@@ -1736,6 +1766,29 @@ impl Authority {
 
         // 5. Prefer already flushed boundary; allow at most one optional flush.
         if m0.last_l0_seq() < q_seq || suffix0 > 0 {
+            if started.elapsed() >= MS153A2_OBSERVE_DEADLINE {
+                report.outcome = VersionBarrierOutcome::Unfunded {
+                    reason: "observe deadline exceeded",
+                };
+                report.elapsed_ms =
+                    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                finish_work(&mut report, &observe_counters);
+                finish_calls(&mut report, self);
+                return report;
+            }
+            if observe_counters
+                .charge_read_work(inherited::CLASSIFY_WORK)
+                .is_err()
+            {
+                report.outcome = VersionBarrierOutcome::Unfunded {
+                    reason: "post-flush classify work exhausted",
+                };
+                report.elapsed_ms =
+                    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                finish_work(&mut report, &observe_counters);
+                finish_calls(&mut report, self);
+                return report;
+            }
             if self.flush().await.is_err() {
                 report.outcome = VersionBarrierOutcome::InvalidEvidence {
                     reason: "optional flush failed",
@@ -1980,8 +2033,26 @@ impl Authority {
                 return report;
             }
         };
-        let ledger_after = self.ledger_snapshot().unwrap_or(ledger_before);
-        report.ledger_after = ledger_after;
+        let Some(ledger_after) = self.ledger_snapshot() else {
+            report.ledger_after = None;
+            report.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            report.outcome = VersionBarrierOutcome::InvalidEvidence {
+                reason: "version ledger unavailable after observation",
+            };
+            finish_work(&mut report, &observe_counters);
+            finish_calls(&mut report, self);
+            return report;
+        };
+        report.ledger_after = Some(ledger_after);
+        report.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if started.elapsed() >= MS153A2_OBSERVE_DEADLINE {
+            report.outcome = VersionBarrierOutcome::Unfunded {
+                reason: "observe deadline exceeded",
+            };
+            finish_work(&mut report, &observe_counters);
+            finish_calls(&mut report, self);
+            return report;
+        }
         if self.check().is_err() {
             report.outcome = VersionBarrierOutcome::InvalidEvidence {
                 reason: "authority lost during observation",
