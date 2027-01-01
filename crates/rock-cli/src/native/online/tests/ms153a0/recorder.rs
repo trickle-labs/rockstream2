@@ -1070,10 +1070,21 @@ impl StoreRecorder for Recorder {
 
         let mut inner = self.inner.lock().unwrap();
         let needed_events = if attempt_id.is_none() { 4 } else { 1 };
-        if !inner.can_reserve(needed_events, needed_events * RESERVE_EVENT_BYTES) {
-            inner.halted = Some("recorder event capacity exhausted before put dispatch".to_owned());
+        let candidate_hash = sha256_hex(&raw);
+        let new_payload_bytes = if inner.payloads.contains_key(&candidate_hash) {
+            0
+        } else {
+            raw.len()
+        };
+        if !inner.can_reserve(
+            needed_events,
+            needed_events
+                .saturating_mul(RESERVE_EVENT_BYTES)
+                .saturating_add(new_payload_bytes),
+        ) {
+            inner.halted = Some("recorder capacity exhausted before put dispatch".to_owned());
             return Err(object_store::Error::NotSupported {
-                source: "ms153a0 recorder event capacity exhausted before put".into(),
+                source: "ms153a0 recorder capacity exhausted before put".into(),
             });
         }
         let Some(payload_hash) = inner.store_payload(&raw) else {

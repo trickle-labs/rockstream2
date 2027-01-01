@@ -346,8 +346,8 @@ pub(super) async fn test_c2b_real_gc_postwrite_reject() -> Outcome<Value> {
     }))
 }
 
-/// C3b: equal-cardinality output mismatch with the right marker `J[0]` must fail
-/// specifically with `output_mismatch`, plus zero-mutation witness check.
+/// C3b: stale J2 `Compacted` job against J3 manifest must fail pre-mutation with
+/// `invalid_compacted_marker` and zero product mutation attempts on the recorder.
 pub(super) async fn test_c3b_zero_mutation_and_output_mismatch(
     h2_dir: &std::path::Path,
 ) -> Outcome<Value> {
@@ -451,7 +451,7 @@ pub(super) async fn test_c3b_zero_mutation_and_output_mismatch(
 }
 
 /// C5c: verify stock SlateDB 0.19.0 wire rejection of a real `.compactions` FlatBuffer
-/// with an unknown `ctx_type` union discriminator (NOT generic garbage bytes).
+/// with an unsupported format version header (NOT generic garbage bytes).
 pub(super) async fn test_c5c_real_wire_discriminator(
     h2_dir: &std::path::Path,
 ) -> Outcome<Value> {

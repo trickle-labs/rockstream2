@@ -192,11 +192,38 @@ fn validate_subcompaction_context(
     let Some(ctx) = job.ctx() else {
         return Ok(());
     };
+    let mut writer = BoundedWriter::new(MAX_CONTEXT_JSON_BYTES);
+    serde_json::to_writer(&mut writer, ctx).map_err(|e| {
+        InheritedRefusal::new(
+            "invalid_subcompaction_context",
+            format!("context projection failed: {e}"),
+        )
+    })?;
     let public_subs = ctx.subcompactions();
+    if public_subs.len() > MAX_OBJECTS {
+        return Err(InheritedRefusal::new(
+            "invalid_subcompaction_context",
+            format!("subcompaction count {} exceeds bound {MAX_OBJECTS}", public_subs.len()),
+        ));
+    }
     let mut seen_sub_outputs: Vec<UlidKey> = Vec::with_capacity(public_subs.len());
     for (sub_idx, sub) in public_subs.iter().enumerate() {
         for handle in sub.output_ssts() {
-            let phys = ulid_key_from_display(handle.id.value());
+            if seen_sub_outputs.len() >= MAX_OBJECTS {
+                return Err(InheritedRefusal::new(
+                    "invalid_subcompaction_context",
+                    format!("resumable output SST count exceeds bound {MAX_OBJECTS}"),
+                ));
+            }
+            let phys = parse_ulid_key(&handle.id.value().to_string()).map_err(|_| {
+                InheritedRefusal::new(
+                    "invalid_subcompaction_context",
+                    format!(
+                        "non-canonical resumable output SST ID {} in subcompaction {sub_idx}",
+                        handle.id.value()
+                    ),
+                )
+            })?;
             match seen_sub_outputs.binary_search(&phys) {
                 Ok(_) => {
                     return Err(InheritedRefusal::new(
@@ -220,13 +247,6 @@ fn validate_subcompaction_context(
             }
         }
     }
-    let mut writer = BoundedWriter::new(MAX_CONTEXT_JSON_BYTES);
-    serde_json::to_writer(&mut writer, ctx).map_err(|e| {
-        InheritedRefusal::new(
-            "invalid_subcompaction_context",
-            format!("context projection failed: {e}"),
-        )
-    })?;
     let val: serde_json::Value = serde_json::from_slice(&writer.buf).map_err(|e| {
         InheritedRefusal::new(
             "invalid_subcompaction_context",

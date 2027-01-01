@@ -68,32 +68,52 @@ pub(super) async fn run_l1_l2_l3_forks() -> Outcome<Value> {
         })
         .await?;
 
-    // --- L2: WAL dispatched, suppressed at gate before forwarding -> cold cut 1, R = 8153 ---
+    // --- L2: WAL dispatched, held at recorder gate before forwarding -> fork child, cold cut 1, R = 8153 ---
     let l2_raw = Arc::new(InMemory::new());
     let l2_rec = Arc::new(super::ms153a0::recorder::Recorder::new("l2-suppress"));
-    let _l2_store = Arc::new(Store::with_recorder(l2_raw.clone(), 0, l2_rec.clone()));
-    let l2_child = MEMORY
-        .scope(l2_raw.clone(), async {
-            let (a, mut s, mut e) = fresh(ApplicationQuery::Semi, seed_32_changes()).await?;
-            assert_eq!(a.ledger_remaining(), Some(8_153));
-            let mut turns = subscription::Turns::default();
-            turns.settle(&a, &mut s).await?;
-            assert!(turns.before_input(&a, &mut s).await?);
-            assert!(a.admit_ms147_ordinary_data()?);
-            bounded("source admission", subscription::barrier(&a)).await?;
-            // Capture store BEFORE cut-2 WAL lands (models definitive pre-forward suppression).
-            let suppressed_fork = Arc::new(l2_raw.fork());
-            let input2 = tx(2, vec![upd(changing(1), changing(2))]);
-            let batch2 = s.apply_bound(&mut e, &input2, SOURCE, 1)?;
-            // Let parent proceed so we also verify parent vs suppressed child divergence.
-            a.commit_with_wal_rows(batch2, BatchKind::Data, s.batch_rows(), s.wal_rows())
-                .await?;
-            assert_eq!(a.ledger_remaining(), Some(8_149));
-            a.close().await?;
-            drop((a, s, e, turns));
-            Ok::<_, Box<dyn std::error::Error>>(suppressed_fork)
-        })
-        .await?;
+    let l2_store = Arc::new(Store::with_recorder(l2_raw.clone(), 0, l2_rec.clone()));
+    let l2_child = {
+        let cut2_batch = MEMORY
+            .scope(l2_raw.clone(), async {
+                let (a, mut s, mut e) = fresh(ApplicationQuery::Semi, seed_32_changes()).await?;
+                assert_eq!(a.ledger_remaining(), Some(8_153));
+                let input2 = tx(2, vec![upd(changing(1), changing(2))]);
+                let batch2 = s.apply_bound(&mut e, &input2, SOURCE, 1)?;
+                a.close().await?;
+                drop((a, s, e));
+                Ok::<_, Box<dyn std::error::Error>>(batch2)
+            })
+            .await?;
+        let mut settings = db::writer_settings(true, MS147_PATH);
+        settings.compactor_options = None;
+        let db = slatedb::Db::builder(MS147_PATH, l2_store.clone())
+            .with_settings(settings)
+            .build()
+            .await?;
+        let wal_prefix = format!("{MS147_PATH}/wal/");
+        let g_wal = l2_rec.arm_gate("l2_wal_suppress", move |p, _b, mode| {
+            matches!(mode, PutMode::Create) && p.starts_with(&wal_prefix)
+        });
+        let write_task = tokio::spawn({
+            let db_c = db.clone();
+            async move {
+                let h = db_c.write(cut2_batch).await?;
+                db_c.flush().await?;
+                h.await_durable().await
+            }
+        });
+        g_wal
+            .wait_arrival(Duration::from_secs(10))
+            .await
+            .ok_or("L2 WAL gate did not fire")?;
+        // Fork while cut-2 WAL is held BEFORE forwarding (definitively suppressed on child).
+        let suppressed_fork = Arc::new(l2_raw.fork());
+        g_wal.release();
+        l2_rec.release_all_gates();
+        let _ = tokio::time::timeout(Duration::from_secs(10), write_task).await;
+        db.close().await?;
+        suppressed_fork
+    };
 
     let l2_recovered_left = MEMORY
         .scope(l2_child.clone(), async {
@@ -346,7 +366,10 @@ pub(super) async fn run_c4a_c4b_real_forks() -> Outcome<Value> {
 
         // Release C4a replacement gate -> replacement commits, then compactor holds terminal jobs update!
         g_replace.release();
-        let _ = g_term.wait_arrival(Duration::from_secs(10)).await;
+        g_term
+            .wait_arrival(Duration::from_secs(10))
+            .await
+            .ok_or("C4b terminal-jobs gate did not fire")?;
         let c4b_fork = Arc::new(raw.fork());
 
         // Release everything and close parent cleanly.
