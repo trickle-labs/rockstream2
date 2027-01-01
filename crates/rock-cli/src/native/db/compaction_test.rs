@@ -273,6 +273,8 @@ async fn legacy_writer(store: Arc<CountPuts>) -> Outcome<Authority> {
         startup_versions: None,
         #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
         startup_compacted: Vec::new(),
+        #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+        witness: None,
         version_ledger: None,
         through: 0,
         continuation: Default::default(),

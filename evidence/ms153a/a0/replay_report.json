@@ -1,0 +1,46 @@
+{
+  "controls": {
+    "h0_cut14_positive_control": "pass: fresh seq 14 with 4 new charges, R=8101",
+    "h0_cut14_reinsert_vanished": "SafetyFailure at ordinal=288 branch=0 predicate=no_forbidden_return detail=vanished identity (1, \"0head\") returned in selection revision=14 identity=1:0head",
+    "h1_omit_older_pair_at_m1": "SafetyFailure at ordinal=273 branch=0 predicate=metadata_only_preserves_selection detail=metadata-only revision changed selection (|P|=51, |E|=50, missing=[(1, [48, 104, 101, 97, 100])], extra=[]) revision=8",
+    "h2_swap_j3_handles_to_j2": "SafetyFailure at ordinal=66 branch=0 predicate=wrong_run_handles_at_equal_cardinality detail=J3 run handles mismatch: expected [\"01MB8YSPNEH5CTV97S70PFGEPP\"], overlay substituted [\"01MB8YSP4TR56200DR29PF5414\"] revision=21",
+    "omit_first_data_reservation": "SafetyFailure at ordinal=67 branch=0 predicate=submitted_has_reservation detail=VersionSubmitted(Some(2)) with pending_debit == 0",
+    "omit_one_new_pair_from_e": "SafetyFailure at ordinal=72 branch=0 predicate=fresh_append_exact_union detail=cut 2: expected E == P ∪ N (|P|=39, |N|=4, |E|=42, missing=[(2, [48, 104, 101, 97, 100])], extra=[]) revision=2",
+    "remove_required_payload": "Incomplete at ordinal=0 branch=0 predicate=payload_present detail=missing required payload 0184e86dc7c588f3461aae58fe1ab51f8f80caf7c333bebce22c0bc23713c89a"
+  },
+  "h0": {
+    "admitted": 40,
+    "confirmed": 40,
+    "event_count": 313,
+    "ever_written": 91,
+    "failed": 0,
+    "final_selected": 43,
+    "remaining_balance": 8101,
+    "vanished": 48
+  },
+  "h1": {
+    "admitted": 39,
+    "confirmed": 38,
+    "event_count": 305,
+    "ever_written": 87,
+    "failed": 1,
+    "final_selected": 39,
+    "remaining_balance": 8105,
+    "vanished": 48
+  },
+  "h2": {
+    "branch_inventories": {
+      "0": [
+        68,
+        34084,
+        "c23d75ec47dc13a6d281a33fed5f7ab5c551cc3d163510e0d7e06303e03ab9d6"
+      ],
+      "1": [
+        72,
+        37100,
+        "1077791864f2b644f1dad86e083c4d1b8bb45ac8f66e09f71dd94bd0f1efceec"
+      ]
+    },
+    "event_count": 78
+  }
+}

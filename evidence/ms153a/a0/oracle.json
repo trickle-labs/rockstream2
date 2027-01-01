@@ -1,0 +1,436 @@
+{
+  "schema_version": 1,
+  "h0_initial_balance": 8192,
+  "h0_last_cut": 14,
+  "h0_appends": [
+    {
+      "cut": 1,
+      "non_owner_count": 39,
+      "counts_by_prefix": {
+        "0head": 1,
+        "C": 29,
+        "O": 3,
+        "P": 3,
+        "S": 2,
+        "catalog": 1
+      }
+    },
+    {
+      "cut": 2,
+      "non_owner_count": 4,
+      "counts_by_prefix": {
+        "0head": 1,
+        "O": 1,
+        "P": 1,
+        "S": 1
+      }
+    },
+    {
+      "cut": 3,
+      "non_owner_count": 4,
+      "counts_by_prefix": {
+        "0head": 1,
+        "O": 1,
+        "P": 1,
+        "S": 1
+      }
+    },
+    {
+      "cut": 4,
+      "non_owner_count": 4,
+      "counts_by_prefix": {
+        "0head": 1,
+        "O": 1,
+        "P": 1,
+        "S": 1
+      }
+    },
+    {
+      "cut": 5,
+      "non_owner_count": 4,
+      "counts_by_prefix": {
+        "0head": 1,
+        "O": 1,
+        "P": 1,
+        "S": 1
+      }
+    },
+    {
+      "cut": 6,
+      "non_owner_count": 4,
+      "counts_by_prefix": {
+        "0head": 1,
+        "O": 1,
+        "P": 1,
+        "S": 1
+      }
+    },
+    {
+      "cut": 7,
+      "non_owner_count": 4,
+      "counts_by_prefix": {
+        "0head": 1,
+        "O": 1,
+        "P": 1,
+        "S": 1
+      }
+    },
+    {
+      "cut": 8,
+      "non_owner_count": 4,
+      "counts_by_prefix": {
+        "0head": 1,
+        "O": 1,
+        "P": 1,
+        "S": 1
+      }
+    },
+    {
+      "cut": 9,
+      "non_owner_count": 4,
+      "counts_by_prefix": {
+        "0head": 1,
+        "O": 1,
+        "P": 1,
+        "S": 1
+      }
+    },
+    {
+      "cut": 10,
+      "non_owner_count": 4,
+      "counts_by_prefix": {
+        "0head": 1,
+        "O": 1,
+        "P": 1,
+        "S": 1
+      }
+    },
+    {
+      "cut": 11,
+      "non_owner_count": 4,
+      "counts_by_prefix": {
+        "0head": 1,
+        "O": 1,
+        "P": 1,
+        "S": 1
+      }
+    },
+    {
+      "cut": 12,
+      "non_owner_count": 4,
+      "counts_by_prefix": {
+        "0head": 1,
+        "O": 1,
+        "P": 1,
+        "S": 1
+      }
+    },
+    {
+      "cut": 13,
+      "non_owner_count": 4,
+      "counts_by_prefix": {
+        "0head": 1,
+        "O": 1,
+        "P": 1,
+        "S": 1
+      }
+    },
+    {
+      "cut": 14,
+      "non_owner_count": 4,
+      "counts_by_prefix": {
+        "0head": 1,
+        "O": 1,
+        "P": 1,
+        "S": 1
+      }
+    }
+  ],
+  "h0_sales_by_cut": {
+    "1": [
+      [
+        "North",
+        2,
+        "2200"
+      ],
+      [
+        "South",
+        1,
+        "700"
+      ]
+    ],
+    "2": [
+      [
+        "North",
+        2,
+        "2300"
+      ],
+      [
+        "South",
+        1,
+        "700"
+      ]
+    ],
+    "3": [
+      [
+        "North",
+        2,
+        "2200"
+      ],
+      [
+        "South",
+        1,
+        "700"
+      ]
+    ],
+    "4": [
+      [
+        "North",
+        2,
+        "2300"
+      ],
+      [
+        "South",
+        1,
+        "700"
+      ]
+    ],
+    "5": [
+      [
+        "North",
+        2,
+        "2200"
+      ],
+      [
+        "South",
+        1,
+        "700"
+      ]
+    ],
+    "6": [
+      [
+        "North",
+        2,
+        "2300"
+      ],
+      [
+        "South",
+        1,
+        "700"
+      ]
+    ],
+    "7": [
+      [
+        "North",
+        2,
+        "2200"
+      ],
+      [
+        "South",
+        1,
+        "700"
+      ]
+    ],
+    "8": [
+      [
+        "North",
+        2,
+        "2300"
+      ],
+      [
+        "South",
+        1,
+        "700"
+      ]
+    ],
+    "9": [
+      [
+        "North",
+        2,
+        "2200"
+      ],
+      [
+        "South",
+        1,
+        "700"
+      ]
+    ],
+    "10": [
+      [
+        "North",
+        2,
+        "2300"
+      ],
+      [
+        "South",
+        1,
+        "700"
+      ]
+    ],
+    "11": [
+      [
+        "North",
+        2,
+        "2200"
+      ],
+      [
+        "South",
+        1,
+        "700"
+      ]
+    ],
+    "12": [
+      [
+        "North",
+        2,
+        "2300"
+      ],
+      [
+        "South",
+        1,
+        "700"
+      ]
+    ],
+    "13": [
+      [
+        "North",
+        2,
+        "2200"
+      ],
+      [
+        "South",
+        1,
+        "700"
+      ]
+    ],
+    "14": [
+      [
+        "North",
+        2,
+        "2300"
+      ],
+      [
+        "South",
+        1,
+        "700"
+      ]
+    ]
+  },
+  "h1_cut13_remaining": 8105,
+  "h1_checkpoint_name": "ms153a0-h1-writer",
+  "h2_schedule": [
+    {
+      "seq": 1,
+      "key": [
+        107
+      ],
+      "value": [
+        1
+      ]
+    },
+    {
+      "seq": 2,
+      "key": [
+        107
+      ],
+      "value": [
+        2
+      ]
+    },
+    {
+      "seq": 3,
+      "key": [
+        107
+      ],
+      "value": [
+        3
+      ]
+    },
+    {
+      "seq": 4,
+      "key": [
+        107
+      ],
+      "value": [
+        4
+      ]
+    },
+    {
+      "seq": 5,
+      "key": [
+        107
+      ],
+      "value": [
+        5
+      ]
+    },
+    {
+      "seq": 6,
+      "key": [
+        107
+      ],
+      "value": [
+        6
+      ]
+    },
+    {
+      "seq": 7,
+      "key": [
+        107
+      ],
+      "value": [
+        7
+      ]
+    },
+    {
+      "seq": 8,
+      "key": [
+        107
+      ],
+      "value": [
+        8
+      ]
+    },
+    {
+      "seq": 9,
+      "key": [
+        107
+      ],
+      "value": [
+        9
+      ]
+    },
+    {
+      "seq": 10,
+      "key": [
+        107
+      ],
+      "value": [
+        10
+      ]
+    },
+    {
+      "seq": 11,
+      "key": [
+        107
+      ],
+      "value": [
+        11
+      ]
+    },
+    {
+      "seq": 12,
+      "key": [
+        107
+      ],
+      "value": [
+        12
+      ]
+    }
+  ],
+  "h2_expected_group_values": [
+    4,
+    8,
+    12
+  ]
+}

@@ -11,6 +11,10 @@ use meter::Store;
 #[path = "ms148_acks.rs"]
 mod acks;
 
+#[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+#[path = "ms153a0.rs"]
+mod ms153a0;
+
 #[tokio::test]
 #[ignore = "MS-148 preregistered component history"]
 async fn ms148_windows() -> Outcome<()> {

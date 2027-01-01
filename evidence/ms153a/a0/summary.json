@@ -1,0 +1,124 @@
+{
+  "h0": {
+    "archive_events": 313,
+    "cut13_l0_after": 0,
+    "cut13_run_handles": [
+      "01MB8YSM8JZP0BKJG4T72CWVEQ"
+    ],
+    "cut14_remaining": 8101,
+    "history": "h0",
+    "measured_end_ordinal": 293,
+    "peak_trace_bytes": 178452,
+    "sealed_ordinal": 313,
+    "status": "pass",
+    "store_stats": {
+      "deletes": [
+        0,
+        0
+      ],
+      "failed": [
+        0,
+        0
+      ],
+      "gets": 113,
+      "lists": 27,
+      "peak": [
+        40,
+        55995
+      ],
+      "puts": [
+        40,
+        55995
+      ],
+      "sst_deletes": 0
+    },
+    "survivor_count": 43,
+    "verified_survivor_remaining": 8149
+  },
+  "h1": {
+    "archive_events": 305,
+    "checkpoint_uuid": "bc88bb6e-67fb-40b2-8fe6-cf930a5056b5",
+    "failed_puts": [
+      1,
+      1146
+    ],
+    "history": "h1",
+    "m3_rev": 10,
+    "m_rev": 7,
+    "measured_end_ordinal": 297,
+    "peak_trace_bytes": 173039,
+    "remaining": 8105,
+    "sealed_ordinal": 305,
+    "status": "pass",
+    "store_stats": {
+      "deletes": [
+        0,
+        0
+      ],
+      "failed": [
+        1,
+        1146
+      ],
+      "gets": 114,
+      "lists": 26,
+      "peak": [
+        38,
+        51822
+      ],
+      "puts": [
+        39,
+        52968
+      ],
+      "sst_deletes": 0
+    },
+    "survivor_count": 39,
+    "verified_survivor_remaining": 8153
+  },
+  "h2a": {
+    "archive_events": 78,
+    "epoch": 1,
+    "group_handles": [
+      [
+        "01MB8YSNHM0X7ABSWTZRYWX82F"
+      ],
+      [
+        "01MB8YSP4TR56200DR29PF5414"
+      ],
+      [
+        "01MB8YSPNEH5CTV97S70PFGEPP"
+      ]
+    ],
+    "group_job_ids": [
+      "01MB8YSN88WVD76760GBC98JZV",
+      "01MB8YSNZYCS2DD8HP9SDKPJDH",
+      "01MB8YSPFR9VBM4ZPF9MPZJBV4"
+    ],
+    "group_markers": [
+      "01MB8YSN0C6GXCQJMD586B0C7A",
+      "01MB8YSNRVRZW1M455AGZ3PJBP",
+      "01MB8YSP8V4J2X1994BRW1FMMD"
+    ],
+    "group_values": [
+      4,
+      8,
+      12
+    ],
+    "history": "h2a",
+    "j2_id": "01MB8YSNZYCS2DD8HP9SDKPJDH",
+    "j2_source_path": "ms147-v1/ms153a0-h2/compactions/00000000000000000012.compactions",
+    "measured_end_ordinal": 68,
+    "peak_trace_bytes": 72345,
+    "status": "pass"
+  },
+  "h2b": {
+    "fork_ordinal": 69,
+    "history": "h2b",
+    "injected_jobs_rev": 19,
+    "j2_id": "01MB8YSNZYCS2DD8HP9SDKPJDH",
+    "j2_persisted_failed": true,
+    "measured_end_ordinal": 75,
+    "sealed_ordinal": 78,
+    "status": "pass"
+  },
+  "schema_version": 1
+}

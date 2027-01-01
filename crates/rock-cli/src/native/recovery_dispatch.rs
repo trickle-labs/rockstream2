@@ -14,16 +14,118 @@ use std::{fmt::Debug, io, sync::Arc, time::Duration};
 // Match the Silo proxy's per-request and per-response ceilings.
 pub(super) const BODY_BYTES: usize = 2 << 20;
 
+#[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct AttemptId(pub u64);
+
+#[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub(super) struct BudgetPoolObs {
+    pub budget_id: usize,
+    pub control: bool,
+    pub calls: usize,
+    pub put_objects: u64,
+    pub put_bytes: u64,
+    pub attempts: u64,
+    pub dispatched_objects: u64,
+    pub dispatched_bytes: u64,
+    pub confirmed_objects: u64,
+    pub confirmed_bytes: u64,
+    pub append_state: String,
+    pub cleanup_manifest_allowed: bool,
+    pub cleanup_manifest_puts: u8,
+    pub cleanup_gc_manifest_puts: u8,
+    pub cleanup_gc_compactions_puts: u8,
+    pub ordinary_spent: u64,
+    pub ordinary_ids: u64,
+    pub successor_puts: u64,
+    pub remaining_ids: u64,
+    pub startup_complete: bool,
+    pub work_denied: bool,
+    pub control_denied: bool,
+}
+
+#[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+#[allow(clippy::too_many_arguments)]
+pub(super) trait Witness: Debug + Send + Sync {
+    fn begin_put_attempt(
+        &self,
+        path: &str,
+        bytes: u64,
+        opts: &object_store::PutOptions,
+        payload: &object_store::PutPayload,
+    ) -> Option<u64>;
+    fn record_put_precheck_refusal(&self, attempt_id: u64, path: &str, bytes: u64, reason: &str);
+    fn record_put_charge_decision(
+        &self,
+        attempt_id: u64,
+        control: bool,
+        path: &str,
+        bytes: u64,
+        accepted: bool,
+        already_denied: bool,
+        before: BudgetPoolObs,
+        after: BudgetPoolObs,
+    );
+    fn record_put_forward(&self, attempt_id: u64, path: &str, bytes: u64);
+    fn record_put_confirm(
+        &self,
+        attempt_id: u64,
+        budget_id: usize,
+        control: bool,
+        bytes: u64,
+        before_objects: u64,
+        before_bytes: u64,
+        after_objects: u64,
+        after_bytes: u64,
+        denied: bool,
+    );
+    fn record_put_terminal(&self, attempt_id: u64, ok: bool, error_class: Option<&str>);
+    fn record_read_list_denial(&self, op: &str, path: Option<&str>, reason: &str);
+    fn record_delete_admission(&self, path: &str, allowed: bool, reason: Option<&str>);
+    fn record_version_reserved(
+        &self,
+        before: usize,
+        delta: usize,
+        after: usize,
+        accepted: bool,
+        error: Option<&str>,
+    );
+    fn record_version_submitted(&self, expected_seq: Option<u64>);
+    fn record_version_handle(
+        &self,
+        expected_seq: Option<u64>,
+        handle_seq: Option<u64>,
+        error: Option<&str>,
+    );
+    fn record_version_durable(&self, seq: u64, error: Option<&str>);
+    fn record_version_caller_outcome(&self, seq: u64, ok: bool, error: Option<&str>);
+}
+
 pub(super) trait Charge: Debug + Send + Sync {
     fn charge(&self, put: Option<(&str, u64)>) -> bool;
     fn confirmed(&self, bytes: u64);
     fn deny(&self);
+    #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+    fn charge_witnessed(
+        &self,
+        put: Option<(&str, u64)>,
+        _attempt_id: u64,
+        _witness: &dyn Witness,
+    ) -> bool {
+        self.charge(put)
+    }
+    #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+    fn confirmed_witnessed(&self, bytes: u64, _attempt_id: u64, _witness: &dyn Witness) {
+        self.confirmed(bytes);
+    }
 }
 
 #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
 tokio::task_local! {
     // Exercise preparation and both writer paths without HTTP or a live bucket.
     pub(super) static MEMORY: Arc<dyn ObjectStore>;
+    pub(super) static WITNESS: Arc<dyn Witness>;
 }
 
 pub(super) fn store(
@@ -35,7 +137,8 @@ pub(super) fn store(
     if port == 0
         && let Ok(store) = MEMORY.try_with(Arc::clone)
     {
-        return Ok(Arc::new(memory::Charged(store, charge)));
+        let witness = WITNESS.try_with(Arc::clone).ok();
+        return Ok(Arc::new(memory::Charged(store, charge, witness)));
     }
     // A redirect or transport retry below the connector would bypass admission.
     let client = reqwest::Client::builder()
@@ -573,7 +676,11 @@ mod memory {
     };
     // One call per operation or deletion. Live runs measure HTTP retries, framing and pagination.
     #[derive(Debug)]
-    pub(super) struct Charged(pub Arc<dyn ObjectStore>, pub Arc<dyn Charge>);
+    pub(super) struct Charged(
+        pub Arc<dyn ObjectStore>,
+        pub Arc<dyn Charge>,
+        pub Option<Arc<dyn Witness>>,
+    );
     fn check_call(charge: &dyn Charge) -> StoreResult<()> {
         charge
             .charge(None)
@@ -594,18 +701,72 @@ mod memory {
             &self,
             path: &Path,
             payload: PutPayload,
-            opts: PutOptions,
+            mut opts: PutOptions,
         ) -> StoreResult<PutResult> {
             let len = u64::try_from(payload.content_length()).unwrap();
 
-            if payload.content_length() > BODY_BYTES || !self.1.charge(Some((path.as_ref(), len))) {
+            let attempt_id = if let Some(witness) = &self.2 {
+                let Some(id) = witness.begin_put_attempt(path.as_ref(), len, &opts, &payload)
+                else {
+                    return Err(object_store::Error::NotSupported {
+                        source: "ms153a0 recorder capacity exhausted before admission".into(),
+                    });
+                };
+                Some(id)
+            } else {
+                None
+            };
+
+            if payload.content_length() > BODY_BYTES {
+                if let (Some(witness), Some(id)) = (&self.2, attempt_id) {
+                    witness.record_put_precheck_refusal(
+                        id,
+                        path.as_ref(),
+                        len,
+                        "body_bytes_exceeded",
+                    );
+                    witness.record_put_terminal(id, false, Some("precheck_refusal"));
+                }
                 return Err(object_store::Error::NotSupported {
                     source: "in-memory dispatch refused".into(),
                 });
             }
+            let admitted = if let (Some(witness), Some(id)) = (&self.2, attempt_id) {
+                self.1
+                    .charge_witnessed(Some((path.as_ref(), len)), id, witness.as_ref())
+            } else {
+                self.1.charge(Some((path.as_ref(), len)))
+            };
+            if !admitted {
+                if let (Some(witness), Some(id)) = (&self.2, attempt_id) {
+                    witness.record_put_terminal(id, false, Some("budget_refusal"));
+                }
+                return Err(object_store::Error::NotSupported {
+                    source: "in-memory dispatch refused".into(),
+                });
+            }
+            if let (Some(witness), Some(id)) = (&self.2, attempt_id) {
+                opts.extensions.insert(AttemptId(id));
+                witness.record_put_forward(id, path.as_ref(), len);
+            }
             let result = self.0.put_opts(path, payload, opts).await;
             if result.is_ok() {
-                self.1.confirmed(len);
+                if let (Some(witness), Some(id)) = (&self.2, attempt_id) {
+                    self.1.confirmed_witnessed(len, id, witness.as_ref());
+                    witness.record_put_terminal(id, true, None);
+                } else {
+                    self.1.confirmed(len);
+                }
+            } else if let (Some(witness), Some(id)) = (&self.2, attempt_id) {
+                let err_class = match result.as_ref().err() {
+                    Some(object_store::Error::AlreadyExists { .. }) => "AlreadyExists",
+                    Some(object_store::Error::Precondition { .. }) => "Precondition",
+                    Some(object_store::Error::NotFound { .. }) => "NotFound",
+                    Some(object_store::Error::NotSupported { .. }) => "NotSupported",
+                    Some(_) => "Other",
+                    None => "Unknown",
+                };
+                witness.record_put_terminal(id, false, Some(err_class));
             }
             result
         }
@@ -617,7 +778,12 @@ mod memory {
             panic!("unexpected multipart {path} {opts:?}");
         }
         async fn get_opts(&self, path: &Path, opts: GetOptions) -> StoreResult<GetResult> {
-            check_call(self.1.as_ref())?;
+            if let Err(err) = check_call(self.1.as_ref()) {
+                if let Some(witness) = &self.2 {
+                    witness.record_read_list_denial("get", Some(path.as_ref()), "budget_refusal");
+                }
+                return Err(err);
+            }
             let result = self.0.get_opts(path, opts).await?;
             assert!(result.range.end - result.range.start <= BODY_BYTES as u64);
             Ok(result)
@@ -628,12 +794,28 @@ mod memory {
         ) -> BoxStream<'static, StoreResult<Path>> {
             use futures_util::TryStreamExt;
             let charge = self.1.clone();
+            let witness = self.2.clone();
             self.0.delete_stream(Box::pin(paths.and_then(move |path| {
-                std::future::ready(check_call(charge.as_ref()).map(|()| path))
+                let res = check_call(charge.as_ref());
+                if let Some(w) = &witness {
+                    w.record_delete_admission(
+                        path.as_ref(),
+                        res.is_ok(),
+                        res.is_err().then_some("budget_refusal"),
+                    );
+                }
+                std::future::ready(res.map(|()| path))
             })))
         }
         fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StoreResult<ObjectMeta>> {
             if !self.1.charge(None) {
+                if let Some(witness) = &self.2 {
+                    witness.record_read_list_denial(
+                        "list",
+                        prefix.map(AsRef::as_ref),
+                        "budget_refusal",
+                    );
+                }
                 return Box::pin(futures_util::stream::once(async {
                     Err(object_store::Error::NotSupported {
                         source: "in-memory inventory refused".into(),
@@ -643,7 +825,16 @@ mod memory {
             self.0.list(prefix)
         }
         async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StoreResult<ListResult> {
-            check_call(self.1.as_ref())?;
+            if let Err(err) = check_call(self.1.as_ref()) {
+                if let Some(witness) = &self.2 {
+                    witness.record_read_list_denial(
+                        "list_with_delimiter",
+                        prefix.map(AsRef::as_ref),
+                        "budget_refusal",
+                    );
+                }
+                return Err(err);
+            }
             self.0.list_with_delimiter(prefix).await
         }
         async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> StoreResult<()> {

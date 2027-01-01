@@ -23,13 +23,52 @@ struct Inventory {
     lists: u64,
 }
 
+#[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+#[async_trait]
+pub(super) trait StoreRecorder: std::fmt::Debug + Send + Sync {
+    async fn before_put_gate(
+        &self,
+        branch_id: u64,
+        attempt_id: u64,
+        path: &Path,
+        payload: &PutPayload,
+        opts: &PutOptions,
+    );
+    fn record_put_sync(
+        &self,
+        branch_id: u64,
+        attempt_id: Option<u64>,
+        inner: &InMemory,
+        path: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> StoreResult<PutResult>;
+    fn record_delete_sync(&self, branch_id: u64, inner: &InMemory, path: Path)
+    -> StoreResult<Path>;
+}
+
 #[derive(Default, Debug)]
 pub(super) struct Store {
     pub inner: Arc<InMemory>,
     inventory: Arc<Mutex<Inventory>>,
+    #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+    recorder: Option<(u64, Arc<dyn StoreRecorder>)>,
 }
 
 impl Store {
+    #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+    pub fn with_recorder(
+        inner: Arc<InMemory>,
+        branch_id: u64,
+        recorder: Arc<dyn StoreRecorder>,
+    ) -> Self {
+        Self {
+            inner,
+            inventory: Arc::new(Mutex::new(Inventory::default())),
+            recorder: Some((branch_id, recorder)),
+        }
+    }
+
     pub fn size(&self) -> (usize, u64) {
         let i = self.inventory.lock().unwrap();
         (i.files.len() + i.pending, i.bytes)
@@ -138,6 +177,37 @@ impl ObjectStore for Store {
             i.puts[0] += 1;
             i.puts[1] += bytes;
         }
+        #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+        if let Some((branch_id, recorder)) = &self.recorder {
+            let attempt_id = opts
+                .extensions
+                .get::<crate::native::recovery_dispatch::AttemptId>()
+                .map(|a| a.0);
+            if let Some(id) = attempt_id {
+                recorder
+                    .before_put_gate(*branch_id, id, path, &payload, &opts)
+                    .await;
+            }
+            let result = recorder.record_put_sync(
+                *branch_id,
+                attempt_id,
+                self.inner.as_ref(),
+                path,
+                payload,
+                opts,
+            );
+            let mut i = self.inventory.lock().unwrap();
+            i.pending -= 1;
+            let released = if result.is_ok() {
+                i.files.insert(path.clone(), bytes).unwrap_or(0)
+            } else {
+                i.failed[0] += 1;
+                i.failed[1] += bytes;
+                bytes
+            };
+            i.bytes -= released;
+            return result;
+        }
         let result = self.inner.put_opts(path, payload, opts).await;
         let mut i = self.inventory.lock().unwrap();
         i.pending -= 1;
@@ -169,6 +239,25 @@ impl ObjectStore for Store {
         paths: BoxStream<'static, StoreResult<Path>>,
     ) -> BoxStream<'static, StoreResult<Path>> {
         let inventory = self.inventory.clone();
+        #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+        if let Some((branch_id, recorder)) = &self.recorder {
+            use futures_util::StreamExt;
+            let inner = self.inner.clone();
+            let recorder = recorder.clone();
+            let branch_id = *branch_id;
+            return Box::pin(paths.map(move |item| {
+                let path = item?;
+                let res = recorder.record_delete_sync(branch_id, inner.as_ref(), path)?;
+                let mut i = inventory.lock().unwrap();
+                if let Some(size) = i.files.remove(&res) {
+                    i.bytes -= size;
+                    i.deletes[0] += 1;
+                    i.deletes[1] += size;
+                    i.sst_deletes += u64::from(res.as_ref().contains("/compacted/"));
+                }
+                Ok(res)
+            }));
+        }
         Box::pin(self.inner.delete_stream(paths).inspect_ok(move |path| {
             let mut i = inventory.lock().unwrap();
             if let Some(size) = i.files.remove(path) {
