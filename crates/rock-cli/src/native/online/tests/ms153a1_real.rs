@@ -8,8 +8,8 @@
 //!   (`output_mismatch`), and zero-mutation witness.
 //! - C5c: real FlatBuffer `.compactions` unknown `ctx_type` discriminator rejection and
 //!   legacy `Running`/`Scheduled` `output_ssts` normalization check.
-use super::*;
 use super::super::meter::Store;
+use super::*;
 use crate::native::db::inherited;
 use object_store::{
     ObjectStore, ObjectStoreExt, PutMode, memory::InMemory, path::Path as StorePath,
@@ -441,7 +441,10 @@ pub(super) async fn test_c3b_zero_mutation_and_output_mismatch(
             )
         })
         .count();
-    assert_eq!(new_mutations, 0, "C3b preflight must perform zero mutations");
+    assert_eq!(
+        new_mutations, 0,
+        "C3b preflight must perform zero mutations"
+    );
 
     Ok(json!({
         "status": "pass",
@@ -452,9 +455,7 @@ pub(super) async fn test_c3b_zero_mutation_and_output_mismatch(
 
 /// C5c: verify stock SlateDB 0.19.0 wire rejection of a real `.compactions` FlatBuffer
 /// with an unsupported format version header (NOT generic garbage bytes).
-pub(super) async fn test_c5c_real_wire_discriminator(
-    h2_dir: &std::path::Path,
-) -> Outcome<Value> {
+pub(super) async fn test_c5c_real_wire_discriminator(h2_dir: &std::path::Path) -> Outcome<Value> {
     let (h2m, h2_events, h2_payloads) =
         super::ms153a0::checker::load_and_verify_archive(h2_dir, None)
             .map_err(|e| e.to_string())?;
@@ -477,7 +478,9 @@ pub(super) async fn test_c5c_real_wire_discriminator(
         .get(&j2_hash)
         .ok_or("missing J2 payload bytes")?;
     let path = "ms147-v1/c5c-wire";
-    let p_orig = StorePath::from(format!("{path}/compactions/00000000000000000001.compactions"));
+    let p_orig = StorePath::from(format!(
+        "{path}/compactions/00000000000000000001.compactions"
+    ));
 
     // Baseline: original payload decodes cleanly.
     let raw = Arc::new(InMemory::new());
@@ -493,7 +496,9 @@ pub(super) async fn test_c5c_real_wire_discriminator(
     let mut bad_ver = orig.clone();
     bad_ver[0] = 0x00;
     bad_ver[1] = 0x7F;
-    let p_bad_ver = StorePath::from(format!("{path}/compactions/00000000000000000002.compactions"));
+    let p_bad_ver = StorePath::from(format!(
+        "{path}/compactions/00000000000000000002.compactions"
+    ));
     raw.put(&p_bad_ver, bad_ver.into()).await?;
     let ver_err = admin
         .read_compactions(Some(2))

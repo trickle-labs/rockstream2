@@ -736,9 +736,7 @@ async fn ms153a1_real_forks() -> Outcome<()> {
                 let report = String::from_utf8_lossy(&out.stdout);
                 print!("{report}");
                 if !out.status.success() || !report.contains("1 passed") {
-                    return Err(
-                        format!("ms153a1_real_forks child {}: {report}", out.status).into(),
-                    );
+                    return Err(format!("ms153a1_real_forks child {}: {report}", out.status).into());
                 }
                 Ok(())
             },

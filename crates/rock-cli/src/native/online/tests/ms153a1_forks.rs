@@ -1,7 +1,7 @@
 //! MS-153A.1 v8 real charged submission-cut forks (L1, L2, L3) and real
 //! C4a/C4b crash-cut forks with full cold `Authority::open` recovery.
-use super::*;
 use super::super::meter::Store;
+use super::*;
 use crate::native::db::inherited;
 use crate::native::recovery_dispatch::MEMORY;
 use object_store::{PutMode, memory::InMemory};
@@ -313,9 +313,7 @@ pub(super) async fn run_c4a_c4b_real_forks() -> Outcome<Value> {
         .await?;
 
         // Wait for compactor to hold replacement manifest PUT -> C4a cut!
-        let (c4a_attempt, c4a_path, _) = match g_replace
-            .wait_arrival(Duration::from_secs(10))
-            .await
+        let (c4a_attempt, c4a_path, _) = match g_replace.wait_arrival(Duration::from_secs(10)).await
         {
             Some(a) => a,
             None => {

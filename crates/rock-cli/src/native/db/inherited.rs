@@ -203,7 +203,10 @@ fn validate_subcompaction_context(
     if public_subs.len() > MAX_OBJECTS {
         return Err(InheritedRefusal::new(
             "invalid_subcompaction_context",
-            format!("subcompaction count {} exceeds bound {MAX_OBJECTS}", public_subs.len()),
+            format!(
+                "subcompaction count {} exceeds bound {MAX_OBJECTS}",
+                public_subs.len()
+            ),
         ));
     }
     let mut seen_sub_outputs: Vec<UlidKey> = Vec::with_capacity(public_subs.len());
