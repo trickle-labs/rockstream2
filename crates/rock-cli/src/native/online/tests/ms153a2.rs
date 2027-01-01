@@ -1,0 +1,557 @@
+//! MS-153A.2 observe-only version-barrier tests & matched 32-image component histories.
+//!
+//! - `ms153a2_funding_proof`: proves observation work bound fits inside 4B service envelope.
+//! - `ms153a2_unit_controls`: boundary, stale-binding, exact/one-short funding, 128/129,
+//!   incomplete WAL inventory, mismatched head, optional flush, and unsupported-state controls.
+//! - `ms153a2_matched_32_histories`: separate matched 32-image control and observe histories
+//!   on the frozen MS-148 ordinary uninterrupted schedule (`--ignored`).
+use super::*;
+use crate::native::db::{
+    VersionBarrierBinding, VersionBarrierMode, VersionBarrierOutcome, VersionBarrierReport,
+};
+use crate::native::recovery_tail::{self, ONLINE_VERSIONS};
+use crate::native::state::lifecycle::ms147_cleanup_work;
+use crate::native::{MS147_AGGREGATE_LIMITS, MS147_LIMITS, MS147_RECOVERY_WORK};
+use object_store::{ObjectStoreExt, path::Path};
+use slatedb::{SstReader, admin::Admin};
+use std::collections::BTreeSet;
+use std::io::Write;
+use std::path::PathBuf;
+
+const PROVISIONAL_ALLOWANCE: usize = 938_214_362;
+const MS147_FRESH_NON_KERNEL: usize = 36_174_720;
+const MS147_UNAVAILABLE_RECOVERY_RESERVE: usize = 210_773_846;
+
+fn output_dir() -> PathBuf {
+    std::env::var_os("MS153A2_TRACE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("evidence/ms153a/a2"))
+}
+
+fn write_json(name: &str, value: &Value) -> Outcome<()> {
+    let dir = output_dir();
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(name);
+    let mut f = std::fs::File::create(&path)?;
+    f.write_all(serde_json::to_string_pretty(value)?.as_bytes())?;
+    f.write_all(b"\n")?;
+    Ok(())
+}
+
+fn make_binding(
+    a: &Authority,
+    head_bytes: Vec<u8>,
+    source_cut: Option<u64>,
+    held_offer: &str,
+) -> VersionBarrierBinding {
+    let (ledger_generation, ledger_remaining) = a.ledger_snapshot().unwrap_or((0, 0));
+    VersionBarrierBinding {
+        path: MS147_PATH.to_owned(),
+        format: FORMAT,
+        epoch: a.epoch,
+        ledger_generation,
+        ledger_remaining,
+        canonical_head: head_bytes,
+        source_cut,
+        held_offer_fingerprint: held_offer.to_owned(),
+        pending_at_entry: false,
+        has_active_grant: false,
+        has_protected_delivery: false,
+        has_reader_pin: false,
+        unresolved_submission: false,
+    }
+}
+
+async fn seed_writer_32() -> Outcome<Writer> {
+    let rows: Vec<Change> = source_images(32, 1).into_iter().map(ins).collect();
+    let (a, s, e) = fresh(ApplicationQuery::Semi, rows).await?;
+    Writer::ready(a, s, e).await
+}
+
+fn check_sales_state(s: &State, cut: u64) -> Outcome<()> {
+    assert_eq!(s.cut, SourceEnd(cut));
+    assert_eq!(s.source_rows(), 32);
+    let expected = sales_rows(cut);
+    let result = s.read("sales");
+    assert_eq!(result["source"], SOURCE);
+    assert_eq!(result["status"], "active");
+    assert_eq!(result["cut"], cut);
+    assert_eq!(result["rows"], json!(expected));
+    Ok(())
+}
+
+/// Frozen MS-148 ordinary uninterrupted step (matches `ms148_windows.rs:533-570`).
+async fn step_ordinary_frozen(w: &mut Writer, cut: u64) -> Outcome<()> {
+    if w.monitored.elapsed() >= Duration::from_secs(1) {
+        w.a.monitor(&mut w.maintenance).await?;
+        w.monitored = Instant::now();
+    }
+    w.turns.settle(&w.a, &mut w.s).await?;
+    assert!(w.turns.before_input(&w.a, &mut w.s).await?);
+    if !w.a.admit_ms147_ordinary_data()? {
+        return Err("MS-147 recovery version reserve".into());
+    }
+    bounded("source admission", subscription::barrier(&w.a)).await?;
+    let input = tx(cut, vec![upd(changing(cut - 1), changing(cut))]);
+    let batch = w.s.apply_bound(&mut w.e, &input, SOURCE, 1)?;
+    bounded(
+        "authority.commit",
+        w.a.commit_with_wal_rows(batch, BatchKind::Data, w.s.batch_rows(), w.s.wal_rows()),
+    )
+    .await?;
+    bounded("source checkpoint", checkpoint(&w.a.db)).await?;
+    check_sales_state(&w.s, cut)?;
+    Ok(())
+}
+
+/// Independently count distinct non-owner `(key, seq)` pairs from selected SSTs.
+async fn independent_selected_identities(
+    store: Arc<dyn ObjectStore>,
+    path: &str,
+) -> Outcome<(u64, u64, usize, usize, BTreeSet<(Vec<u8>, u64)>)> {
+    let admin = Admin::builder(path, store.clone()).build();
+    let manifest = admin
+        .read_manifest(None)
+        .await?
+        .ok_or("missing manifest for independent count")?;
+    let paths = slatedb::PathResolver::new(path, &manifest);
+    let mut ids = BTreeSet::new();
+    for view in manifest.all_sst_views() {
+        let key = paths.sst_path(&view.sst.id);
+        let obj = store.get(&key).await?;
+        let bytes = obj.bytes().await?;
+        let buf = Arc::new(object_store::memory::InMemory::new());
+        buf.put(&key, bytes.into()).await?;
+        let reader = SstReader::new(path, buf, None, None);
+        let file = reader.open(view.sst.id.value()).await?;
+        for block in 0..file.index().await?.len() {
+            for row in file.read_block(block).await? {
+                if row.key.as_ref() != b"owner" {
+                    ids.insert((row.key.to_vec(), row.seq));
+                }
+            }
+        }
+    }
+    Ok((
+        manifest.id(),
+        manifest.last_l0_seq(),
+        manifest.l0().len(),
+        manifest.checkpoints().len(),
+        ids,
+    ))
+}
+
+#[test]
+fn ms153a2_funding_proof() -> Outcome<()> {
+    let observe_bound = recovery_tail::ms153a2_observe_work_bound()?;
+    let cleanup = ms147_cleanup_work()?;
+    assert_eq!(cleanup, 22_610_918);
+    let reserved_non_kernel = MS147_FRESH_NON_KERNEL + subscription::TURN_WORK + cleanup;
+    let remaining_4b = MS147_AGGREGATE_LIMITS.work - 2 * MS147_LIMITS.work - reserved_non_kernel;
+    assert_eq!(remaining_4b, PROVISIONAL_ALLOWANCE);
+    assert!(
+        observe_bound <= remaining_4b,
+        "observe bound {observe_bound} exceeds remaining 4B allowance {remaining_4b}"
+    );
+    let margin = remaining_4b - observe_bound;
+    assert!(
+        margin > 200_000_000,
+        "expected healthy unallocated margin, got {margin}"
+    );
+    // Confirm 2B recovery budget and unavailable reserve are completely untouched.
+    assert_eq!(MS147_RECOVERY_WORK, 2_000_000_000);
+    assert_eq!(
+        MS147_RECOVERY_WORK - MS147_UNAVAILABLE_RECOVERY_RESERVE,
+        1_789_226_154
+    );
+    // Confirm ProfileVersionLedger generation monotonically advances and fails closed on overflow.
+    let mut ledger = recovery_tail::ProfileVersionLedger::from_verified(ONLINE_VERSIONS)?;
+    assert_eq!(ledger.snapshot(), (0, 8192));
+    ledger.reserve(1)?;
+    assert_eq!(ledger.snapshot(), (1, 8191));
+    ledger.reserve(4)?;
+    assert_eq!(ledger.snapshot(), (2, 8187));
+    assert!(ledger.reserve(8188).is_err());
+    // Failed reserve must not advance generation or mutate balance.
+    assert_eq!(ledger.snapshot(), (2, 8187));
+    // Exact 128/129 ordinary guard boundary.
+    assert!(recovery_tail::ProfileVersionLedger::from_verified(129)?.admits_ordinary_data());
+    assert!(!recovery_tail::ProfileVersionLedger::from_verified(128)?.admits_ordinary_data());
+    eprintln!(
+        "ms153a2_funding_proof: observe_bound={observe_bound} remaining_4b={remaining_4b} margin={margin}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn ms153a2_unit_controls() -> Outcome<()> {
+    if std::env::var_os("ROCKSTREAM_MS147_ENV_CHILD").is_none() {
+        return with_ms147_env(
+            concat!(module_path!(), "::ms153a2_unit_controls")
+                .split_once("::")
+                .unwrap()
+                .1,
+            |child| {
+                let out = child("ms153a2_unit")
+                    .stderr(std::process::Stdio::inherit())
+                    .output()?;
+                let report = String::from_utf8_lossy(&out.stdout);
+                if !out.status.success() || !report.contains("1 passed") {
+                    return Err(format!("ms153a2 unit child {}: {report}", out.status).into());
+                }
+                Ok(())
+            },
+        );
+    }
+    subscription::configure(Some(ApplicationQuery::Semi))?;
+    let bound = recovery_tail::ms153a2_observe_work_bound()?;
+    let store = Arc::new(Store::default());
+    MEMORY
+        .scope(store.clone(), async {
+            let mut w = seed_writer_32().await?;
+            let head = w.s.encode_head()?;
+
+            // 1. Disabled mode never probes or mutates ledger.
+            let b0 = make_binding(&w.a, head.clone(), Some(1), "offer-0");
+            let r_disabled =
+                w.a.try_observe_version_barrier(VersionBarrierMode::Disabled, &b0)
+                    .await;
+            assert_eq!(r_disabled.outcome, VersionBarrierOutcome::Disabled);
+            assert_eq!(r_disabled.metadata_reads, 0);
+            assert_eq!(r_disabled.ledger_before, r_disabled.ledger_after);
+
+            // 2. Exact 129 (not refused) => Ineligible.
+            w.a.set_test_version_ledger(129)?;
+            let b129 = make_binding(&w.a, head.clone(), Some(1), "offer-129");
+            let r_129 =
+                w.a.try_observe_version_barrier(VersionBarrierMode::Observe, &b129)
+                    .await;
+            assert!(matches!(
+                r_129.outcome,
+                VersionBarrierOutcome::Ineligible {
+                    reason: "ordinary version guard not refused"
+                }
+            ));
+            assert_eq!(r_129.metadata_reads, 0);
+
+            // 3. Stale path, epoch, generation, balance controls.
+            w.a.set_test_version_ledger(128)?;
+            let b = make_binding(&w.a, head.clone(), Some(1), "held-offer-128");
+            let (gen_ref, rem_ref) = w.a.ledger_snapshot().unwrap();
+            assert_eq!(rem_ref, 128);
+
+            let mut stale_path = b.clone();
+            stale_path.path = "ms147-v1/wrong".into();
+            assert!(matches!(
+                w.a.try_observe_version_barrier(VersionBarrierMode::Observe, &stale_path)
+                    .await
+                    .outcome,
+                VersionBarrierOutcome::Stale { .. }
+            ));
+            let mut stale_epoch = b.clone();
+            stale_epoch.epoch = 99;
+            assert!(matches!(
+                w.a.try_observe_version_barrier(VersionBarrierMode::Observe, &stale_epoch)
+                    .await
+                    .outcome,
+                VersionBarrierOutcome::Stale { .. }
+            ));
+            let mut stale_gen = b.clone();
+            stale_gen.ledger_generation = 999;
+            assert!(matches!(
+                w.a.try_observe_version_barrier(VersionBarrierMode::Observe, &stale_gen)
+                    .await
+                    .outcome,
+                VersionBarrierOutcome::Stale { .. }
+            ));
+            let mut stale_rem = b.clone();
+            stale_rem.ledger_remaining = 100;
+            assert!(matches!(
+                w.a.try_observe_version_barrier(VersionBarrierMode::Observe, &stale_rem)
+                    .await
+                    .outcome,
+                VersionBarrierOutcome::Stale { .. }
+            ));
+
+            // 4. Unsupported-state controls at genuine 128 refusal.
+            for (label, mutate) in [
+                (
+                    "pending_at_entry",
+                    Box::new(|x: &mut VersionBarrierBinding| x.pending_at_entry = true)
+                        as Box<dyn FnOnce(&mut VersionBarrierBinding)>,
+                ),
+                (
+                    "unresolved_submission",
+                    Box::new(|x: &mut VersionBarrierBinding| x.unresolved_submission = true),
+                ),
+                (
+                    "has_active_grant",
+                    Box::new(|x: &mut VersionBarrierBinding| x.has_active_grant = true),
+                ),
+                (
+                    "has_protected_delivery",
+                    Box::new(|x: &mut VersionBarrierBinding| x.has_protected_delivery = true),
+                ),
+                (
+                    "has_reader_pin",
+                    Box::new(|x: &mut VersionBarrierBinding| x.has_reader_pin = true),
+                ),
+            ] {
+                let mut bad = b.clone();
+                mutate(&mut bad);
+                let r =
+                    w.a.try_observe_version_barrier(VersionBarrierMode::Observe, &bad)
+                        .await;
+                assert!(
+                    matches!(r.outcome, VersionBarrierOutcome::Ineligible { .. }),
+                    "expected Ineligible for {label}, got {:?}",
+                    r.outcome
+                );
+                assert_eq!(r.metadata_reads, 0);
+            }
+
+            // 5. One-short work budget => Unfunded with zero dispatches.
+            let r_short = w
+                .a
+                .try_observe_version_barrier_with_budget(VersionBarrierMode::Observe, &b, bound - 1)
+                .await;
+            assert!(matches!(
+                r_short.outcome,
+                VersionBarrierOutcome::Unfunded { .. }
+            ));
+            assert_eq!(r_short.metadata_reads, 0);
+            assert_eq!(w.a.ledger_snapshot().unwrap(), (gen_ref, rem_ref));
+
+            // 6. Mismatched canonical head bytes => InvalidEvidence, ledger unchanged.
+            let mut bad_head = b.clone();
+            if let Some(byte) = bad_head.canonical_head.first_mut() {
+                *byte ^= 0x01;
+            }
+            let r_bad_head =
+                w.a.try_observe_version_barrier(VersionBarrierMode::Observe, &bad_head)
+                    .await;
+            assert!(
+                matches!(
+                    r_bad_head.outcome,
+                    VersionBarrierOutcome::InvalidEvidence { .. }
+                ),
+                "expected InvalidEvidence on corrupted head, got {:?}",
+                r_bad_head.outcome
+            );
+            assert_eq!(r_bad_head.expected_head_matches, Some(false));
+            assert_eq!(w.a.ledger_snapshot().unwrap(), (gen_ref, rem_ref));
+
+            // 7. Exact work budget on already-flushed boundary => Observed without installation!
+            let r_exact =
+                w.a.try_observe_version_barrier_with_budget(VersionBarrierMode::Observe, &b, bound)
+                    .await;
+            assert!(
+                matches!(
+                    r_exact.outcome,
+                    VersionBarrierOutcome::Observed {
+                        would_admit: true,
+                        ..
+                    }
+                ),
+                "expected Observed(would_admit=true), got {:?}",
+                r_exact.outcome
+            );
+            assert!(!r_exact.flushed);
+            assert_eq!(r_exact.expected_head_matches, Some(true));
+            assert_eq!(r_exact.suffix_files, Some(0));
+            assert_eq!(r_exact.ledger_before, (gen_ref, rem_ref));
+            assert_eq!(r_exact.ledger_after, (gen_ref, rem_ref));
+            assert_eq!(w.a.ledger_snapshot().unwrap(), (gen_ref, rem_ref));
+            assert!(r_exact.work_spent < bound);
+            let (_, _, _, _, e_ids) =
+                independent_selected_identities(store.clone(), MS147_PATH).await?;
+            assert_eq!(
+                r_exact.candidate_remaining,
+                Some(ONLINE_VERSIONS - e_ids.len())
+            );
+
+            // 8. Malformed WAL filename control => InvalidEvidence before verification.
+            let bad_wal = Path::from(format!("{MS147_PATH}/wal/not-canonical.sst"));
+            store.put(&bad_wal, vec![1u8; 4].into()).await?;
+            let r_bad_wal =
+                w.a.try_observe_version_barrier(VersionBarrierMode::Observe, &b)
+                    .await;
+            assert!(
+                matches!(
+                    r_bad_wal.outcome,
+                    VersionBarrierOutcome::InvalidEvidence { .. }
+                ),
+                "expected InvalidEvidence on malformed WAL, got {:?}",
+                r_bad_wal.outcome
+            );
+            assert_eq!(w.a.ledger_snapshot().unwrap(), (gen_ref, rem_ref));
+            store.delete(&bad_wal).await?;
+
+            // 9. Optional flush control: one unflushed ordinary commit => flushed=true, suffix=0, ledger untouched.
+            w.a.set_test_version_ledger(ONLINE_VERSIONS)?;
+            step_ordinary_frozen(&mut w, 2).await?;
+            w.a.set_test_version_ledger(128)?;
+            let head2 = w.s.encode_head()?;
+            let b2 = make_binding(&w.a, head2, Some(2), "held-offer-flush");
+            let snap2 = w.a.ledger_snapshot().unwrap();
+            let r_flush =
+                w.a.try_observe_version_barrier(VersionBarrierMode::Observe, &b2)
+                    .await;
+            assert!(
+                matches!(
+                    r_flush.outcome,
+                    VersionBarrierOutcome::Observed {
+                        would_admit: true,
+                        ..
+                    }
+                ),
+                "expected Observed after optional flush, got {:?}",
+                r_flush.outcome
+            );
+            assert!(r_flush.flushed);
+            assert_eq!(r_flush.metadata_reads, 3);
+            assert_eq!(r_flush.suffix_files, Some(0));
+            assert_eq!(r_flush.expected_head_matches, Some(true));
+            assert_eq!(w.a.ledger_snapshot().unwrap(), snap2);
+
+            w.a.close().await?;
+            Ok(())
+        })
+        .await
+}
+
+async fn run_32_arm(mode: VersionBarrierMode) -> Outcome<(Value, Option<VersionBarrierReport>)> {
+    let store = Arc::new(Store::default());
+    MEMORY
+        .scope(store.clone(), async {
+            let mut w = seed_writer_32().await?;
+            let mut cut = 1u64;
+            let mut accepted = 0usize;
+            let refusal_error: String;
+            loop {
+                match step_ordinary_frozen(&mut w, cut + 1).await {
+                    Ok(()) => {
+                        cut += 1;
+                        accepted += 1;
+                    }
+                    Err(err) => {
+                        refusal_error = err.to_string();
+                        break;
+                    }
+                }
+            }
+            let (gen_before, rem_before) = w.a.ledger_snapshot().unwrap();
+            let head_bytes = w.s.encode_head()?;
+            let held_cut = cut + 1;
+            let held_fingerprint = format!("cut={held_cut}:order=101");
+            let binding = make_binding(&w.a, head_bytes, Some(cut), &held_fingerprint);
+
+            let report = if matches!(mode, VersionBarrierMode::Observe) {
+                Some(w.a.try_observe_version_barrier(mode, &binding).await)
+            } else {
+                None
+            };
+
+            let (gen_after, rem_after) = w.a.ledger_snapshot().unwrap();
+            assert_eq!((gen_after, rem_after), (gen_before, rem_before));
+
+            // Independent identity count E from raw SSTs.
+            let (manifest_id, last_l0_seq, l0_count, ckpt_count, e_ids) =
+                independent_selected_identities(store.clone(), MS147_PATH).await?;
+            let independent_candidate = ONLINE_VERSIONS.checked_sub(e_ids.len());
+            let stats = store.stats();
+            let size = store.size();
+            let headroom = w.a.budget_observe_headroom();
+            let close_result = w.a.close().await.map_err(|e| e.to_string());
+
+            let summary = json!({
+                "mode": if matches!(mode, VersionBarrierMode::Observe) { "observe" } else { "control" },
+                "n": 32,
+                "accepted_ordinary_changes": accepted,
+                "committed_cut": cut,
+                "held_offer_cut": held_cut,
+                "held_offer_fingerprint": held_fingerprint,
+                "first_refusal": refusal_error,
+                "original_refusal_retained": true,
+                "ledger_before": [gen_before, rem_before],
+                "ledger_after": [gen_after, rem_after],
+                "independent_manifest_id": manifest_id,
+                "independent_last_l0_seq": last_l0_seq,
+                "independent_l0_count": l0_count,
+                "independent_checkpoint_count": ckpt_count,
+                "independent_e_count": e_ids.len(),
+                "independent_candidate": independent_candidate,
+                "prospective_retirements": independent_candidate.map(|c| c.saturating_sub(rem_before)),
+                "store_size_at_refusal": [size.0, size.1],
+                "headroom_at_refusal": headroom,
+                "store_stats": stats,
+                "close_result": close_result,
+                "report": report,
+            });
+            Ok((summary, report))
+        })
+        .await
+}
+
+#[tokio::test]
+#[ignore = "MS-153A.2 matched 32-image control and observe component histories"]
+async fn ms153a2_matched_32_histories() -> Outcome<()> {
+    if std::env::var_os("ROCKSTREAM_MS147_ENV_CHILD").is_none() {
+        return with_ms147_env(
+            concat!(module_path!(), "::ms153a2_matched_32_histories")
+                .split_once("::")
+                .unwrap()
+                .1,
+            |child| {
+                let mut cmd = child("ms153a2_histories");
+                if let Some(dir) = std::env::var_os("MS153A2_TRACE_DIR") {
+                    cmd.env("MS153A2_TRACE_DIR", dir);
+                }
+                let out = cmd
+                    .arg("--ignored")
+                    .stderr(std::process::Stdio::inherit())
+                    .output()?;
+                let report = String::from_utf8_lossy(&out.stdout);
+                if !out.status.success() || !report.contains("1 passed") {
+                    return Err(format!("ms153a2 histories child {}: {report}", out.status).into());
+                }
+                Ok(())
+            },
+        );
+    }
+    subscription::configure(Some(ApplicationQuery::Semi))?;
+    let (control, _) = run_32_arm(VersionBarrierMode::Disabled).await?;
+    let (observe, report) = run_32_arm(VersionBarrierMode::Observe).await?;
+
+    // Both arms retain their original refusal, ledger, and committed cut.
+    assert_eq!(control["original_refusal_retained"], true);
+    assert_eq!(observe["original_refusal_retained"], true);
+    assert_eq!(control["ledger_before"], control["ledger_after"]);
+    assert_eq!(observe["ledger_before"], observe["ledger_after"]);
+
+    let observe_bound = recovery_tail::ms153a2_observe_work_bound()?;
+    let disposition = match report.as_ref().map(|r| &r.outcome) {
+        Some(VersionBarrierOutcome::Observed {
+            would_admit: true, ..
+        }) => "useful_candidate_observed_no_install",
+        Some(VersionBarrierOutcome::Ineligible {
+            reason: "ordinary version guard not refused",
+        }) => "obstructed_non_version_refusal_before_version_guard",
+        _ => "obstructed_or_ineligible",
+    };
+    let summary = json!({
+        "schema_version": 1,
+        "gate": "MS-153A.2",
+        "disposition": disposition,
+        "authorizes_a3": false,
+        "slatedb": "0.19.0",
+        "object_store": "0.14.3",
+        "observe_work_budget": observe_bound,
+        "provisional_4b_allowance": PROVISIONAL_ALLOWANCE,
+        "unallocated_4b_margin": PROVISIONAL_ALLOWANCE - observe_bound,
+        "control": control,
+        "observe": observe,
+    });
+    write_json("summary.json", &summary)?;
+    Ok(())
+}

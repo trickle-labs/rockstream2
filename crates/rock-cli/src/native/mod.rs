@@ -1422,6 +1422,7 @@ async fn serve(
         {
             waiting = source.next(0)?;
         }
+        let pending_at_entry = state.pending();
         if waiting.is_some() && !turns.before_input(authority, state).await? {
             thread::sleep(Duration::from_millis(2));
             continue;
@@ -1460,6 +1461,8 @@ async fn serve(
             }
             if !state.pending() {
                 if !authority.admit_ms147_ordinary_data()? {
+                    let _ = pending_at_entry;
+                    // MS-153A.2: barrier mode defaults to Disabled and never installs credits.
                     return Err("MS-147 recovery version reserve".into());
                 }
                 if state.delivering() {

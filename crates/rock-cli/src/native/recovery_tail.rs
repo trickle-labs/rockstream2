@@ -642,6 +642,7 @@ struct Selected {
     versions_left: usize,
     previous: Option<Box<State>>,
     previous_bytes: usize,
+    expected_head_matches: Option<bool>,
 }
 
 fn charge_record(
@@ -725,6 +726,30 @@ async fn selected(
     remaining: &mut u64,
     tables_left: usize,
     expected: Option<&Images>,
+    work: &mut Option<&mut Counters>,
+) -> Outcome<Selected> {
+    selected_with_head(
+        store,
+        path,
+        manifest,
+        remaining,
+        tables_left,
+        expected,
+        None,
+        work,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn selected_with_head(
+    store: &dyn ObjectStore,
+    path: &str,
+    manifest: &VersionedManifest,
+    remaining: &mut u64,
+    tables_left: usize,
+    expected: Option<&Images>,
+    expected_head: Option<&[u8]>,
     work: &mut Option<&mut Counters>,
 ) -> Outcome<Selected> {
     let mut versions = Versions::default();
@@ -852,6 +877,7 @@ async fn selected(
         }
     }
     let mut newest_head_seq = head_seq;
+    let mut expected_head_matches: Option<bool> = expected_head.map(|_| false);
     for row in heads.into_values() {
         let (_, head) = decode_head(path, &row)?;
         let source = head.source_revision().ok_or("missing online revision")?;
@@ -894,6 +920,16 @@ async fn selected(
             }
             head.check_selected_parent(prior, installation(path)?, newest.1.0)?;
         }
+        if let Some(expected_bytes) = expected_head {
+            if let Some(counters) = work.as_deref_mut() {
+                counters.charge_read_work(row.value.len())?;
+            }
+            // `heads` is a BTreeMap keyed by seq, so the last iteration is the newest head.
+            expected_head_matches = Some(matches!(
+                &row.value,
+                ValueDeletable::Value(bytes) if bytes.as_ref() == expected_bytes
+            ));
+        }
         newest_head_seq = row.seq;
         previous = Some(head);
         previous_bytes = row.value.len();
@@ -932,6 +968,7 @@ async fn selected(
         versions_left: limit - versions.0.len(),
         previous,
         previous_bytes,
+        expected_head_matches,
     })
 }
 
@@ -1713,6 +1750,7 @@ impl Verified {
 
 pub(in crate::native) struct ProfileVersionLedger {
     remaining: usize,
+    generation: u64,
 }
 
 impl ProfileVersionLedger {
@@ -1720,18 +1758,32 @@ impl ProfileVersionLedger {
         if remaining > ONLINE_VERSIONS {
             return Err("MS-147 verified version reserve".into());
         }
-        Ok(Self { remaining })
+        Ok(Self {
+            remaining,
+            generation: 0,
+        })
     }
 
     pub(in crate::native) fn remaining(&self) -> usize {
         self.remaining
     }
 
+    /// Read-only snapshot of `(generation, remaining)` for MS-153A.2 observation binding.
+    pub(in crate::native) fn snapshot(&self) -> (u64, usize) {
+        (self.generation, self.remaining)
+    }
+
     pub(in crate::native) fn reserve(&mut self, rows: usize) -> Outcome<()> {
-        self.remaining = self
+        let next_gen = self
+            .generation
+            .checked_add(1)
+            .ok_or("MS-147 version ledger generation exhausted")?;
+        let next_remaining = self
             .remaining
             .checked_sub(rows)
             .ok_or("MS-147 recovery version reserve")?;
+        self.remaining = next_remaining;
+        self.generation = next_gen;
         Ok(())
     }
 
@@ -1806,13 +1858,87 @@ pub(super) async fn verify_with_work(
         .map(|(verified, _)| verified)
 }
 
+const MS147_HEAD_MAP_ITEMS: usize = 5 * 32; // 160: matches preflight::preflight and line 2251.
+
+/// Independently derived worst-case MS-153A.2 observation work bound (empty replay suffix).
+/// Covers: `fetch` (48 MiB), `ONLINE_VERSIONS` non-owner rows, `ONLINE_VERSIONS` owner rows (<=1024 B),
+/// `MS147_MAX_SURVIVING_HEADS` `0head` rows (fixed with `MS147_HEAD_MAP_ITEMS = 160` + 25x per byte
+/// for <=1 MiB head space), `MS147_SEED_CHECK_WORK`, selected head loop comparisons, `head_match_work`,
+/// expected-head byte equality (<=1 MiB across heads), plus ancillary `CLASSIFY_WORK` (pre+post),
+/// WAL listings (pre+post), remote manifest/compactions reads (pre+post), and final metadata equality check.
+pub(in crate::native) fn ms153a2_observe_work_bound() -> Outcome<usize> {
+    let format = super::NativeFormat::Ms147;
+    let fetch_work = usize::try_from(VERIFY_BYTES)?;
+    let non_owner_row = record_recovery_work_for_format(33, 1024, ONLINE_VERSIONS - 1, format)?;
+    let owner_row = record_recovery_work_for_format(5, 1024, ONLINE_VERSIONS - 1, format)?;
+    let head_fixed_per_row = (GROUP_WORK + 16_384)
+        .checked_add((128 + 32) * MAX_HEAD_ENTRY_WORK + 32 * 32 * 32)
+        .and_then(|n| {
+            n.checked_add(MS147_HEAD_MAP_ITEMS * MAX_HEAD_ENTRY_WORK + MS147_HEAD_MISC_WORK)
+        })
+        .and_then(|n| {
+            n.checked_add(version_entry_work_for_format(5, ONLINE_VERSIONS - 1, format).ok()?)
+        })
+        .ok_or("A.2 head fixed work overflow")?;
+    let head_space: usize = 1 << 20;
+    let selected_total = fetch_work
+        .checked_add(
+            ONLINE_VERSIONS
+                .checked_mul(non_owner_row)
+                .ok_or("A.2 non-owner overflow")?,
+        )
+        .and_then(|n| n.checked_add(ONLINE_VERSIONS.checked_mul(owner_row)?))
+        .and_then(|n| n.checked_add(MS147_MAX_SURVIVING_HEADS.checked_mul(head_fixed_per_row)?))
+        .and_then(|n| n.checked_add(25usize.checked_mul(head_space)?))
+        .and_then(|n| n.checked_add(MS147_SEED_CHECK_WORK))
+        .and_then(|n| {
+            n.checked_add(MS147_MAX_SURVIVING_HEADS.checked_mul(2 * ONLINE_VERSIONS * 32)?)
+        })
+        .and_then(|n| n.checked_add(4usize.checked_mul(head_space)?))
+        .and_then(|n| n.checked_add(head_space)) // expected_head byte equality (worst case across all heads)
+        .ok_or("A.2 selected total overflow")?;
+    let max_wal_list = MS147_STOP.objects.checked_sub(1).ok_or("A.2 wal limit")?;
+    let ancillary = 2usize
+        .checked_mul(super::db::inherited::CLASSIFY_WORK)
+        .and_then(|n| n.checked_add(2 * max_wal_list * 1024))
+        .and_then(|n| n.checked_add(4 * (2 << 20))) // pre+post manifest + compactions (<=2 MiB each)
+        .and_then(|n| n.checked_add(2 << 20)) // final metadata equality / canonical head copy
+        .ok_or("A.2 ancillary overflow")?;
+    selected_total
+        .checked_add(ancillary)
+        .ok_or_else(|| "A.2 observe work overflow".into())
+}
+
 pub(super) async fn verify_with_versions(
     store: Arc<dyn ObjectStore>,
     path: &str,
     manifest: &VersionedManifest,
     work: Option<&mut Counters>,
 ) -> Outcome<(Verified, usize)> {
-    verify_inner(store, path, manifest, work).await
+    verify_inner_with_head(store, path, manifest, work, None)
+        .await
+        .map(|(verified, left, _)| (verified, left))
+}
+
+pub(super) async fn verify_with_versions_and_head(
+    store: Arc<dyn ObjectStore>,
+    path: &str,
+    manifest: &VersionedManifest,
+    work: Option<&mut Counters>,
+    expected_head: Option<&[u8]>,
+) -> Outcome<(Verified, usize, Option<bool>)> {
+    verify_inner_with_head(store, path, manifest, work, expected_head).await
+}
+
+async fn verify_inner(
+    store: Arc<dyn ObjectStore>,
+    path: &str,
+    manifest: &VersionedManifest,
+    work: Option<&mut Counters>,
+) -> Outcome<(Verified, usize)> {
+    verify_inner_with_head(store, path, manifest, work, None)
+        .await
+        .map(|(verified, left, _)| (verified, left))
 }
 
 #[cfg(test)]
@@ -1825,12 +1951,13 @@ pub(super) async fn verify_profile_versions_left(
     verify_inner(store, path, manifest, Some(work)).await
 }
 
-async fn verify_inner(
+async fn verify_inner_with_head(
     store: Arc<dyn ObjectStore>,
     path: &str,
     manifest: &VersionedManifest,
     mut work: Option<&mut Counters>,
-) -> Outcome<(Verified, usize)> {
+    expected_head: Option<&[u8]>,
+) -> Outcome<(Verified, usize, Option<bool>)> {
     identity(path, manifest)?;
     // WalReader::list ignores unexpected names. Check every key directly.
     let prefix = Path::from(format!("{path}/wal"));
@@ -1884,13 +2011,15 @@ async fn verify_inner(
         mut versions_left,
         mut previous,
         mut previous_bytes,
-    } = selected(
+        expected_head_matches,
+    } = selected_with_head(
         store.as_ref(),
         path,
         manifest,
         &mut remaining,
         tables_left,
         None,
+        expected_head,
         &mut work,
     )
     .await?;
@@ -2070,6 +2199,7 @@ async fn verify_inner(
             ready_tail,
         },
         versions_left,
+        expected_head_matches,
     ))
 }
 

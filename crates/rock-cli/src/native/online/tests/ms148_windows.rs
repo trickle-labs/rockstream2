@@ -19,6 +19,10 @@ mod ms153a0;
 #[path = "ms153a1.rs"]
 mod ms153a1;
 
+#[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+#[path = "ms153a2.rs"]
+mod ms153a2;
+
 #[tokio::test]
 #[ignore = "MS-148 preregistered component history"]
 async fn ms148_windows() -> Outcome<()> {

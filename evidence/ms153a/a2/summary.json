@@ -1,0 +1,169 @@
+{
+  "authorizes_a3": false,
+  "control": {
+    "accepted_ordinary_changes": 780,
+    "close_result": {
+      "Ok": null
+    },
+    "committed_cut": 781,
+    "first_refusal": "storage pressure",
+    "headroom_at_refusal": {
+      "control_calls": 4095,
+      "control_denied": false,
+      "work_calls": 4091,
+      "work_denied": false,
+      "work_put_bytes": 6285596,
+      "work_put_objects": 109
+    },
+    "held_offer_cut": 782,
+    "held_offer_fingerprint": "cut=782:order=101",
+    "independent_candidate": 8136,
+    "independent_checkpoint_count": 48,
+    "independent_e_count": 56,
+    "independent_l0_count": 4,
+    "independent_last_l0_seq": 781,
+    "independent_manifest_id": 295,
+    "ledger_after": [
+      781,
+      4985
+    ],
+    "ledger_before": [
+      781,
+      4985
+    ],
+    "mode": "control",
+    "n": 32,
+    "original_refusal_retained": true,
+    "prospective_retirements": 3151,
+    "report": null,
+    "store_size_at_refusal": [
+      1536,
+      2914456
+    ],
+    "store_stats": {
+      "deletes": [
+        30,
+        39160
+      ],
+      "failed": [
+        0,
+        0
+      ],
+      "gets": 3098,
+      "lists": 875,
+      "peak": [
+        1536,
+        2914456
+      ],
+      "puts": [
+        1566,
+        2953616
+      ],
+      "sst_deletes": 0
+    }
+  },
+  "disposition": "obstructed_non_version_refusal_before_version_guard",
+  "gate": "MS-153A.2",
+  "object_store": "0.14.3",
+  "observe": {
+    "accepted_ordinary_changes": 780,
+    "close_result": {
+      "Ok": null
+    },
+    "committed_cut": 781,
+    "first_refusal": "storage pressure",
+    "headroom_at_refusal": {
+      "control_calls": 4095,
+      "control_denied": false,
+      "work_calls": 4091,
+      "work_denied": false,
+      "work_put_bytes": 6285598,
+      "work_put_objects": 109
+    },
+    "held_offer_cut": 782,
+    "held_offer_fingerprint": "cut=782:order=101",
+    "independent_candidate": 8136,
+    "independent_checkpoint_count": 48,
+    "independent_e_count": 56,
+    "independent_l0_count": 4,
+    "independent_last_l0_seq": 781,
+    "independent_manifest_id": 295,
+    "ledger_after": [
+      781,
+      4985
+    ],
+    "ledger_before": [
+      781,
+      4985
+    ],
+    "mode": "observe",
+    "n": 32,
+    "original_refusal_retained": true,
+    "prospective_retirements": 3151,
+    "report": {
+      "active_jobs": null,
+      "calls_after": null,
+      "calls_before": null,
+      "candidate_remaining": null,
+      "checkpoint_count": null,
+      "compactions_id": null,
+      "expected_head_matches": null,
+      "final_compactions_id": null,
+      "final_manifest_id": null,
+      "flushed": false,
+      "gain": null,
+      "l0_count": null,
+      "ledger_after": [
+        781,
+        4985
+      ],
+      "ledger_before": [
+        781,
+        4985
+      ],
+      "manifest_id": null,
+      "metadata_reads": 0,
+      "outcome": {
+        "kind": "ineligible",
+        "reason": "ordinary version guard not refused"
+      },
+      "q_seq": null,
+      "replay_after_wal_id": null,
+      "suffix_files": null,
+      "verified_seq": null,
+      "work_budget": 656656640,
+      "work_margin": 656656640,
+      "work_spent": 0
+    },
+    "store_size_at_refusal": [
+      1536,
+      2914558
+    ],
+    "store_stats": {
+      "deletes": [
+        30,
+        39162
+      ],
+      "failed": [
+        0,
+        0
+      ],
+      "gets": 3096,
+      "lists": 875,
+      "peak": [
+        1536,
+        2914558
+      ],
+      "puts": [
+        1566,
+        2953720
+      ],
+      "sst_deletes": 0
+    }
+  },
+  "observe_work_budget": 656656640,
+  "provisional_4b_allowance": 938214362,
+  "schema_version": 1,
+  "slatedb": "0.19.0",
+  "unallocated_4b_margin": 281557722
+}
