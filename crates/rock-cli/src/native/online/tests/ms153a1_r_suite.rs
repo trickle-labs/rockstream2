@@ -368,8 +368,43 @@ pub(super) async fn run_r_and_l4_l5_histories() -> Outcome<Value> {
     }))
 }
 
+/// Sample current process resident set size (bytes) using safe std command invocation
+/// (no unsafe code, no new dependencies). Returns `None` if unavailable.
+fn sample_rss_bytes() -> Option<u64> {
+    let pid = std::process::id().to_string();
+    let out = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &pid])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let kib: u64 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+    kib.checked_mul(1024)
+}
+
+async fn r14_exposure(store: &InMemory) -> Outcome<(usize, u64)> {
+    let mut objects = 0usize;
+    let mut bytes = 0u64;
+    let mut list = store.list(None);
+    while let Some(meta) = list.try_next().await? {
+        objects += 1;
+        bytes = bytes
+            .checked_add(meta.size)
+            .ok_or("R14 inventory byte overflow")?;
+    }
+    assert!(objects < 2_560, "R14 objects {objects} >= hard limit 2560");
+    assert!(
+        bytes < 256 * 1024 * 1024,
+        "R14 bytes {bytes} >= hard limit 256 MiB"
+    );
+    Ok((objects, bytes))
+}
+
 /// R14: 1,024-row recovery with protected delivery pin, subsequent merge, 5.2s delayed GET
-/// (< 20s deadline), explicit work/elapsed/pin/continuation accounting in one trace.
+/// (< 20s deadline), reconciling simultaneous memory, physical dispatch, logical work,
+/// simulated Tokio time vs measured wall elapsed time, deadlines, protection, and continuation
+/// in ONE trace.
 async fn run_r14_largest_recovery_and_delayed_get() -> Outcome<Value> {
     use db::compaction_test::CountPuts;
     let store = Arc::new(InMemory::new());
@@ -431,25 +466,33 @@ async fn run_r14_largest_recovery_and_delayed_get() -> Outcome<Value> {
     let summary = MEMORY
         .scope(probe2.clone(), async {
             let mut engine = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
-            let start = tokio::time::Instant::now();
+            let (pre_open_objects, pre_open_bytes) = r14_exposure(&child).await?;
+            let rss_before_open = sample_rss_bytes();
+            let wall_start = std::time::Instant::now();
+            let sim_start = tokio::time::Instant::now();
             let a = bounded("R14 Authority::open", open(&mut engine, false)).await?;
-            let opened_ms = start.elapsed().as_millis();
+            let sim_opened_ms = sim_start.elapsed().as_millis();
+            let wall_opened_ms = wall_start.elapsed().as_millis();
             let mut s = State::restore_overlap_ms146(&a.db, &mut engine, 5, FORMAT).await?;
             assert_eq!(s.cut, SourceEnd(8));
             assert_eq!(s.read("sales")["rows"], json!(sales_rows(8)));
             let work_before_activate = engine.counters.work_spent();
             let pre_activate_r = a.ledger_remaining();
+            let rss_before_activate = sample_rss_bytes();
             probe2.arm();
             a.commit_with_wal_rows(slatedb::WriteBatch::new(), BatchKind::Owner, 0, 0)
                 .await?;
             a.activate().await?;
             s.set_owner_sequence(a.db.snapshot()?.seq());
             a.startup_collect().await?;
-            let activated_ms = start.elapsed().as_millis();
+            let sim_activated_ms = sim_start.elapsed().as_millis();
+            let wall_activated_ms = wall_start.elapsed().as_millis();
+            let rss_after_activate = sample_rss_bytes();
+            let (post_activate_objects, post_activate_bytes) = r14_exposure(&child).await?;
             let delayed_get_fired = probe2.delayed();
             assert!(
-                activated_ms < 20_000,
-                "R14 activation exceeded 20s deadline"
+                sim_activated_ms < 20_000,
+                "R14 simulated activation time exceeded 20s deadline"
             );
             assert!(
                 delayed_get_fired,
@@ -473,19 +516,65 @@ async fn run_r14_largest_recovery_and_delayed_get() -> Outcome<Value> {
             assert_eq!(subscription::request(&a, &mut s, "protected 1").await?, pin);
             let final_r = a.ledger_remaining();
             let total_work = engine.counters.work_spent();
+            let (post_cut9_objects, post_cut9_bytes) = r14_exposure(&child).await?;
+            let rss_after_cut9 = sample_rss_bytes();
+            let peak_rss = [
+                rss_before_open,
+                rss_before_activate,
+                rss_after_activate,
+                rss_after_cut9,
+            ]
+            .into_iter()
+            .flatten()
+            .max();
+            if let Some(peak) = peak_rss {
+                assert!(
+                    peak < 384 * 1024 * 1024,
+                    "R14 peak RSS {peak} >= 384 MiB limit"
+                );
+            }
             a.close().await?;
             Ok::<_, Box<dyn std::error::Error>>(json!({
                 "rows": 1024,
                 "prior_epoch": prior_epoch,
                 "new_epoch": prior_epoch + 1,
-                "opened_ms": opened_ms,
-                "activated_ms": activated_ms,
-                "delayed_get_fired": delayed_get_fired,
-                "work_before_activate": work_before_activate,
-                "total_work_spent": total_work,
-                "work_budget": MS147_RECOVERY_WORK,
-                "pre_activate_r": pre_activate_r,
-                "post_cut9_r": final_r,
+                "tokio_time_paused": true,
+                "simulated_tokio_opened_ms": sim_opened_ms,
+                "simulated_tokio_activated_ms": sim_activated_ms,
+                "wall_elapsed_opened_ms": wall_opened_ms,
+                "wall_elapsed_activated_ms": wall_activated_ms,
+                "deadlines": {
+                    "open_deadline_ms": 12_000,
+                    "activation_deadline_ms": 20_000,
+                    "delayed_get_fired": delayed_get_fired,
+                },
+                "memory_rss_bytes": {
+                    "before_open": rss_before_open,
+                    "before_activate": rss_before_activate,
+                    "after_activate": rss_after_activate,
+                    "after_cut9": rss_after_cut9,
+                    "peak_observed": peak_rss,
+                    "limit_bytes": 384 * 1024 * 1024,
+                },
+                "physical_dispatch_exposure": {
+                    "pre_open": {"objects": pre_open_objects, "bytes": pre_open_bytes},
+                    "post_activate": {"objects": post_activate_objects, "bytes": post_activate_bytes},
+                    "post_cut9": {"objects": post_cut9_objects, "bytes": post_cut9_bytes},
+                    "hard_object_limit": 2_560,
+                    "hard_byte_limit": 256 * 1024 * 1024,
+                },
+                "logical_work": {
+                    "work_before_activate": work_before_activate,
+                    "total_work_spent": total_work,
+                    "work_budget": MS147_RECOVERY_WORK,
+                    "margin": MS147_RECOVERY_WORK - total_work,
+                },
+                "continuation": {
+                    "pre_activate_r": pre_activate_r,
+                    "post_cut9_r": final_r,
+                    "cut9_wal_rows": wal9,
+                    "final_cut": 9,
+                },
                 "protected_pin_preserved": true,
             }))
         })

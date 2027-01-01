@@ -6,8 +6,25 @@
       "cold_cut": 2,
       "correction_cut": 3,
       "final_cut": 35,
+      "final_epoch": 2,
+      "final_exposure": {
+        "bytes": 124903,
+        "objects": 87
+      },
       "final_r": 8015,
+      "oracle_bags_checked": [
+        "sales",
+        "orders",
+        "r2",
+        "r3",
+        "r4",
+        "r5"
+      ],
       "post_recovery_wal_rows": 134,
+      "pre_exposure": {
+        "bytes": 17524,
+        "objects": 19
+      },
       "r0": 8149,
       "reoffer_cut2_dup": true,
       "reoffer_cut2_fresh": false,
@@ -22,8 +39,25 @@
       "cold_cut": 2,
       "correction_cut": 3,
       "final_cut": 35,
+      "final_epoch": 2,
+      "final_exposure": {
+        "bytes": 115899,
+        "objects": 77
+      },
       "final_r": 8015,
+      "oracle_bags_checked": [
+        "sales",
+        "orders",
+        "r2",
+        "r3",
+        "r4",
+        "r5"
+      ],
       "post_recovery_wal_rows": 134,
+      "pre_exposure": {
+        "bytes": 17524,
+        "objects": 19
+      },
       "r0": 8149,
       "reoffer_cut2_dup": true,
       "reoffer_cut2_fresh": false,
@@ -41,28 +75,83 @@
     "cold_cut": 9,
     "correction_cut": 10,
     "final_cut": 42,
+    "final_epoch": 5,
+    "final_exposure": {
+      "bytes": 129927,
+      "objects": 78
+    },
     "final_r": 8003,
+    "oracle_bags_checked": [
+      "sales",
+      "orders",
+      "r2",
+      "r3",
+      "r4",
+      "r5"
+    ],
     "post_recovery_wal_rows": 134,
+    "pre_exposure": {
+      "bytes": 80249,
+      "objects": 66
+    },
     "r0": 8137,
     "reoffer_cut2_dup": false,
     "reoffer_cut2_fresh": false,
     "used_specialized_verifier": false
   },
   "r13_first_job_actually_pruned": true,
-  "r13_first_job_id": "01MB99B8HEBDQSNAHNNPEXVDH4",
+  "r13_first_job_id": "01MB9DNPG3XA07B05TCE3Q9FD0",
   "r14_concurrent_resource_accounting": {
-    "activated_ms": 13250,
-    "delayed_get_fired": true,
+    "continuation": {
+      "cut9_wal_rows": 4,
+      "final_cut": 9,
+      "post_cut9_r": 7168,
+      "pre_activate_r": 7172
+    },
+    "deadlines": {
+      "activation_deadline_ms": 20000,
+      "delayed_get_fired": true,
+      "open_deadline_ms": 12000
+    },
+    "logical_work": {
+      "margin": 1240303968,
+      "total_work_spent": 759696032,
+      "work_before_activate": 756452904,
+      "work_budget": 2000000000
+    },
+    "memory_rss_bytes": {
+      "after_activate": 40370176,
+      "after_cut9": 40370176,
+      "before_activate": 40304640,
+      "before_open": 40140800,
+      "limit_bytes": 402653184,
+      "peak_observed": 40370176
+    },
     "new_epoch": 2,
-    "opened_ms": 7978,
-    "post_cut9_r": 7168,
-    "pre_activate_r": 7172,
+    "physical_dispatch_exposure": {
+      "hard_byte_limit": 268435456,
+      "hard_object_limit": 2560,
+      "post_activate": {
+        "bytes": 267597,
+        "objects": 49
+      },
+      "post_cut9": {
+        "bytes": 270012,
+        "objects": 50
+      },
+      "pre_open": {
+        "bytes": 262141,
+        "objects": 45
+      }
+    },
     "prior_epoch": 1,
     "protected_pin_preserved": true,
     "rows": 1024,
-    "total_work_spent": 759695604,
-    "work_before_activate": 756452476,
-    "work_budget": 2000000000
+    "simulated_tokio_activated_ms": 13248,
+    "simulated_tokio_opened_ms": 7976,
+    "tokio_time_paused": true,
+    "wall_elapsed_activated_ms": 76,
+    "wall_elapsed_opened_ms": 11
   },
   "r2_cold_cut": 5,
   "r2_r0": 8149,
@@ -73,8 +162,25 @@
       "cold_cut": 2,
       "correction_cut": 3,
       "final_cut": 35,
+      "final_epoch": 4,
+      "final_exposure": {
+        "bytes": 142892,
+        "objects": 108
+      },
       "final_r": 8015,
+      "oracle_bags_checked": [
+        "sales",
+        "orders",
+        "r2",
+        "r3",
+        "r4",
+        "r5"
+      ],
       "post_recovery_wal_rows": 134,
+      "pre_exposure": {
+        "bytes": 24122,
+        "objects": 31
+      },
       "r0": 8149,
       "reoffer_cut2_dup": true,
       "reoffer_cut2_fresh": false,

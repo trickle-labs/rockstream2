@@ -1178,6 +1178,54 @@ fn has_pending_checkpoint_prune(manifest: &slatedb::VersionedManifest) -> bool {
         .any(|checkpoint| checkpoint.expire_time.is_some())
 }
 
+#[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+#[derive(Clone, Default)]
+pub(in crate::native) struct PreGcGate {
+    arrived: std::sync::Arc<tokio::sync::Notify>,
+    release: std::sync::Arc<tokio::sync::Notify>,
+    did_arrive: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    is_released: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+impl PreGcGate {
+    pub(in crate::native) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(in crate::native) async fn hold(&self) {
+        self.did_arrive
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.arrived.notify_waiters();
+        while !self.is_released.load(std::sync::atomic::Ordering::SeqCst) {
+            self.release.notified().await;
+        }
+    }
+
+    pub(in crate::native) async fn wait_arrived(&self, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        while !self.did_arrive.load(std::sync::atomic::Ordering::SeqCst) {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                return false;
+            }
+            let _ = tokio::time::timeout(rem, self.arrived.notified()).await;
+        }
+        true
+    }
+
+    pub(in crate::native) fn release(&self) {
+        self.is_released
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.release.notify_waiters();
+    }
+}
+
+#[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+tokio::task_local! {
+    pub(in crate::native) static PRE_GC_GATE: PreGcGate;
+}
+
 impl Authority {
     pub(super) fn c4b_requirement(&self) -> Option<&C4bRequirement> {
         self.c4b.as_ref()
@@ -1643,7 +1691,16 @@ impl Authority {
             Some(counters),
         )
         .await?;
+        #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+        if let Ok(gate) = PRE_GC_GATE.try_with(Clone::clone) {
+            gate.hold().await;
+        }
         self.collect_idle().await
+    }
+
+    #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+    pub(super) async fn verify_c4b_pre_gc_gate_present() -> bool {
+        PRE_GC_GATE.try_with(|_| ()).is_ok()
     }
 
     pub async fn collect(&self) -> Outcome<()> {
