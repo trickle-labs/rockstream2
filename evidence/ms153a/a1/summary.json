@@ -1,0 +1,126 @@
+{
+  "h1_checkpoint_audit": {
+    "lineage": [
+      {
+        "checkpoints": [],
+        "l0_count": 4,
+        "manifest_rev": 7,
+        "runs": 0
+      },
+      {
+        "checkpoints": [
+          {
+            "has_expire_time": true,
+            "id": "c3c9c930-c9b9-47b0-9088-5dc215b743d9",
+            "manifest_id": 8,
+            "name": null
+          }
+        ],
+        "l0_count": 4,
+        "manifest_rev": 8,
+        "runs": 0
+      },
+      {
+        "checkpoints": [
+          {
+            "has_expire_time": true,
+            "id": "c3c9c930-c9b9-47b0-9088-5dc215b743d9",
+            "manifest_id": 8,
+            "name": null
+          }
+        ],
+        "l0_count": 0,
+        "manifest_rev": 9,
+        "runs": 1
+      },
+      {
+        "checkpoints": [
+          {
+            "has_expire_time": true,
+            "id": "c3c9c930-c9b9-47b0-9088-5dc215b743d9",
+            "manifest_id": 8,
+            "name": null
+          },
+          {
+            "has_expire_time": true,
+            "id": "bc88bb6e-67fb-40b2-8fe6-cf930a5056b5",
+            "manifest_id": 10,
+            "name": "ms153a0-h1-writer"
+          }
+        ],
+        "l0_count": 0,
+        "manifest_rev": 10,
+        "runs": 1
+      }
+    ],
+    "m1_protective": [
+      {
+        "has_expire_time": true,
+        "id": "c3c9c930-c9b9-47b0-9088-5dc215b743d9",
+        "manifest_id": 8
+      }
+    ],
+    "m1_rev": 8,
+    "m3_protective": [
+      {
+        "has_expire_time": true,
+        "id": "c3c9c930-c9b9-47b0-9088-5dc215b743d9",
+        "manifest_id": 8
+      }
+    ],
+    "m3_rev": 10,
+    "m3_run_count": 1,
+    "m_rev": 7,
+    "status": "pass",
+    "writer_checkpoint_uuid": "bc88bb6e-67fb-40b2-8fe6-cf930a5056b5",
+    "writer_has_expire_time": true,
+    "writer_m3_manifest_id": 10
+  },
+  "h2a_recapture": {
+    "archive_events": 345,
+    "epoch": 1,
+    "group_handles": [
+      [
+        "01MB91CY5FV60PNJ7KGP1EXSAR"
+      ],
+      [
+        "01MB91CYMJHA6233QSP4E5WAT1"
+      ],
+      [
+        "01MB91CZC8RZY49AG5V1PGCV2F"
+      ]
+    ],
+    "group_job_ids": [
+      "01MB91CY3VSS644JD769FWCF5S",
+      "01MB91CYKNK2MCPMSQTKYQ1GP6",
+      "01MB91CZ3EE3KN43ZJT19S31D2"
+    ],
+    "group_markers": [
+      "01MB91CXW0WAACRM4N019B6ESR",
+      "01MB91CYCVE3R0V4ECKKQP8NAX",
+      "01MB91CYWC26KCKD2W46W549EV"
+    ],
+    "group_values": [
+      4,
+      8,
+      12
+    ],
+    "history": "h2a",
+    "j2_id": "01MB91CYKNK2MCPMSQTKYQ1GP6",
+    "j2_source_path": "ms147-v1/ms153a0-h2/compactions/00000000000000000012.compactions",
+    "measured_end_ordinal": 317,
+    "peak_trace_bytes": 132937,
+    "status": "pass"
+  },
+  "h2b_recapture": {
+    "fork_ordinal": 318,
+    "history": "h2b",
+    "injected_jobs_rev": 19,
+    "j2_id": "01MB91CYKNK2MCPMSQTKYQ1GP6",
+    "j2_persisted_failed": true,
+    "measured_end_ordinal": 339,
+    "sealed_ordinal": 345,
+    "status": "pass"
+  },
+  "schema_version": 1
+}

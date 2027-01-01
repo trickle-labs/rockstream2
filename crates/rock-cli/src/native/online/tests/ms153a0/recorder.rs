@@ -68,7 +68,7 @@ pub(super) struct ObjectEntry {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub(super) enum EventKind {
+pub(in crate::native) enum EventKind {
     PutAttempt {
         attempt_id: u64,
         path: String,
@@ -227,7 +227,7 @@ pub(super) enum EventKind {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub(super) struct TraceEvent {
+pub(in crate::native) struct TraceEvent {
     pub ordinal: u64,
     pub history: String,
     pub branch: u64,
@@ -745,7 +745,7 @@ impl Recorder {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub(super) struct ArchiveManifest {
+pub(in crate::native) struct ArchiveManifest {
     pub schema_version: u32,
     pub history: String,
     pub event_count: usize,
@@ -1074,6 +1074,32 @@ impl StoreRecorder for Recorder {
                 source: "ms153a0 recorder payload capacity exhausted".into(),
             });
         };
+        let synthesized_id = if attempt_id.is_none() {
+            let id = inner.next_attempt_id;
+            inner.next_attempt_id = inner.next_attempt_id.checked_add(1).unwrap();
+            let _ = inner.push_event(
+                branch_id,
+                EventKind::PutAttempt {
+                    attempt_id: id,
+                    path: path.to_string(),
+                    bytes,
+                    mode: mode_rec.clone(),
+                    payload_hash: payload_hash.clone(),
+                },
+            );
+            let _ = inner.push_event(
+                branch_id,
+                EventKind::PutForward {
+                    attempt_id: id,
+                    path: path.to_string(),
+                    bytes,
+                },
+            );
+            Some(id)
+        } else {
+            None
+        };
+        let effective_attempt_id = attempt_id.or(synthesized_id);
         let wall_before = wall_ms();
         let fut = inner_store.put_opts(path, payload, opts);
         tokio::pin!(fut);
@@ -1116,13 +1142,13 @@ impl StoreRecorder for Recorder {
         let _ = inner.push_event(
             branch_id,
             EventKind::PutEffect {
-                attempt_id,
+                attempt_id: effective_attempt_id,
                 path: path.to_string(),
                 bytes,
                 mode: mode_rec,
                 payload_hash,
                 ok,
-                error_class: err_cls,
+                error_class: err_cls.clone(),
                 returned_e_tag,
                 previous_size,
                 branch_mutation_gen: mutation_gen,
@@ -1130,6 +1156,16 @@ impl StoreRecorder for Recorder {
                 wall_ms_after: wall_after,
             },
         );
+        if let Some(id) = synthesized_id {
+            let _ = inner.push_event(
+                branch_id,
+                EventKind::PutTerminal {
+                    attempt_id: id,
+                    ok,
+                    error_class: err_cls,
+                },
+            );
+        }
         result
     }
 

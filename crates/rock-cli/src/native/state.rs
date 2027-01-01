@@ -1276,6 +1276,17 @@ impl State {
         }
     }
 
+    pub(super) async fn restore_overlap_ms146_with_capture(
+        db: &Db,
+        engine: &mut Engine<'_>,
+        mode: Option<u8>,
+        format: super::NativeFormat,
+        raw_capture: Option<&mut super::recovery_tail::RawRestoreCapture>,
+    ) -> Outcome<Self> {
+        Self::restore_mode_for_request_inner(db, engine, mode, None, false, format, raw_capture)
+            .await
+    }
+
     pub async fn restore(db: &Db, engine: &mut Engine<'_>) -> Outcome<Self> {
         Self::restore_mode_for_request_inner(
             db,
@@ -1284,6 +1295,7 @@ impl State {
             None,
             false,
             super::NativeFormat::Legacy,
+            None,
         )
         .await
     }
@@ -1297,6 +1309,7 @@ impl State {
             None,
             false,
             super::NativeFormat::Legacy,
+            None,
         )
         .await
     }
@@ -1307,7 +1320,7 @@ impl State {
         mode: Option<u8>,
         format: super::NativeFormat,
     ) -> Outcome<Self> {
-        Self::restore_mode_for_request_inner(db, engine, mode, None, false, format).await
+        Self::restore_mode_for_request_inner(db, engine, mode, None, false, format, None).await
     }
 
     #[cfg(test)]
@@ -1324,6 +1337,7 @@ impl State {
             request,
             false,
             super::NativeFormat::Legacy,
+            None,
         )
         .await
     }
@@ -1335,7 +1349,8 @@ impl State {
         request: &Request,
         format: super::NativeFormat,
     ) -> Outcome<Self> {
-        Self::restore_mode_for_request_inner(db, engine, mode, Some(request), true, format).await
+        Self::restore_mode_for_request_inner(db, engine, mode, Some(request), true, format, None)
+            .await
     }
 
     async fn restore_mode_for_request_inner(
@@ -1345,6 +1360,7 @@ impl State {
         request: Option<&Request>,
         init_precharged: bool,
         format: super::NativeFormat,
+        mut raw_capture: Option<&mut super::recovery_tail::RawRestoreCapture>,
     ) -> Outcome<Self> {
         let precharged_work = if request.is_some() {
             if !init_precharged {
@@ -1363,6 +1379,9 @@ impl State {
         let head = scan.next().await?.ok_or("missing head")?;
         if head.key.as_ref() != b"0head" || head.value.len() > MAX_OVERLAP_HEAD {
             return Err("invalid head".into());
+        }
+        if let Some(cap) = raw_capture.as_deref_mut() {
+            cap.record(head.key.as_ref(), head.value.as_ref())?;
         }
         let (mut state, counts): (Self, [usize; 3]) = from_slice(&head.value)?;
         if state.format()? != format {
@@ -1430,6 +1449,9 @@ impl State {
                     owner = Some(entry.value);
                 }
                 continue;
+            }
+            if let Some(cap) = raw_capture.as_deref_mut() {
+                cap.record(k, v)?;
             }
             if v.len() > MAX_RECORD {
                 return Err("record capacity".into());
@@ -1536,6 +1558,7 @@ impl State {
         Self::restore_mode(db, engine, Some(mode)).await
     }
 
+    #[cfg(test)]
     pub async fn restore_overlap_ms146(
         db: &Db,
         engine: &mut Engine<'_>,

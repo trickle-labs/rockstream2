@@ -1,0 +1,9 @@
+{
+  "a0_h0_balance": 8101,
+  "a0_h1_balance": 8105,
+  "h2_recapture_events": 345,
+  "h2_recapture_put_attempts": 73,
+  "h2_recapture_swap_overlay": "SafetyFailure at ordinal=311 branch=0 predicate=wrong_run_handles_at_equal_cardinality detail=J3 run handles mismatch: expected [\"01MB91CZC8RZY49AG5V1PGCV2F\"], overlay substituted [\"01MB91CYMJHA6233QSP4E5WAT1\"] revision=21",
+  "h2_recapture_version_durables": 12,
+  "h2_recapture_version_handles": 12
+}
