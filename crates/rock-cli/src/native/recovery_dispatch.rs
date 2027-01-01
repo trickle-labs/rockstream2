@@ -871,6 +871,35 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires the pinned local Silo fixture"]
+    async fn pinned_silo_list_metadata_passes_the_budgeted_connector() {
+        use super::super::recovery_budget::{Budget, Cost};
+
+        let port = std::env::var("ROCKSTREAM_SILO_PORT")
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        let bucket = std::env::var("ROCKSTREAM_SILO_BUCKET").unwrap();
+        let path = "ms147-v1/list-contract";
+        let charge = Arc::new(MeteredBudget {
+            budget: Budget::new(path),
+            attempts: AtomicUsize::new(0),
+        });
+        let store = super::store(port, &bucket, charge.clone()).unwrap();
+
+        assert_eq!(
+            super::super::db::inventory_cost_for_test(store.as_ref(), path)
+                .await
+                .unwrap(),
+            Cost {
+                objects: 1_001,
+                bytes: 1_001,
+            }
+        );
+        assert_eq!(charge.attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
     async fn successful_list_pages_require_consistent_metadata() {
         let invalid = [
             format!("<ListBucketResult xmlns=\"{S3_LIST_NS}\"><KeyCount>0</KeyCount></ListBucketResult>"),
@@ -1001,7 +1030,7 @@ mod tests {
             }),
             authority: "127.0.0.1:9000".into(),
             bucket: "/test".into(),
-            charge: Arc::new(work),
+            charge: Arc::new(work.clone()),
             list_pages: Arc::default(),
         };
         let work_store = crate::silo_builder(9000, "test", 1)
@@ -1009,9 +1038,18 @@ mod tests {
             .with_http_connector(work_client)
             .build()
             .unwrap();
-        assert!(work_store.list(None).try_next().await.is_err());
+        let gc_list_error = work_store.list(None).try_next().await;
+        assert!(gc_list_error.is_err());
+        drop(gc_list_error); // A collector may swallow this error and continue.
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(control.check().is_err());
+        assert!(work.check().is_err());
+        let before = work.before_list().unwrap();
+        assert!(work.refresh(before, Cost::default(), None).is_err());
+        assert!(
+            work.refresh_pending(before, Cost::default(), u64::MAX, 0, 0)
+                .is_err()
+        );
 
         let mutation_calls = Arc::new(AtomicUsize::new(0));
         let control_client = Dispatch {
@@ -1039,6 +1077,40 @@ mod tests {
             .insert("content-type", "application/xml".parse().unwrap());
         assert!(control_client.call(multi_delete).await.is_err());
         assert_eq!(mutation_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn invalid_control_pool_listing_prevents_activation() {
+        use super::super::recovery_budget::{Budget, Cost};
+
+        const PATH: &str = "ms147-v1/test";
+        let budget = Budget::new(PATH);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let client = Dispatch {
+            inner: HttpClient::new(Script {
+                calls: calls.clone(),
+                replies: vec![Xml(list_page(&[], true, None))].into(),
+                requests: Arc::new(Mutex::new(Vec::new())),
+            }),
+            authority: "127.0.0.1:9000".into(),
+            bucket: "/test".into(),
+            charge: Arc::new(budget.clone()),
+            list_pages: Arc::default(),
+        };
+        let store = crate::silo_builder(9000, "test", 1)
+            .unwrap()
+            .with_http_connector(client)
+            .build()
+            .unwrap();
+
+        assert!(store.list(None).try_next().await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(budget.check().is_err());
+        assert!(
+            budget
+                .activate(Cost::default(), 64, false, u64::MAX, 64, false)
+                .is_err()
+        );
     }
 
     #[tokio::test]
