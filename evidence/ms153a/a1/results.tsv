@@ -8,4 +8,5 @@ ms153a1_funding	unit	pass	F/Stock/Drain/ReconcileSelected (773624816) exact/one-
 ms153a1_histories	component	pass	H1 audit + H2a/H2b recapture + C5b real store & 5-L0 + C3b stale J2 vs J3 + R8/R9/R10/R11/R12 unmasked + deletion-rich cold reopen + L1-L3 accounting + C2a detached checkpoint + C2b manifest GC boundary
 ms153a1_replay	replay	pass	#926 H0/H1 + H2 recapture + J3/J2 swap overlay
 rock_cli_unit_suite	unit	pass	371 passed, 0 failed, 6 ignored
+ms153a1_cold_recovery	component	pass	cold object-only loss & recovery + correction (cut 3) + 32 more changes (cuts 4..=35) with exact Sales & ledger debit
 full_c4_c5a_r1_r7_r13_r14_l4_l5_live_interleavings	component	open	remaining qualification work in #903
