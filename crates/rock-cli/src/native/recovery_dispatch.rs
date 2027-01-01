@@ -896,6 +896,11 @@ mod tests {
             .map(|object_id| format!("{path}/compacted/{object_id:026X}.sst"))
             .collect::<BTreeSet<_>>();
 
+        assert_eq!(
+            entries.len(),
+            expected.len(),
+            "duplicate Silo listing entry"
+        );
         assert_eq!(actual, expected);
         assert!(entries.iter().all(|entry| entry.size == 1));
         assert_eq!(charge.attempts.load(Ordering::SeqCst), 2);
