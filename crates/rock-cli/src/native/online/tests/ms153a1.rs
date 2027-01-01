@@ -399,6 +399,7 @@ async fn ms153a1_histories() -> Outcome<()> {
     let del = extra::test_deletion_rich_cold_reopen().await?;
     let c2b = extra::test_c2b_manifest_gc_boundary().await?;
     let c5b_5l0 = extra::test_c5b_five_l0_manifest().await?;
+    let c4_real = extra::test_c4a_c4b_classify_from_real_h2_archive(&h2_dir).await?;
 
     let summary = json!({
         "schema_version": 1,
@@ -407,6 +408,7 @@ async fn ms153a1_histories() -> Outcome<()> {
         "h2b_recapture": h2b,
         "c5b_real_store": c5b_real,
         "c5b_five_l0": c5b_5l0,
+        "c4a_c4b_real_h2_classify": c4_real,
         "r8_r12_controls": r8_r12,
         "r9_equal_pop_changed_bytes": r9,
         "c3b_stale_j2_against_j3": c3b,

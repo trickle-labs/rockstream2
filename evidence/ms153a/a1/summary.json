@@ -2,7 +2,7 @@
   "c2a_detached_checkpoint": {
     "after_rev": 6,
     "before_rev": 5,
-    "checkpoint_id": "56108ba9-7e7f-460e-b8e7-5e92fe89e04f",
+    "checkpoint_id": "758aa304-51f3-4e4c-8bef-108488e92a2c",
     "manifest_id": 6,
     "status": "pass"
   },
@@ -13,10 +13,17 @@
     "status": "pass"
   },
   "c3b_stale_j2_against_j3": {
-    "detail": "marker Some(Ulid(2174642098770055055029634120507130268)) != J[0] 01MB92499BYGXGW5JHFNX4GBZW",
+    "detail": "marker Some(Ulid(2174642463862186618349735866946842004)) != J[0] 01MB92DG7QJM59399227WP8ACR",
     "j2_rev": 12,
     "j3_manifest_rev": 22,
     "predicate": "invalid_compacted_marker",
+    "status": "pass"
+  },
+  "c4a_c4b_real_h2_classify": {
+    "c4a_sources_present_manifest_rev": 14,
+    "c4b_output_selected_manifest_rev": 20,
+    "j2_id": "01MB92DGEJSTVYN3FMCZ9YX4WV",
+    "j2_rev": 12,
     "status": "pass"
   },
   "c5b_five_l0": {
@@ -115,24 +122,24 @@
     "epoch": 1,
     "group_handles": [
       [
-        "01MB92498SVZ3V836EZ5N7PKEF"
+        "01MB92DG142WFXYVE8RA3G7P6V"
       ],
       [
-        "01MB9249J8YKRW65EF4F39HWS6"
+        "01MB92DGGCK6CF7C2GG2VYQ2XX"
       ],
       [
-        "01MB924A8K5DDR90QMMS62PHA5"
+        "01MB92DH25DC4MVXEC9BVSZTDB"
       ]
     ],
     "group_job_ids": [
-      "01MB92490WQPV9KZ410V47G8CM",
-      "01MB9249GTWD0AYWMVMBRWRM2N",
-      "01MB924A0GFTKA538SWWDJJM4J"
+      "01MB92DFYTZ78KNGK77CHCV6QS",
+      "01MB92DGEJSTVYN3FMCZ9YX4WV",
+      "01MB92DGYBTM8PKPKES4JY0GBF"
     ],
     "group_markers": [
-      "01MB9248S2NCM5BQYXAT6GF1SX",
-      "01MB92499BYGXGW5JHFNX4GBZW",
-      "01MB9249SG6X10E6GWKTVEP0CW"
+      "01MB92DFQ0DN77P1XGN6T20EZB",
+      "01MB92DG7QJM59399227WP8ACR",
+      "01MB92DGPXB57Z32CD1M83RVCM"
     ],
     "group_values": [
       4,
@@ -140,17 +147,17 @@
       12
     ],
     "history": "h2a",
-    "j2_id": "01MB9249GTWD0AYWMVMBRWRM2N",
+    "j2_id": "01MB92DGEJSTVYN3FMCZ9YX4WV",
     "j2_source_path": "ms147-v1/ms153a0-h2/compactions/00000000000000000012.compactions",
     "measured_end_ordinal": 317,
-    "peak_trace_bytes": 132933,
+    "peak_trace_bytes": 132927,
     "status": "pass"
   },
   "h2b_recapture": {
     "fork_ordinal": 318,
     "history": "h2b",
     "injected_jobs_rev": 19,
-    "j2_id": "01MB9249GTWD0AYWMVMBRWRM2N",
+    "j2_id": "01MB92DGEJSTVYN3FMCZ9YX4WV",
     "j2_persisted_failed": true,
     "measured_end_ordinal": 339,
     "sealed_ordinal": 345,
@@ -178,7 +185,7 @@
     "status": "pass"
   },
   "r8_r12_controls": {
-    "r10": "Object at location ms147-v1/c4b-test/compacted/01MB924AJ4JWY81XXTRS0NVA23.sst not found: No data in memory found. Location: ms147-v1/c4b-test/compacted/01MB924AJ4JWY81XXTRS0NVA23.sst",
+    "r10": "Object at location ms147-v1/c4b-test/compacted/01MB92DH9178GC2YQ9WKSH3SP6.sst not found: No data in memory found. Location: ms147-v1/c4b-test/compacted/01MB92DH9178GC2YQ9WKSH3SP6.sst",
     "r11": "C4b unexpected active WAL suffix",
     "r12": "replacement work limit",
     "r8a": "C4b writer epoch mismatch",
