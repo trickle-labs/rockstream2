@@ -59,6 +59,7 @@ fn make_binding(
         has_protected_delivery: false,
         has_reader_pin: false,
         unresolved_submission: false,
+        allow_compaction_checkpoints: false,
     }
 }
 
@@ -584,6 +585,7 @@ async fn ms153a2_matched_32_histories() -> Outcome<()> {
 
 async fn run_32_preventive_arm(
     mode: VersionBarrierMode,
+    allow_compaction_checkpoints: bool,
 ) -> Outcome<(Value, Option<VersionBarrierReport>)> {
     use crate::native::db::{PreventiveMaintenanceMode, PreventiveReport};
     let store = Arc::new(Store::default());
@@ -650,7 +652,8 @@ async fn run_32_preventive_arm(
             let head_bytes = w.s.encode_head()?;
             let held_cut = cut + 1;
             let held_fingerprint = format!("cut={held_cut}:order=101");
-            let binding = make_binding(&w.a, head_bytes, Some(cut), &held_fingerprint);
+            let mut binding = make_binding(&w.a, head_bytes, Some(cut), &held_fingerprint);
+            binding.allow_compaction_checkpoints = allow_compaction_checkpoints;
 
             // Capture terminal metadata state before observe (or for disabled control).
             let admin = Admin::builder(MS147_PATH, store.clone()).build();
@@ -778,8 +781,8 @@ async fn ms153a2_matched_32_preventive_histories() -> Outcome<()> {
         );
     }
     subscription::configure(Some(ApplicationQuery::Semi))?;
-    let (control, _) = run_32_preventive_arm(VersionBarrierMode::Disabled).await?;
-    let (observe, report) = run_32_preventive_arm(VersionBarrierMode::Observe).await?;
+    let (control, _) = run_32_preventive_arm(VersionBarrierMode::Disabled, false).await?;
+    let (observe, report) = run_32_preventive_arm(VersionBarrierMode::Observe, false).await?;
 
     assert_eq!(control["original_refusal_retained"], true);
     assert_eq!(observe["original_refusal_retained"], true);
@@ -818,5 +821,254 @@ async fn ms153a2_matched_32_preventive_histories() -> Outcome<()> {
     f.write_all(serde_json::to_string_pretty(&summary)?.as_bytes())?;
     f.write_all(b"\n")?;
     eprintln!("MS153A2_PREVENTIVE_DISPOSITION={disposition}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn ms153a2_checkpoint_closure_and_deadline_controls() -> Outcome<()> {
+    use crate::native::db::{
+        MS153A2_MIN_CONTROL_CALLS, MS153A2_MIN_WORK_CALLS, MS153A2_MIN_WORK_PUT_BYTES,
+        MS153A2_MIN_WORK_PUTS, validate_settled_compaction_checkpoints,
+    };
+
+    // Checked physical headroom constants cover 3x metadata/WAL paging + 128 SSTs + held change + cleanup.
+    assert_eq!(MS153A2_MIN_WORK_CALLS, 422);
+    assert_eq!(MS153A2_MIN_CONTROL_CALLS, 32);
+    assert_eq!(MS153A2_MIN_WORK_PUTS, 2);
+    assert_eq!(MS153A2_MIN_WORK_PUT_BYTES, (1 << 20) + 524_248);
+
+    // Outer work bound fits inside 4B allowance with 4 WAL listings and boundary reads included.
+    let observe_bound = recovery_tail::ms153a2_observe_work_bound()?;
+    assert!(
+        observe_bound <= PROVISIONAL_ALLOWANCE,
+        "observe bound {observe_bound} exceeds provisional 4B allowance {PROVISIONAL_ALLOWANCE}"
+    );
+
+    if std::env::var_os("ROCKSTREAM_MS147_ENV_CHILD").is_none() {
+        return with_ms147_env(
+            concat!(
+                module_path!(),
+                "::ms153a2_checkpoint_closure_and_deadline_controls"
+            )
+            .split_once("::")
+            .unwrap()
+            .1,
+            |child| {
+                let out = child("ms153a2_ckpt_controls")
+                    .stderr(std::process::Stdio::inherit())
+                    .output()?;
+                let report = String::from_utf8_lossy(&out.stdout);
+                if !out.status.success() || !report.contains("1 passed") {
+                    return Err(format!(
+                        "ms153a2 checkpoint controls child {}: {report}",
+                        out.status
+                    )
+                    .into());
+                }
+                Ok(())
+            },
+        );
+    }
+
+    subscription::configure(Some(ApplicationQuery::Semi))?;
+    let store = Arc::new(Store::default());
+    MEMORY
+        .scope(store.clone(), async {
+            let mut w = seed_writer_32().await?;
+            // Create a real DB state and advance manifest to create a settled internal-style checkpoint.
+            let admin = Admin::builder(MS147_PATH, store.clone()).build();
+            let cp =
+                w.a.db
+                    .create_checkpoint(
+                        slatedb::config::CheckpointScope::Durable,
+                        &slatedb::config::CheckpointOptions {
+                            lifetime: Some(Duration::from_secs(2)),
+                            name: None,
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+            // Advance manifest so cp.manifest_id < m.id().
+            let next_tx = tx(2, vec![upd(changing(1), changing(2))]);
+            let batch = w.s.apply_bound(&mut w.e, &next_tx, SOURCE, 1)?;
+            w.a.commit_with_wal_rows(batch, BatchKind::Data, w.s.batch_rows(), w.s.wal_rows())
+                .await?;
+            checkpoint(&w.a.db).await?;
+            w.a.flush().await?;
+            let m = admin
+                .read_manifest(None)
+                .await?
+                .ok_or("missing manifest with checkpoint")?;
+            assert!(
+                m.checkpoints().iter().any(|c| c.id == cp.id),
+                "expected checkpoint in manifest"
+            );
+            assert!(
+                cp.manifest_id < m.id(),
+                "expected settled checkpoint manifest_id < m.id()"
+            );
+
+            // 1. Default exclusion preserved when allow_compaction_checkpoints == false.
+            assert_eq!(
+                validate_settled_compaction_checkpoints(&m, false),
+                Err("checkpoints present")
+            );
+            // 2. Opt-in extension accepts the valid settled internal compaction checkpoint.
+            assert_eq!(validate_settled_compaction_checkpoints(&m, true), Ok(()));
+
+            // 3. Named checkpoint rejected.
+            let named =
+                w.a.db
+                    .create_checkpoint(
+                        slatedb::config::CheckpointScope::Durable,
+                        &slatedb::config::CheckpointOptions {
+                            lifetime: Some(Duration::from_secs(2)),
+                            name: Some("external".to_owned()),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+            let m_named = admin.read_manifest(None).await?.ok_or("missing manifest")?;
+            assert!(m_named.checkpoints().iter().any(|c| c.id == named.id));
+            assert_eq!(
+                validate_settled_compaction_checkpoints(&m_named, true),
+                Err("named checkpoint present")
+            );
+
+            // 4. Outer deadline control (Duration::ZERO) returns Unfunded without mutating ledger.
+            w.a.set_test_version_ledger(127)?;
+            let ledger_before = w.a.ledger_snapshot().ok_or("missing ledger")?;
+            let binding = make_binding(&w.a, w.s.encode_head()?, Some(2), "cut=3:order=101");
+            let r_timeout =
+                w.a.try_observe_version_barrier_with_budget_and_deadline(
+                    VersionBarrierMode::Observe,
+                    &binding,
+                    observe_bound,
+                    Duration::ZERO,
+                )
+                .await;
+            assert_eq!(
+                r_timeout.outcome,
+                VersionBarrierOutcome::Unfunded {
+                    reason: "observe deadline exceeded"
+                }
+            );
+            assert_eq!(r_timeout.ledger_before, Some(ledger_before));
+            assert_eq!(r_timeout.ledger_after, Some(ledger_before));
+            assert!(r_timeout.calls_after.is_some());
+
+            // 5. End-to-end barrier with allow_compaction_checkpoints == false still excludes.
+            let m_latest = admin.read_manifest(None).await?.ok_or("missing manifest")?;
+            assert!(!m_latest.checkpoints().is_empty());
+            let r_excl =
+                w.a.try_observe_version_barrier(VersionBarrierMode::Observe, &binding)
+                    .await;
+            assert_eq!(
+                r_excl.outcome,
+                VersionBarrierOutcome::Ineligible {
+                    reason: "checkpoints present"
+                }
+            );
+            assert_eq!(r_excl.ledger_after, Some(ledger_before));
+            assert!(r_excl.calls_after.is_some());
+
+            let _ = w.a.close().await;
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+#[ignore = "MS-153A.2 fresh 32-image preventive observe history with proof-approved compaction checkpoint eligibility"]
+async fn ms153a2_checkpoint_32_preventive_observe() -> Outcome<()> {
+    if std::env::var_os("ROCKSTREAM_MS147_ENV_CHILD").is_none() {
+        return with_ms147_env(
+            concat!(module_path!(), "::ms153a2_checkpoint_32_preventive_observe")
+                .split_once("::")
+                .unwrap()
+                .1,
+            |child| {
+                let mut cmd = child("ms153a2_ckpt_prev_observe");
+                if let Some(dir) = std::env::var_os("MS153A2_CHECKPOINT_TRACE_DIR") {
+                    cmd.env("MS153A2_CHECKPOINT_TRACE_DIR", dir);
+                }
+                let out = cmd
+                    .arg("--ignored")
+                    .stderr(std::process::Stdio::inherit())
+                    .output()?;
+                let report = String::from_utf8_lossy(&out.stdout);
+                if !out.status.success() || !report.contains("1 passed") {
+                    return Err(format!(
+                        "ms153a2 checkpoint preventive observe child {}: {report}",
+                        out.status
+                    )
+                    .into());
+                }
+                Ok(())
+            },
+        );
+    }
+    subscription::configure(Some(ApplicationQuery::Semi))?;
+    let (observe, report) = run_32_preventive_arm(VersionBarrierMode::Observe, true).await?;
+
+    assert_eq!(observe["original_refusal_retained"], true);
+    assert_eq!(observe["ledger_before"], observe["ledger_after"]);
+
+    // Verify equivalence with archived disabled control in evidence/ms153a/a2-preventive/summary.json.
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let archived_path = repo_root.join("evidence/ms153a/a2-preventive/summary.json");
+    let archived: Value = serde_json::from_reader(std::fs::File::open(&archived_path)?)?;
+    let archived_control = &archived["control"];
+    let control_equiv = archived_control["committed_cut"] == observe["committed_cut"]
+        && archived_control["accepted_ordinary_changes"] == observe["accepted_ordinary_changes"]
+        && archived_control["held_offer_fingerprint"] == observe["held_offer_fingerprint"]
+        && archived_control["first_refusal"] == observe["first_refusal"]
+        && archived_control["ledger_before"] == observe["ledger_before"]
+        && archived_control["terminal_q_seq"] == observe["terminal_q_seq"]
+        && archived_control["terminal_manifest_id"] == observe["terminal_manifest_id"]
+        && archived_control["terminal_compactions_id"] == observe["terminal_compactions_id"]
+        && archived_control["terminal_l0_count"] == observe["terminal_l0_count"]
+        && archived_control["terminal_last_l0_seq"] == observe["terminal_last_l0_seq"]
+        && archived_control["terminal_replay_after_wal_id"]
+            == observe["terminal_replay_after_wal_id"]
+        && archived_control["independent_e_count"] == observe["independent_e_count"]
+        && archived_control["independent_candidate"] == observe["independent_candidate"]
+        && archived_control["prospective_retirements"] == observe["prospective_retirements"]
+        && archived_control["episode_count"] == observe["episode_count"];
+
+    let observe_bound = recovery_tail::ms153a2_observe_work_bound()?;
+    let disposition = match report.as_ref().map(|r| &r.outcome) {
+        Some(VersionBarrierOutcome::Observed {
+            would_admit: true, ..
+        }) => "useful_candidate_observed_no_install",
+        Some(VersionBarrierOutcome::Ineligible {
+            reason: "ordinary version guard not refused",
+        }) => "obstructed_non_version_refusal_before_version_guard",
+        _ => "obstructed_or_ineligible",
+    };
+    let summary = json!({
+        "schema_version": 1,
+        "gate": "MS-153A.2-checkpoint-preventive-32",
+        "disposition": disposition,
+        "authorizes_a3": false,
+        "slatedb": "0.19.0",
+        "object_store": "0.14.3",
+        "proof": "evidence/ms153a/a2-checkpoint/checkpoint-closure.md",
+        "reused_disabled_control": "evidence/ms153a/a2-preventive/summary.json#control",
+        "archived_control_equivalent": control_equiv,
+        "observe_work_budget": observe_bound,
+        "provisional_4b_allowance": PROVISIONAL_ALLOWANCE,
+        "unallocated_4b_margin": PROVISIONAL_ALLOWANCE - observe_bound,
+        "observe": observe,
+    });
+    let dir = std::env::var_os("MS153A2_CHECKPOINT_TRACE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo_root.join("evidence/ms153a/a2-checkpoint"));
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("summary.json");
+    let mut f = std::fs::File::create(&path)?;
+    f.write_all(serde_json::to_string_pretty(&summary)?.as_bytes())?;
+    f.write_all(b"\n")?;
+    eprintln!("MS153A2_CHECKPOINT_DISPOSITION={disposition} CONTROL_EQUIV={control_equiv}");
     Ok(())
 }

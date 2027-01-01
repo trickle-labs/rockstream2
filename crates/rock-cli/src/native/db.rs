@@ -1323,6 +1323,9 @@ pub(super) struct VersionBarrierBinding {
     pub has_protected_delivery: bool,
     pub has_reader_pin: bool,
     pub unresolved_submission: bool,
+    /// Opt-in for proof-approved settled internal compaction checkpoints
+    /// (`evidence/ms153a/a2-checkpoint/checkpoint-closure.md`).
+    pub allow_compaction_checkpoints: bool,
 }
 
 /// Exhaustive outcome classification for MS-153A.2 observe-only barrier.
@@ -1380,15 +1383,129 @@ pub(super) struct VersionBarrierReport {
     pub calls_after: Option<(usize, usize)>,
 }
 
-/// Minimum physical call headroom required before attempting an A.2 observation
-/// (3x manifest+compactions+WAL paging up to 4 pages + up to 128 selected SST GETs + overhead).
+/// Minimum physical call and PUT headroom required before attempting an A.2 observation.
+/// Checked derivation against actual `work` / `control` pools:
+/// - `work.calls`: 3 passes * (16 manifest LIST + 1 GET + 16 compactions LIST + 1 GET + 16 WAL LIST) = 150
+///   + `verify_with_versions_and_head` (16 WAL LIST + 128 SST GETs) = 144
+///   + optional flush / boundary / overhead = 16
+///   + subsequent held ordinary change reserve (111 work + 1 WAL) = 112
+///   -> total 422 work calls.
+/// - `control.calls`: 16 observation margin + 8 cleanup reserve + 8 held ordinary control = 32.
+/// - `work.puts`: optional flush (1 L0 SST + 1 manifest PUT) = 2 objects, (1 MiB + 524,248 B).
 #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
-pub(super) const MS153A2_MIN_WORK_CALLS: usize = 256;
+pub(super) const MS153A2_MIN_WORK_CALLS: usize = 3 * (16 + 1 + 16 + 1 + 16) + (16 + 128) + 16 + 112;
 #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
-pub(super) const MS153A2_MIN_CONTROL_CALLS: usize = 16;
+pub(super) const MS153A2_MIN_CONTROL_CALLS: usize = 16 + 8 + 8;
+#[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+pub(super) const MS153A2_MIN_WORK_PUTS: usize = 2;
+#[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+pub(super) const MS153A2_MIN_WORK_PUT_BYTES: u64 = (1 << 20) + 524_248;
 /// Complete wall-clock deadline for an MS-153A.2 observation episode.
 #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
 pub(super) const MS153A2_OBSERVE_DEADLINE: Duration = Duration::from_secs(12);
+
+/// Validate that every checkpoint in `manifest` is a settled internal compaction checkpoint
+/// per `evidence/ms153a/a2-checkpoint/checkpoint-closure.md`.
+///
+/// Always rejects non-empty `external_dbs()`. When `allow_compaction_checkpoints` is `false`,
+/// preserves the original exclusion for any checkpoint.
+#[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+pub(super) fn validate_settled_compaction_checkpoints(
+    manifest: &slatedb::VersionedManifest,
+    allow_compaction_checkpoints: bool,
+) -> Result<(), &'static str> {
+    if !manifest.external_dbs().is_empty() {
+        return Err("external_dbs present");
+    }
+    let checkpoints = manifest.checkpoints();
+    if checkpoints.is_empty() {
+        return Ok(());
+    }
+    if !allow_compaction_checkpoints {
+        return Err("checkpoints present");
+    }
+    let max_lifetime = chrono::Duration::from_std(CHECKPOINT_LIFETIME)
+        .map_err(|_| "checkpoint lifetime invalid")?;
+    let mut seen_ids = std::collections::BTreeSet::new();
+    for cp in checkpoints {
+        if !seen_ids.insert(cp.id) {
+            return Err("duplicate checkpoint id");
+        }
+        if cp.name.is_some() {
+            return Err("named checkpoint present");
+        }
+        let Some(expire_time) = cp.expire_time else {
+            return Err("non-expiring checkpoint present");
+        };
+        let delta = expire_time.signed_duration_since(cp.create_time);
+        if delta <= chrono::Duration::zero() || delta > max_lifetime {
+            return Err("checkpoint lifetime invalid");
+        }
+        if cp.manifest_id == 0 || cp.manifest_id >= manifest.id() {
+            return Err("unsettled or invalid checkpoint manifest_id");
+        }
+    }
+    Ok(())
+}
+
+/// Complete manifest topology, epoch, checkpoint, and external-DB stability check (`M0 == M1`).
+#[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+fn manifest_topology_eq(m0: &slatedb::VersionedManifest, m1: &slatedb::VersionedManifest) -> bool {
+    if m0.id() != m1.id()
+        || m0.writer_epoch() != m1.writer_epoch()
+        || m0.compactor_epoch() != m1.compactor_epoch()
+        || m0.initialized() != m1.initialized()
+        || m0.last_l0_seq() != m1.last_l0_seq()
+        || m0.replay_after_wal_id() != m1.replay_after_wal_id()
+        || m0.next_wal_sst_id() != m1.next_wal_sst_id()
+        || m0.external_dbs() != m1.external_dbs()
+        || m0.checkpoints() != m1.checkpoints()
+        || m0.l0().len() != m1.l0().len()
+        || m0.compacted().len() != m1.compacted().len()
+    {
+        return false;
+    }
+    if !m0
+        .l0()
+        .iter()
+        .zip(m1.l0().iter())
+        .all(|(a, b)| a.id == b.id && a.sst.id == b.sst.id)
+    {
+        return false;
+    }
+    m0.compacted()
+        .iter()
+        .zip(m1.compacted().iter())
+        .all(|(r0, r1)| {
+            r0.id == r1.id
+                && r0.sst_views().len() == r1.sst_views().len()
+                && r0
+                    .sst_views()
+                    .iter()
+                    .zip(r1.sst_views().iter())
+                    .all(|(a, b)| a.id == b.id && a.sst.id == b.sst.id)
+        })
+}
+
+/// Complete compactions snapshot stability check (`jobs0 == jobs1`).
+#[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+fn compactions_snapshot_eq(
+    j0: &slatedb::VersionedCompactions,
+    j1: &slatedb::VersionedCompactions,
+) -> bool {
+    if j0.id() != j1.id() || j0.compactor_epoch() != j1.compactor_epoch() {
+        return false;
+    }
+    let a: Vec<_> = j0
+        .recent_compactions()
+        .map(|c| (c.id(), c.status(), c.spec()))
+        .collect();
+    let b: Vec<_> = j1
+        .recent_compactions()
+        .map(|c| (c.id(), c.status(), c.spec()))
+        .collect();
+    a == b
+}
 
 #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
 async fn scan_observe_wal_suffix(
@@ -1523,7 +1640,120 @@ impl Authority {
         binding: &VersionBarrierBinding,
         work_budget: usize,
     ) -> VersionBarrierReport {
+        self.try_observe_version_barrier_with_budget_and_deadline(
+            mode,
+            binding,
+            work_budget,
+            MS153A2_OBSERVE_DEADLINE,
+        )
+        .await
+    }
+
+    /// Internal entry point allowing exact / one-short funding and deadline controls.
+    #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+    pub(super) async fn try_observe_version_barrier_with_budget_and_deadline(
+        &self,
+        mode: VersionBarrierMode,
+        binding: &VersionBarrierBinding,
+        work_budget: usize,
+        deadline: Duration,
+    ) -> VersionBarrierReport {
         let started = tokio::time::Instant::now();
+        let ledger_before = self.ledger_snapshot();
+        let calls_before = self.budget.as_ref().and_then(|b| {
+            b.observe_headroom()
+                .ok()
+                .map(|(wc, cc, _, _, _, _)| (wc, cc))
+        });
+        if deadline.is_zero() || started.elapsed() >= deadline {
+            return VersionBarrierReport {
+                outcome: VersionBarrierOutcome::Unfunded {
+                    reason: "observe deadline exceeded",
+                },
+                q_seq: None,
+                manifest_id: None,
+                compactions_id: None,
+                replay_after_wal_id: None,
+                suffix_files: None,
+                l0_count: None,
+                active_jobs: None,
+                checkpoint_count: None,
+                verified_seq: None,
+                expected_head_matches: None,
+                candidate_remaining: None,
+                gain: None,
+                ledger_before,
+                ledger_after: self.ledger_snapshot(),
+                flushed: false,
+                metadata_reads: 0,
+                final_manifest_id: None,
+                final_compactions_id: None,
+                elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                work_budget,
+                work_spent: 0,
+                work_margin: work_budget,
+                calls_before,
+                calls_after: calls_before,
+            };
+        }
+        let mut report = match tokio::time::timeout(
+            deadline,
+            self.try_observe_version_barrier_inner(mode, binding, work_budget, started),
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => VersionBarrierReport {
+                outcome: VersionBarrierOutcome::Unfunded {
+                    reason: "observe deadline exceeded",
+                },
+                q_seq: None,
+                manifest_id: None,
+                compactions_id: None,
+                replay_after_wal_id: None,
+                suffix_files: None,
+                l0_count: None,
+                active_jobs: None,
+                checkpoint_count: None,
+                verified_seq: None,
+                expected_head_matches: None,
+                candidate_remaining: None,
+                gain: None,
+                ledger_before,
+                ledger_after: self.ledger_snapshot(),
+                flushed: false,
+                metadata_reads: 0,
+                final_manifest_id: None,
+                final_compactions_id: None,
+                elapsed_ms: 0,
+                work_budget,
+                work_spent: 0,
+                work_margin: work_budget,
+                calls_before,
+                calls_after: None,
+            },
+        };
+        report.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if report.calls_after.is_none()
+            && let Some(budget) = &self.budget
+            && let Ok((wc, cc, _, _, _, _)) = budget.observe_headroom()
+        {
+            report.calls_after = Some((wc, cc));
+        }
+        if report.ledger_after.is_none() {
+            report.ledger_after = self.ledger_snapshot();
+        }
+        report
+    }
+
+    #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+    async fn try_observe_version_barrier_inner(
+        &self,
+        mode: VersionBarrierMode,
+        binding: &VersionBarrierBinding,
+        work_budget: usize,
+        started: tokio::time::Instant,
+    ) -> VersionBarrierReport {
         let ledger_before = self.ledger_snapshot();
         let mut report = VersionBarrierReport {
             outcome: VersionBarrierOutcome::Disabled,
@@ -1653,17 +1883,21 @@ impl Authority {
         observe_counters.begin_work();
         if let Some(budget) = &self.budget {
             match budget.observe_headroom() {
-                Ok((work_calls, ctrl_calls, work_objs, _work_bytes, work_denied, ctrl_denied)) => {
+                Ok((work_calls, ctrl_calls, work_objs, work_bytes, work_denied, ctrl_denied)) => {
                     report.calls_before = Some((work_calls, ctrl_calls));
                     if work_denied
                         || ctrl_denied
                         || work_calls < MS153A2_MIN_WORK_CALLS
                         || ctrl_calls < MS153A2_MIN_CONTROL_CALLS
-                        || work_objs == 0
+                        || work_objs < MS153A2_MIN_WORK_PUTS
+                        || work_bytes < MS153A2_MIN_WORK_PUT_BYTES
                     {
                         report.outcome = VersionBarrierOutcome::Unfunded {
                             reason: "insufficient physical pool headroom",
                         };
+                        report.elapsed_ms =
+                            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        report.calls_after = Some((work_calls, ctrl_calls));
                         return report;
                     }
                 }
@@ -1671,6 +1905,8 @@ impl Authority {
                     report.outcome = VersionBarrierOutcome::InvalidEvidence {
                         reason: "budget check failed",
                     };
+                    report.elapsed_ms =
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                     return report;
                 }
             }
@@ -1863,10 +2099,10 @@ impl Authority {
             finish_calls(&mut report, self);
             return report;
         }
-        if !m0.checkpoints().is_empty() {
-            report.outcome = VersionBarrierOutcome::Ineligible {
-                reason: "checkpoints present",
-            };
+        if let Err(reason) =
+            validate_settled_compaction_checkpoints(&m0, binding.allow_compaction_checkpoints)
+        {
+            report.outcome = VersionBarrierOutcome::Ineligible { reason };
             finish_work(&mut report, &observe_counters);
             finish_calls(&mut report, self);
             return report;
@@ -2005,14 +2241,12 @@ impl Authority {
                 return report;
             }
         };
-        if m1.id() != m0.id()
-            || jobs1.id() != jobs0.id()
-            || m1.last_l0_seq() != m0.last_l0_seq()
-            || m1.replay_after_wal_id() != m0.replay_after_wal_id()
-            || m1.l0().len() != m0.l0().len()
+        if !manifest_topology_eq(&m0, &m1)
+            || !compactions_snapshot_eq(&jobs0, &jobs1)
             || suffix1 != 0
             || jobs1.recent_compactions().any(|job| job.active())
-            || !m1.checkpoints().is_empty()
+            || validate_settled_compaction_checkpoints(&m1, binding.allow_compaction_checkpoints)
+                .is_err()
         {
             report.outcome = VersionBarrierOutcome::Stale {
                 reason: "metadata or WAL changed during observation",
