@@ -302,9 +302,10 @@ class Run:
 
     @contextmanager
     def process(self, mode="resume", fault=None, kill=False, diagnostics=subprocess.PIPE,
-                error=None, delayed=False):
+                error=None, delayed=False, list_failure=False):
         start = time.monotonic()
         with self.worker(mode, fault, diagnostics=diagnostics) as child:
+            captured_stderr = []
             def ask(command=None):
                 if command:
                     print(command, file=child.stdin, flush=True)
@@ -312,6 +313,23 @@ class Run:
                 if getattr(self,"case",None)=="ms140":
                     self.wire_bytes=(len(command.encode())+1 if command else 0,len(body.encode())+1)
                 return json.loads(body)
+
+            if list_failure:
+                deadline = time.monotonic() + 10
+                while True:
+                    ready, _, _ = select.select([child.stderr], [], [], max(0, deadline - time.monotonic()))
+                    if not ready:
+                        raise AssertionError("startup collector fault gate did not arrive")
+                    line_text = child.stderr.readline()
+                    if not line_text:
+                        raise AssertionError("worker exited before startup collector fault gate")
+                    captured_stderr.append(line_text)
+                    if sum(map(len, captured_stderr)) > 64 << 10:
+                        raise AssertionError("startup collector diagnostics exceeded limit")
+                    if "HIT startup-collect-" in line_text:
+                        self.list_failure_site = line_text.strip().split("HIT ", 1)[1]
+                        self.bucket.arm("list503")
+                        break
 
             yield ask, child
             if kill:
@@ -326,7 +344,7 @@ class Run:
                 signal.alarm(0)
             equal(child.returncode, -signal.SIGKILL if kill else 1 if error else 0)
             if error:
-                reason = child.stderr.read(4096)
+                reason = "".join(captured_stderr) + child.stderr.read(4096)
                 if error not in reason:
                     raise AssertionError(f"expected {error!r}, got {reason!r}")
             # Darwin reports ru_maxrss in bytes.

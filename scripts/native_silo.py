@@ -466,6 +466,7 @@ class Bucket:
         self.inflight = 0
         self.operations = {}
         self.operations_by_class = {}
+        self.fault_events = []
         self.transport_failures = {}
         self.transport_failure_events = []
         self.transport_failure_total = 0
@@ -632,7 +633,8 @@ class Bucket:
                 self.mutation_truncated = True
                 self.error = AssertionError("mutation inventory capacity")
                 raise self.error
-            event = {"started_ns": time.monotonic_ns(), "ended_ns": None,
+            event = {"request": self.counts.get("requests", 0),
+                     "started_ns": time.monotonic_ns(), "ended_ns": None,
                      "method": "MULTI_DELETE" if method == "POST" else method,
                      "keys": keys, "request_bytes": len(body),
                      "before": {k: self.objects.get(k) for k in keys},
@@ -869,6 +871,8 @@ class Bucket:
             if list503:
                 self.fault = None
                 self.hit.set()
+                self.fault_events.append({"fault": "list503", "request": self.counts["requests"],
+                                          "path": path[:1024]})
             stalled = fault == "stall" and wal
             retry = stalled and self.hit.is_set()
             fence_denied = fault == "fence" and method == "PUT" and "/wal/" in key and not body
@@ -971,6 +975,7 @@ class Bucket:
                           fences=wal.count(0), sst_count=sum("/compacted/" in k for k in self.objects),
                           operations=deepcopy(self.operations),
                           operations_by_class=deepcopy(self.operations_by_class),
+                          fault_events=deepcopy(self.fault_events),
                           transport_failures=deepcopy(self.transport_failures),
                           transport_failure_events=deepcopy(self.transport_failure_events),
                           transport_failure_total=self.transport_failure_total,

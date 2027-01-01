@@ -89,6 +89,11 @@ RECOVERY_DEADLINE_OFFSET_S = ms145.RECOVERY_DEADLINE_OFFSET_S
 COLD_INSPECT_DEADLINE_NS = ms145.COLD_INSPECT_DEADLINE_NS
 CAMPAIGN_TIMEOUT_S = 60 * 60
 ADMISSION_MARGIN_S = ms145.ADMISSION_MARGIN_S
+IMMUTABLE_GRANT_S = 60
+IMMUTABLE_GRANT_MARGIN_S = 55
+IMMUTABLE_GRANT_MARGIN_NS = IMMUTABLE_GRANT_MARGIN_S * 1_000_000_000
+ACQUISITION_THROTTLE_S = 5
+ACQUISITION_THROTTLE_NS = ACQUISITION_THROTTLE_S * 1_000_000_000
 POST_DRAIN_WAL_IDS = ms145.POST_DRAIN_WAL_IDS
 Q4_QUERY_INDEX = ms145.Q4_QUERY_INDEX
 Q4_SQL = ms145.Q4_SQL
@@ -170,8 +175,189 @@ def stage3_static_refusal():
     }
 
 
+def validate_immutable_grant_schedule(
+    window_offsets=WINDOW_OFFSETS,
+    recovery_deadline_offset_s=RECOVERY_DEADLINE_OFFSET_S,
+):
+    """Validate that the 3-window MS-147 schedule fits MS-148 immutable grants.
+
+    Under MS-148, each writer grants at most 60 elapsed seconds (55 s margin)
+    without renewal, per-slot acquisition is throttled to 5 s, and a cold
+    restart starts with an empty grant table requiring explicit reacquisition.
+    """
+    if tuple(sorted(window_offsets)) != (1, 2, 3):
+        raise ValueError(f'expected windows (1, 2, 3), got {sorted(window_offsets)!r}')
+    all_offsets = []
+    for window in (1, 2, 3):
+        offsets = tuple(window_offsets[window])
+        if not offsets:
+            raise ValueError(f'window {window} has no offsets')
+        for value in offsets:
+            if type(value) is not int or value < 0:
+                raise ValueError(f'invalid offset {value!r} in window {window}')
+        all_offsets.extend(offsets)
+    if any(b <= a for a, b in zip(all_offsets, all_offsets[1:])):
+        raise ValueError(f'window offsets must be strictly increasing: {all_offsets!r}')
+    if len(window_offsets[3]) < 3:
+        raise ValueError('window 3 must include pre-restart, restart, and D1 offsets')
+
+    pre_restart_end_s = window_offsets[3][1]
+    reacquire_start_s = pre_restart_end_s
+    final_offset_s = window_offsets[3][-1]
+    post_restart_span_s = final_offset_s - reacquire_start_s
+
+    if pre_restart_end_s >= IMMUTABLE_GRANT_MARGIN_S:
+        raise ValueError(
+            f'pre-restart span {pre_restart_end_s}s exceeds immutable grant margin '
+            f'{IMMUTABLE_GRANT_MARGIN_S}s'
+        )
+    if reacquire_start_s < ACQUISITION_THROTTLE_S:
+        raise ValueError(
+            f'reacquisition offset {reacquire_start_s}s violates '
+            f'{ACQUISITION_THROTTLE_S}s acquisition throttle'
+        )
+    if recovery_deadline_offset_s <= pre_restart_end_s:
+        raise ValueError(
+            f'recovery deadline {recovery_deadline_offset_s}s must exceed '
+            f'restart offset {pre_restart_end_s}s'
+        )
+    if recovery_deadline_offset_s > window_offsets[3][2]:
+        raise ValueError(
+            f'recovery deadline {recovery_deadline_offset_s}s exceeds '
+            f'D1 offset {window_offsets[3][2]}s'
+        )
+    if post_restart_span_s >= IMMUTABLE_GRANT_MARGIN_S:
+        raise ValueError(
+            f'post-restart span {post_restart_span_s}s exceeds immutable grant margin '
+            f'{IMMUTABLE_GRANT_MARGIN_S}s'
+        )
+    return {
+        'grant_lifetime_s': IMMUTABLE_GRANT_S,
+        'grant_margin_s': IMMUTABLE_GRANT_MARGIN_S,
+        'acquisition_throttle_s': ACQUISITION_THROTTLE_S,
+        'pre_restart_span_s': pre_restart_end_s,
+        'post_restart_span_s': post_restart_span_s,
+        'recovery_deadline_offset_s': recovery_deadline_offset_s,
+        'reacquisition_required_after_restart': True,
+    }
+
+
+def verify_renew_unsupported(ask, client, record=None, *, arm=None, pair=None, window=None):
+    """Negative control: assert MS-148 refuses renew without mutating slot or request state."""
+    prior_state = (client.generation, client.request, client.binding, client.token)
+    response = client.mutate(ask, 'renew')
+    if response != {'error': 'renew unsupported'}:
+        raise AssertionError(
+            f'expected MS-148 renew unsupported refusal, got {response!r}'
+        )
+    after_state = (client.generation, client.request, client.binding, client.token)
+    if after_state != prior_state:
+        raise AssertionError(
+            f'refused renew mutated client state: {prior_state!r} -> {after_state!r}'
+        )
+    if record is not None:
+        record(
+            'ms147_renew_refused',
+            arm=arm,
+            pair=pair,
+            window=window,
+            generation=client.generation,
+            request=client.request,
+            error=response['error'],
+        )
+    return response
+
+
+def reacquire_after_restart(
+    ask,
+    client,
+    state,
+    prior_registration_ns,
+    record=None,
+    *,
+    arm=None,
+    pair=None,
+    window=None,
+    directory_root=None,
+    sleep_fn=time.sleep,
+    now_ns_fn=time.monotonic_ns,
+):
+    """Reacquire an MS-148 immutable grant after cold restart and establish the snapshot cut."""
+    old_generation = client.generation
+    old_binding = client.binding
+    old_token = client.token
+    old_request = client.request
+
+    expired = client.pull(ask, old_token)
+    if type(expired) is not dict or expired.get('error') != 'RS_CURSOR_EXPIRED':
+        raise AssertionError(
+            f'expected RS_CURSOR_EXPIRED for old grant after restart, got {expired!r}'
+        )
+
+    elapsed_ns = now_ns_fn() - prior_registration_ns
+    if elapsed_ns < ACQUISITION_THROTTLE_NS:
+        wait_s = (ACQUISITION_THROTTLE_NS - elapsed_ns) / 1_000_000_000
+        sleep_fn(wait_s)
+
+    # Close the prior generation's SQLite client and isolate the new generation
+    # in a fresh private 0o700 directory so AppClient never hits binding mismatch
+    # or reuses stale staging state (docs/reference/native.md).
+    if getattr(client, 'client', None) is not None:
+        client.close()
+    if directory_root is not None:
+        next_dir = Path(directory_root) / f'client-gen-{old_generation + 1}'
+        next_dir.mkdir(mode=0o700)
+        os.chmod(next_dir, 0o700)
+        client.directory = str(next_dir)
+
+    client.register(ask)
+    new_registration_ns = now_ns_fn()
+    if client.generation != old_generation + 1:
+        raise AssertionError(
+            f'expected generation {old_generation + 1} after reacquisition, got {client.generation}'
+        )
+    if client.request != old_request + 1:
+        raise AssertionError(
+            f'expected request {old_request + 1} after reacquisition, got {client.request}'
+        )
+    if not client.binding or client.binding == old_binding:
+        raise AssertionError('reacquisition reused previous binding')
+
+    old_gen_reply = ask(
+        f'app {client.principal} {client.credential} {old_generation} 0 pull {old_token}'
+    )
+    if old_gen_reply != {'error': 'invalid identity'}:
+        raise AssertionError(
+            f'expected invalid identity for old generation pull, got {old_gen_reply!r}'
+        )
+    old_token_reply = ask(
+        f'app {client.principal} {client.credential} {client.generation} 0 pull {old_token}'
+    )
+    if old_token_reply != {'error': 'invalid frame'}:
+        raise AssertionError(
+            f'expected invalid frame for old token pull, got {old_token_reply!r}'
+        )
+
+    client.unit(ask, state, snapshot=True)
+    client.ack(ask)
+    if record is not None:
+        record(
+            'ms147_reacquired',
+            arm=arm,
+            pair=pair,
+            window=window,
+            cut=state['cut'],
+            old_generation=old_generation,
+            new_generation=client.generation,
+            request=client.request,
+            after_recovery=True,
+        )
+    return new_registration_ns
+
+
 def ms147_preflight():
     """Validate frozen MS-147 preregistered Stage 1/2/3 constants before any live fixture starts."""
+    grant_schedule = validate_immutable_grant_schedule()
     arms = {}
     for arm, extra in ARM_EXTRA_CUSTOMERS.items():
         seed_rows = BASE_ACTIVE_ROWS + extra
@@ -199,6 +385,7 @@ def ms147_preflight():
         'per_kernel_work_cap': MS147_PER_KERNEL_WORK_CAP,
         'post_drain_wal_ids': POST_DRAIN_WAL_IDS,
         'schedule': [f'{arm}-{pair}' for arm, pair in SCHEDULE],
+        'immutable_grant_schedule': grant_schedule,
         'arms': arms,
         'stage3_static_refusal': stage3_static_refusal(),
     }
@@ -294,7 +481,7 @@ def run_postgres_comparator(pg_socket, arm):
     }
 
 
-def exercise_fixture(run, base, proof, arm, pair):
+def exercise_fixture(run, base, proof, arm, pair, fail_startup_list=False):
     """Execute one fresh MS-147 Stage 1/2a/2b fixture with ROCKSTREAM_NATIVE_MS147=1."""
     if arm not in ARM_EXTRA_CUSTOMERS or type(pair) is not int or pair not in (0, 1, 2):
         raise ValueError(f'invalid MS-147 arm/pair: {(arm, pair)!r}')
@@ -454,7 +641,6 @@ def exercise_fixture(run, base, proof, arm, pair):
                 equal(ask('grant 0 1 1'), {'status': 'granted', 'revision': 1})
                 client.register(ask)
                 registration_ns = time.monotonic_ns()
-                renewal_ns = registration_ns
                 client.unit(ask, state, snapshot=True)
                 client.ack(ask)
                 initial_snapshot_ns = time.monotonic_ns() - snap_t0
@@ -516,9 +702,8 @@ def exercise_fixture(run, base, proof, arm, pair):
                         previous_offer_ns = offered_ns
 
                         require(
-                            offered_ns - renewal_ns < 55_000_000_000
-                            and offered_ns - registration_ns < 110_000_000_000,
-                            'subscription lifetime margin exceeded',
+                            offered_ns - registration_ns < IMMUTABLE_GRANT_MARGIN_NS,
+                            'immutable subscription grant margin exceeded',
                         )
 
                         prior = state
@@ -627,6 +812,57 @@ def exercise_fixture(run, base, proof, arm, pair):
                             age_wait_ns = time.monotonic_ns() - age_t0
 
                             resume_t0 = time.monotonic_ns()
+                            if fail_startup_list:
+                                feedback_before = base.confirmed(run.sql)
+                                equal(feedback_before, state['cut'])
+                                with run.process(
+                                    fault='list503-startup-collect',
+                                    error='storage reserve exhausted',
+                                    list_failure=True,
+                                ):
+                                    pass
+                                failure = run.bucket.stats()
+                                require(
+                                    len(failure['fault_events']) == 1
+                                    and failure['fault_events'][0]['fault'] == 'list503'
+                                    and 'list-type=2' in failure['fault_events'][0]['path'],
+                                    'startup collector LIST fault was not delivered exactly once',
+                                )
+                                fault_event = failure['fault_events'][0]
+                                require(
+                                    'manifest' in fault_event['path']
+                                    and failure['requests'] == fault_event['request']
+                                    and failure['operations']['LIST']['statuses'].get('503') == 1,
+                                    'LIST refusal did not stop before later Silo mutations',
+                                )
+                                mutation_order = [
+                                    {
+                                        'request': event['request'],
+                                        'method': event['method'],
+                                        'status': event['status'],
+                                        'keys': event['keys'],
+                                        'outcome': event['outcome'],
+                                    }
+                                    for event in run.bucket.mutation_events
+                                ]
+                                require(
+                                    not any(event['request'] > fault_event['request']
+                                            for event in run.bucket.mutation_events),
+                                    'collector dispatched a mutation after LIST refusal',
+                                )
+                                feedback_after = base.confirmed(run.sql)
+                                equal(feedback_after, feedback_before)
+                                record(
+                                    'ms147_startup_list_failure',
+                                    arm=arm,
+                                    pair=pair,
+                                    site=run.list_failure_site,
+                                    fault_event=fault_event,
+                                    operations=failure['operations'],
+                                    mutation_order=mutation_order,
+                                    feedback_before=feedback_before,
+                                    feedback_after=feedback_after,
+                                )
                             ask, _ = stack.enter_context(run.process(fault='manual'))
                             equal(ask(), {'ready': state['cut']})
                             run.observe(ask, state)
@@ -642,15 +878,27 @@ def exercise_fixture(run, base, proof, arm, pair):
                             resume_status, _ = sample_telemetry(ask, 'resume', window, index)
                             resume_ns = time.monotonic_ns() - resume_t0
 
-                            client.unit(ask, state)
+                            # Under MS-148, a restarted writer starts with an empty grant table:
+                            # reject the old grant, reacquire a fresh binding at the recovered cut,
+                            # and establish the snapshot atomically before the D1 deadline.
+                            registration_ns = reacquire_after_restart(
+                                ask,
+                                client,
+                                state,
+                                registration_ns,
+                                record,
+                                arm=arm,
+                                pair=pair,
+                                window=window,
+                                directory_root=app_tmp,
+                            )
                             detected_ns = time.monotonic_ns()
                             detected_wall_ns = time.time_ns()
-                            client.ack(ask)
                             recovery_completed_ns = time.monotonic_ns()
                             d1_deadline_ns = origin_ns + RECOVERY_DEADLINE_OFFSET_S * 1_000_000_000
                             require(
                                 recovery_completed_ns < d1_deadline_ns,
-                                'cold recovery and B delivery exceeded 33.0 s D1 deadline',
+                                'cold recovery and post-restart snapshot reacquisition exceeded 33.0 s D1 deadline',
                             )
                             record(
                                 'ms147_delivery',
@@ -725,11 +973,17 @@ def exercise_fixture(run, base, proof, arm, pair):
 
                     if window == 2:
                         require(
-                            time.monotonic_ns() - registration_ns < 110_000_000_000,
-                            'subscription hard lifetime margin exceeded',
+                            time.monotonic_ns() - registration_ns < IMMUTABLE_GRANT_MARGIN_NS,
+                            'immutable subscription grant margin exceeded',
                         )
-                        client.renew(ask)
-                        renewal_ns = time.monotonic_ns()
+                        verify_renew_unsupported(
+                            ask,
+                            client,
+                            record,
+                            arm=arm,
+                            pair=pair,
+                            window=window,
+                        )
 
                     measure('work_end', window, segment=2 if window == 3 else None)
                     measure('drain_start', window)
@@ -1307,7 +1561,7 @@ def exercise_boundary_17_sales_groups(run, proof):
     )
 
 
-def main(argv=None):
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, required=True)
     parser.add_argument('--binary-sha256', required=True)
@@ -1316,7 +1570,12 @@ def main(argv=None):
     parser.add_argument('--docker-daemon', default=DEFAULT_DAEMON)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--include-boundary-and-variations', action='store_true')
-    args = parser.parse_args(argv)
+    parser.add_argument('--recovery-closeout', action='store_true')
+    return parser
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
 
     preflight = ms147_preflight()
     output_path = ms145.validate_output_path(args.output)
@@ -1333,6 +1592,39 @@ def main(argv=None):
     fd = os.open(output_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, 'w', encoding='utf-8') as stream, redirect_stdout(stream):
         ms145.check_exclusion(expected_daemon=args.docker_daemon)
+        if args.recovery_closeout:
+            for name, fail_startup_list in (('healthy-control', False), ('list-failure', True)):
+                if time.monotonic() + ADMISSION_MARGIN_S >= campaign_deadline:
+                    raise RuntimeError('campaign admission deadline')
+                with fixture(
+                    args.source_revision,
+                    args.source_tree_sha256,
+                    args.binary,
+                    args.binary_sha256,
+                    5,
+                    'ms140',
+                    expected_daemon=args.docker_daemon,
+                ) as resources:
+                    run, base, proof = resources
+                    signal.signal(signal.SIGALRM, base.timeout)
+                    proof.record(
+                        'ms147_closeout_case',
+                        case=name,
+                        arm='control32',
+                        pair=0,
+                        source_revision=args.source_revision,
+                        source_tree_sha256=args.source_tree_sha256,
+                        binary_sha256=args.binary_sha256,
+                    )
+                    exercise_fixture(run, base, proof, 'control32', 0, fail_startup_list)
+                    if (proof.source_pin(proof.ROOT) != (args.source_revision, args.source_tree_sha256)
+                            or hashlib.sha256(args.binary.read_bytes()).hexdigest() != args.binary_sha256
+                            or run.bucket.mutation_truncated
+                            or time.monotonic() >= campaign_deadline):
+                        raise RuntimeError('closeout identity, trace coverage or deadline changed')
+                ms145.check_exclusion(expected_daemon=args.docker_daemon)
+            proof.record('ms147_closeout_complete', cases=2)
+            return
         for arm, pair in SCHEDULE:
             case = f'{arm}-{pair}'
             if time.monotonic() + ADMISSION_MARGIN_S >= campaign_deadline:
