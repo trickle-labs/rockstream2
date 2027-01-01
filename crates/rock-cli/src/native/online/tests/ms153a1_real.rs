@@ -451,7 +451,7 @@ pub(super) async fn test_c3b_zero_mutation_and_output_mismatch(
 }
 
 /// Pure FlatBuffer byte patcher for a scalar `u8`/`i8` field inside `CompactionsV1.recent_compactions[idx]`.
-/// Uses SlateDB 0.19.0's generated vtable offsets (`VT_STATUS = 10`, `VT_CTX_TYPE = 16`).
+/// Uses SlateDB 0.19.0's generated vtable offsets (`VT_RECENT_COMPACTIONS = 6`, `VT_SPEC_TYPE = 6`, `VT_STATUS = 10`).
 fn patch_compaction_u8(bytes: &[u8], idx: usize, vt_off: usize, new_val: u8) -> Option<Vec<u8>> {
     let mut out = bytes.to_vec();
     if out.len() < 10 {
@@ -563,6 +563,10 @@ pub(super) async fn test_c5c_real_wire_discriminator(
         .await
         .expect_err("C5c unknown compactions format version must fail")
         .to_string();
+    assert!(
+        ver_err.to_lowercase().contains("version"),
+        "C5c unknown format version must fail with InvalidVersion, got: {ver_err}"
+    );
 
     // 2. Legacy normalization: patch Compacted job status to Running (1) -> output_ssts cleared!
     let legacy_bytes = patch_compaction_u8(orig, orig_compacted_idx, 10, 1)

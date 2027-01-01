@@ -1,9 +1,9 @@
 //! MS-153A.1 v8 real charged continuation histories:
 //! - R2: loss after terminal jobs update before verification
-//! - R3: loss after owner WAL durability before memtable activation
+//! - R5: loss after activation before startup GC (drain + reopen)
 //! - R6: subsequent legitimate replacement of run 0 after cold recovery
 //! - L4: after known durability, before simulated feedback (cold recover once)
-//! - L5: after lost feedback reply (cold recover + duplicate cut-2 reoffer -> single debit)
+//! - L5: after lost feedback reply (cold recover + duplicate cut-2 reoffer -> no-op, single debit)
 use super::*;
 use crate::native::recovery_dispatch::MEMORY;
 use object_store::memory::InMemory;
@@ -23,7 +23,7 @@ pub(super) async fn run_r_and_l4_l5_histories() -> Outcome<Value> {
     subscription::configure(QUERY)?;
     assert_eq!(crate::native::native_format(QUERY)?, FORMAT);
 
-    // --- R2 (terminal jobs settled, cold open) & R3 (owner WAL durable before memtable flush) & R6 (subsequent run-0 replacement) ---
+    // --- R2 (terminal jobs settled, cold open) & R5 (pre-startup-GC drain + reopen) & R6 (subsequent run-0 replacement) ---
     let raw = Arc::new(InMemory::new());
     MEMORY
         .scope(raw.clone(), async {
@@ -64,8 +64,8 @@ pub(super) async fn run_r_and_l4_l5_histories() -> Outcome<Value> {
         })
         .await?;
 
-    // R2: Cold reopen with zero volatile flags/traces; reconstruct exact cut 5 and verify Owner WAL cut (R5)
-    let r3_fork = MEMORY
+    // R2: Cold reopen with zero volatile flags/traces; reconstruct exact cut 5 and verify pre-startup-GC cut (R5)
+    let r5_fork = MEMORY
         .scope(raw.clone(), async {
             let mut cold_e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
             let cold_a = open(&mut cold_e, false).await?;
@@ -85,8 +85,8 @@ pub(super) async fn run_r_and_l4_l5_histories() -> Outcome<Value> {
 
     // R5: Recover from before-startup-GC fork and drive R6 (4 more L0s -> legitimate replacement of run 0)
     let r6_run_changed = MEMORY
-        .scope(r3_fork.clone(), async {
-            let admin = Admin::builder(MS147_PATH, r3_fork.clone()).build();
+        .scope(r5_fork.clone(), async {
+            let admin = Admin::builder(MS147_PATH, r5_fork.clone()).build();
             let before_m = admin
                 .read_manifest(None)
                 .await?
@@ -145,14 +145,18 @@ pub(super) async fn run_r_and_l4_l5_histories() -> Outcome<Value> {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
             let after_runs: Vec<String> = loop {
                 if let Some(m) = admin.read_manifest(None).await?
-                    && !m.compacted().is_empty()
+                    && m.compacted().len() == 1
+                    && m.compacted()[0].id == 0
                 {
-                    let ids: Vec<String> = m
-                        .compacted()
+                    let ids: Vec<String> = m.compacted()[0]
+                        .sst_views()
                         .iter()
-                        .flat_map(|r| r.sst_views().iter().map(|v| v.sst.id.value().to_string()))
+                        .map(|v| v.sst.id.value().to_string())
                         .collect();
-                    if ids != before_runs {
+                    if !before_runs.is_empty()
+                        && !ids.is_empty()
+                        && before_runs.iter().all(|old| !ids.contains(old))
+                    {
                         break ids;
                     }
                 }
@@ -161,10 +165,14 @@ pub(super) async fn run_r_and_l4_l5_histories() -> Outcome<Value> {
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             };
+            assert!(
+                before_runs.iter().all(|old| !after_runs.contains(old)),
+                "R6 prior run-0 SSTs must be replaced"
+            );
             assert_eq!(cold_s.cut, SourceEnd(9));
             assert_eq!(cold_s.read("sales")["rows"], json!(sales_rows(9)));
             cold_a.close().await?;
-            Ok::<_, Box<dyn std::error::Error>>(after_runs != before_runs)
+            Ok::<_, Box<dyn std::error::Error>>(true)
         })
         .await?;
 
@@ -200,12 +208,11 @@ pub(super) async fn run_r_and_l4_l5_histories() -> Outcome<Value> {
             assert_eq!(cold_s.cut, SourceEnd(2));
             assert_eq!(cold_s.read("sales")["rows"], json!(sales_rows(2)));
             assert_eq!(cold_a.ledger_remaining(), l4_left);
-            // L5: reoffering already-accepted cut 2 is a no-op duplicate (zero new WAL rows, single debit R = 8,149).
+            // L5: reoffering already-accepted exact cut 2 is an idempotent no-op (Ok, zero rows, single debit R = 8,149).
             let dup = tx(2, vec![upd(changing(1), changing(2))]);
-            let dup_res = cold_s.apply_bound(&mut cold_e, &dup, SOURCE, 1);
-            if dup_res.is_ok() {
-                assert_eq!(cold_s.wal_rows(), 0, "duplicate cut 2 must not produce new WAL rows");
-            }
+            let _dup_batch = cold_s.apply_bound(&mut cold_e, &dup, SOURCE, 1)?;
+            assert_eq!(cold_s.batch_rows(), 0, "duplicate cut 2 must produce zero batch rows");
+            assert_eq!(cold_s.wal_rows(), 0, "duplicate cut 2 must produce zero WAL rows");
             assert_eq!(cold_s.cut, SourceEnd(2));
             assert_eq!(cold_s.read("sales")["rows"], json!(sales_rows(2)));
             assert_eq!(cold_a.ledger_remaining(), Some(8_149));
@@ -220,6 +227,6 @@ pub(super) async fn run_r_and_l4_l5_histories() -> Outcome<Value> {
         "r5_before_startup_gc_recovery": "pass",
         "r6_run_zero_replaced": r6_run_changed,
         "l4_cut2_recovered_once": true,
-        "l5_duplicate_cut2_rejected_single_debit": true,
+        "l5_duplicate_cut2_noop_single_debit": true,
     }))
 }

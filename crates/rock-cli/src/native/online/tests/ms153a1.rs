@@ -754,9 +754,9 @@ async fn ms153a1_real_forks() -> Outcome<()> {
     Ok(())
 }
 
-/// Real charged R2/R3/R6 and modeled-feedback L4/L5 continuation histories (MS-153A.1 v8 §4-§5).
+/// Real charged R2/R5/R6 and modeled-feedback L4/L5 continuation histories (MS-153A.1 v8 §4-§5).
 #[tokio::test]
-#[ignore = "MS-153A.1 v8 real charged R2/R3/R6 and L4/L5 histories"]
+#[ignore = "MS-153A.1 v8 real charged R2/R5/R6 and L4/L5 histories"]
 async fn ms153a1_r_suite() -> Outcome<()> {
     if std::env::var_os("ROCKSTREAM_MS147_ENV_CHILD").is_none() {
         return with_ms147_env(
