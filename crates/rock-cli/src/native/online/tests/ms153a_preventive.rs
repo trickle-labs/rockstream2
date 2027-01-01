@@ -16,10 +16,20 @@ fn ms153a_preventive_funding_proof() {
     assert_eq!(SETTLEMENT_LIMIT.bytes, 8 * mib);
     assert_eq!(PREVENTIVE_DEADLINE, Duration::from_secs(12));
 
-    let required = preventive_required_calls(PREVENTIVE_EPISODE_MAX_POLLS).expect("no overflow");
-    assert_eq!(required, 48 * 8 + 512 + 128);
-    assert!(required <= 4096);
-    assert_eq!(preventive_required_calls(usize::MAX), None);
+    let required_384 =
+        preventive_required_calls(PREVENTIVE_EPISODE_MAX_POLLS, 384).expect("no overflow");
+    assert_eq!(required_384, 48 * 8 + (384 + 128) + 128);
+    assert!(required_384 <= 4096);
+    let required_pressure =
+        preventive_required_calls(PREVENTIVE_EPISODE_MAX_POLLS, 1535).expect("no overflow");
+    assert_eq!(required_pressure, 48 * 8 + (1535 + 128) + 128);
+    assert!(required_pressure <= 4096);
+    let required_stop =
+        preventive_required_calls(PREVENTIVE_EPISODE_MAX_POLLS, 2559).expect("no overflow");
+    assert_eq!(required_stop, 48 * 8 + (2559 + 128) + 128);
+    assert!(required_stop <= 4096);
+    assert_eq!(preventive_required_calls(usize::MAX, 384), None);
+    assert_eq!(preventive_required_calls(1, usize::MAX), None);
 
     // Trigger boundaries (effective exposure >= 384 objects or >= 80 MiB).
     assert!(!preventive_due(Cost {
@@ -155,6 +165,39 @@ async fn ms153a_preventive_unit_controls() -> Outcome<()> {
             assert!(
                 err.contains("preventive maintenance unfunded"),
                 "expected unfunded error, got: {err}"
+            );
+
+            // 6. Unchanged 32-revision compaction stall guard on fresh revisions:
+            // 31 revisions without progress is allowed; 32 fails closed.
+            let mut stall = db::Maintenance::default();
+            let snap_manifest = a.db.manifest();
+            stall.observe(snap_manifest.clone(), 10)?;
+            stall.observe(snap_manifest.clone(), 41)?;
+            let stall_err = stall
+                .observe(snap_manifest.clone(), 42)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                stall_err.contains("compaction stalled"),
+                "expected compaction stalled, got: {stall_err}"
+            );
+
+            // 7. Regression check on fresh preventive funding: scaled calls exceed old 1,024 at 1,500 objects.
+            assert!(preventive_required_calls(PREVENTIVE_EPISODE_MAX_POLLS, 1500).unwrap() > 1024);
+            let err_scaled = a
+                .check_preventive_funding_for_test(
+                    Cost::default(),
+                    Cost {
+                        objects: 1536,
+                        bytes: 0,
+                    },
+                    PREVENTIVE_EPISODE_MAX_POLLS,
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err_scaled.contains("storage pressure"),
+                "expected storage pressure at 1536, got: {err_scaled}"
             );
 
             assert!(!s.pending());

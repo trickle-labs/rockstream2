@@ -15,7 +15,7 @@
 - Preserves pending-entry exclusion (`has_pending`), delivery ack-grace protection (`delivery_responding`), authority, mutation finality, typed identifier reserves, and the 32-revision compaction stall guard.
 - Reuses existing `Budget`, `inventory`, `online_gc_ready`, `collect_once`, `CHECKPOINT_LIFETIME = 2s`, and MS-148 trigger/settlement constants.
 - No forced compaction, gratuitous flush, artificial clock advancement, extra grant cycling, or unsupported retry.
-- Unchanged limits: trigger `384` objects / `80 MiB`, settlement `<= 64` objects / `8 MiB`, GC grant `4` PUTs / `1 MiB`, physical pressure `1,536` objects / `160 MiB`, hard containment `2,560` objects / `256 MiB`, episode deadline `<= 12 s` (`48` polls × `250 ms`), prospective control-call reserve `48 * 8 + 512 + 128 = 1,024 <= 4,096`.
+- Unchanged limits: trigger `384` objects / `80 MiB`, settlement `<= 64` objects / `8 MiB`, GC grant `4` PUTs / `1 MiB`, physical pressure `1,536` objects / `160 MiB`, hard containment `2,560` objects / `256 MiB`, episode deadline `<= 12 s` (`48` polls × `250 ms`), prospective control-call reserve `48 * 8 + (effective_objects + 128) + 128` (`1,024` at `384` objects, `2,175` at `1,535`, `3,199` at `2,559`, all `<= 4,096`).
 - Preserves SlateDB `0.19.0`, `object_store 0.14.3`, MS-151, #897 deferral, immutable grants, and untouched `a0/` and `a1/` archives.
 
 ## Key Observed Results (`summary.json`)
@@ -51,5 +51,5 @@
 ```sh
 cargo test -p rock-cli --bin rockstream --locked --offline --features test-publication-gate ms153a_preventive -- --test-threads=1
 /usr/bin/time -l env MS153A_PREVENTIVE_TRACE_DIR="$PWD/evidence/ms153a/preventive" cargo test -p rock-cli --bin rockstream --locked --offline --features test-publication-gate ms153a_preventive_32_ordinary -- --ignored --nocapture --test-threads=1
-shasum -a 256 -c evidence/ms153a/preventive/SHA256SUMS
+(cd evidence/ms153a/preventive && shasum -a 256 -c SHA256SUMS)
 ```

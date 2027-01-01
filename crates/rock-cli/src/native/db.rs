@@ -40,6 +40,7 @@ pub(super) enum BatchKind {
 pub(super) enum PreventiveMaintenanceMode {
     #[default]
     Disabled,
+    #[cfg_attr(not(test), allow(dead_code))]
     Enabled,
 }
 
@@ -346,7 +347,11 @@ pub(super) struct Maintenance {
 impl Maintenance {
     // A failed job can return to Scheduled indefinitely, writing new
     // .compactions versions even without input and with successful GC.
-    fn observe(&mut self, manifest: slatedb::VersionedManifest, revision: u64) -> Outcome<()> {
+    pub(super) fn observe(
+        &mut self,
+        manifest: slatedb::VersionedManifest,
+        revision: u64,
+    ) -> Outcome<()> {
         if let Some((old, start)) = &self.progress
             && old.compacted() == manifest.compacted()
             && old.last_compacted_l0_sst_view_id() == manifest.last_compacted_l0_sst_view_id()
@@ -1192,33 +1197,36 @@ async fn wait_for_expiring_checkpoints(path: &str, store: Arc<dyn ObjectStore>) 
 // INV-07/09. No application writes during collection. A checkpoint
 // and its merge can each beat a prune. Require no job and too few L0
 // inputs to propose another before spending the four control PUTs.
-async fn online_gc_ready(path: &str, store: Arc<dyn ObjectStore>) -> Outcome<bool> {
+async fn online_gc_status(path: &str, store: Arc<dyn ObjectStore>) -> Outcome<(bool, u64)> {
     let admin = Admin::builder(path, store).build();
     let head = admin
         .read_manifest(None)
         .await?
         .ok_or("missing GC manifest")?;
-    if head.l0().len() >= ONLINE_L0
-        || admin
-            .read_compactions(None)
-            .await?
-            .ok_or("missing GC jobs")?
-            .recent_compactions()
-            .any(|job| job.active())
-    {
-        return Ok(false);
+    let jobs = admin
+        .read_compactions(None)
+        .await?
+        .ok_or("missing GC jobs")?;
+    let compactions_id = jobs.id();
+    if head.l0().len() >= ONLINE_L0 || jobs.recent_compactions().any(|job| job.active()) {
+        return Ok((false, compactions_id));
     }
     // Five GC tasks each check expiry. Charge at most one prune for
     // already expired checkpoints and one later prune, plus both boundaries.
     let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
-    Ok(head.checkpoints().len() <= 2
+    let ready = head.checkpoints().len() <= 2
         || head
             .checkpoints()
             .iter()
             .filter_map(|c| c.expire_time.as_ref())
             .filter(|t| t.timestamp_millis() >= now)
             .count()
-            <= 1)
+            <= 1;
+    Ok((ready, compactions_id))
+}
+
+async fn online_gc_ready(path: &str, store: Arc<dyn ObjectStore>) -> Outcome<bool> {
+    online_gc_status(path, store).await.map(|(ready, _)| ready)
 }
 
 async fn wait_for_online_gc(path: &str, store: Arc<dyn ObjectStore>) -> Outcome<()> {
@@ -1781,6 +1789,19 @@ impl Authority {
     // ordinary ms147-v1/ CDC only. Reuses stock compaction, checkpoint expiry,
     // online_gc_ready, collect_once, and existing Budget/inventory accounting.
     // Fails closed if unfunded, denied, stalled, over deadline, or unsettled.
+    #[cfg(test)]
+    pub(super) fn check_preventive_funding_for_test(
+        &self,
+        before: Cost,
+        inventory: Cost,
+        max_polls: usize,
+    ) -> Outcome<super::recovery_budget::PreventiveHeadroom> {
+        self.budget
+            .as_ref()
+            .ok_or("missing budget")?
+            .check_preventive_funding(before, inventory, max_polls)
+    }
+
     pub(super) async fn try_preventive_maintenance(
         &self,
         mode: PreventiveMaintenanceMode,
@@ -1852,16 +1873,20 @@ impl Authority {
 
         let started = tokio::time::Instant::now();
         let mut polls = 0usize;
+        let mut latest_compactions = compactions_before;
         loop {
             self.check()?;
             if polls >= max_polls || started.elapsed() >= deadline {
                 return Err("preventive maintenance deadline".into());
             }
             polls = polls.checked_add(1).ok_or("preventive poll overflow")?;
-            if online_gc_ready(&self.path, self.store.clone()).await? {
+            let (ready, fresh_compactions) =
+                online_gc_status(&self.path, self.store.clone()).await?;
+            latest_compactions = latest_compactions.max(fresh_compactions);
+            monitor.observe(self.db.manifest(), latest_compactions)?;
+            if ready {
                 break;
             }
-            monitor.observe(self.db.manifest(), compactions_before)?;
             let remaining = deadline.saturating_sub(started.elapsed());
             if remaining.is_zero() || polls >= max_polls {
                 return Err("preventive maintenance deadline".into());

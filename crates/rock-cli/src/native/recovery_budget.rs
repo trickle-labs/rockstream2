@@ -85,14 +85,25 @@ pub(super) const SETTLEMENT_LIMIT: Cost = Cost {
 };
 pub(super) const PREVENTIVE_EPISODE_MAX_POLLS: usize = 48;
 pub(super) const PREVENTIVE_POLL_CALLS: usize = 8;
-pub(super) const PREVENTIVE_GC_CALLS: usize = 512;
+pub(super) const PREVENTIVE_GC_OVERHEAD_CALLS: usize = 128;
 pub(super) const PREVENTIVE_INVENTORY_CALLS: usize = 128;
 
-pub(super) const fn preventive_required_calls(max_polls: usize) -> Option<usize> {
+// Prospective control-call bound for one bounded preventive maintenance episode:
+// - `max_polls * PREVENTIVE_POLL_CALLS`: manifest/compactions reads and retries per poll
+// - `effective_objects + PREVENTIVE_GC_OVERHEAD_CALLS`: worst-case 1 DELETE per live object
+//   plus GC directory LIST paging, metadata reads, and up to 4 PUTs (prunes/boundaries)
+// - `PREVENTIVE_INVENTORY_CALLS`: final inventory LIST paging and verification overhead
+pub(super) const fn preventive_required_calls(
+    max_polls: usize,
+    effective_objects: usize,
+) -> Option<usize> {
     let Some(poll_calls) = max_polls.checked_mul(PREVENTIVE_POLL_CALLS) else {
         return None;
     };
-    let Some(with_gc) = poll_calls.checked_add(PREVENTIVE_GC_CALLS) else {
+    let Some(gc_calls) = effective_objects.checked_add(PREVENTIVE_GC_OVERHEAD_CALLS) else {
+        return None;
+    };
+    let Some(with_gc) = poll_calls.checked_add(gc_calls) else {
         return None;
     };
     with_gc.checked_add(PREVENTIVE_INVENTORY_CALLS)
@@ -246,8 +257,15 @@ const _: () = {
     assert!(PREVENTIVE_TRIGGER.objects < MS147.pressure.objects);
     assert!(PREVENTIVE_TRIGGER.bytes < MS147.pressure.bytes);
     assert!(MS147.gc.objects == 4 && MS147.gc.bytes == MIB);
+    assert!(match preventive_required_calls(
+        PREVENTIVE_EPISODE_MAX_POLLS,
+        MS147.pressure.objects - 1
+    ) {
+        Some(calls) => calls <= MS147.calls,
+        None => false,
+    });
     assert!(
-        match preventive_required_calls(PREVENTIVE_EPISODE_MAX_POLLS) {
+        match preventive_required_calls(PREVENTIVE_EPISODE_MAX_POLLS, MS147_STOP.objects - 1) {
             Some(calls) => calls <= MS147.calls,
             None => false,
         }
@@ -2598,7 +2616,7 @@ impl Budget {
         if !effective.below(self.limits.pressure) || !effective.below(self.limits.stop) {
             return Err("storage pressure".into());
         }
-        let required_calls = preventive_required_calls(max_polls)
+        let required_calls = preventive_required_calls(max_polls, effective.objects)
             .ok_or("preventive maintenance unfunded: call count overflow")?;
         if ledger.control.calls < required_calls {
             return Err("preventive maintenance unfunded: control calls".into());
