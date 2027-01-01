@@ -40,7 +40,10 @@ pub(super) enum BatchKind {
 pub(super) enum PreventiveMaintenanceMode {
     #[default]
     Disabled,
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(
+        not(all(test, debug_assertions, feature = "test-publication-gate")),
+        allow(dead_code)
+    )]
     Enabled,
 }
 
@@ -1789,7 +1792,7 @@ impl Authority {
     // ordinary ms147-v1/ CDC only. Reuses stock compaction, checkpoint expiry,
     // online_gc_ready, collect_once, and existing Budget/inventory accounting.
     // Fails closed if unfunded, denied, stalled, over deadline, or unsettled.
-    #[cfg(test)]
+    #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
     pub(super) fn check_preventive_funding_for_test(
         &self,
         before: Cost,
