@@ -4,7 +4,7 @@
 
 ## Scope and Disposition
 
-**Disposition: PARTIAL — core implementation, A.0 prerequisite reconciliation, proofs, funding, and focused component suites verified; full forced-interleaving histories (C2a/b, C3b live, C4a/b crash forks, C5a live, R1–R14 live, L1–L5 live, deletion/overlap, correction+32) remain open before #903 closure or A.2 observation review.**
+**Disposition: PARTIAL — core implementation, A.0 prerequisite reconciliation, proofs, funding, C5b/C2a real-store controls, unmasked R8/R10/R11/R12 verifier controls, and L1–L3 accounting cuts verified; remaining live forced-interleaving histories (C2b, C3b live preflight, C4a/b crash forks, C5a live, R1–R7/R9/R13/R14 live, L4–L5 live, deletion/overlap, correction+32) remain open before #903 closure or A.2 observation review.**
 
 - Untouched #926 archive (`evidence/ms153a/a0/`): preserved byte-identical (`153/153` `SHA256SUMS` OK).
 - A.0 checker repairs (`crates/rock-cli/src/native/online/tests/ms153a0/`): V2 view-to-physical mapping verification added; silent SST/WAL error-skipping replaced with `Incomplete` failures; H1 checkpoint identity/reference/expiry/replacement audited (`h1_checkpoint_audit.json`); single shared H2a/H2b recapture executed into `a0_recapture/h2/` with 73 `PutAttempt`, 12 `VersionHandle`, and 12 `VersionDurable` witnesses.

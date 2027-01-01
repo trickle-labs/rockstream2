@@ -1562,7 +1562,7 @@ impl RawRestoreCapture {
 /// Specialized metered C4b verification after owner activation and idle wait,
 /// before startup GC, pending recovery, expiry, admission, or READY (MS-153A.1 v8 §2).
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn verify_reconciled_activation(
+pub(in crate::native) async fn verify_reconciled_activation(
     store: &dyn ObjectStore,
     path: &str,
     manifest: &VersionedManifest,

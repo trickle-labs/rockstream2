@@ -7,6 +7,9 @@
 //! - `ms153a1_funding`: exact/one-short route funding, physical limits, freeze ceiling, MS-148 math.
 //! - `ms153a1_histories`: H1 audit on #926 archive, one H2a/H2b recapture, C4b R8–R12 (`--ignored`).
 //! - `ms153a1_replay`: offline independent replay of #926 archive + H2 recapture (`--ignored`).
+#[path = "ms153a1_c4b.rs"]
+mod c4b;
+
 use super::*;
 use crate::native::counters::{Counters, Ms147Route};
 use crate::native::db::{C4bRequirement, inherited};
@@ -385,22 +388,21 @@ async fn ms153a1_histories() -> Outcome<()> {
     let h2_dir = dir.join("a0_recapture").join("h2");
     let (h2a, h2b) = super::ms153a0::histories::run_h2(&h2_dir).await?;
 
-    // 3. C4b R8-R12 pure/component checks on real SlateDB objects
-    let _req = C4bRequirement {
-        job_id: inherited::parse_ulid_key("01MB8YSNZYCS2DD8HP9SDKPJDH")?,
-        preopen_manifest_id: 1,
-        writer_epoch: 1,
-        verified_storage_seq: 1,
-        verified_wal_highwater: 1,
-        preopen_versions_left: 8_153,
-    };
-    let _ = CompactionStatus::Compacted;
+    // 3. C5b real-store classifier, C4b R8-R12 verifier controls, L1-L3 accounting, C2a checkpoint
+    let c5b_real = c4b::test_classify_inherited_real_store().await?;
+    let r8_r12 = c4b::test_c4b_verifier_r8_r12_controls().await?;
+    let l1_l3 = c4b::test_l1_l2_l3_accounting_cuts()?;
+    let c2a = c4b::test_c2a_detached_checkpoint().await?;
 
     let summary = json!({
         "schema_version": 1,
         "h1_checkpoint_audit": h1_audit,
         "h2a_recapture": h2a,
         "h2b_recapture": h2b,
+        "c5b_real_store": c5b_real,
+        "r8_r12_controls": r8_r12,
+        "l1_l3_accounting": l1_l3,
+        "c2a_detached_checkpoint": c2a,
     });
     std::fs::write(
         dir.join("summary.json"),

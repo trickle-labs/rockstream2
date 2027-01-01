@@ -81,7 +81,7 @@ impl CompactedIds {
 
 /// Pure pre-mutation disposition for nonfresh MS-147 inherited compactions (MS-153A.1 v8 §2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum InheritedDisposition {
+pub(in crate::native) enum InheritedDisposition {
     Idle,
     SourcesPresent,
     OutputAlreadySelected { job_id: UlidKey },
@@ -89,7 +89,7 @@ pub(super) enum InheritedDisposition {
 
 /// Exact first failed predicate returned by [`classify_inherited`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct InheritedRefusal {
+pub(in crate::native) struct InheritedRefusal {
     pub(super) predicate: &'static str,
     pub(super) detail: String,
 }
@@ -275,7 +275,7 @@ fn validate_subcompaction_context(
 
 /// Pure, bounded pre-mutation classifier for inherited MS-147 compactions (MS-153A.1 v8 §2).
 /// Never performs I/O or mutates state. Checks multiplicity before any set conversion.
-pub(super) fn classify_inherited(
+pub(in crate::native) fn classify_inherited(
     manifest: &slatedb::VersionedManifest,
     jobs: &VersionedCompactions,
     compacted_ids: &CompactedIds,

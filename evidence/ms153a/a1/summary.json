@@ -1,4 +1,16 @@
 {
+  "c2a_detached_checkpoint": {
+    "after_rev": 6,
+    "before_rev": 5,
+    "checkpoint_id": "9d0df778-6dfa-408e-8e71-4678f54cf00a",
+    "manifest_id": 6,
+    "status": "pass"
+  },
+  "c5b_real_store": {
+    "idle_manifest_id": 5,
+    "l0_count": 1,
+    "status": "pass"
+  },
   "h1_checkpoint_audit": {
     "lineage": [
       {
@@ -81,24 +93,24 @@
     "epoch": 1,
     "group_handles": [
       [
-        "01MB91CY5FV60PNJ7KGP1EXSAR"
+        "01MB91Q011X8RA1REQ8CDR221K"
       ],
       [
-        "01MB91CYMJHA6233QSP4E5WAT1"
+        "01MB91Q0H7CGKQM9DXKF1PYA48"
       ],
       [
-        "01MB91CZC8RZY49AG5V1PGCV2F"
+        "01MB91Q13XDGZHKXADKS27TYZV"
       ]
     ],
     "group_job_ids": [
-      "01MB91CY3VSS644JD769FWCF5S",
-      "01MB91CYKNK2MCPMSQTKYQ1GP6",
-      "01MB91CZ3EE3KN43ZJT19S31D2"
+      "01MB91PZW1VTRGFH9FQKDFD41H",
+      "01MB91Q0BSFFZCDXS50BQ92JQG",
+      "01MB91Q0VGMP8MY1SVXW3PXW2K"
     ],
     "group_markers": [
-      "01MB91CXW0WAACRM4N019B6ESR",
-      "01MB91CYCVE3R0V4ECKKQP8NAX",
-      "01MB91CYWC26KCKD2W46W549EV"
+      "01MB91PZM8QY62BS9FYEHVE7X9",
+      "01MB91Q04WZWG527QM1046FP4S",
+      "01MB91Q0KTJZE3Q31RN113PQAC"
     ],
     "group_values": [
       4,
@@ -106,20 +118,51 @@
       12
     ],
     "history": "h2a",
-    "j2_id": "01MB91CYKNK2MCPMSQTKYQ1GP6",
+    "j2_id": "01MB91Q0BSFFZCDXS50BQ92JQG",
     "j2_source_path": "ms147-v1/ms153a0-h2/compactions/00000000000000000012.compactions",
     "measured_end_ordinal": 317,
-    "peak_trace_bytes": 132937,
+    "peak_trace_bytes": 132927,
     "status": "pass"
   },
   "h2b_recapture": {
     "fork_ordinal": 318,
     "history": "h2b",
     "injected_jobs_rev": 19,
-    "j2_id": "01MB91CYKNK2MCPMSQTKYQ1GP6",
+    "j2_id": "01MB91Q0BSFFZCDXS50BQ92JQG",
     "j2_persisted_failed": true,
     "measured_end_ordinal": 339,
     "sealed_ordinal": 345,
+    "status": "pass"
+  },
+  "l1_l3_accounting": {
+    "l1": {
+      "e0": 39,
+      "r": 8149,
+      "r0": 8153,
+      "sum_b": 4
+    },
+    "l2": {
+      "e0": 39,
+      "r": 8149,
+      "r0": 8153,
+      "sum_b": 4
+    },
+    "l3": {
+      "e0": 43,
+      "r": 8149,
+      "r0": 8149,
+      "sum_b": 0
+    },
+    "status": "pass"
+  },
+  "r8_r12_controls": {
+    "r10": "Object at location ms147-v1/c4b-test/compacted/01MB91Q1CQN0J5RYWTH0GZXNCE.sst not found: No data in memory found. Location: ms147-v1/c4b-test/compacted/01MB91Q1CQN0J5RYWTH0GZXNCE.sst",
+    "r11": "C4b unexpected active WAL suffix",
+    "r12": "replacement work limit",
+    "r8a": "C4b writer epoch mismatch",
+    "r8b": "C4b selected sequence mismatch",
+    "r8c": "C4b replay watermark mismatch",
+    "r8d": "C4b replay watermark mismatch",
     "status": "pass"
   },
   "schema_version": 1
