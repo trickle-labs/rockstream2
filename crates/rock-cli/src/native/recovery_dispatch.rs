@@ -232,6 +232,53 @@ struct ListPage {
     next_token: Option<String>,
 }
 
+fn has_single_list_document(body: &[u8]) -> bool {
+    use quick_xml::events::Event;
+
+    let mut reader = quick_xml::Reader::from_reader(body);
+    let mut depth = 0usize;
+    let mut root_seen = false;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(element)) => {
+                if depth == 0 {
+                    if root_seen || element.name().local_name().as_ref() != "ListBucketResult" {
+                        return false;
+                    }
+                    root_seen = true;
+                }
+                let Some(next) = depth.checked_add(1) else {
+                    return false;
+                };
+                depth = next;
+            }
+            Ok(Event::Empty(element)) if depth == 0 => {
+                if root_seen || element.name().local_name().as_ref() != "ListBucketResult" {
+                    return false;
+                }
+                root_seen = true;
+            }
+            Ok(Event::Empty(_)) => {}
+            Ok(Event::End(_)) => {
+                let Some(next) = depth.checked_sub(1) else {
+                    return false;
+                };
+                depth = next;
+            }
+            Ok(Event::Text(text)) if depth == 0 => {
+                if !text.as_ref().chars().all(char::is_whitespace) {
+                    return false;
+                }
+            }
+            Ok(Event::CData(_)) if depth == 0 => return false,
+            Ok(Event::DocType(_)) if root_seen => return false,
+            Ok(Event::Eof) => return root_seen && depth == 0,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+}
+
 fn digest(value: &str) -> [u8; 32] {
     ring::digest::digest(&ring::digest::SHA256, value.as_bytes())
         .as_ref()
@@ -317,13 +364,16 @@ impl Dispatch {
     }
 
     fn validate_list(&self, body: &[u8], token: Option<&str>, scope: ListScope) -> bool {
+        if !has_single_list_document(body) {
+            return false;
+        }
         let Ok(page) = quick_xml::de::from_reader::<_, ListPage>(body) else {
             return false;
         };
-        let Some(entries) = page.contents.len().checked_add(page.common_prefixes.len()) else {
+        if !page.common_prefixes.is_empty() {
             return false;
-        };
-        let Ok(entries) = u64::try_from(entries) else {
+        }
+        let Ok(entries) = u64::try_from(page.contents.len()) else {
             return false;
         };
         if entries != page.key_count {
@@ -802,6 +852,10 @@ mod tests {
             "<ListBucketResult><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated><NextContinuationToken>stale</NextContinuationToken></ListBucketResult>",
             "<ListBucketResult><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated><IsTruncated>true</IsTruncated></ListBucketResult>",
             "<ListBucketResult><KeyCount>0</KeyCount><IsTruncated>sometimes</IsTruncated></ListBucketResult>",
+            "<ListBucketResult><KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><CommonPrefixes><Prefix>hidden/</Prefix></CommonPrefixes></ListBucketResult>",
+            "<WrongRoot><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></WrongRoot>",
+            "<ListBucketResult><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult><Another/>",
+            "<ListBucketResult><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>trailing text",
             "<ListBucketResult>",
         ];
         for page in invalid {
