@@ -90,8 +90,8 @@ pub(in crate::native) enum InheritedDisposition {
 /// Exact first failed predicate returned by [`classify_inherited`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::native) struct InheritedRefusal {
-    pub(super) predicate: &'static str,
-    pub(super) detail: String,
+    pub(in crate::native) predicate: &'static str,
+    pub(in crate::native) detail: String,
 }
 
 impl InheritedRefusal {
