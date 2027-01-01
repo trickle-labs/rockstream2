@@ -12,4 +12,4 @@ c5a_r7_r14_inherited_worker	component	pass	ms148_recovery::inherited_worker (1,0
 ms153a1_replay	replay	pass	#926 H0/H1 + preserved H2 recapture + J3/J2 swap overlay (read-only)
 rock_cli_unit_suite	unit	pass	371 passed, 0 failed, 8 ignored (see PR checks)
 ms153a1_cold_recovery	component	pass	cold object-only loss & recovery + correction (cut 3) + 32 more changes (cuts 4..=35) with exact Sales & ledger debit
-remaining_c5c_ctx_r13_hosted_ci	component	open	C5c unknown ctx_type on context-populated payload, standalone R13 terminal pruning fixture, and hosted CI completion in #903
+remaining_c5c_ctx_r4_r13_hosted_ci	component	open	C5c unknown ctx_type on context-populated payload, standalone R4 mid-verification loss and R13 terminal pruning fixtures, and hosted CI completion in #903

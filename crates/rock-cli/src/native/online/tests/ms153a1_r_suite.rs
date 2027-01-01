@@ -1,5 +1,6 @@
 //! MS-153A.1 v8 real charged continuation histories:
 //! - R2: loss after terminal jobs update before verification
+//! - R3: loss after Owner WAL durability before activate/memtable flush
 //! - R5: loss after activation before startup GC (drain + reopen)
 //! - R6: subsequent legitimate replacement of run 0 after cold recovery
 //! - L4: after known durability, before simulated feedback (cold recover once)
@@ -253,14 +254,19 @@ pub(super) async fn run_r_and_l4_l5_histories() -> Outcome<Value> {
         .scope(r3_cut_fork.clone(), async {
             // Reopen cold from R3 owner-WAL-only fork (handles suffix directly or via drain).
             let mut drain_e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
-            if let Err(_) = open(&mut drain_e, false).await {
-                let mut d_e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
-                db::drain(
-                    Supervisor::explicit(0, "test", QUERY).dispatch()?,
-                    &mut d_e,
-                    Some(5),
-                )
-                .await?;
+            match open(&mut drain_e, false).await {
+                Ok(a) => {
+                    a.close().await?;
+                }
+                Err(_) => {
+                    let mut d_e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+                    db::drain(
+                        Supervisor::explicit(0, "test", QUERY).dispatch()?,
+                        &mut d_e,
+                        Some(5),
+                    )
+                    .await?;
+                }
             }
             let mut cold_e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
             let cold_a = open(&mut cold_e, false).await?;
