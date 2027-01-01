@@ -438,6 +438,7 @@ impl HttpService for Dispatch {
             return Err(refused());
         }
         if let Some((scope, None)) = &list {
+            // shortcut: the supported owner path serializes same-scope walks; add traversal IDs if that changes.
             self.list_pages
                 .lock()
                 .map_err(|_| denied(self.charge.as_ref()))?
