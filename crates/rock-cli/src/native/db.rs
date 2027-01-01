@@ -459,8 +459,15 @@ async fn prepare(
     )?;
     let path = format!("{version}/{name}");
     let budget = (online || version == "ms110-v3").then(|| Budget::new(&path));
+    let latest_revisions = recovery_dispatch::RevisionWitnesses::default();
     let store = match &budget {
-        Some(b) => recovery_dispatch::store(port, bucket, Arc::new(b.clone()))?,
+        Some(b) => recovery_dispatch::store(
+            port,
+            bucket,
+            &path,
+            Arc::new(b.clone()),
+            latest_revisions.clone(),
+        )?,
         None => super::super::silo_store(port, bucket, 1)?,
     };
     let mut snapshot = inherited::Snapshot::for_open(format, fresh, drain);
@@ -898,7 +905,9 @@ async fn prepare(
         None
     };
     let writer = match &budget {
-        Some(b) => recovery_dispatch::store(port, bucket, Arc::new(b.clone()))?,
+        Some(b) => {
+            recovery_dispatch::store(port, bucket, &path, Arc::new(b.clone()), latest_revisions)?
+        }
         None => store.clone(),
     };
     let continuation = if activation_continuation == recovery_tail::Continuation::Normal

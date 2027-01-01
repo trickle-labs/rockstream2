@@ -955,7 +955,13 @@ mod tests {
                     for _ in 0..calls {
                         assert!(budget.charge(None));
                     }
-                    let store = recovery_dispatch::store(0, "test", Arc::new(budget.clone()))?;
+                    let store = recovery_dispatch::store(
+                        0,
+                        "test",
+                        PATH,
+                        Arc::new(budget.clone()),
+                        Arc::default(),
+                    )?;
                     let now = u64::try_from(DefaultSystemClock::new().now().timestamp_millis())?;
                     let result = snapshot()
                         .running(4, Running, Some(now))
