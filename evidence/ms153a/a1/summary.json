@@ -2,7 +2,7 @@
   "c2a_detached_checkpoint": {
     "after_rev": 6,
     "before_rev": 5,
-    "checkpoint_id": "9d0df778-6dfa-408e-8e71-4678f54cf00a",
+    "checkpoint_id": "7f834e75-335c-4068-ae26-01e0d12a02b5",
     "manifest_id": 6,
     "status": "pass"
   },
@@ -93,24 +93,24 @@
     "epoch": 1,
     "group_handles": [
       [
-        "01MB91Q011X8RA1REQ8CDR221K"
+        "01MB91SBSWF5WGH2T6AWYHRBH8"
       ],
       [
-        "01MB91Q0H7CGKQM9DXKF1PYA48"
+        "01MB91SCCTS1J9QJ6KPXXKZQJH"
       ],
       [
-        "01MB91Q13XDGZHKXADKS27TYZV"
+        "01MB91SCW599NYV9KQ3CFN4M6E"
       ]
     ],
     "group_job_ids": [
-      "01MB91PZW1VTRGFH9FQKDFD41H",
-      "01MB91Q0BSFFZCDXS50BQ92JQG",
-      "01MB91Q0VGMP8MY1SVXW3PXW2K"
+      "01MB91SBM4MH3CAQEGFSY4Z92G",
+      "01MB91SC3XF20HC0Y8CW6AJH4N",
+      "01MB91SCVM8DM2FWWACQCTSWAD"
     ],
     "group_markers": [
-      "01MB91PZM8QY62BS9FYEHVE7X9",
-      "01MB91Q04WZWG527QM1046FP4S",
-      "01MB91Q0KTJZE3Q31RN113PQAC"
+      "01MB91SBC9DCY56D49NQGSRFTS",
+      "01MB91SBWNF1K2BP6CWGDY23P9",
+      "01MB91SCMCQSAWQAMRQ8P7YT3M"
     ],
     "group_values": [
       4,
@@ -118,17 +118,17 @@
       12
     ],
     "history": "h2a",
-    "j2_id": "01MB91Q0BSFFZCDXS50BQ92JQG",
+    "j2_id": "01MB91SC3XF20HC0Y8CW6AJH4N",
     "j2_source_path": "ms147-v1/ms153a0-h2/compactions/00000000000000000012.compactions",
     "measured_end_ordinal": 317,
-    "peak_trace_bytes": 132927,
+    "peak_trace_bytes": 132939,
     "status": "pass"
   },
   "h2b_recapture": {
     "fork_ordinal": 318,
     "history": "h2b",
     "injected_jobs_rev": 19,
-    "j2_id": "01MB91Q0BSFFZCDXS50BQ92JQG",
+    "j2_id": "01MB91SC3XF20HC0Y8CW6AJH4N",
     "j2_persisted_failed": true,
     "measured_end_ordinal": 339,
     "sealed_ordinal": 345,
@@ -156,7 +156,7 @@
     "status": "pass"
   },
   "r8_r12_controls": {
-    "r10": "Object at location ms147-v1/c4b-test/compacted/01MB91Q1CQN0J5RYWTH0GZXNCE.sst not found: No data in memory found. Location: ms147-v1/c4b-test/compacted/01MB91Q1CQN0J5RYWTH0GZXNCE.sst",
+    "r10": "Object at location ms147-v1/c4b-test/compacted/01MB91SD5C04B4WCN46SKN5XWG.sst not found: No data in memory found. Location: ms147-v1/c4b-test/compacted/01MB91SD5C04B4WCN46SKN5XWG.sst",
     "r11": "C4b unexpected active WAL suffix",
     "r12": "replacement work limit",
     "r8a": "C4b writer epoch mismatch",

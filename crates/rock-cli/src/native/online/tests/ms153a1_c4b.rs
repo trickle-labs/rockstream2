@@ -106,7 +106,7 @@ pub(super) async fn test_c4b_verifier_r8_r12_controls() -> Outcome<Value> {
 
     let base_req = C4bRequirement {
         job_id: inherited::parse_ulid_key("01MB8YSNZYCS2DD8HP9SDKPJDH")?,
-        preopen_manifest_id: manifest.id(),
+        preopen_manifest_id: manifest.id().checked_sub(1).ok_or("manifest id 0")?,
         writer_epoch: actual_epoch.checked_sub(1).ok_or("epoch 0")?,
         verified_storage_seq: actual_seq.checked_sub(1).ok_or("seq 0")?,
         verified_wal_highwater: actual_replay_after.checked_sub(2).ok_or("wal < 2")?,

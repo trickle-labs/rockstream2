@@ -253,10 +253,14 @@ fn validate_subcompaction_context(
             ));
         }
         // Non-empty range ordering check.
-        if let (Bound::Included(s), Bound::Excluded(e)) | (Bound::Included(s), Bound::Included(e)) =
-            (&start, &end)
-            && (s > e || (matches!(end, Bound::Excluded(_)) && s == e))
-        {
+        let invalid_range = match (&start, &end) {
+            (Bound::Included(s), Bound::Included(e)) => s > e,
+            (Bound::Included(s), Bound::Excluded(e))
+            | (Bound::Excluded(s), Bound::Included(e))
+            | (Bound::Excluded(s), Bound::Excluded(e)) => s >= e,
+            _ => false,
+        };
+        if invalid_range {
             return Err(InheritedRefusal::new(
                 "invalid_subcompaction_context",
                 format!("inverted or empty range at subcompaction {idx}"),

@@ -1603,10 +1603,22 @@ pub(in crate::native) async fn verify_reconciled_activation(
     if manifest.next_wal_sst_id() != expected_next_wal {
         return Err("C4b next WAL SST ID mismatch".into());
     }
+    if manifest.id() <= req.preopen_manifest_id {
+        return Err("C4b post-activation manifest did not advance".into());
+    }
     // Require empty active WAL suffix by complete metered canonical WAL listing.
+    let wal_limit = inventory_limit(path).objects;
+    let mut wal_seen: usize = 0;
     let wal_prefix = object_store::path::Path::from(format!("{path}/wal/"));
     let mut wal_list = store.list(Some(&wal_prefix));
     while let Some(meta) = wal_list.try_next().await? {
+        wal_seen = wal_seen
+            .checked_add(1)
+            .filter(|&n| n <= wal_limit)
+            .ok_or("C4b WAL suffix listing bound exceeded")?;
+        if let Some(counters) = work.as_deref_mut() {
+            counters.charge_read_work(1_024)?;
+        }
         let name = meta
             .location
             .as_ref()
@@ -1616,6 +1628,9 @@ pub(in crate::native) async fn verify_reconciled_activation(
             .strip_suffix(".sst")
             .ok_or("C4b malformed WAL filename")?
             .parse::<u64>()?;
+        if id == 0 || name != format!("{id:020}.sst") {
+            return Err("C4b non-canonical WAL filename".into());
+        }
         if id > expected_replay_after {
             return Err("C4b unexpected active WAL suffix".into());
         }
