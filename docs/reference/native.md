@@ -323,6 +323,45 @@ some controls and preserve their terminal reservation. Consult the
 [full admission and recovery contract](../planning/ms140.md#admission-and-cold-recovery)
 for the complete bounds and failure actions.
 
+### MS-140 re-registration after a grant revision
+
+A grant revision ends the old subscription, even if the owner later restores
+the same SELECT rights. Discard incomplete frames. Do not delay revocation
+to settle an outstanding request. The expiry procedure above requires
+uninterrupted authorization.
+
+* **Before a revision**, if access still permits it, stop further mutations
+  for that slot and resolve any uncertain submission with the selected
+  owner. After a writer failure, first follow the
+  [handoff and recovery rules](#handoff-and-limits). Use authenticated
+  `status` for the same generation once the earlier request can no longer
+  commit later. Keep the confirmed generation and request together with
+  the installation, principal and slot. An attempted request or a pending
+  reply is insufficient.
+* **After full regrant**, the same principal can register a fresh snapshot
+  if it already knows the last committed generation and request and can
+  exclude any intervening slot mutation. Use that generation and exactly
+  the next request number, subject to the normal admission limits. Stop
+  if the counter is exhausted. Use the new binding, discard the old cursor
+  and apply the complete snapshot before acknowledging. The snapshot
+  cannot establish which transitions occurred during the gap.
+* **If the predecessor is uncertain**, stop using the slot. Do not guess
+  request numbers, restart at generation zero or use registration as a
+  probe. Keep the slot unavailable pending a separately reviewed recovery
+  mechanism. A fresh worker restores the selected request from object
+  storage, but the existing supervisor cannot retrieve it for a revoked
+  generation. Repeating a grant confirms only its revision. Neither
+  delivery statistics nor pin inspection identifies the request.
+
+For example, if renewal request 4 was lost in transit, request 3 may still be
+current. If only the reply was lost, request 4 may have committed. Registration
+then needs request 4 or 5 respectively. After revocation and regrant both
+histories reject old status and renewal attempts, even at hard expiry.
+[The recovery test](../../crates/rock-cli/src/native/state/delivery/tests.rs)
+exercises both histories. No revoked progress becomes available to a newly
+authorized recipient. See [MS-140](../planning/ms140.md#protection-and-client-state)
+and [ADR 0019](../adr/0019-security-and-tenant-isolation.md).
+
 ### MS-147 immutable subscription access
 
 For `ms147-v1/`, the [MS-148 contract](../planning/ms148.md#incarnation-bound-subscription-grants)
