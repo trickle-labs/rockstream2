@@ -83,6 +83,290 @@ fn first_row() -> BTreeMap<String, (i64, String)> {
 }
 
 #[tokio::test]
+async fn projected_count_collision_preserves_the_readable_cut() {
+    const GROUP: PublicationGroupId = COUPLED_QUARANTINE_GROUP;
+    let (sales, schemas) = plans();
+    let count = fixture_plan(
+        "SELECT COUNT(*) AS n FROM customers c JOIN orders o \
+         ON c.customer_id = o.customer_id GROUP BY o.amount",
+        &schemas,
+    );
+    let (mut durable, limits) = runtime_limits();
+    durable.max_input_segments = 5;
+    let members = coupled_quarantine_views(
+        &sales,
+        &count,
+        EngineLimits {
+            output_rows: 1,
+            ..limits.engine
+        },
+        limits.engine,
+    );
+    let count_row = |n| Row::new(count.schema(), vec![Value::BigInt(n)]).unwrap();
+    let assert_cut =
+        async |runtime: &DurableJoinCount<'_>, upper, orders, revenue: &str, weight| {
+            let sale = runtime
+                .pin_view_cut(GROUP, COUPLED_GOOD_VIEW, upper)
+                .unwrap()
+                .read()
+                .await
+                .unwrap();
+            assert_eq!(sale.rows.len(), 1);
+            assert_eq!(
+                observed(&sale),
+                BTreeMap::from([("A".into(), (orders, revenue.to_owned()))])
+            );
+            let projected = runtime
+                .pin_view_cut(GROUP, COUPLED_BAD_VIEW, upper)
+                .unwrap()
+                .read()
+                .await
+                .unwrap();
+            assert_eq!(projected.rows, [(count_row(1), weight)]);
+        };
+    let order = |id, cents| {
+        Row::new(
+            &schemas[1].image,
+            vec![
+                Value::BigInt(id),
+                Value::BigInt(10_000),
+                Value::Decimal(Decimal::new(DecimalType::new(18, 2).unwrap(), cents).unwrap()),
+            ],
+        )
+        .unwrap()
+    };
+    let change_orders = |before: &BTreeMap<i64, Row>, after: &BTreeMap<i64, Row>| {
+        pk_changes(ORDERS, &schemas[1].key, before, after)
+    };
+    let offer = |owner, sequence, changes| InputTransaction {
+        identity: InputIdentity {
+            client: CLIENT,
+            generation: GENERATION,
+            sequence: Sequence(sequence),
+        },
+        fence: fence(owner),
+        schemas: schemas.to_vec(),
+        source_transaction: None,
+        changes,
+    };
+    let order_100 = BTreeMap::from([(20_000, order(20_000, 100))]);
+    let order_200 = BTreeMap::from([(20_000, order(20_000, 200))]);
+    let customer = BTreeMap::from([(
+        10_000,
+        Row::new(
+            &schemas[0].image,
+            vec![Value::BigInt(10_000), Value::Text("A".into())],
+        )
+        .unwrap(),
+    )]);
+    let mut seed = pk_changes(CUSTOMERS, &schemas[0].key, &BTreeMap::new(), &customer);
+    seed.extend(change_orders(&BTreeMap::new(), &order_100));
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum History {
+        Fits,
+        SingleInsert,
+        EmptySecond,
+        Cold,
+        Continuous,
+    }
+    for history in [
+        History::Fits,
+        History::SingleInsert,
+        History::EmptySecond,
+        History::Cold,
+        History::Continuous,
+    ] {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let open = |owner| {
+            DurableJoinCount::open_views(
+                store.clone(),
+                Path::from("metadata/root"),
+                scope(),
+                fence(owner),
+                durable,
+                limits,
+                schemas.clone(),
+                &members,
+            )
+        };
+        let mut owner = 1;
+        let mut runtime = open(owner).await.unwrap();
+        runtime
+            .register_generation(CLIENT, GENERATION)
+            .await
+            .unwrap();
+        let mut fourth = match history {
+            History::Fits => {
+                BTreeMap::from([(20_002, order(20_002, 150)), (20_003, order(20_003, 350))])
+            }
+            _ => BTreeMap::from([(20_002, order(20_002, 200)), (20_003, order(20_003, 300))]),
+        };
+        if history == History::SingleInsert {
+            fourth.remove(&20_003);
+        }
+        let empty_second = history == History::EmptySecond;
+        let changes = [
+            seed.clone(),
+            if empty_second {
+                Vec::new()
+            } else {
+                change_orders(&order_100, &order_200)
+            },
+            change_orders(
+                &BTreeMap::new(),
+                &BTreeMap::from([(20_001, order(20_001, 100))]),
+            ),
+            change_orders(&BTreeMap::new(), &fourth),
+        ];
+        let (last_cut, last_orders, last_revenue, last_weight, failed_epoch) = match history {
+            History::Fits => (Epoch(4), 4, "8.00", 4, None),
+            History::EmptySecond => (Epoch(2), 1, "1.00", 1, Some(Epoch(2))),
+            _ => (Epoch(3), 2, "3.00", 2, Some(Epoch(3))),
+        };
+        for (sequence, changes) in (1..=4).zip(changes) {
+            let upper = Epoch(sequence);
+            let token = publish_healthy(&mut runtime, offer(owner, sequence, changes)).await;
+            let group = &runtime.views[&GROUP];
+            let projected = &group.views[&COUPLED_BAD_VIEW].engine;
+            if sequence == 2 {
+                assert!(projected.output().is_empty());
+            }
+            let parent = runtime
+                .admission
+                .group_publications(GROUP)
+                .last()
+                .unwrap()
+                .clone();
+            if sequence == 4 && matches!(history, History::Cold | History::Continuous) {
+                let status = runtime.status_for(GROUP).unwrap();
+                assert_eq!(status.quarantine, None);
+                assert_eq!(
+                    (
+                        status.accepted_upper,
+                        status.computed_upper,
+                        status.published_upper
+                    ),
+                    (Epoch(4), Epoch(4), Epoch(3))
+                );
+                assert_eq!(projected.output(), [(count_row(2), 1)]);
+                stage_group_record(group, limits.max_snapshot_bytes, durable.max_group_members)
+                    .unwrap();
+            }
+            if (sequence == 4 && history == History::SingleInsert)
+                || (sequence == 3 && empty_second)
+            {
+                assert_eq!(projected.epoch(), parent.upper);
+                assert_eq!(
+                    projected.current_results().unwrap(),
+                    [(count_row(1), last_weight)]
+                );
+                let quarantine = runtime.status_for(GROUP).unwrap().quarantine.unwrap();
+                assert_eq!(
+                    quarantine.diagnostic_digest,
+                    quarantine_digest(&EngineError::OutputLimit)
+                );
+            }
+            let result = runtime
+                .wait_for_view_publication(GROUP, COUPLED_GOOD_VIEW, token)
+                .await;
+            if upper > last_cut {
+                let Err(RuntimeError::ViewQuarantined {
+                    published_upper,
+                    quarantine,
+                }) = result
+                else {
+                    let read = runtime
+                        .pin_view_cut(GROUP, COUPLED_BAD_VIEW, upper)
+                        .unwrap()
+                        .read()
+                        .await;
+                    panic!("{history:?} selected cut {upper:?} with projected read {read:?}");
+                };
+                assert_eq!(published_upper, last_cut);
+                assert_eq!(Some(quarantine.failed_epoch), failed_epoch);
+                assert_eq!(quarantine.code, QuarantineCode::ResourceLimit);
+                assert_eq!(
+                    runtime
+                        .admission
+                        .group_publications(GROUP)
+                        .last()
+                        .unwrap()
+                        .id,
+                    parent.id
+                );
+            } else {
+                result.unwrap();
+                let selected = runtime.admission.group_publications(GROUP).last().unwrap();
+                assert_eq!(selected.upper, upper);
+                assert_eq!(selected.parent, Some(parent.id));
+                let (orders, revenue, weight) = match sequence {
+                    1 => (1, "1.00", 1),
+                    2 if empty_second => (1, "1.00", 1),
+                    2 => (1, "2.00", 1),
+                    3 => (2, "3.00", 2),
+                    _ => (last_orders, last_revenue, last_weight),
+                };
+                assert_cut(&runtime, upper, orders, revenue, weight).await;
+            }
+            if sequence == 2 && history != History::Continuous {
+                drop(runtime);
+                owner += 1;
+                runtime = open(owner).await.unwrap();
+                assert_eq!(runtime.status_for(GROUP).unwrap().published_upper, Epoch(2));
+            }
+            if sequence == 4 {
+                drop(runtime);
+                owner += 1;
+                runtime = open(owner).await.unwrap();
+                runtime.validate_write_token(token).unwrap();
+            }
+        }
+        let (orders, revenue) = match history {
+            History::EmptySecond => (4, "7.00"),
+            History::SingleInsert => (3, "5.00"),
+            _ => (4, "8.00"),
+        };
+        let sibling = runtime.pin_cut(Epoch(4)).unwrap().read().await.unwrap();
+        assert_eq!(sibling.rows.len(), 1);
+        assert_eq!(
+            observed(&sibling),
+            BTreeMap::from([("A".into(), (orders, revenue.into()))])
+        );
+        assert_eq!(
+            runtime
+                .status_for(GROUP)
+                .unwrap()
+                .quarantine
+                .map(|q| q.failed_epoch),
+            failed_epoch
+        );
+        assert_cut(&runtime, last_cut, last_orders, last_revenue, last_weight).await;
+        if history == History::Cold {
+            let next = change_orders(
+                &BTreeMap::new(),
+                &BTreeMap::from([(20_004, order(20_004, 400))]),
+            );
+            let token = publish_healthy(&mut runtime, offer(owner, 5, next)).await;
+            let sibling = runtime.pin_cut(Epoch(5)).unwrap().read().await.unwrap();
+            assert_eq!(
+                observed(&sibling),
+                BTreeMap::from([("A".into(), (5, "12.00".into()))])
+            );
+            assert!(matches!(
+                runtime
+                    .wait_for_view_publication(GROUP, COUPLED_GOOD_VIEW, token)
+                    .await,
+                Err(RuntimeError::ViewQuarantined {
+                    published_upper: Epoch(3),
+                    ..
+                })
+            ));
+        }
+    }
+}
+
+#[tokio::test]
 async fn empty_delta_keeps_rows_and_advances_the_parent_after_reopen() {
     let (plan, schemas) = plans();
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
