@@ -434,6 +434,7 @@ impl RunningServer {
         ))
     }
 
+    #[cfg(feature = "test-publication-gate")]
     fn start_with_store_binary(
         data: &LocalData,
         allow_view_drop: bool,
