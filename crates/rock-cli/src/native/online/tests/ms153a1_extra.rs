@@ -349,3 +349,108 @@ pub(super) async fn test_c5b_five_l0_manifest() -> Outcome<Value> {
         "manifest_id": manifest.id(),
     }))
 }
+
+/// Real C4a (`SourcesPresent`) & C4b (`OutputAlreadySelected`) classification directly against
+/// captured SlateDB 0.19.0 manifests and the real J2 `Compacted` jobs payload from the H2 archive.
+pub(super) async fn test_c4a_c4b_classify_from_real_h2_archive(
+    h2_dir: &std::path::Path,
+) -> Outcome<Value> {
+    let (h2m, h2_events, h2_payloads) =
+        super::ms153a0::checker::load_and_verify_archive(h2_dir, None)
+            .map_err(|e| e.to_string())?;
+    let j2_path = h2m.meta["h2a"]["j2_source_path"]
+        .as_str()
+        .ok_or("missing j2_source_path")?;
+    let j2_id = h2m.meta["h2a"]["j2_id"].as_str().ok_or("missing j2_id")?;
+
+    let store = Arc::new(InMemory::new());
+    let mut prefix: Option<String> = None;
+    let mut manifest_revs = Vec::new();
+    for ev in &h2_events {
+        if ev.branch != 0 {
+            continue;
+        }
+        if let super::ms153a0::recorder::EventKind::PutEffect {
+            path,
+            payload_hash,
+            ok: true,
+            ..
+        } = &ev.event
+            && let Some(bytes) = h2_payloads.get(payload_hash)
+        {
+            if prefix.is_none()
+                && let Some((p, _)) = path.split_once("/manifest/")
+            {
+                prefix = Some(p.to_owned());
+            }
+            if let Some((_, f)) = path.split_once("/manifest/")
+                && let Some(id_s) = f.strip_suffix(".manifest")
+                && let Ok(id) = id_s.parse::<u64>()
+            {
+                manifest_revs.push(id);
+            }
+            store
+                .put(
+                    &object_store::path::Path::from(path.as_str()),
+                    bytes.clone().into(),
+                )
+                .await?;
+        }
+    }
+    let prefix = prefix.ok_or("missing H2 prefix")?;
+    let j2_rev: u64 = j2_path
+        .split_once("/compactions/")
+        .ok_or("bad j2 path")?
+        .1
+        .strip_suffix(".compactions")
+        .ok_or("bad j2 suffix")?
+        .parse()?;
+
+    let admin = Admin::builder(prefix.clone(), store.clone()).build();
+    let j2_jobs = admin
+        .read_compactions(Some(j2_rev))
+        .await?
+        .ok_or("missing J2 jobs")?;
+
+    let mut compacted = inherited::CompactedIds::new();
+    let mut list = store.list(None);
+    while let Some(meta) = list.try_next().await? {
+        if let Some(rest) = meta
+            .location
+            .as_ref()
+            .strip_prefix(&format!("{prefix}/compacted/"))
+            && let Some(id_str) = rest.strip_suffix(".sst")
+        {
+            compacted.record_compacted(inherited::parse_ulid_key(id_str)?)?;
+        }
+    }
+
+    let mut saw_c4a = None;
+    let mut saw_c4b = None;
+    for rev in manifest_revs {
+        if let Some(m) = admin.read_manifest(Some(rev)).await? {
+            match inherited::classify_inherited(&m, &j2_jobs, &compacted) {
+                Ok(inherited::InheritedDisposition::SourcesPresent) => {
+                    saw_c4a = Some(rev);
+                }
+                Ok(inherited::InheritedDisposition::OutputAlreadySelected { job_id }) => {
+                    assert_eq!(job_id, inherited::parse_ulid_key(j2_id)?);
+                    saw_c4b = Some(rev);
+                }
+                _ => {}
+            }
+        }
+    }
+    let c4a_rev = saw_c4a.ok_or("did not observe real C4a SourcesPresent manifest for J2")?;
+    let c4b_rev =
+        saw_c4b.ok_or("did not observe real C4b OutputAlreadySelected manifest for J2")?;
+    assert!(c4b_rev > c4a_rev, "C4b manifest must follow C4a manifest");
+
+    Ok(json!({
+        "status": "pass",
+        "j2_id": j2_id,
+        "j2_rev": j2_rev,
+        "c4a_sources_present_manifest_rev": c4a_rev,
+        "c4b_output_selected_manifest_rev": c4b_rev,
+    }))
+}
