@@ -33,6 +33,27 @@ pub(super) async fn recover_and_continue_32(
     reoffer_cut2_fresh: bool,
     correction_cut: u64,
 ) -> Outcome<Value> {
+    recover_and_continue_32_with_post_verify(
+        child,
+        expected_cut,
+        expected_r0,
+        reoffer_cut2_as_dup,
+        reoffer_cut2_fresh,
+        correction_cut,
+        None,
+    )
+    .await
+}
+
+pub(super) async fn recover_and_continue_32_with_post_verify(
+    child: Arc<InMemory>,
+    expected_cut: u64,
+    expected_r0: usize,
+    reoffer_cut2_as_dup: bool,
+    reoffer_cut2_fresh: bool,
+    correction_cut: u64,
+    assert_absorbed_job_failed: Option<&str>,
+) -> Outcome<Value> {
     let admin = Admin::builder(MS147_PATH, child.clone()).build();
     let head = admin
         .read_manifest(None)
@@ -42,7 +63,7 @@ pub(super) async fn recover_and_continue_32(
         recovery_tail::verify_with_versions(child.clone(), MS147_PATH, &head, None).await?;
     assert_eq!(left, expected_r0, "cold pre-open R0 mismatch");
 
-    let (used_specialized, final_cut, final_r, total_wal_rows) = MEMORY
+    let (used_specialized, absorbed_post_status, final_cut, final_r, total_wal_rows) = MEMORY
         .scope(child.clone(), async {
             let mut cold_e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
             let cold_a = open(&mut cold_e, false).await?;
@@ -85,6 +106,26 @@ pub(super) async fn recover_and_continue_32(
                 Some(expected_r0),
                 "cold recovery/reconciliation must preserve R0"
             );
+
+            let absorbed_status = if let Some(job_id) = assert_absorbed_job_failed {
+                let jobs = Admin::builder(MS147_PATH, child.clone())
+                    .build()
+                    .read_compactions(None)
+                    .await?
+                    .ok_or("missing post-C4b jobs immediately after verify")?;
+                let st = jobs
+                    .recent_compactions()
+                    .find(|j| j.id().to_string() == job_id)
+                    .map(|j| format!("{:?}", j.status()));
+                assert_eq!(
+                    st.as_deref(),
+                    Some("Failed"),
+                    "R1 absorbed C4b job {job_id} must be terminal Failed immediately after verify, got {st:?}"
+                );
+                st
+            } else {
+                None
+            };
 
             let mut turns = subscription::Turns::default();
             let mut total_wal: usize = 0;
@@ -133,7 +174,13 @@ pub(super) async fn recover_and_continue_32(
                 "final ledger R must equal R0 minus sum of post-recovery WAL debits"
             );
             cold_a.close().await?;
-            Ok::<_, Box<dyn std::error::Error>>((specialized, end_cut, final_r, total_wal))
+            Ok::<_, Box<dyn std::error::Error>>((
+                specialized,
+                absorbed_status,
+                end_cut,
+                final_r,
+                total_wal,
+            ))
         })
         .await?;
 
@@ -141,6 +188,7 @@ pub(super) async fn recover_and_continue_32(
         "cold_cut": expected_cut,
         "r0": expected_r0,
         "used_specialized_verifier": used_specialized,
+        "absorbed_post_status": absorbed_post_status,
         "reoffer_cut2_dup": reoffer_cut2_as_dup,
         "reoffer_cut2_fresh": reoffer_cut2_fresh,
         "correction_cut": correction_cut,
@@ -724,16 +772,18 @@ pub(super) async fn run_c4a_c4b_real_forks() -> Outcome<Value> {
                 .await?;
         left
     };
-    let c4b_cont = recover_and_continue_32(c4b_child.clone(), 4, c4b_r0, false, false, 5).await?;
+    let c4b_cont = recover_and_continue_32_with_post_verify(
+        c4b_child.clone(),
+        4,
+        c4b_r0,
+        false,
+        false,
+        5,
+        Some(&c4b_job_id_str),
+    )
+    .await?;
     assert_eq!(c4b_cont["used_specialized_verifier"], json!(true));
-    let post_c4b_jobs = c4b_admin
-        .read_compactions(None)
-        .await?
-        .ok_or("missing post-C4b jobs")?;
-    let absorbed_status = post_c4b_jobs
-        .recent_compactions()
-        .find(|j| j.id().to_string() == c4b_job_id_str)
-        .map(|j| format!("{:?}", j.status()));
+    let absorbed_status = c4b_cont["absorbed_post_status"].clone();
 
     Ok(json!({
         "status": "pass",

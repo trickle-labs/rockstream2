@@ -579,7 +579,7 @@ async fn ms153a1_replay() -> Outcome<()> {
     .expect_err("J3/J2 swap overlay must fail");
     assert_eq!(swap_err.predicate, "wrong_run_handles_at_equal_cardinality");
 
-    let l2_rep_err = {
+    let (l3_outcome, l1_corrupt_err) = {
         let (_l1m, l1_ev, l1_pay) =
             super::ms153a0::checker::load_and_verify_archive(&dir.join("a1_l1"), None)
                 .map_err(|e| e.to_string())?;
@@ -665,13 +665,19 @@ async fn ms153a1_replay() -> Outcome<()> {
         let l3_res = super::ms153a0::checker::replay_events("l3", true, &l3_ev, &l3_pay, None)
             .await
             .map_err(|e| e.to_string());
-        match &l3_res {
-            Ok(rep) => assert_eq!(rep.remaining_balance, Some(8_149)),
-            Err(e) => assert!(
-                e.contains("open_attempts") || e.contains("unconfirmed"),
-                "unexpected L3 replay error: {e}"
-            ),
-        }
+        let l3_outcome = match &l3_res {
+            Ok(rep) => {
+                assert_eq!(rep.remaining_balance, Some(8_149));
+                json!({"result": "ok", "remaining_balance": rep.remaining_balance})
+            }
+            Err(e) => {
+                assert!(
+                    e.contains("open_attempts") || e.contains("unconfirmed"),
+                    "unexpected L3 replay error: {e}"
+                );
+                json!({"result": "err", "detail": e})
+            }
+        };
 
         // Single-fault semantic control on L1: corrupt VersionReserved delta 4 -> 3 (keeping exact
         // ordinals intact) so replay rejects on a semantic accounting predicate, NOT monotonic_ordinal.
@@ -693,7 +699,7 @@ async fn ms153a1_replay() -> Outcome<()> {
             bad_err.predicate, "pending_zero_at_seal",
             "semantic control must fail accounting before seal"
         );
-        Some(bad_err.to_string())
+        (l3_outcome, bad_err.to_string())
     };
 
     let report = json!({
@@ -705,7 +711,8 @@ async fn ms153a1_replay() -> Outcome<()> {
         "h2_recapture_version_durables": durable_count,
         "h2_recapture_swap_overlay": swap_err.to_string(),
         "a1_l1_l2_l3_replayed": true,
-        "a1_l1_dropped_reserve_control": l2_rep_err,
+        "a1_l3_replay_outcome": l3_outcome,
+        "a1_l1_corrupted_reserve_delta_control": l1_corrupt_err,
     });
     std::fs::write(
         dir.join("replay_report.json"),
