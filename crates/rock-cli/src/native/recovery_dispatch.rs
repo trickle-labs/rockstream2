@@ -219,13 +219,23 @@ enum RequestClass<'a> {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ListContent {
+    key: String,
+    size: u64,
+    last_modified: chrono::DateTime<chrono::Utc>,
+    #[serde(rename = "ETag")]
+    e_tag: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct ListPage {
     #[serde(rename = "IsTruncated")]
     truncated: bool,
     #[serde(rename = "KeyCount")]
     key_count: u64,
     #[serde(rename = "Contents", default)]
-    contents: Vec<serde::de::IgnoredAny>,
+    contents: Vec<ListContent>,
     #[serde(rename = "CommonPrefixes", default)]
     common_prefixes: Vec<serde::de::IgnoredAny>,
     #[serde(rename = "NextContinuationToken")]
@@ -371,6 +381,12 @@ impl Dispatch {
             return false;
         };
         if !page.common_prefixes.is_empty() {
+            return false;
+        }
+        if page.contents.iter().any(|entry| {
+            let _ = (&entry.size, &entry.last_modified, &entry.e_tag);
+            object_store::path::Path::parse(&entry.key).is_err()
+        }) {
             return false;
         }
         let Ok(entries) = u64::try_from(page.contents.len()) else {
@@ -959,7 +975,9 @@ mod tests {
             .clone()
             .activate(Cost::default(), 64, false, u64::MAX, 64, false)
             .unwrap();
-        let replies = [Xml(list_page(&[], true, None))];
+        let replies = [Xml(
+            "<ListBucketResult><KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><Contents/></ListBucketResult>".into(),
+        )];
         let calls = Arc::new(AtomicUsize::new(0));
         let work_client = Dispatch {
             inner: HttpClient::new(Script {

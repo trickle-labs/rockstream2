@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 async-trait = "=0.1.92"
 bytes = "=1.12.2"
+chrono = { version = "=0.4.45", default-features = false, features = ["serde"] }
 futures-util = "=0.3.34"
 form_urlencoded = "=1.2.3"
 http-body-util = "=0.1.5"
