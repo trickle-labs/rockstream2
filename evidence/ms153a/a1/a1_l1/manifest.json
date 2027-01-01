@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "history": "l1",
+  "event_count": 73,
+  "events_sha256": "9c2ee6835c34efe76782286bdba758e17cb7fff0f5787d2f6afcbb483a37867f",
+  "payload_count": 9,
+  "payload_sizes": {
+    "539ee9beb0d116f9123a714782970c7151608fbac0d7f62e14f025428a1d1a77": 42,
+    "6e9d8623e8a830c180bfa9a48d9702684c46bc5e2d3acfc33c2868b8a9e699ce": 130,
+    "83653d73f933a2993294ad99451a96bf1be34e42af9f4924dc390c5852a196dd": 146,
+    "9c8b489ccca3cbb0924dbdaf3826494bdbfd19e7237aeafa7e78320f55bc881d": 138,
+    "a965109a4525d08c1bdea24a2186b5bec5d72b9074d4b23733acb275763705ce": 5057,
+    "b4775a19f103f90dd7450da24475e37b40e0d6db118ed96cd2f8c1e6e95deecc": 4893,
+    "d6ce76faba984a7b2b6c51915787a892d44217e7993de1b581f39ced38536e4a": 26,
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855": 0,
+    "f7d8e40b0307240c42fddce56f9fc6be906d86a862d3d69ede06e8e1cdc80e69": 450
+  },
+  "peak_events": 73,
+  "peak_trace_bytes": 42686,
+  "branch_peaks": {
+    "0": [
+      11,
+      11374
+    ]
+  },
+  "halted": null,
+  "meta": {
+    "case": "l1",
+    "cut": "after_debit_before_submit"
+  }
+}

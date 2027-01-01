@@ -579,6 +579,129 @@ async fn ms153a1_replay() -> Outcome<()> {
     .expect_err("J3/J2 swap overlay must fail");
     assert_eq!(swap_err.predicate, "wrong_run_handles_at_equal_cardinality");
 
+    let (l3_outcome, l1_corrupt_err) = {
+        let (_l1m, l1_ev, l1_pay) =
+            super::ms153a0::checker::load_and_verify_archive(&dir.join("a1_l1"), None)
+                .map_err(|e| e.to_string())?;
+        assert!(l1_ev.iter().any(|e| matches!(
+            e.event,
+            super::ms153a0::recorder::EventKind::VersionReserved {
+                before: 8_153,
+                delta: 4,
+                after: 8_149,
+                accepted: true,
+                ..
+            }
+        )));
+        let l1_last_reserve = l1_ev
+            .iter()
+            .rposition(|e| {
+                matches!(
+                    e.event,
+                    super::ms153a0::recorder::EventKind::VersionReserved {
+                        before: 8_153,
+                        after: 8_149,
+                        ..
+                    }
+                )
+            })
+            .ok_or("missing L1 VersionReserved")?;
+        assert!(
+            !l1_ev[l1_last_reserve..].iter().any(|e| matches!(
+                e.event,
+                super::ms153a0::recorder::EventKind::VersionSubmitted { .. }
+            )),
+            "L1 must not submit after debit"
+        );
+        let l1_err = super::ms153a0::checker::replay_events("l1", true, &l1_ev, &l1_pay, None)
+            .await
+            .expect_err("L1 must seal with pending_debit=4");
+        assert_eq!(l1_err.predicate, "pending_zero_at_seal");
+        assert!(
+            l1_err.detail.contains("pending_debit=4"),
+            "unexpected L1 pending_debit detail: {}",
+            l1_err.detail
+        );
+
+        let (_l2m, l2_ev, l2_pay) =
+            super::ms153a0::checker::load_and_verify_archive(&dir.join("a1_l2"), None)
+                .map_err(|e| e.to_string())?;
+        assert!(l2_ev.iter().any(|e| matches!(
+            e.event,
+            super::ms153a0::recorder::EventKind::PutSuppressed { .. }
+        )));
+        let l2_err = super::ms153a0::checker::replay_events("l2", true, &l2_ev, &l2_pay, None)
+            .await
+            .expect_err("L2 must reject suppressed WAL dispatch");
+        assert_eq!(
+            l2_err.predicate, "no_admitted_suppression",
+            "unexpected L2 predicate: {l2_err}"
+        );
+
+        let (_l3m, l3_ev, l3_pay) =
+            super::ms153a0::checker::load_and_verify_archive(&dir.join("a1_l3"), None)
+                .map_err(|e| e.to_string())?;
+        let l3_last_reserve = l3_ev
+            .iter()
+            .rposition(|e| {
+                matches!(
+                    e.event,
+                    super::ms153a0::recorder::EventKind::VersionReserved {
+                        before: 8_153,
+                        after: 8_149,
+                        ..
+                    }
+                )
+            })
+            .ok_or("missing L3 VersionReserved")?;
+        assert!(
+            l3_ev[l3_last_reserve..].iter().any(|e| matches!(
+                &e.event,
+                super::ms153a0::recorder::EventKind::PutEffect { path, ok: true, .. }
+                    if path.contains("/wal/")
+            )),
+            "L3 must have physical WAL PutEffect ok=true"
+        );
+        let l3_res = super::ms153a0::checker::replay_events("l3", true, &l3_ev, &l3_pay, None)
+            .await
+            .map_err(|e| e.to_string());
+        let l3_outcome = match &l3_res {
+            Ok(rep) => {
+                assert_eq!(rep.remaining_balance, Some(8_149));
+                json!({"result": "ok", "remaining_balance": rep.remaining_balance})
+            }
+            Err(e) => {
+                assert!(
+                    e.contains("open_attempts") || e.contains("unconfirmed"),
+                    "unexpected L3 replay error: {e}"
+                );
+                json!({"result": "err", "detail": e})
+            }
+        };
+
+        // Single-fault semantic control on L1: corrupt VersionReserved delta 4 -> 3 (keeping exact
+        // ordinals intact) so replay rejects on a semantic accounting predicate, NOT monotonic_ordinal.
+        let mut l1_bad = l1_ev.clone();
+        if let super::ms153a0::recorder::EventKind::VersionReserved { delta, after, .. } =
+            &mut l1_bad[l1_last_reserve].event
+        {
+            *delta = 3;
+            *after = 8_150;
+        }
+        let bad_err = super::ms153a0::checker::replay_events("l1", true, &l1_bad, &l1_pay, None)
+            .await
+            .expect_err("L1 corrupted VersionReserved must fail");
+        assert_ne!(
+            bad_err.predicate, "monotonic_ordinal",
+            "semantic control must not be masked by monotonic_ordinal"
+        );
+        assert_ne!(
+            bad_err.predicate, "pending_zero_at_seal",
+            "semantic control must fail accounting before seal"
+        );
+        (l3_outcome, bad_err.to_string())
+    };
+
     let report = json!({
         "a0_h0_balance": h0_rep.remaining_balance,
         "a0_h1_balance": h1_rep.remaining_balance,
@@ -587,6 +710,9 @@ async fn ms153a1_replay() -> Outcome<()> {
         "h2_recapture_version_handles": handle_count,
         "h2_recapture_version_durables": durable_count,
         "h2_recapture_swap_overlay": swap_err.to_string(),
+        "a1_l1_l2_l3_replayed": true,
+        "a1_l3_replay_outcome": l3_outcome,
+        "a1_l1_corrupted_reserve_delta_control": l1_corrupt_err,
     });
     std::fs::write(
         dir.join("replay_report.json"),
@@ -731,6 +857,9 @@ async fn ms153a1_real_forks() -> Outcome<()> {
                 .1,
             |child| {
                 let mut cmd = child("ms153a1_real_forks");
+                if let Some(dir) = std::env::var_os("MS153A1_TRACE_DIR") {
+                    cmd.env("MS153A1_TRACE_DIR", dir);
+                }
                 let out = cmd
                     .arg("--ignored")
                     .stderr(std::process::Stdio::inherit())
@@ -749,6 +878,13 @@ async fn ms153a1_real_forks() -> Outcome<()> {
     eprintln!("MS153A1_L1_L3_FORKS: {l_res}");
     let c4_res = forks::run_c4a_c4b_real_forks().await?;
     eprintln!("MS153A1_C4A_C4B_FORKS: {c4_res}");
+    if let Some(base) = std::env::var_os("MS153A1_TRACE_DIR").map(std::path::PathBuf::from) {
+        std::fs::create_dir_all(&base)?;
+        std::fs::write(
+            base.join("forks_summary.json"),
+            serde_json::to_vec_pretty(&json!({"l1_l2_l3": l_res, "c4a_c4b_r1_r4": c4_res}))?,
+        )?;
+    }
     Ok(())
 }
 
@@ -764,6 +900,9 @@ async fn ms153a1_r_suite() -> Outcome<()> {
                 .1,
             |child| {
                 let mut cmd = child("ms153a1_r_suite");
+                if let Some(dir) = std::env::var_os("MS153A1_TRACE_DIR") {
+                    cmd.env("MS153A1_TRACE_DIR", dir);
+                }
                 let out = cmd
                     .arg("--ignored")
                     .stderr(std::process::Stdio::inherit())
@@ -779,5 +918,12 @@ async fn ms153a1_r_suite() -> Outcome<()> {
     }
     let res = r_suite::run_r_and_l4_l5_histories().await?;
     eprintln!("MS153A1_R_L4_L5: {res}");
+    if let Some(base) = std::env::var_os("MS153A1_TRACE_DIR").map(std::path::PathBuf::from) {
+        std::fs::create_dir_all(&base)?;
+        std::fs::write(
+            base.join("r_suite_summary.json"),
+            serde_json::to_vec_pretty(&res)?,
+        )?;
+    }
     Ok(())
 }

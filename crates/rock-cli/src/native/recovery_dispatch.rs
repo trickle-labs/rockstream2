@@ -102,6 +102,9 @@ pub(super) trait Witness: Debug + Send + Sync {
         accepted: bool,
         error: Option<&str>,
     );
+    fn after_version_reserved_abort(&self, _before: usize, _delta: usize, _after: usize) -> bool {
+        false
+    }
     fn record_version_submitted(&self, expected_seq: Option<u64>);
     fn record_version_handle(
         &self,

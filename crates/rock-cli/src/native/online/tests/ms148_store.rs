@@ -34,6 +34,16 @@ pub(super) trait StoreRecorder: std::fmt::Debug + Send + Sync {
         payload: &PutPayload,
         opts: &PutOptions,
     );
+    async fn after_put_gate(
+        &self,
+        _branch_id: u64,
+        _attempt_id: u64,
+        _path: &Path,
+        _payload: &PutPayload,
+        _opts: &PutOptions,
+        _ok: bool,
+    ) {
+    }
     fn record_put_sync(
         &self,
         branch_id: u64,
@@ -191,9 +201,19 @@ impl ObjectStore for Store {
                 attempt_id,
                 self.inner.as_ref(),
                 path,
-                payload,
-                opts,
+                payload.clone(),
+                opts.clone(),
             );
+            recorder
+                .after_put_gate(
+                    *branch_id,
+                    attempt_id.unwrap_or(0),
+                    path,
+                    &payload,
+                    &opts,
+                    result.is_ok(),
+                )
+                .await;
             let mut i = self.inventory.lock().unwrap();
             i.pending -= 1;
             let released = if result.is_ok() {

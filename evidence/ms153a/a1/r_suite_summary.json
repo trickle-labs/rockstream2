@@ -1,0 +1,70 @@
+{
+  "l4_pre_feedback": {
+    "continuation": {
+      "changes_after_correction": 32,
+      "cold_cut": 2,
+      "correction_cut": 3,
+      "final_cut": 35,
+      "final_r": 8015,
+      "post_recovery_wal_rows": 134,
+      "r0": 8149,
+      "reoffer_cut2_dup": true,
+      "reoffer_cut2_fresh": false,
+      "used_specialized_verifier": false
+    },
+    "feedback_sent": false
+  },
+  "l5_lost_feedback": {
+    "continuation": {
+      "changes_after_correction": 32,
+      "cold_cut": 2,
+      "correction_cut": 3,
+      "final_cut": 35,
+      "final_r": 8015,
+      "post_recovery_wal_rows": 134,
+      "r0": 8149,
+      "reoffer_cut2_dup": true,
+      "reoffer_cut2_fresh": false,
+      "used_specialized_verifier": false
+    },
+    "feedback_event": {
+      "kind": "simulated_not_live_pg",
+      "modeled_feedback_cut": 2,
+      "reply": "lost"
+    }
+  },
+  "r13_cold_continuation": {
+    "changes_after_correction": 32,
+    "cold_cut": 9,
+    "correction_cut": 10,
+    "final_cut": 42,
+    "final_r": 8003,
+    "post_recovery_wal_rows": 134,
+    "r0": 8137,
+    "reoffer_cut2_dup": false,
+    "reoffer_cut2_fresh": false,
+    "used_specialized_verifier": false
+  },
+  "r13_first_job_actually_pruned": true,
+  "r13_first_job_id": "01MB96VK6XT9GR2Y77WJHZF6VS",
+  "r2_cold_cut": 5,
+  "r2_r0": 8149,
+  "r3_owner_wal_recovery": {
+    "continuation": {
+      "changes_after_correction": 32,
+      "cold_cut": 2,
+      "correction_cut": 3,
+      "final_cut": 35,
+      "final_r": 8015,
+      "post_recovery_wal_rows": 134,
+      "r0": 8149,
+      "reoffer_cut2_dup": true,
+      "reoffer_cut2_fresh": false,
+      "used_specialized_verifier": false
+    },
+    "recovery_path": "drain_then_open"
+  },
+  "r5_before_startup_gc_recovery": "pass",
+  "r6_run_zero_replaced": true,
+  "status": "pass"
+}

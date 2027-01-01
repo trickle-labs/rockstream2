@@ -1454,6 +1454,12 @@ impl Authority {
                         res.is_ok(),
                         res.as_ref().err().map(|e| e.to_string()).as_deref(),
                     );
+                    if res.is_ok() {
+                        drop(guard);
+                        if w.after_version_reserved_abort(before, wal_rows, after) {
+                            return Err("L1 test abort after debit before submission".into());
+                        }
+                    }
                 }
                 res?;
             }

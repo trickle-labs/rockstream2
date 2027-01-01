@@ -1,6 +1,12 @@
 {
   "a0_h0_balance": 8101,
   "a0_h1_balance": 8105,
+  "a1_l1_corrupted_reserve_delta_control": "SafetyFailure at ordinal=67 branch=0 predicate=sealed_balance_matches detail=sealed balance 8149 != replay 8150",
+  "a1_l1_l2_l3_replayed": true,
+  "a1_l3_replay_outcome": {
+    "remaining_balance": 8149,
+    "result": "ok"
+  },
   "h2_recapture_events": 345,
   "h2_recapture_put_attempts": 73,
   "h2_recapture_swap_overlay": "SafetyFailure at ordinal=311 branch=0 predicate=wrong_run_handles_at_equal_cardinality detail=J3 run handles mismatch: expected [\"01MB92DH25DC4MVXEC9BVSZTDB\"], overlay substituted [\"01MB92DGGCK6CF7C2GG2VYQ2XX\"] revision=21",

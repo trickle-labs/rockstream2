@@ -17,3 +17,8 @@ cargo test -p rock-cli --bin rockstream --locked --offline --features test-publi
   - `345` events (vs 78 in #926), `73` `PutAttempt` events (vs 0), `12` `VersionHandle` events (vs 0), `12` `VersionDurable` events (vs 0).
   - 2 branches replayed cleanly.
   - Fault overlay `swap_j3_run_handles_to_j2`: `SafetyFailure at ordinal=311 branch=0 predicate=wrong_run_handles_at_equal_cardinality`.
+- **Sealed L1–L3 submission-cut archives (`a1_l1/`, `a1_l2/`, `a1_l3/`):**
+  - `a1_l1`: `VersionReserved 8153->8149`, zero `VersionSubmitted`; replay rejects at `pending_zero_at_seal` (`pending_debit=4`).
+  - `a1_l2`: `VersionReserved 8153->8149`, `PutForward`, `PutSuppressed`, zero `PutEffect`; replay rejects at `no_admitted_suppression`.
+  - `a1_l3`: `VersionReserved 8153->8149`, physical WAL `PutEffect ok=true`, zero `PutConfirm`/`VersionDurable` before gate fork.
+  - Single-fault semantic control on `a1_l1` (`VersionReserved` delta `4 -> 3`, `after 8149 -> 8150` preserving ordinals): `SafetyFailure at ordinal=67 branch=0 predicate=sealed_balance_matches detail=sealed balance 8149 != replay 8150`.

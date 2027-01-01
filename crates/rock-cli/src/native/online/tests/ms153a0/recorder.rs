@@ -327,6 +327,8 @@ struct Inner {
     payload_bytes: usize,
     branches: BTreeMap<u64, BranchState>,
     gates: Vec<Arc<OneShotGate>>,
+    after_gates: Vec<Arc<OneShotGate>>,
+    after_debit_abort: Option<usize>,
     peak_events: usize,
     peak_trace_bytes: usize,
     halted: Option<String>,
@@ -470,6 +472,8 @@ impl Recorder {
                 payload_bytes: 0,
                 branches,
                 gates: Vec::new(),
+                after_gates: Vec::new(),
+                after_debit_abort: None,
                 peak_events: 0,
                 peak_trace_bytes: 0,
                 halted: None,
@@ -510,9 +514,35 @@ impl Recorder {
         GateHandle { gate }
     }
 
+    pub(in crate::native) fn arm_after_put_gate(
+        &self,
+        name: impl Into<String>,
+        predicate: impl Fn(&str, &[u8], &PutMode) -> bool + Send + Sync + 'static,
+    ) -> GateHandle {
+        let gate = Arc::new(OneShotGate {
+            name: name.into(),
+            predicate: Arc::new(predicate),
+            state: Mutex::new(GateState {
+                armed: true,
+                ..Default::default()
+            }),
+            arrived_notify: tokio::sync::Notify::new(),
+            released_notify: tokio::sync::Notify::new(),
+        });
+        self.inner.lock().unwrap().after_gates.push(gate.clone());
+        GateHandle { gate }
+    }
+
+    pub(in crate::native) fn arm_after_debit_abort(&self, expected_delta: usize) {
+        self.inner.lock().unwrap().after_debit_abort = Some(expected_delta);
+    }
+
     pub(in crate::native) fn release_all_gates(&self) {
-        let gates = self.inner.lock().unwrap().gates.clone();
-        for g in gates {
+        let (gates, after_gates) = {
+            let inner = self.inner.lock().unwrap();
+            (inner.gates.clone(), inner.after_gates.clone())
+        };
+        for g in gates.into_iter().chain(after_gates) {
             let mut st = g.state.lock().unwrap();
             st.released = true;
             drop(st);
@@ -577,7 +607,7 @@ impl Recorder {
         );
     }
 
-    pub(super) fn record_put_suppressed(
+    pub(in crate::native) fn record_put_suppressed(
         &self,
         branch: u64,
         attempt_id: u64,
@@ -597,7 +627,7 @@ impl Recorder {
         );
     }
 
-    pub(super) fn seal(
+    pub(in crate::native) fn seal(
         &self,
         branch: u64,
         outcome: &str,
@@ -697,7 +727,7 @@ impl Recorder {
     }
 
     /// Export a versioned, checksummed archive for this history to `dir`.
-    pub(super) fn export_archive(
+    pub(in crate::native) fn export_archive(
         &self,
         dir: &FsPath,
         extra_meta: serde_json::Value,
@@ -935,6 +965,15 @@ impl Witness for Recorder {
         );
     }
 
+    fn after_version_reserved_abort(&self, _before: usize, delta: usize, _after: usize) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.after_debit_abort == Some(delta) {
+            inner.after_debit_abort = None;
+            return true;
+        }
+        false
+    }
+
     fn record_version_submitted(&self, expected_seq: Option<u64>) {
         let mut inner = self.inner.lock().unwrap();
         let _ = inner.push_event(
@@ -996,6 +1035,82 @@ impl StoreRecorder for Recorder {
     ) {
         let raw: Vec<u8> = payload.iter().flat_map(|b| b.iter().copied()).collect();
         let gates = self.inner.lock().unwrap().gates.clone();
+        for gate in gates {
+            let should_hold = {
+                let mut st = gate.state.lock().unwrap();
+                if st.armed && (gate.predicate)(path.as_ref(), &raw, &opts.mode) {
+                    st.armed = false;
+                    st.arrived = true;
+                    st.attempt_id = Some(attempt_id);
+                    st.path = Some(path.to_string());
+                    st.payload_hash = Some(sha256_hex(&raw));
+                    drop(st);
+                    gate.arrived_notify.notify_waiters();
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_hold {
+                let hash = sha256_hex(&raw);
+                {
+                    let mut inner = self.inner.lock().unwrap();
+                    let _ = inner.push_event(
+                        branch_id,
+                        EventKind::GateArrival {
+                            gate: gate.name.clone(),
+                            attempt_id,
+                            path: path.to_string(),
+                            payload_hash: hash,
+                        },
+                    );
+                }
+                let start = Instant::now();
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+                let mut timed_out = false;
+                let released = loop {
+                    let notified = gate.released_notify.notified();
+                    {
+                        let st = gate.state.lock().unwrap();
+                        if st.released {
+                            break true;
+                        }
+                    }
+                    if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                        timed_out = true;
+                        break false;
+                    }
+                };
+                let mut inner = self.inner.lock().unwrap();
+                let _ = inner.push_event(
+                    branch_id,
+                    EventKind::GateRelease {
+                        gate: gate.name.clone(),
+                        attempt_id,
+                        path: path.to_string(),
+                        released,
+                        waited_us: u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX),
+                        timed_out,
+                    },
+                );
+            }
+        }
+    }
+
+    async fn after_put_gate(
+        &self,
+        branch_id: u64,
+        attempt_id: u64,
+        path: &Path,
+        payload: &PutPayload,
+        opts: &PutOptions,
+        ok: bool,
+    ) {
+        if !ok {
+            return;
+        }
+        let raw: Vec<u8> = payload.iter().flat_map(|b| b.iter().copied()).collect();
+        let gates = self.inner.lock().unwrap().after_gates.clone();
         for gate in gates {
             let should_hold = {
                 let mut st = gate.state.lock().unwrap();
