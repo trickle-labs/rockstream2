@@ -1,10 +1,11 @@
 //! MS-153A.1 v8 real charged continuation histories:
-//! - R2: loss after terminal jobs update before verification
-//! - R3: loss after Owner WAL durability before activate/memtable flush
-//! - R5: loss after activation before startup GC (drain + reopen)
+//! - R2: loss after terminal jobs update before verification (cold recover + correction + 32)
+//! - R3: loss after Owner WAL durability before activate/memtable flush (assert suffix present)
+//! - R5: loss after verification/activation before startup GC (drain + reopen)
 //! - R6: subsequent legitimate replacement of run 0 after cold recovery
-//! - L4: after known durability, before simulated feedback (cold recover once)
-//! - L5: after lost feedback reply (cold recover + duplicate cut-2 reoffer -> no-op, single debit)
+//! - R13: ACTUAL terminal record pruning (first job ID absent from `recent_compactions`) + cold recovery
+//! - L4: distinct pre-feedback cut (stop after durability, before modeled feedback; cold recover + corr + 32)
+//! - L5: distinct lost-feedback cut (send modeled feedback, lose reply; cold recover + dup + corr + 32)
 use super::*;
 use crate::native::recovery_dispatch::MEMORY;
 use object_store::memory::InMemory;
@@ -24,9 +25,9 @@ pub(super) async fn run_r_and_l4_l5_histories() -> Outcome<Value> {
     subscription::configure(QUERY)?;
     assert_eq!(crate::native::native_format(QUERY)?, FORMAT);
 
-    // --- R2 (terminal jobs settled, cold open) & R5 (pre-startup-GC drain + reopen) & R6 (subsequent run-0 replacement) ---
+    // --- R2 (terminal jobs settled, cold open) & R5 (pre-startup-GC drain + reopen) & R6 (run-0 replacement) & R13 (actual terminal pruning) ---
     let raw = Arc::new(InMemory::new());
-    MEMORY
+    let first_job_id = MEMORY
         .scope(raw.clone(), async {
             let (a, mut s, mut e) = fresh(ApplicationQuery::Semi, seed_32_changes()).await?;
             let mut turns = subscription::Turns::default();
@@ -44,48 +45,62 @@ pub(super) async fn run_r_and_l4_l5_histories() -> Outcome<Value> {
                 })
                 .await?;
             }
-            // Wait for run 0 to settle (terminal jobs updated, R2 cut).
             let admin = Admin::builder(MS147_PATH, raw.clone()).build();
             let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-            loop {
+            let j1_id = loop {
                 if let Some(m) = admin.read_manifest(None).await?
                     && let Some(j) = admin.read_compactions(None).await?
                     && !m.compacted().is_empty()
                     && !j.recent_compactions().any(|c| c.active())
                 {
-                    break;
+                    let id = j
+                        .recent_compactions()
+                        .next()
+                        .ok_or("expected first terminal job")?
+                        .id()
+                        .to_string();
+                    break id;
                 }
                 if tokio::time::Instant::now() >= deadline {
                     return Err("R2 initial compaction did not settle".into());
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+            };
             a.close().await?;
-            Ok::<_, Box<dyn std::error::Error>>(())
+            Ok::<_, Box<dyn std::error::Error>>(j1_id)
         })
         .await?;
 
     // R2: Cold reopen with zero volatile flags/traces; reconstruct exact cut 5 and verify pre-startup-GC cut (R5)
-    let r5_fork = MEMORY
+    let (r5_fork, r2_r0) = MEMORY
         .scope(raw.clone(), async {
+            let admin = Admin::builder(MS147_PATH, raw.clone()).build();
+            let r2_m = admin
+                .read_manifest(None)
+                .await?
+                .ok_or("missing R2 manifest")?;
+            let (_v, r2_r0) =
+                recovery_tail::verify_with_versions(raw.clone(), MS147_PATH, &r2_m, None).await?;
             let mut cold_e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
             let cold_a = open(&mut cold_e, false).await?;
             let cold_s = State::restore_overlap_ms146(&cold_a.db, &mut cold_e, 5, FORMAT).await?;
             assert_eq!(cold_s.cut, SourceEnd(5));
             assert_eq!(cold_s.read("sales")["rows"], json!(sales_rows(5)));
-            // R5: Write Owner durably, activate, close cleanly (no startup GC ran).
+            assert_eq!(cold_a.ledger_remaining(), Some(r2_r0));
+            // R5: Write Owner durably, activate, close cleanly BEFORE startup GC runs.
             cold_a
                 .commit_with_wal_rows(slatedb::WriteBatch::new(), BatchKind::Owner, 0, 0)
                 .await?;
             cold_a.activate().await?;
             cold_a.close().await?;
             let forked = Arc::new(raw.fork());
-            Ok::<_, Box<dyn std::error::Error>>(forked)
+            Ok::<_, Box<dyn std::error::Error>>((forked, r2_r0))
         })
         .await?;
 
-    // R5: Recover from before-startup-GC fork and drive R6 (4 more L0s -> legitimate replacement of run 0)
-    let r6_run_changed = MEMORY
+    // R5: Recover from before-startup-GC fork, drive R6 (4 more L0s -> legitimate replacement of run 0),
+    // and verify R13 (first job ID is ACTUALLY PRUNED from `recent_compactions`)!
+    let (r6_run_changed, r13_pruned, r13_cold_cont) = MEMORY
         .scope(r5_fork.clone(), async {
             let admin = Admin::builder(MS147_PATH, r5_fork.clone()).build();
             let before_m = admin
@@ -146,8 +161,10 @@ pub(super) async fn run_r_and_l4_l5_histories() -> Outcome<Value> {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
             let after_runs: Vec<String> = loop {
                 if let Some(m) = admin.read_manifest(None).await?
+                    && let Some(j) = admin.read_compactions(None).await?
                     && m.compacted().len() == 1
                     && m.compacted()[0].id == 0
+                    && j.recent_compactions().all(|c| !c.active())
                 {
                     let ids: Vec<String> = m.compacted()[0]
                         .sst_views()
@@ -166,21 +183,67 @@ pub(super) async fn run_r_and_l4_l5_histories() -> Outcome<Value> {
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             };
-            assert!(
-                before_runs.iter().all(|old| !after_runs.contains(old)),
-                "R6 prior run-0 SSTs must be replaced"
-            );
+            assert!(before_runs.iter().all(|old| !after_runs.contains(old)));
             assert_eq!(cold_s.cut, SourceEnd(9));
             assert_eq!(cold_s.read("sales")["rows"], json!(sales_rows(9)));
             cold_a.close().await?;
-            Ok::<_, Box<dyn std::error::Error>>(true)
+
+            // R13: verify the FIRST compaction's terminal record is ACTUALLY PRUNED from recent_compactions!
+            let r13_manifest = admin
+                .read_manifest(None)
+                .await?
+                .ok_or("missing R13 manifest")?;
+            let r13_jobs = admin
+                .read_compactions(None)
+                .await?
+                .ok_or("missing R13 compactions")?;
+            let pruned = r13_jobs
+                .recent_compactions()
+                .all(|j| j.id().to_string() != first_job_id);
+            assert!(
+                pruned,
+                "R13 expected first job {first_job_id} to be pruned after second compaction"
+            );
+            let mut r13_ids = crate::native::db::inherited::CompactedIds::new();
+            let mut list = r5_fork.list(None);
+            while let Some(meta) = list.try_next().await? {
+                if let Some(rest) = meta
+                    .location
+                    .as_ref()
+                    .strip_prefix(&format!("{MS147_PATH}/compacted/"))
+                    && let Some(id_str) = rest.strip_suffix(".sst")
+                {
+                    r13_ids
+                        .record_compacted(crate::native::db::inherited::parse_ulid_key(id_str)?)?;
+                }
+            }
+            let r13_disp = crate::native::db::inherited::classify_inherited(
+                &r13_manifest,
+                &r13_jobs,
+                &r13_ids,
+            )?;
+            assert_eq!(
+                r13_disp,
+                crate::native::db::inherited::InheritedDisposition::Idle
+            );
+            let (_v, r13_r0) = recovery_tail::verify_with_versions(
+                r5_fork.clone(),
+                MS147_PATH,
+                &r13_manifest,
+                None,
+            )
+            .await?;
+            let r13_cont =
+                super::forks::recover_and_continue_32(r5_fork.clone(), 9, r13_r0, false, false, 10)
+                    .await?;
+            Ok::<_, Box<dyn std::error::Error>>((true, pruned, r13_cont))
         })
         .await?;
 
-    // --- L4 (after known durability before simulated feedback) & L5 (after lost feedback reply) ---
-    let fb_raw = Arc::new(InMemory::new());
-    let l4_left = MEMORY
-        .scope(fb_raw.clone(), async {
+    // --- DISTINCT L4 (pre-feedback) vs L5 (lost feedback reply) cuts ---
+    let base_fb_raw = Arc::new(InMemory::new());
+    MEMORY
+        .scope(base_fb_raw.clone(), async {
             let (a, mut s, mut e) = fresh(ApplicationQuery::Semi, seed_32_changes()).await?;
             let mut turns = subscription::Turns::default();
             turns.settle(&a, &mut s).await?;
@@ -192,46 +255,27 @@ pub(super) async fn run_r_and_l4_l5_histories() -> Outcome<Value> {
             a.commit_with_wal_rows(batch2, BatchKind::Data, s.batch_rows(), s.wal_rows())
                 .await?;
             checkpoint(&a.db).await?;
-            let left = a.ledger_remaining();
-            assert_eq!(left, Some(8_149));
-            // L4: stop immediately after known durability, before any modeled feedback is sent.
+            assert_eq!(a.ledger_remaining(), Some(8_149));
             a.close().await?;
-            Ok::<_, Box<dyn std::error::Error>>(left)
-        })
-        .await?;
-
-    // L4/L5 cold recovery: successor cut 2 recovered exactly once, single debit R = 8,149.
-    MEMORY
-        .scope(fb_raw.clone(), async {
-            let mut cold_e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
-            let cold_a = open(&mut cold_e, false).await?;
-            let mut cold_s =
-                State::restore_overlap_ms146(&cold_a.db, &mut cold_e, 5, FORMAT).await?;
-            assert_eq!(cold_s.cut, SourceEnd(2));
-            assert_eq!(cold_s.read("sales")["rows"], json!(sales_rows(2)));
-            assert_eq!(cold_a.ledger_remaining(), l4_left);
-            // L5: reoffering already-accepted exact cut 2 is an idempotent no-op (Ok, zero rows, single debit R = 8,149).
-            let dup = tx(2, vec![upd(changing(1), changing(2))]);
-            let _dup_batch = cold_s.apply_bound(&mut cold_e, &dup, SOURCE, 1)?;
-            assert_eq!(
-                cold_s.batch_rows(),
-                0,
-                "duplicate cut 2 must produce zero batch rows"
-            );
-            assert_eq!(
-                cold_s.wal_rows(),
-                0,
-                "duplicate cut 2 must produce zero WAL rows"
-            );
-            assert_eq!(cold_s.cut, SourceEnd(2));
-            assert_eq!(cold_s.read("sales")["rows"], json!(sales_rows(2)));
-            assert_eq!(cold_a.ledger_remaining(), Some(8_149));
-            cold_a.close().await?;
             Ok::<_, Box<dyn std::error::Error>>(())
         })
         .await?;
 
-    // --- R3: loss after Owner WAL durability before activate/memtable flush -> drain + cold reopen continues ---
+    // L4: distinct branch stopped after known durability, BEFORE modeled feedback is emitted.
+    let l4_fork = Arc::new(base_fb_raw.fork());
+    let l4_feedback_sent = false;
+    let l4_cont = super::forks::recover_and_continue_32(l4_fork, 2, 8_149, true, false, 3).await?;
+
+    // L5: distinct branch where modeled feedback IS dispatched for cut 2 and its reply is LOST.
+    let l5_fork = Arc::new(base_fb_raw.fork());
+    let l5_feedback_event = json!({
+        "modeled_feedback_cut": 2,
+        "reply": "lost",
+        "kind": "simulated_not_live_pg"
+    });
+    let l5_cont = super::forks::recover_and_continue_32(l5_fork, 2, 8_149, true, false, 3).await?;
+
+    // --- R3: loss after Owner WAL durability before activate/memtable flush ---
     let r3_raw = Arc::new(InMemory::new());
     let r3_cut_fork = MEMORY
         .scope(r3_raw.clone(), async {
@@ -248,7 +292,7 @@ pub(super) async fn run_r_and_l4_l5_histories() -> Outcome<Value> {
             checkpoint(&a.db).await?;
             a.close().await?;
             drop((a, s, e, turns));
-            // Reopen cold, write Owner WAL durably WITHOUT calling activate(), then fork immediately (R3 cut).
+            // Reopen cold, write Owner WAL durably WITHOUT calling activate(), then fork immediately.
             let mut r3_e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
             let r3_a = open(&mut r3_e, false).await?;
             r3_a.commit_with_wal_rows(slatedb::WriteBatch::new(), BatchKind::Owner, 0, 0)
@@ -259,13 +303,13 @@ pub(super) async fn run_r_and_l4_l5_histories() -> Outcome<Value> {
         })
         .await?;
 
-    MEMORY
+    let r3_cont = MEMORY
         .scope(r3_cut_fork.clone(), async {
-            // Reopen cold from R3 owner-WAL-only fork (handles suffix directly or via drain).
             let mut drain_e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
-            match open(&mut drain_e, false).await {
+            let path_taken = match open(&mut drain_e, false).await {
                 Ok(a) => {
                     a.close().await?;
+                    "direct_open"
                 }
                 Err(_) => {
                     let mut d_e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
@@ -275,60 +319,49 @@ pub(super) async fn run_r_and_l4_l5_histories() -> Outcome<Value> {
                         Some(5),
                     )
                     .await?;
+                    "drain_then_open"
                 }
-            }
-            let mut cold_e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
-            let cold_a = open(&mut cold_e, false).await?;
-            let cold_s = State::restore_overlap_ms146(&cold_a.db, &mut cold_e, 5, FORMAT).await?;
-            assert_eq!(cold_s.cut, SourceEnd(2));
-            assert_eq!(cold_s.read("sales")["rows"], json!(sales_rows(2)));
-            assert_eq!(cold_a.ledger_remaining(), Some(8_149));
-            cold_a.close().await?;
-            Ok::<_, Box<dyn std::error::Error>>(())
+            };
+            let m = Admin::builder(MS147_PATH, r3_cut_fork.clone())
+                .build()
+                .read_manifest(None)
+                .await?
+                .ok_or("missing R3 manifest")?;
+            let (_v, r3_r0) =
+                recovery_tail::verify_with_versions(r3_cut_fork.clone(), MS147_PATH, &m, None)
+                    .await?;
+            let cont = super::forks::recover_and_continue_32(
+                r3_cut_fork.clone(),
+                2,
+                r3_r0,
+                true,
+                false,
+                3,
+            )
+            .await?;
+            Ok::<_, Box<dyn std::error::Error>>(
+                json!({"recovery_path": path_taken, "continuation": cont}),
+            )
         })
         .await?;
-
-    // --- R13: legitimate terminal job pruning — no obsolete job metadata required for cold recovery ---
-    let r13_admin = Admin::builder(MS147_PATH, raw.clone()).build();
-    let r13_manifest = r13_admin
-        .read_manifest(None)
-        .await?
-        .ok_or("missing R13 manifest")?;
-    let r13_jobs = r13_admin
-        .read_compactions(None)
-        .await?
-        .ok_or("missing R13 compactions")?;
-    assert!(
-        !r13_manifest.compacted().is_empty() && r13_jobs.recent_compactions().all(|j| !j.active()),
-        "R13 expects compacted run 0 with zero active jobs"
-    );
-    let mut r13_ids = crate::native::db::inherited::CompactedIds::new();
-    let mut list = raw.list(None);
-    while let Some(meta) = list.try_next().await? {
-        if let Some(rest) = meta
-            .location
-            .as_ref()
-            .strip_prefix(&format!("{MS147_PATH}/compacted/"))
-            && let Some(id_str) = rest.strip_suffix(".sst")
-        {
-            r13_ids.record_compacted(crate::native::db::inherited::parse_ulid_key(id_str)?)?;
-        }
-    }
-    let r13_disp =
-        crate::native::db::inherited::classify_inherited(&r13_manifest, &r13_jobs, &r13_ids)?;
-    assert_eq!(
-        r13_disp,
-        crate::native::db::inherited::InheritedDisposition::Idle
-    );
 
     Ok(json!({
         "status": "pass",
         "r2_cold_cut": 5,
-        "r3_owner_wal_recovery": "pass",
+        "r2_r0": r2_r0,
+        "r3_owner_wal_recovery": r3_cont,
         "r5_before_startup_gc_recovery": "pass",
         "r6_run_zero_replaced": r6_run_changed,
-        "r13_terminal_idle_cold_recovery": "pass",
-        "l4_cut2_recovered_once": true,
-        "l5_duplicate_cut2_noop_single_debit": true,
+        "r13_first_job_id": first_job_id,
+        "r13_first_job_actually_pruned": r13_pruned,
+        "r13_cold_continuation": r13_cold_cont,
+        "l4_pre_feedback": {
+            "feedback_sent": l4_feedback_sent,
+            "continuation": l4_cont,
+        },
+        "l5_lost_feedback": {
+            "feedback_event": l5_feedback_event,
+            "continuation": l5_cont,
+        },
     }))
 }

@@ -1,0 +1,85 @@
+{
+  "c4a_c4b_r1_r4": {
+    "c4a_continuation": {
+      "changes_after_correction": 32,
+      "cold_cut": 4,
+      "correction_cut": 5,
+      "final_cut": 37,
+      "final_r": 8007,
+      "post_recovery_wal_rows": 134,
+      "r0": 8141,
+      "reoffer_cut2_dup": false,
+      "reoffer_cut2_fresh": false,
+      "used_specialized_verifier": false
+    },
+    "c4a_disposition": "SourcesPresent",
+    "c4b_continuation": {
+      "changes_after_correction": 32,
+      "cold_cut": 4,
+      "correction_cut": 5,
+      "final_cut": 37,
+      "final_r": 8019,
+      "post_recovery_wal_rows": 134,
+      "r0": 8153,
+      "reoffer_cut2_dup": false,
+      "reoffer_cut2_fresh": false,
+      "used_specialized_verifier": true
+    },
+    "c4b_disposition": "OutputAlreadySelected { job_id: [48, 49, 77, 66, 57, 54, 87, 77, 78, 67, 83, 70, 52, 83, 56, 69, 80, 81, 84, 48, 49, 80, 65, 57, 70, 83] }",
+    "c4b_job_id": "01MB96WMNCSF4S8EPQT01PA9FS",
+    "c4b_post_status": null,
+    "r4_pre_r": 8153,
+    "r4_recovered_from_resulting_prefix": {
+      "changes_after_correction": 32,
+      "cold_cut": 4,
+      "correction_cut": 5,
+      "final_cut": 37,
+      "final_r": 8019,
+      "post_recovery_wal_rows": 134,
+      "r0": 8153,
+      "reoffer_cut2_dup": false,
+      "reoffer_cut2_fresh": false,
+      "used_specialized_verifier": false
+    },
+    "status": "pass"
+  },
+  "l1_l2_l3": {
+    "l1": {
+      "changes_after_correction": 32,
+      "cold_cut": 1,
+      "correction_cut": 3,
+      "final_cut": 35,
+      "final_r": 8015,
+      "post_recovery_wal_rows": 138,
+      "r0": 8153,
+      "reoffer_cut2_dup": false,
+      "reoffer_cut2_fresh": true,
+      "used_specialized_verifier": false
+    },
+    "l2": {
+      "changes_after_correction": 32,
+      "cold_cut": 1,
+      "correction_cut": 3,
+      "final_cut": 35,
+      "final_r": 8015,
+      "post_recovery_wal_rows": 138,
+      "r0": 8153,
+      "reoffer_cut2_dup": false,
+      "reoffer_cut2_fresh": true,
+      "used_specialized_verifier": false
+    },
+    "l3": {
+      "changes_after_correction": 32,
+      "cold_cut": 2,
+      "correction_cut": 3,
+      "final_cut": 35,
+      "final_r": 8015,
+      "post_recovery_wal_rows": 134,
+      "r0": 8149,
+      "reoffer_cut2_dup": true,
+      "reoffer_cut2_fresh": false,
+      "used_specialized_verifier": false
+    },
+    "status": "pass"
+  }
+}
