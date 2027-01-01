@@ -653,8 +653,10 @@ async fn history(store: Arc<InMemory>, pending: bool, overlap: bool) -> Outcome<
     );
     // The initial and final stock invocations retain the inventory.
     // The intervening drain verifies without a heartbeat wait.
+    // Every MS-147 nonfresh open prospectively charges inherited::CLASSIFY_WORK.
     let capture = 2560 * 1024;
-    assert_eq!(verified - second, fixed + selected + capture);
+    let classify = crate::native::db::inherited::CLASSIFY_WORK;
+    assert_eq!(verified - second, fixed + selected + capture + classify);
     eprintln!(
         "selected={} drained_restore={} writable_restore={}",
         selected,

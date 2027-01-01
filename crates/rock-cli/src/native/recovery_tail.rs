@@ -1554,6 +1554,15 @@ impl RawRestoreCapture {
         &self.rows
     }
 
+    pub(super) fn work_cost(&self) -> Outcome<usize> {
+        self.rows.iter().try_fold(0usize, |acc, (k, v)| {
+            acc.checked_add(k.len())
+                .and_then(|n| n.checked_add(v.len()))
+                .and_then(|n| n.checked_add(64))
+                .ok_or_else(|| "raw capture work overflow".into())
+        })
+    }
+
     pub(super) fn to_images(&self) -> Outcome<Images> {
         Ok(self.rows.clone())
     }
@@ -1636,6 +1645,9 @@ pub(in crate::native) async fn verify_reconciled_activation(
         }
     }
     // Metered selected verification against the captured raw non-owner image.
+    if let Some(counters) = work.as_deref_mut() {
+        counters.charge_read_work(expected_image.work_cost()?)?;
+    }
     let expected = expected_image.to_images()?;
     let mut remaining = VERIFY_BYTES;
     let Selected {

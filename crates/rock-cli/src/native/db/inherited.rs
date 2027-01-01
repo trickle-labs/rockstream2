@@ -18,6 +18,7 @@ use std::{
 const MAX_OBJECTS: usize = MS147_STOP.objects;
 const MAX_CONTEXT_JSON_BYTES: usize = 64 << 10;
 pub(super) const CAPTURE_WORK: usize = MAX_OBJECTS * 1024;
+pub(in crate::native) const CLASSIFY_WORK: usize = MAX_OBJECTS * 1024 + MAX_CONTEXT_JSON_BYTES;
 const RECHECK_WORK: usize = (64 << 20) - CAPTURE_WORK;
 const IDENTITY_BYTES: usize = 4 << 20;
 
@@ -181,9 +182,12 @@ fn decode_bound(v: &serde_json::Value) -> Result<Bound<Vec<u8>>, InheritedRefusa
 }
 
 /// Validate subcompaction range coverage without gaps or overlaps using a bounded
-/// `serde::Serialize` projection (no debug parsing, no unbounded JSON, no private APIs).
+/// `serde::Serialize` projection (no debug parsing, no unbounded JSON, no private APIs)
+/// AND validate every resumable subcompaction output SST handle through stock public
+/// accessors (`ctx.subcompactions()` and `sub.output_ssts()`) against `compacted_ids`.
 fn validate_subcompaction_context(
     job: &slatedb::compactor::Compaction,
+    compacted_ids: &CompactedIds,
 ) -> Result<(), InheritedRefusal> {
     let Some(ctx) = job.ctx() else {
         return Ok(());
@@ -195,6 +199,54 @@ fn validate_subcompaction_context(
             format!("context projection failed: {e}"),
         )
     })?;
+    let public_subs = ctx.subcompactions();
+    if public_subs.len() > MAX_OBJECTS {
+        return Err(InheritedRefusal::new(
+            "invalid_subcompaction_context",
+            format!("subcompaction count {} exceeds bound {MAX_OBJECTS}", public_subs.len()),
+        ));
+    }
+    let mut seen_sub_outputs: Vec<UlidKey> = Vec::with_capacity(public_subs.len());
+    for (sub_idx, sub) in public_subs.iter().enumerate() {
+        for handle in sub.output_ssts() {
+            if seen_sub_outputs.len() >= MAX_OBJECTS {
+                return Err(InheritedRefusal::new(
+                    "invalid_subcompaction_context",
+                    format!("resumable output SST count exceeds bound {MAX_OBJECTS}"),
+                ));
+            }
+            let phys = parse_ulid_key(&handle.id.value().to_string()).map_err(|_| {
+                InheritedRefusal::new(
+                    "invalid_subcompaction_context",
+                    format!(
+                        "non-canonical resumable output SST ID {} in subcompaction {sub_idx}",
+                        handle.id.value()
+                    ),
+                )
+            })?;
+            match seen_sub_outputs.binary_search(&phys) {
+                Ok(_) => {
+                    return Err(InheritedRefusal::new(
+                        "invalid_subcompaction_context",
+                        format!(
+                            "duplicate resumable output SST {} in subcompaction {sub_idx}",
+                            handle.id.value()
+                        ),
+                    ));
+                }
+                Err(i) => seen_sub_outputs.insert(i, phys),
+            }
+            if !compacted_ids.contains(phys) {
+                return Err(InheritedRefusal::new(
+                    "missing_input_or_output_object",
+                    format!(
+                        "missing resumable output SST {} in subcompaction {sub_idx}",
+                        handle.id.value()
+                    ),
+                ));
+            }
+        }
+    }
     let val: serde_json::Value = serde_json::from_slice(&writer.buf).map_err(|e| {
         InheritedRefusal::new(
             "invalid_subcompaction_context",
@@ -210,6 +262,16 @@ fn validate_subcompaction_context(
                 "missing subcompactions array",
             )
         })?;
+    if subs.len() != public_subs.len() {
+        return Err(InheritedRefusal::new(
+            "invalid_subcompaction_context",
+            format!(
+                "projected subcompaction count {} != public count {}",
+                subs.len(),
+                public_subs.len()
+            ),
+        ));
+    }
     if subs.is_empty() {
         return Ok(());
     }
@@ -415,8 +477,8 @@ pub(in crate::native) fn classify_inherited(
         ));
     }
 
-    // Bounded serde::Serialize check on subcompaction context when present.
-    validate_subcompaction_context(job)?;
+    // Bounded serde::Serialize check on subcompaction context + stock public output validation.
+    validate_subcompaction_context(job, compacted_ids)?;
 
     // Check presence of J in current manifest L0 list.
     let present_count = l0_sources
