@@ -241,6 +241,69 @@ enum Update {
     AckPressure { prior_token: String },
 }
 
+fn source_images(n: usize, cut: u64) -> impl Iterator<Item = Row> {
+    let n = i64::try_from(n).unwrap();
+    [Row::C(1, "North".into()), Row::C(2, "South".into())]
+        .into_iter()
+        .chain((9..9 + n - 5).map(|id| Row::C(id, format!("R{id:031}"))))
+        .chain(orders(cut).map(|(id, c, x)| Row::O(id, c, x)))
+}
+
+fn check_ms148_lineage(s: &State, n: usize, cut: u64, expected_seq: Option<u64>) -> Value {
+    let receipt = if cut == 1 {
+        json!([1, 0, []])
+    } else {
+        json!([cut, cut, [upd(changing(cut - 1), changing(cut))]])
+    };
+    let lineage = s.lineage();
+    let seq = expected_seq.unwrap_or_else(|| lineage["sequence"].as_u64().unwrap());
+    assert!(seq >= 1, "lineage sequence must be >= 1, got {seq}");
+    assert_eq!(
+        lineage,
+        json!({
+            "source":SOURCE,"mapping":1,"sequence":seq,"cut":cut,"floor":cut,
+            "receipt":receipt,"images":source_images(n, cut).collect::<Vec<_>>(),
+            "gap":null,"gaps":[],"orders_source":SOURCE,"r3_source":SOURCE,
+        })
+    );
+    lineage
+}
+
+fn check_ms148_state(s: &State, n: usize, cut: u64, generation: u64) -> Value {
+    let mut observed = json!({});
+    assert_eq!(s.cut, SourceEnd(cut));
+    assert_eq!(s.source_rows(), n);
+    let sales = sales_rows(cut);
+    let counts: Vec<_> = sales.iter().map(|(r, n, _)| (r, n)).collect();
+    let sums: Vec<_> = sales.iter().map(|(r, _, x)| (r, x)).collect();
+    let paired = orders(cut).map(|(id, _, x)| (id, x, x));
+    for (query, rows) in [
+        ("sales", json!(sales)),
+        ("orders", json!(paired)),
+        ("r2", json!(counts)),
+        ("r3", json!(sums)),
+        ("r4", json!(counts)),
+        ("r5", json!(sums)),
+    ] {
+        let result = s.read(query);
+        assert_eq!(result["source"], SOURCE, "{query}");
+        assert_eq!(result["status"], "active");
+        assert_eq!(result["cut"], cut);
+        assert_eq!(result["rows"], rows, "{query}");
+        observed[query] = result;
+    }
+    let view = s.read("view");
+    if generation == 0 {
+        assert_eq!(view, json!({"error":"absent"}));
+    } else {
+        assert_eq!(view["generation"], generation);
+        assert_eq!(view["cut"], cut);
+        assert_eq!(view["rows"], json!([[["North"], 1], [["South"], 1]]));
+    }
+    observed["view"] = view;
+    observed
+}
+
 impl Run {
     fn log(&mut self, event: &str, data: Value) {
         self.events += 1;
@@ -261,65 +324,15 @@ impl Run {
     }
 
     fn images(&self) -> impl Iterator<Item = Row> {
-        let n = i64::try_from(self.n).unwrap();
-        [Row::C(1, "North".into()), Row::C(2, "South".into())]
-            .into_iter()
-            .chain((9..9 + n - 5).map(|id| Row::C(id, format!("R{id:031}"))))
-            .chain(orders(self.cut).map(|(id, c, x)| Row::O(id, c, x)))
+        source_images(self.n, self.cut)
     }
 
     fn lineage(&self, s: &State) -> Value {
-        let cut = self.cut;
-        let receipt = if cut == 1 {
-            json!([1, 0, []])
-        } else {
-            json!([cut, cut, [upd(changing(cut - 1), changing(cut))]])
-        };
-        let lineage = s.lineage();
-        assert_eq!(
-            lineage,
-            json!({
-                "source":SOURCE,"mapping":1,"sequence":cut,"cut":cut,"floor":cut,
-                "receipt":receipt,"images":self.images().collect::<Vec<_>>(),
-                "gap":null,"gaps":[],"orders_source":SOURCE,"r3_source":SOURCE,
-            })
-        );
-        lineage
+        check_ms148_lineage(s, self.n, self.cut, Some(self.cut))
     }
 
     fn check(&self, s: &State) -> Value {
-        let mut observed = json!({});
-        assert_eq!(s.cut, SourceEnd(self.cut));
-        assert_eq!(s.source_rows(), self.n);
-        let sales = sales_rows(self.cut);
-        let counts: Vec<_> = sales.iter().map(|(r, n, _)| (r, n)).collect();
-        let sums: Vec<_> = sales.iter().map(|(r, _, x)| (r, x)).collect();
-        let paired = orders(self.cut).map(|(id, _, x)| (id, x, x));
-        for (query, rows) in [
-            ("sales", json!(sales)),
-            ("orders", json!(paired)),
-            ("r2", json!(counts)),
-            ("r3", json!(sums)),
-            ("r4", json!(counts)),
-            ("r5", json!(sums)),
-        ] {
-            let result = s.read(query);
-            assert_eq!(result["source"], SOURCE, "{query}");
-            assert_eq!(result["status"], "active");
-            assert_eq!(result["cut"], self.cut);
-            assert_eq!(result["rows"], rows, "{query}");
-            observed[query] = result;
-        }
-        let view = s.read("view");
-        if self.generation == 0 {
-            assert_eq!(view, json!({"error":"absent"}));
-        } else {
-            assert_eq!(view["generation"], self.generation);
-            assert_eq!(view["cut"], self.cut);
-            assert_eq!(view["rows"], json!([[["North"], 1], [["South"], 1]]));
-        }
-        observed["view"] = view;
-        observed
+        check_ms148_state(s, self.n, self.cut, self.generation)
     }
 
     // Count physical keys at the committed sequence, independently of State::wal_rows.

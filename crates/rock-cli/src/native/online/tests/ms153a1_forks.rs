@@ -75,12 +75,10 @@ fn expected_receipt(cut: u64) -> Value {
     }
 }
 
-/// Independently construct the exact canonical source image set at `cut` for the 32-row fixture.
+/// Independently construct the exact canonical source image set at `cut` for the 32-row fixture,
+/// reusing the MS-148 `n - 5` image generator (`ms148_windows::source_images`).
 fn expected_source_images(cut: u64) -> Vec<Value> {
-    let mut rows: Vec<Value> = [Row::C(1, "North".into()), Row::C(2, "South".into())]
-        .into_iter()
-        .chain((9..9 + 32i64 - 5).map(|id| Row::C(id, format!("R{id:031}"))))
-        .chain(orders(cut).map(|(id, c, x)| Row::O(id, c, x)))
+    let mut rows: Vec<Value> = super::super::source_images(32, cut)
         .map(|r| serde_json::to_value(r).expect("Row serializes"))
         .collect();
     rows.sort_by_key(|v| v.to_string());
@@ -289,6 +287,65 @@ fn verify_oracle_at_cut(
         label,
     )
     .unwrap_or_else(|e| panic!("{e}"));
+}
+
+async fn verify_post_close_durable(
+    child: &InMemory,
+    end_cut: u64,
+    closed_e0_r: usize,
+) -> Outcome<()> {
+    // Reopen a read-only fork of the closed store to verify the exact final selected durable
+    // images, authenticated head, receipt, source cut, all six result bags, owner continuation,
+    // and version accounting against the independent §5 oracle without mutating `child`.
+    let post_fork = Arc::new(child.fork());
+    MEMORY
+        .scope(post_fork.clone(), async {
+            let mut post_e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+            let (post_a, mut post_e) = match Box::pin(open(&mut post_e, false)).await {
+                Ok(a) => (a, post_e),
+                Err(err) if err.to_string().contains("exclusive native drain") => {
+                    let mut d_e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+                    Box::pin(db::drain(
+                        Supervisor::explicit(0, "test", QUERY).dispatch()?,
+                        &mut d_e,
+                        Some(5),
+                    ))
+                    .await?;
+                    let mut o_e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+                    (Box::pin(open(&mut o_e, false)).await?, o_e)
+                }
+                Err(err) => return Err(err),
+            };
+            let post_s = Box::pin(State::restore_overlap_ms146(
+                &post_a.db,
+                &mut post_e,
+                5,
+                FORMAT,
+            ))
+            .await?;
+            assert_eq!(
+                post_s.source_rows(),
+                32,
+                "post_close_durable: source row population mismatch"
+            );
+            verify_oracle_at_cut(
+                &post_s,
+                end_cut,
+                &expected_source_images(end_cut),
+                Some(closed_e0_r),
+                post_a.ledger_remaining(),
+                None,
+                None,
+                "post_close_durable",
+            );
+            assert!(
+                post_s.pending_tail_len().is_none(),
+                "post_close_durable: unexpected pending Build tail"
+            );
+            Box::pin(post_a.close()).await?;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        })
+        .await
 }
 
 /// Shared cold object-only recovery + pre-input oracle + optional duplicate reoffer
@@ -566,6 +623,10 @@ async fn recover_and_continue_32_inner(
                 "final closed-state E0 remaining ({closed_e0_r}) fell below live ledger R ({fr})"
             );
         }
+        // Reopen a read-only fork of the closed store to verify the exact final selected durable
+        // images, authenticated head, receipt, source cut, all six result bags, owner continuation,
+        // and version accounting against the independent §5 oracle without mutating `child`.
+        Box::pin(verify_post_close_durable(&child, end_cut, closed_e0_r)).await?;
         if let Some((rec, br, _, _)) = &recording {
             rec.seal(*br, "pass", final_r)
                 .ok_or("failed sealing child branch")?;
@@ -2066,4 +2127,85 @@ fn ms153a1_oracle_negative_controls() {
     )
     .unwrap_err();
     assert!(err.contains("base bag r4 rows mismatch"), "got: {err}");
+
+    // 10. Wrong floor.
+    let mut bad_lin = base_lin.clone();
+    bad_lin["floor"] = json!(cut - 1);
+    let err = check_oracle_at_cut(
+        &bad_lin,
+        &base_bags,
+        cut,
+        None,
+        cut,
+        &images,
+        SOURCE,
+        1,
+        Some(8_028),
+        Some(8_028),
+        Some(5),
+        Some(5),
+        "neg_floor",
+    )
+    .unwrap_err();
+    assert!(err.contains("floor mismatch"), "got: {err}");
+
+    // 11. Unexpected gap / gaps.
+    let mut bad_lin = base_lin.clone();
+    bad_lin["gap"] = json!("unexpected-gap");
+    let err = check_oracle_at_cut(
+        &bad_lin,
+        &base_bags,
+        cut,
+        None,
+        cut,
+        &images,
+        SOURCE,
+        1,
+        Some(8_028),
+        Some(8_028),
+        Some(5),
+        Some(5),
+        "neg_gap",
+    )
+    .unwrap_err();
+    assert!(err.contains("unexpected gap"), "got: {err}");
+
+    let mut bad_lin = base_lin.clone();
+    bad_lin["gaps"] = json!([{"from": 1, "to": 2}]);
+    let err = check_oracle_at_cut(
+        &bad_lin,
+        &base_bags,
+        cut,
+        None,
+        cut,
+        &images,
+        SOURCE,
+        1,
+        Some(8_028),
+        Some(8_028),
+        Some(5),
+        Some(5),
+        "neg_gaps",
+    )
+    .unwrap_err();
+    assert!(err.contains("unexpected gaps"), "got: {err}");
+
+    // 12. Wrong state_cut.
+    let err = check_oracle_at_cut(
+        &base_lin,
+        &base_bags,
+        cut - 1,
+        None,
+        cut,
+        &images,
+        SOURCE,
+        1,
+        Some(8_028),
+        Some(8_028),
+        Some(5),
+        Some(5),
+        "neg_state_cut",
+    )
+    .unwrap_err();
+    assert!(err.contains("cut mismatch"), "got: {err}");
 }

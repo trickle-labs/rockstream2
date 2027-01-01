@@ -376,6 +376,7 @@ pub(super) async fn run_r_and_l4_l5_histories() -> Outcome<Value> {
     }))
 }
 
+const R14_ROWS: usize = 1_024;
 const R14_TOTAL_WORK_BUDGET: usize = MS147_RECOVERY_WORK;
 const R14_UNAVAILABLE_RESERVE: usize = 210_773_846;
 const R14_SPENDABLE_WORK_BUDGET: usize = R14_TOTAL_WORK_BUDGET - R14_UNAVAILABLE_RESERVE;
@@ -870,23 +871,36 @@ async fn r14_exposure(store: &InMemory) -> Outcome<(usize, u64)> {
     Ok((objects, bytes))
 }
 
-/// R14: 1,024-row recovery with protected delivery pin, subsequent merge, 5.2s delayed GET
-/// (< 20s deadline), reconciling simultaneous memory, physical dispatch, logical work,
-/// simulated Tokio time vs measured wall elapsed time, deadlines, protection, and continuation
-/// in ONE trace.
+pub(super) async fn run_r14_isolated() -> Outcome<Value> {
+    subscription::configure(QUERY)?;
+    assert_eq!(crate::native::native_format(QUERY)?, FORMAT);
+    run_r14_largest_recovery_and_delayed_get().await
+}
+
+/// R14: 1,024-row recovery with protected delivery pin, subsequent merge and manifest transition,
+/// 5.2s delayed GET (< 20s deadline), reconciling simultaneous memory, physical dispatch, logical
+/// work, simulated Tokio time vs measured wall elapsed time, deadlines, protection, and
+/// continuation in ONE trace.
 async fn run_r14_largest_recovery_and_delayed_get() -> Outcome<Value> {
     use db::compaction_test::CountPuts;
     let store = Arc::new(InMemory::new());
     let probe = Arc::new(CountPuts::track(store.clone()));
     let (child, pin, prior_epoch) = MEMORY
         .scope(probe.clone(), async {
-            let rows: Vec<Change> = [Row::C(1, "North".into()), Row::C(2, "South".into())]
-                .into_iter()
-                .chain((9..9 + 992i64).map(|id| Row::C(id, format!("R{id:031}"))))
-                .chain(orders(1).map(|(id, c, x)| Row::O(id, c, x)))
-                .map(ins)
-                .collect();
+            let rows: Vec<Change> = super::super::source_images(R14_ROWS, 1).map(ins).collect();
+            assert_eq!(
+                rows.len(),
+                R14_ROWS,
+                "R14 seed must contain exactly {R14_ROWS} source rows (n - 5 padding)"
+            );
             let (a, mut s, mut engine) = fresh(ApplicationQuery::Semi, rows).await?;
+            assert_eq!(
+                s.source_rows(),
+                R14_ROWS,
+                "R14 initialized state population must equal {R14_ROWS}"
+            );
+            super::super::check_ms148_lineage(&s, R14_ROWS, 1, None);
+            super::super::check_ms148_state(&s, R14_ROWS, 1, 0);
             let mut turns = subscription::Turns::default();
             for cut in 2..=8u64 {
                 if cut == 8 {
@@ -936,6 +950,20 @@ async fn run_r14_largest_recovery_and_delayed_get() -> Outcome<Value> {
     let witness2 = Arc::new(R14Witness::default());
     let summary = MEMORY
         .scope(meter2.clone(), WITNESS.scope(witness2.clone(), async {
+            let admin = Admin::builder(MS147_PATH, child.clone()).build();
+            let pre_open_manifest = admin
+                .read_manifest(None)
+                .await?
+                .ok_or("R14 missing pre-open manifest")?;
+            let pre_open_manifest_id = pre_open_manifest.id();
+            let pre_open_l0_len = pre_open_manifest.l0().len();
+            let pre_open_compacted_runs = pre_open_manifest.compacted().len();
+            let pre_open_compacted_sst_ids: Vec<String> = pre_open_manifest
+                .compacted()
+                .iter()
+                .flat_map(|r| r.sst_views().iter().map(|v| v.sst.id.value().to_string()))
+                .collect();
+
             let mut engine = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
             let (pre_open_objects, pre_open_bytes) = r14_exposure(&child).await?;
             let rss_before_open = sample_rss_bytes();
@@ -945,8 +973,13 @@ async fn run_r14_largest_recovery_and_delayed_get() -> Outcome<Value> {
             let sim_opened_ms = sim_start.elapsed().as_millis();
             let wall_opened_ms = wall_start.elapsed().as_millis();
             let mut s = State::restore_overlap_ms146(&a.db, &mut engine, 5, FORMAT).await?;
-            assert_eq!(s.cut, SourceEnd(8));
-            assert_eq!(s.read("sales")["rows"], json!(sales_rows(8)));
+            let restored_rows = s.source_rows();
+            assert_eq!(
+                restored_rows, R14_ROWS,
+                "R14 restored population must equal {R14_ROWS}"
+            );
+            super::super::check_ms148_lineage(&s, R14_ROWS, 8, None);
+            super::super::check_ms148_state(&s, R14_ROWS, 8, 0);
             let work_before_activate = engine.counters.work_spent();
             let pre_activate_r = a.ledger_remaining();
             let rss_before_activate = sample_rss_bytes();
@@ -971,23 +1004,144 @@ async fn run_r14_largest_recovery_and_delayed_get() -> Outcome<Value> {
             );
             assert_eq!(a.epoch, prior_epoch + 1);
             assert_eq!(subscription::request(&a, &mut s, "protected 1").await?, pin);
-            // Apply one subsequent update and verify protected pin + exact Sales state.
+
+            let before_merge_manifest = admin
+                .read_manifest(None)
+                .await?
+                .ok_or("R14 missing before-merge manifest")?;
+            let before_merge_manifest_id = before_merge_manifest.id();
+            let before_merge_l0_len = before_merge_manifest.l0().len();
+            let before_merge_compacted_runs = before_merge_manifest.compacted().len();
+            let before_merge_compacted_sst_ids: Vec<String> = before_merge_manifest
+                .compacted()
+                .iter()
+                .flat_map(|r| r.sst_views().iter().map(|v| v.sst.id.value().to_string()))
+                .collect();
+
+            // Apply subsequent update(s) starting at cut 9, flush, and observe a completed
+            // subsequent merge & manifest transition while preserving all resource limits.
             let mut turns = subscription::Turns::default();
-            turns.settle(&a, &mut s).await?;
-            assert!(turns.before_input(&a, &mut s).await?);
-            assert!(a.admit_ms147_ordinary_data()?);
-            bounded("R14 source admission", subscription::barrier(&a)).await?;
-            let input9 = tx(9, vec![upd(changing(8), changing(9))]);
-            let batch9 = s.apply_bound(&mut engine, &input9, SOURCE, 1)?;
-            let wal9 = s.wal_rows();
-            assert_eq!(wal9, 4, "R14 cut 9 independent expected folded WAL debit is 4");
-            a.commit_with_wal_rows(batch9, BatchKind::Data, s.batch_rows(), wal9)
-                .await?;
-            assert_eq!(s.cut, SourceEnd(9));
-            assert_eq!(s.read("sales")["rows"], json!(sales_rows(9)));
+            let mut total_post_wal = 0usize;
+            let mut final_cut = 8u64;
+            let mut after_merge = None;
+            let mut cut_debits: Vec<Value> = Vec::new();
+            for cut in 9..=12u64 {
+                turns.settle(&a, &mut s).await?;
+                assert!(turns.before_input(&a, &mut s).await?);
+                assert!(a.admit_ms147_ordinary_data()?);
+                bounded("R14 source admission", subscription::barrier(&a)).await?;
+                let input = tx(cut, vec![upd(changing(cut - 1), changing(cut))]);
+                let batch = s.apply_bound(&mut engine, &input, SOURCE, 1)?;
+                let wal = s.wal_rows();
+                let (_, prev_c, _) = orders(cut - 1)[0];
+                let (_, next_c, _) = orders(cut)[0];
+                let expected_wal = if prev_c == next_c { 4 } else { 5 };
+                assert_eq!(
+                    wal, expected_wal,
+                    "R14 cut {cut} independent expected folded WAL debit is {expected_wal}"
+                );
+                a.commit_with_wal_rows(batch, BatchKind::Data, s.batch_rows(), wal)
+                    .await?;
+                a.flush().await?;
+                total_post_wal += wal;
+                final_cut = cut;
+                assert_eq!(
+                    s.source_rows(),
+                    R14_ROWS,
+                    "R14 cut-{cut} population must equal {R14_ROWS}"
+                );
+                super::super::check_ms148_lineage(&s, R14_ROWS, cut, None);
+                super::super::check_ms148_state(&s, R14_ROWS, cut, 0);
+                cut_debits.push(json!({"cut": cut, "wal_rows": wal, "expected_wal_rows": expected_wal}));
+
+                // Check whether a subsequent merge & manifest transition has completed.
+                let poll_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                while tokio::time::Instant::now() < poll_deadline {
+                    if let Some(m) = admin.read_manifest(None).await?
+                        && let Some(j) = admin.read_compactions(None).await?
+                        && m.id() > before_merge_manifest_id
+                        && !j.recent_compactions().any(|c| c.active())
+                    {
+                        let sst_ids: Vec<String> = m
+                            .compacted()
+                            .iter()
+                            .flat_map(|r| {
+                                r.sst_views().iter().map(|v| v.sst.id.value().to_string())
+                            })
+                            .collect();
+                        if !sst_ids.is_empty() && sst_ids != before_merge_compacted_sst_ids {
+                            after_merge = Some((
+                                m.id(),
+                                m.l0().len(),
+                                m.compacted().len(),
+                                sst_ids,
+                            ));
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                if after_merge.is_some() {
+                    break;
+                }
+            }
+            // If paused Tokio time finished the loop right as L0 reached threshold, give the
+            // compactor one bounded real wall-time window to publish its manifest transition.
+            if after_merge.is_none() {
+                let resume_deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while std::time::Instant::now() < resume_deadline {
+                    if let Some(m) = admin.read_manifest(None).await?
+                        && let Some(j) = admin.read_compactions(None).await?
+                        && m.id() > before_merge_manifest_id
+                        && !j.recent_compactions().any(|c| c.active())
+                    {
+                        let sst_ids: Vec<String> = m
+                            .compacted()
+                            .iter()
+                            .flat_map(|r| {
+                                r.sst_views().iter().map(|v| v.sst.id.value().to_string())
+                            })
+                            .collect();
+                        if !sst_ids.is_empty() && sst_ids != before_merge_compacted_sst_ids {
+                            after_merge = Some((
+                                m.id(),
+                                m.l0().len(),
+                                m.compacted().len(),
+                                sst_ids,
+                            ));
+                            break;
+                        }
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }
+            let (
+                after_merge_manifest_id,
+                after_merge_l0_len,
+                after_merge_compacted_runs,
+                after_merge_compacted_sst_ids,
+            ) = after_merge.ok_or_else(|| {
+                format!(
+                    "R14 subsequent merge did not complete (before_id={before_merge_manifest_id}, before_l0={before_merge_l0_len}, before_ssts={before_merge_compacted_sst_ids:?}, final_cut={final_cut})"
+                )
+            })?;
+            let manifest_transitioned = after_merge_manifest_id > before_merge_manifest_id;
+            let compacted_sst_changed =
+                after_merge_compacted_sst_ids != before_merge_compacted_sst_ids;
+            assert!(manifest_transitioned, "R14 manifest must transition on subsequent merge");
+            assert!(compacted_sst_changed, "R14 compacted SST set must change on subsequent merge");
+
+            let final_rows = s.source_rows();
+            assert_eq!(
+                final_rows, R14_ROWS,
+                "R14 final population must equal {R14_ROWS}"
+            );
+            super::super::check_ms148_lineage(&s, R14_ROWS, final_cut, None);
+            super::super::check_ms148_state(&s, R14_ROWS, final_cut, 0);
             assert_eq!(subscription::request(&a, &mut s, "protected 1").await?, pin);
             let final_r = a.ledger_remaining();
-            assert_eq!(final_r, pre_activate_r.map(|r| r - wal9));
+            assert_eq!(final_r, pre_activate_r.map(|r| r - total_post_wal));
+            let wal9 = total_post_wal;
             let total_work = engine.counters.work_spent();
             let (post_cut9_objects, post_cut9_bytes) = r14_exposure(&child).await?;
             let rss_after_cut9 = sample_rss_bytes();
@@ -1023,7 +1177,12 @@ async fn run_r14_largest_recovery_and_delayed_get() -> Outcome<Value> {
                 .checked_sub(total_work)
                 .ok_or("R14 logical work exceeded total budget 2,000,000,000")?;
             Ok::<_, Box<dyn std::error::Error>>(json!({
-                "rows": 1024,
+                "rows": final_rows,
+                "expected_rows": R14_ROWS,
+                "restored_rows": restored_rows,
+                "customer_padding_count": R14_ROWS - 5,
+                "image_generator": "ms148_windows::source_images (n - 5)",
+                "oracle": "ms148_windows::check_ms148_lineage + check_ms148_state",
                 "prior_epoch": prior_epoch,
                 "new_epoch": prior_epoch + 1,
                 "tokio_time_paused": true,
@@ -1038,6 +1197,23 @@ async fn run_r14_largest_recovery_and_delayed_get() -> Outcome<Value> {
                     "activation_deadline_ms": 20_000,
                     "delayed_get_fired": delayed_get_fired,
                 },
+                "subsequent_merge": {
+                    "pre_open_manifest_id": pre_open_manifest_id,
+                    "pre_open_l0_len": pre_open_l0_len,
+                    "pre_open_compacted_runs": pre_open_compacted_runs,
+                    "pre_open_compacted_sst_ids": pre_open_compacted_sst_ids,
+                    "before_merge_manifest_id": before_merge_manifest_id,
+                    "before_merge_l0_len": before_merge_l0_len,
+                    "before_merge_compacted_runs": before_merge_compacted_runs,
+                    "before_merge_compacted_sst_ids": before_merge_compacted_sst_ids,
+                    "after_merge_manifest_id": after_merge_manifest_id,
+                    "after_merge_l0_len": after_merge_l0_len,
+                    "after_merge_compacted_runs": after_merge_compacted_runs,
+                    "after_merge_compacted_sst_ids": after_merge_compacted_sst_ids,
+                    "manifest_transitioned": manifest_transitioned,
+                    "compacted_sst_changed": compacted_sst_changed,
+                    "completed": true,
+                },
                 "sampled_rss_bytes": {
                     "before_open": rss_before_open,
                     "before_activate": rss_before_activate,
@@ -1046,7 +1222,7 @@ async fn run_r14_largest_recovery_and_delayed_get() -> Outcome<Value> {
                     "after_close": rss_after_close,
                     "peak_sampled": peak_sampled_rss,
                     "limit_bytes": 384 * 1024 * 1024,
-                    "peak_rss_hwm_status": "unavailable_without_unsafe_or_libc; sampled_rss_only",
+                    "note": "Actual OS peak RSS (rusage.ru_maxrss) is recorded by isolated parent runner via /usr/bin/time -l.",
                 },
                 "physical_inventory": {
                     "pre_open": {"objects": pre_open_objects, "bytes": pre_open_bytes},
@@ -1079,9 +1255,9 @@ async fn run_r14_largest_recovery_and_delayed_get() -> Outcome<Value> {
                 "continuation": {
                     "pre_activate_r": pre_activate_r,
                     "post_cut9_r": final_r,
-                    "cut9_wal_rows": wal9,
-                    "expected_cut9_wal_rows": 4,
-                    "final_cut": 9,
+                    "post_recovery_wal_rows": wal9,
+                    "cut_debits": cut_debits,
+                    "final_cut": final_cut,
                 },
                 "protected_pin_preserved": true,
             }))
