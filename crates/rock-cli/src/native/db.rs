@@ -343,6 +343,8 @@ pub(super) struct Authority {
     startup_versions: Option<(u64, usize)>,
     #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
     startup_compacted: Vec<String>,
+    #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+    witness: Option<Arc<dyn recovery_dispatch::Witness>>,
     version_ledger: Option<std::sync::Mutex<recovery_tail::ProfileVersionLedger>>,
     through: u64,
     continuation: recovery_tail::Continuation,
@@ -1172,6 +1174,8 @@ impl Authority {
             startup_versions: versions_left.map(|n| (startup_manifest, n)),
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
             startup_compacted,
+            #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+            witness: recovery_dispatch::WITNESS.try_with(Arc::clone).ok(),
             version_ledger,
             through,
             continuation,
@@ -1359,10 +1363,22 @@ impl Authority {
             if let Some(ledger) = &self.version_ledger
                 && wal_rows > 0
             {
-                ledger
-                    .lock()
-                    .map_err(|_| "version ledger")?
-                    .reserve(wal_rows)?;
+                let mut guard = ledger.lock().map_err(|_| "version ledger")?;
+                #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+                let before = guard.remaining();
+                let res = guard.reserve(wal_rows);
+                #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+                if let Some(w) = &self.witness {
+                    let after = guard.remaining();
+                    w.record_version_reserved(
+                        before,
+                        wal_rows,
+                        after,
+                        res.is_ok(),
+                        res.as_ref().err().map(|e| e.to_string()).as_deref(),
+                    );
+                }
+                res?;
             }
             if let Some(budget) = &self.budget {
                 budget.reserve_sequence_rows(commit_rows)?;
@@ -1378,7 +1394,26 @@ impl Authority {
             } else {
                 None
             };
-            let handle = self.db.write(batch).await?;
+            #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+            if let Some(w) = &self.witness {
+                w.record_version_submitted(expected);
+            }
+            let handle = match self.db.write(batch).await {
+                Ok(h) => {
+                    #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+                    if let Some(w) = &self.witness {
+                        w.record_version_handle(expected, Some(h.seqnum()), None);
+                    }
+                    h
+                }
+                Err(err) => {
+                    #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+                    if let Some(w) = &self.witness {
+                        w.record_version_handle(expected, None, Some(&err.to_string()));
+                    }
+                    return Err(err.into());
+                }
+            };
             if expected.is_some_and(|seq| seq != handle.seqnum()) {
                 return Err("unexpected native sequence".into());
             }
@@ -1392,8 +1427,27 @@ impl Authority {
                     _ => {}
                 }
             }
-            self.db.flush().await?;
-            handle.await_durable().await?;
+            if let Err(err) = self.db.flush().await {
+                #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+                if let Some(w) = &self.witness {
+                    w.record_version_durable(handle.seqnum(), Some(&format!("flush: {err}")));
+                }
+                return Err(err.into());
+            }
+            if let Err(err) = handle.await_durable().await {
+                #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+                if let Some(w) = &self.witness {
+                    w.record_version_durable(
+                        handle.seqnum(),
+                        Some(&format!("await_durable: {err}")),
+                    );
+                }
+                return Err(err.into());
+            }
+            #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+            if let Some(w) = &self.witness {
+                w.record_version_durable(handle.seqnum(), None);
+            }
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
             if activation {
                 if std::env::var("ROCKSTREAM_NATIVE_FAULT").as_deref() == Ok("owner-durable") {
@@ -1401,7 +1455,16 @@ impl Authority {
                 }
                 super::hit("owner-durable")?;
             }
-            self.check()?;
+            let check_res = self.check();
+            #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+            if let Some(w) = &self.witness {
+                w.record_version_caller_outcome(
+                    handle.seqnum(),
+                    check_res.is_ok(),
+                    check_res.as_ref().err().map(|e| e.to_string()).as_deref(),
+                );
+            }
+            check_res?;
             // Model an ambiguous caller result only after the remote batch is durable.
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
             if matches!(kind, BatchKind::Data)
@@ -1826,6 +1889,8 @@ impl Authority {
             startup_versions: None,
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
             startup_compacted: Vec::new(),
+            #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+            witness: recovery_dispatch::WITNESS.try_with(Arc::clone).ok(),
             version_ledger: Some(std::sync::Mutex::new(versions)),
             through: 0,
             continuation: recovery_tail::Continuation::Normal,

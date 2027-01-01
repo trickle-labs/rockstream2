@@ -1134,6 +1134,40 @@ struct Ledger {
 }
 
 impl Ledger {
+    #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+    fn pool_obs(&self, budget_id: usize, control: bool) -> super::recovery_dispatch::BudgetPoolObs {
+        let pool = if control { &self.control } else { &self.work };
+        let append_state = match self.append {
+            Append::Closed => "Closed".to_owned(),
+            Append::Fence(id) => format!("Fence({id})"),
+            Append::Batch { id, max_bytes } => format!("Batch({id},{max_bytes})"),
+        };
+        super::recovery_dispatch::BudgetPoolObs {
+            budget_id,
+            control,
+            calls: pool.calls,
+            put_objects: u64::try_from(pool.puts.objects).unwrap(),
+            put_bytes: pool.puts.bytes,
+            attempts: self.attempts,
+            dispatched_objects: u64::try_from(self.dispatched.objects).unwrap(),
+            dispatched_bytes: self.dispatched.bytes,
+            confirmed_objects: u64::try_from(self.confirmed.objects).unwrap(),
+            confirmed_bytes: self.confirmed.bytes,
+            append_state,
+            cleanup_manifest_allowed: self.cleanup_manifest_allowed,
+            cleanup_manifest_puts: self.cleanup_manifest_puts,
+            cleanup_gc_manifest_puts: self.cleanup_gc_manifest_puts,
+            cleanup_gc_compactions_puts: self.cleanup_gc_compactions_puts,
+            ordinary_spent: self.ordinary_spent,
+            ordinary_ids: self.ordinary_ids,
+            successor_puts: self.successor_puts,
+            remaining_ids: self.remaining_ids,
+            startup_complete: self.startup_complete,
+            work_denied: self.work_denied,
+            control_denied: self.control_denied,
+        }
+    }
+
     fn take_id(ids: &mut Option<IdLedger>, counter: IdCounter, amount: u64) -> Option<()> {
         if let Some(ids) = ids {
             ids.take(counter, amount)?;
@@ -2768,6 +2802,44 @@ impl Charge for Budget {
         true
     }
 
+    #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+    fn charge_witnessed(
+        &self,
+        put: Option<(&str, u64)>,
+        attempt_id: u64,
+        witness: &dyn super::recovery_dispatch::Witness,
+    ) -> bool {
+        let Ok(mut ledger) = self.ledger.lock() else {
+            return false;
+        };
+        let budget_id = Arc::as_ptr(&self.ledger) as usize;
+        let before = ledger.pool_obs(budget_id, self.control);
+        let already_denied = ledger.control_denied || (!self.control && ledger.work_denied);
+        let accepted = if already_denied {
+            false
+        } else {
+            let ok = ledger.charge(self.control, put).is_some();
+            if !ok {
+                ledger.deny(self.control);
+            }
+            ok
+        };
+        let after = ledger.pool_obs(budget_id, self.control);
+        if let Some((key, n)) = put {
+            witness.record_put_charge_decision(
+                attempt_id,
+                self.control,
+                key,
+                n,
+                accepted,
+                already_denied,
+                before,
+                after,
+            );
+        }
+        accepted
+    }
+
     fn deny(&self) {
         if let Ok(mut ledger) = self.ledger.lock() {
             ledger.deny(self.control);
@@ -2786,6 +2858,59 @@ impl Charge for Budget {
                 ledger.deny(self.control);
             }
         }
+    }
+
+    #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+    fn confirmed_witnessed(
+        &self,
+        bytes: u64,
+        attempt_id: u64,
+        witness: &dyn super::recovery_dispatch::Witness,
+    ) {
+        if let Ok(mut ledger) = self.ledger.lock() {
+            let budget_id = Arc::as_ptr(&self.ledger) as usize;
+            let before = ledger.confirmed;
+            let denied = if let Some(total) = ledger.confirmed.add(Cost { objects: 1, bytes }) {
+                ledger.confirmed = total;
+                false
+            } else {
+                ledger.deny(self.control);
+                true
+            };
+            let after = ledger.confirmed;
+            witness.record_put_confirm(
+                attempt_id,
+                budget_id,
+                self.control,
+                bytes,
+                u64::try_from(before.objects).unwrap(),
+                before.bytes,
+                u64::try_from(after.objects).unwrap(),
+                after.bytes,
+                denied,
+            );
+        }
+    }
+}
+
+#[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+impl Budget {
+    pub(super) fn ms153_pool_obs(
+        &self,
+    ) -> (
+        super::recovery_dispatch::BudgetPoolObs,
+        super::recovery_dispatch::BudgetPoolObs,
+    ) {
+        let ledger = self.ledger.lock().unwrap();
+        let budget_id = Arc::as_ptr(&self.ledger) as usize;
+        (
+            ledger.pool_obs(budget_id, false),
+            ledger.pool_obs(budget_id, true),
+        )
+    }
+
+    pub(super) fn ms153_budget_id(&self) -> usize {
+        Arc::as_ptr(&self.ledger) as usize
     }
 }
 
