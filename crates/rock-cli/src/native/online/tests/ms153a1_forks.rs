@@ -23,6 +23,124 @@ fn seed_32_changes() -> Vec<Change> {
         .collect()
 }
 
+/// Pure independent inventory exposure check (objects < 2,560 and bytes < 256 MiB).
+async fn physical_exposure(store: &InMemory) -> Outcome<(usize, u64)> {
+    let mut objects = 0usize;
+    let mut bytes = 0u64;
+    let mut list = store.list(None);
+    while let Some(meta) = list.try_next().await? {
+        objects += 1;
+        bytes = bytes
+            .checked_add(meta.size)
+            .ok_or("inventory byte overflow")?;
+    }
+    assert!(
+        objects < 2_560,
+        "physical inventory objects {objects} >= hard limit 2560"
+    );
+    assert!(
+        bytes < 256 * 1024 * 1024,
+        "physical inventory bytes {bytes} >= hard limit 256 MiB"
+    );
+    Ok((objects, bytes))
+}
+
+/// Pure independent verification of the v8 §5 oracle at `cut`:
+/// checks source identity, cut, mapping, image count, all five base result bags
+/// (`sales`, `r2`, `r3`, `r4`, `r5`) plus `orders`, and ledger balance.
+fn verify_oracle_at_cut(
+    state: &State,
+    cut: u64,
+    expected_images: usize,
+    expected_r: Option<usize>,
+    actual_r: Option<usize>,
+    label: &str,
+) {
+    assert_eq!(state.cut, SourceEnd(cut), "{label}: cut mismatch");
+    let lin = state.lineage();
+    assert_eq!(
+        lin["source"],
+        json!(SOURCE),
+        "{label}: source identity mismatch"
+    );
+    assert_eq!(
+        lin["images"].as_array().map(Vec::len),
+        Some(expected_images),
+        "{label}: image count mismatch"
+    );
+    assert_eq!(lin["cut"], json!(cut), "{label}: lineage cut mismatch");
+
+    // 1. Sales (independent calculation from `orders(cut)`)
+    let sales = state.read("sales");
+    assert_eq!(sales["status"], "active", "{label}: sales not active");
+    assert_eq!(sales["cut"], json!(cut), "{label}: sales cut mismatch");
+    assert_eq!(
+        sales["rows"],
+        json!(sales_rows(cut)),
+        "{label}: sales rows mismatch at cut {cut}"
+    );
+
+    // 2. Paired orders (independent calculation from `orders(cut)`)
+    let orders_res = state.read("orders");
+    assert_eq!(orders_res["status"], "active", "{label}: orders not active");
+    assert_eq!(
+        orders_res["cut"],
+        json!(cut),
+        "{label}: orders cut mismatch"
+    );
+    let mut expected_orders: Vec<(i64, i64, i64)> = orders(cut)
+        .into_iter()
+        .map(|(oid, _cid, cents)| (oid, cents, cents))
+        .collect();
+    expected_orders.sort_by_key(|(oid, _, _)| *oid);
+    assert_eq!(
+        orders_res["rows"],
+        json!(expected_orders),
+        "{label}: orders rows mismatch at cut {cut}"
+    );
+
+    // 3. Base result bags r2, r3, r4, r5 (exact independent calculation from `sales_rows(cut)`)
+    let expected_sales = sales_rows(cut);
+    let expected_counts: Vec<(&'static str, i64)> =
+        expected_sales.iter().map(|(r, n, _)| (*r, *n)).collect();
+    let expected_sums: Vec<(&'static str, &str)> = expected_sales
+        .iter()
+        .map(|(r, _, s)| (*r, s.as_str()))
+        .collect();
+    let r2 = state.read("r2");
+    let r3 = state.read("r3");
+    let r4 = state.read("r4");
+    let r5 = state.read("r5");
+    for (name, val, expected_rows) in [
+        ("r2", &r2, json!(expected_counts)),
+        ("r3", &r3, json!(expected_sums)),
+        ("r4", &r4, json!(expected_counts)),
+        ("r5", &r5, json!(expected_sums)),
+    ] {
+        assert_eq!(
+            val["status"], "active",
+            "{label}: base bag {name} not active"
+        );
+        assert_eq!(
+            val["cut"],
+            json!(cut),
+            "{label}: base bag {name} cut mismatch"
+        );
+        assert_eq!(
+            val["rows"], expected_rows,
+            "{label}: base bag {name} rows mismatch at cut {cut}"
+        );
+    }
+
+    if let Some(exp_r) = expected_r {
+        assert_eq!(
+            actual_r,
+            Some(exp_r),
+            "{label}: ledger remaining mismatch at cut {cut}"
+        );
+    }
+}
+
 /// Shared cold object-only recovery + pre-input oracle + optional duplicate reoffer
 /// + distinguishing correction + 32 subsequent changes.
 pub(super) async fn recover_and_continue_32(
@@ -135,13 +253,20 @@ async fn recover_and_continue_32_inner(
         )
         .await?;
 
-        // Pre-input verification against independent oracle expectations.
-        assert_eq!(cold_s.cut, SourceEnd(expected_cut));
-        assert_eq!(
-            cold_s.read("sales")["rows"],
-            json!(sales_rows(expected_cut))
+        // Pre-input verification against independent oracle expectations (v8 §5.3).
+        let (pre_objects, pre_bytes) = physical_exposure(&child).await?;
+        verify_oracle_at_cut(
+            &cold_s,
+            expected_cut,
+            32,
+            Some(expected_r0),
+            cold_a.ledger_remaining(),
+            "pre_input",
         );
-        assert_eq!(cold_a.ledger_remaining(), Some(expected_r0));
+        assert!(
+            cold_s.pending_tail_len().is_none(),
+            "pre_input: unexpected pending Build tail"
+        );
 
         if let Some((rec, br, pred_epoch, closed_b)) = &recording {
             let baseline_e0 = 8_192usize
@@ -208,12 +333,14 @@ async fn recover_and_continue_32_inner(
             let _dup_b = cold_s.apply_bound(&mut cold_e, &dup, SOURCE, 1)?;
             assert_eq!(cold_s.batch_rows(), 0, "duplicate cut 2 must be zero-row");
             assert_eq!(cold_s.wal_rows(), 0, "duplicate cut 2 must be zero-WAL");
-            assert_eq!(cold_s.cut, SourceEnd(expected_cut));
-            assert_eq!(
-                cold_s.read("sales")["rows"],
-                json!(sales_rows(expected_cut))
+            verify_oracle_at_cut(
+                &cold_s,
+                expected_cut,
+                32,
+                Some(expected_r0),
+                cold_a.ledger_remaining(),
+                "after_dup_cut2",
             );
-            assert_eq!(cold_a.ledger_remaining(), Some(expected_r0));
         }
 
         let first_cut = if reoffer_cut2_fresh {
@@ -222,6 +349,7 @@ async fn recover_and_continue_32_inner(
             correction_cut
         };
         let end_cut = correction_cut + 32; // correction + 32 subsequent changes
+        let mut running_r = expected_r0;
         for cut in first_cut..=end_cut {
             turns.settle(&cold_a, &mut cold_s).await?;
             assert!(turns.before_input(&cold_a, &mut cold_s).await?);
@@ -231,14 +359,23 @@ async fn recover_and_continue_32_inner(
             let batch = cold_s.apply_bound(&mut cold_e, &input, SOURCE, 1)?;
             let wal = cold_s.wal_rows();
             total_wal += wal;
+            running_r = running_r
+                .checked_sub(wal)
+                .ok_or("ledger underflow during continuation")?;
             cold_a
                 .commit_with_wal_rows(batch, BatchKind::Data, cold_s.batch_rows(), wal)
                 .await?;
             if cut % 4 == 0 || cut == end_cut {
                 checkpoint(&cold_a.db).await?;
             }
-            assert_eq!(cold_s.cut, SourceEnd(cut));
-            assert_eq!(cold_s.read("sales")["rows"], json!(sales_rows(cut)));
+            verify_oracle_at_cut(
+                &cold_s,
+                cut,
+                32,
+                Some(running_r),
+                cold_a.ledger_remaining(),
+                &format!("cut_{cut}"),
+            );
         }
         let final_r = cold_a.ledger_remaining();
         assert_eq!(
@@ -246,6 +383,10 @@ async fn recover_and_continue_32_inner(
             Some(expected_r0 - total_wal),
             "final ledger R must equal R0 minus sum of post-recovery WAL debits"
         );
+        // Final closed-state oracle reconciliation (v8 §5.4).
+        let (final_objects, final_bytes) = physical_exposure(&child).await?;
+        assert!(cold_s.pending_tail_len().is_none());
+        let final_epoch = cold_a.epoch;
         cold_a.close().await?;
         if let Some((rec, br, _, _)) = &recording {
             rec.seal(*br, "pass", final_r)
@@ -257,19 +398,34 @@ async fn recover_and_continue_32_inner(
             end_cut,
             final_r,
             total_wal,
+            final_epoch,
+            pre_objects,
+            pre_bytes,
+            final_objects,
+            final_bytes,
         ))
     };
 
-    let (used_specialized, absorbed_post_status, final_cut, final_r, total_wal_rows) =
-        match &recording {
-            Some((rec, br, _, _)) => {
-                let child_rec = Arc::new(rec.for_branch(*br));
-                MEMORY
-                    .scope(run_store, WITNESS.scope(child_rec, work))
-                    .await?
-            }
-            None => MEMORY.scope(run_store, work).await?,
-        };
+    let (
+        used_specialized,
+        absorbed_post_status,
+        final_cut,
+        final_r,
+        total_wal_rows,
+        final_epoch,
+        pre_objects,
+        pre_bytes,
+        final_objects,
+        final_bytes,
+    ) = match &recording {
+        Some((rec, br, _, _)) => {
+            let child_rec = Arc::new(rec.for_branch(*br));
+            MEMORY
+                .scope(run_store, WITNESS.scope(child_rec, work))
+                .await?
+        }
+        None => MEMORY.scope(run_store, work).await?,
+    };
 
     Ok(json!({
         "cold_cut": expected_cut,
@@ -283,6 +439,10 @@ async fn recover_and_continue_32_inner(
         "changes_after_correction": 32,
         "post_recovery_wal_rows": total_wal_rows,
         "final_r": final_r,
+        "final_epoch": final_epoch,
+        "oracle_bags_checked": ["sales", "orders", "r2", "r3", "r4", "r5"],
+        "pre_exposure": {"objects": pre_objects, "bytes": pre_bytes},
+        "final_exposure": {"objects": final_objects, "bytes": final_bytes},
     }))
 }
 
@@ -975,9 +1135,10 @@ pub(super) async fn run_c4a_c4b_real_forks() -> Outcome<Value> {
         })
     };
 
-    // R5 (ACTUAL C4b): fork c4b_child, run full C4b verification (`verify_c4b_and_startup_collect`)
-    // then discard worker and recover cleanly from the post-verification prefix before GC deletes
-    // anything, consuming NO old verification result, through correction + 32 changes!
+    // R5 (ACTUAL C4b): fork c4b_child, pause via test-only PRE_GC_GATE immediately AFTER
+    // successful `verify_reconciled_activation` and STRICTLY BEFORE `collect_idle` (startup GC),
+    // atomically capture that exact isolated prefix, then recover it through the required
+    // continuation without consuming any old verification result!
     let r5_c4b_fork = Arc::new(c4b_child.fork());
     let r5_c4b_cut = MEMORY
         .scope(r5_c4b_fork.clone(), async {
@@ -999,11 +1160,41 @@ pub(super) async fn run_c4a_c4b_real_forks() -> Outcome<Value> {
             r5_a.activate().await?;
             r5_s.set_owner_sequence(r5_a.db.snapshot()?.seq());
             let capture = cap.ok_or("R5 C4b missing capture")?;
-            r5_a.verify_c4b_and_startup_collect(&capture, &mut r5_e.counters)
-                .await?;
+            let pre_gc_gate = db::PreGcGate::new();
+            let r5_a = Arc::new(r5_a);
+            let mut ctrs = r5_e.counters;
+            let verify_task = tokio::spawn({
+                let a_ref = r5_a.clone();
+                let gate_c = pre_gc_gate.clone();
+                let store_c = r5_c4b_fork.clone();
+                MEMORY.scope(
+                    store_c,
+                    db::PRE_GC_GATE.scope(gate_c, async move {
+                        a_ref
+                            .verify_c4b_and_startup_collect(&capture, &mut ctrs)
+                            .await
+                            .map_err(|e| e.to_string())
+                    }),
+                )
+            });
+            assert!(
+                pre_gc_gate.wait_arrived(Duration::from_secs(10)).await,
+                "R5 pre-GC gate did not fire after verify_reconciled_activation"
+            );
+            // Capture exact post-verify, PRE-GC inventory & prefix!
+            let (pre_gc_objects, pre_gc_bytes) = physical_exposure(&r5_c4b_fork).await?;
             let post_verify_prefix = Arc::new(r5_c4b_fork.fork());
             let r5_verify_r = r5_a.ledger_remaining();
-            r5_a.close().await?;
+            // Release gate so parent can complete startup GC cleanly and close.
+            pre_gc_gate.release();
+            verify_task
+                .await
+                .map_err(|e| format!("R5 verify task join: {e}"))??;
+            let (post_gc_objects, post_gc_bytes) = physical_exposure(&r5_c4b_fork).await?;
+            Arc::try_unwrap(r5_a)
+                .map_err(|_| "R5 verify task still holds Authority")?
+                .close()
+                .await?;
             let r5_recovery_path = MEMORY
                 .scope(post_verify_prefix.clone(), async {
                     let mut e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
@@ -1040,6 +1231,9 @@ pub(super) async fn run_c4a_c4b_real_forks() -> Outcome<Value> {
             let r5_cont =
                 recover_and_continue_32(post_verify_prefix, 4, r5_r0, false, false, 5).await?;
             Ok::<_, Box<dyn std::error::Error>>(json!({
+                "fork_point": "after_verify_reconciled_activation_before_collect_idle",
+                "pre_gc_exposure": {"objects": pre_gc_objects, "bytes": pre_gc_bytes},
+                "post_gc_parent_exposure": {"objects": post_gc_objects, "bytes": post_gc_bytes},
                 "pre_close_verify_r": r5_verify_r,
                 "recovery_path": r5_recovery_path,
                 "post_prefix_r0": r5_r0,
@@ -1084,7 +1278,16 @@ pub(super) async fn run_r7_c4b_pending_build_and_delivery() -> Outcome<Value> {
     let rec = Arc::new(super::ms153a0::recorder::Recorder::new("c4b-r7"));
     let admin = Admin::builder(MS147_PATH, raw.clone()).build();
 
-    let (c4b_child, pre_pin, pre_pending_status, expected_cut) = MEMORY
+    let (
+        c4b_child,
+        pre_pin,
+        pre_pending_status,
+        pre_snapshot_count,
+        pre_tail_len,
+        pre_snapshot_bytes,
+        pre_delivery_bytes,
+        expected_cut,
+    ) = MEMORY
         .scope(raw.clone(), async {
             let (a, mut s, mut e) = fresh(ApplicationQuery::Semi, seed_32_changes()).await?;
             // 1. Apply cut 2 with memtable flush (plus fresh + Build/sub/protect close = 3 L0s, 0 runs).
@@ -1148,6 +1351,8 @@ pub(super) async fn run_r7_c4b_pending_build_and_delivery() -> Outcome<Value> {
             s2.set_owner_sequence(db.snapshot()?.seq());
             let input3 = tx(3, vec![upd(changing(2), changing(3))]);
             let cut3_batch = s2.apply_bound(&mut e2, &input3, SOURCE, 1)?;
+            let pre_snapshot_count = s2.pending_snapshot_count();
+            let pre_tail_len = s2.pending_tail_len();
 
             let before_4th = admin
                 .read_manifest(None)
@@ -1177,6 +1382,21 @@ pub(super) async fn run_r7_c4b_pending_build_and_delivery() -> Outcome<Value> {
             let h4 = db.write(cut3_batch).await?;
             db.flush().await?;
             h4.await_durable().await?;
+            // Capture independent pre-crash raw b'B' snapshot keys and delivery/0head obligations
+            // AFTER cut 3 is durable (the exact state frozen into the C4b fork).
+            let mut pre_b_rows: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+            let mut pre_delivery_rows: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+            let mut pre_scan = db.scan(..).await?;
+            while let Some(kv) = pre_scan.next().await? {
+                let k = kv.key.to_vec();
+                let v = kv.value.to_vec();
+                if k.first() == Some(&b'B') {
+                    pre_b_rows.insert(k, v);
+                } else if k.starts_with(b"0head") || k.starts_with(b"D") || k.starts_with(b"d") {
+                    pre_delivery_rows.insert(k, v);
+                }
+            }
+            drop(pre_scan);
             db.flush_with_options(slatedb::config::FlushOptions {
                 flush_type: slatedb::config::FlushType::MemTable,
             })
@@ -1217,6 +1437,10 @@ pub(super) async fn run_r7_c4b_pending_build_and_delivery() -> Outcome<Value> {
                 c4b_fork,
                 pin,
                 build_reply["status"].clone(),
+                pre_snapshot_count,
+                pre_tail_len,
+                pre_b_rows,
+                pre_delivery_rows,
                 3u64,
             ))
         })
@@ -1296,20 +1520,57 @@ pub(super) async fn run_r7_c4b_pending_build_and_delivery() -> Outcome<Value> {
                 "R7 protected delivery pin must survive C4b"
             );
 
-            // Pending Build is still preserved prior to cancellation/extension.
+            // Independently verify COMPLETE pending Build snapshot, tail, and delivery obligations
+            // against pre-crash raw capture BEFORE any cancellation or extension!
+            let post_snapshot_count = cold_s.pending_snapshot_count();
             let pending_tail_len = cold_s.pending_tail_len();
-            let has_pending_build = pending_tail_len.is_some();
+            assert_eq!(
+                post_snapshot_count, pre_snapshot_count,
+                "R7 pending Build snapshot count mismatch"
+            );
             assert!(
-                has_pending_build,
-                "R7 pending Build must remain preserved after C4b verification"
+                post_snapshot_count.is_some_and(|n| n > 0),
+                "R7 pending Build snapshot must be nonempty"
+            );
+            assert_eq!(
+                pending_tail_len, pre_tail_len,
+                "R7 pending Build tail length mismatch"
+            );
+            assert_eq!(
+                pending_tail_len,
+                Some(1),
+                "R7 pending Build tail length must be 1"
+            );
+            let mut post_b_rows: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+            let mut post_delivery_rows: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+            for (k, v) in capture.rows() {
+                if k.first() == Some(&b'B') {
+                    post_b_rows.insert(k.clone(), v.clone());
+                } else if k.starts_with(b"0head") || k.starts_with(b"D") || k.starts_with(b"d") {
+                    post_delivery_rows.insert(k.clone(), v.clone());
+                }
+            }
+            assert_eq!(
+                post_b_rows, pre_snapshot_bytes,
+                "R7 raw b'B' pending Build snapshot bytes changed across C4b recovery"
+            );
+            assert_eq!(
+                post_delivery_rows, pre_delivery_bytes,
+                "R7 raw delivery/0head obligation bytes changed across C4b recovery"
             );
 
+            let has_pending_build = pending_tail_len.is_some();
             cold_a.close().await?;
             Ok::<_, Box<dyn std::error::Error>>(json!({
                 "status": "pass",
                 "c4b_disposition": format!("{disp:?}"),
                 "pre_pending_status": pre_pending_status,
                 "post_pending_build_preserved": has_pending_build,
+                "pre_pending_snapshot_count": pre_snapshot_count,
+                "post_pending_snapshot_count": post_snapshot_count,
+                "raw_b_snapshot_rows_exact": post_b_rows.len(),
+                "raw_delivery_head_rows_exact": post_delivery_rows.len(),
+                "pre_pending_tail_len": pre_tail_len,
                 "post_pending_tail_len": pending_tail_len,
                 "protected_pin_preserved": post_pin == pre_pin,
                 "r0_preserved": r0,

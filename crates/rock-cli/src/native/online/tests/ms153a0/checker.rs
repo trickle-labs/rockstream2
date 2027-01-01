@@ -201,6 +201,10 @@ struct BranchReplay {
     /// Set to true on a parent branch once an interrupted-cut child has forked off;
     /// subsequent events on this parent represent isolated parent cleanup.
     forked_parent_cleanup: bool,
+    /// Parent branch ID from which this branch was atomically forked, if any.
+    forked_from: Option<u64>,
+    /// Most recent authoritative writer epoch established on this branch.
+    current_epoch: Option<u64>,
 }
 
 impl BranchReplay {
@@ -234,10 +238,12 @@ impl BranchReplay {
             cold_resets: 0,
             sealed: false,
             forked_parent_cleanup: false,
+            forked_from: None,
+            current_epoch: None,
         }
     }
 
-    fn fork_child(&self) -> Self {
+    fn fork_child(&self, parent_branch: u64) -> Self {
         Self {
             inventory: self.inventory.clone(),
             total_bytes: self.total_bytes,
@@ -267,6 +273,8 @@ impl BranchReplay {
             cold_resets: self.cold_resets,
             sealed: false,
             forked_parent_cleanup: false,
+            forked_from: Some(parent_branch),
+            current_epoch: self.current_epoch,
         }
     }
 }
@@ -295,6 +303,7 @@ pub(in crate::native) struct ReplayReport {
     pub retired_count: usize,
     pub cold_resets: usize,
     pub parent_cleanup_events_isolated: usize,
+    pub parent_teardown_summary: Option<ScopedPutSummary>,
     pub vanished_count: usize,
     pub final_selected_count: usize,
     pub measured_ends: Vec<(u64, String)>,
@@ -785,7 +794,11 @@ pub(in crate::native) async fn replay_events_with_mode(
     branches.insert(0, BranchReplay::new());
 
     let mut attempts: BTreeMap<u64, AttemptTracker> = BTreeMap::new();
+    let mut parent_attempts: BTreeMap<u64, AttemptTracker> = BTreeMap::new();
     let mut put_summary = ScopedPutSummary::default();
+    let mut parent_teardown_summary = ScopedPutSummary::default();
+    let mut parent_inherited_admitted: u64 = 0;
+    let mut parent_teardown_seen = false;
     let mut expected_ordinal: u64 = 1;
     let mut measured_ends: Vec<(u64, String)> = Vec::new();
     let mut sealed = false;
@@ -806,9 +819,9 @@ pub(in crate::native) async fn replay_events_with_mode(
         expected_ordinal = expected_ordinal.checked_add(1).unwrap();
 
         // In Interrupted mode, once a parent branch has forked off a child cut,
-        // subsequent parent events are isolated parent cleanup (e.g., releasing a
-        // held gate or closing the parent store) and must not mutate child state
-        // or trigger strict post-cut failures on the child.
+        // subsequent parent events are isolated parent teardown. Independently
+        // validate and account for parent teardown PUT attempts without letting
+        // them mutate the child branch or pollute child accounting.
         if is_interrupted
             && ev.branch != focus_branch
             && branches
@@ -816,6 +829,233 @@ pub(in crate::native) async fn replay_events_with_mode(
                 .is_some_and(|b| b.forked_parent_cleanup)
         {
             parent_cleanup_events_isolated += 1;
+            parent_teardown_seen = true;
+            match &ev.event {
+                EventKind::PutAttempt {
+                    attempt_id,
+                    path,
+                    bytes,
+                    mode,
+                    payload_hash,
+                } => {
+                    if !payloads.contains_key(payload_hash) {
+                        return Err(CheckFailure::new(
+                            VerdictClass::Incomplete,
+                            ev.ordinal,
+                            ev.branch,
+                            "parent_teardown_payload_present",
+                            format!("missing payload {payload_hash} for parent teardown attempt {attempt_id}"),
+                        )
+                        .with_attempt(Some(*attempt_id)));
+                    }
+                    if attempts.contains_key(attempt_id) || parent_attempts.contains_key(attempt_id)
+                    {
+                        return Err(CheckFailure::new(
+                            VerdictClass::CheckerFailure,
+                            ev.ordinal,
+                            ev.branch,
+                            "parent_teardown_unique_attempt_id",
+                            format!("duplicate parent teardown attempt_id {attempt_id}"),
+                        ));
+                    }
+                    parent_teardown_summary.attempted += 1;
+                    parent_teardown_summary.attempted_bytes += bytes;
+                    parent_attempts.insert(
+                        *attempt_id,
+                        AttemptTracker {
+                            path: path.clone(),
+                            bytes: *bytes,
+                            mode: Some(mode.clone()),
+                            payload_hash: payload_hash.clone(),
+                            branch: ev.branch,
+                            ..Default::default()
+                        },
+                    );
+                }
+                EventKind::PutChargeDecision {
+                    attempt_id,
+                    control,
+                    bytes,
+                    accepted,
+                    before,
+                    after,
+                    ..
+                } => {
+                    let a = parent_attempts.get_mut(attempt_id).ok_or_else(|| {
+                        CheckFailure::new(
+                            VerdictClass::CheckerFailure,
+                            ev.ordinal,
+                            ev.branch,
+                            "parent_teardown_known_attempt",
+                            format!("parent teardown charge for unknown attempt {attempt_id}"),
+                        )
+                    })?;
+                    a.charge_seen = true;
+                    a.charge_accepted = *accepted;
+                    a.charge_control = *control;
+                    if *accepted {
+                        let d_obj = after
+                            .dispatched_objects
+                            .checked_sub(before.dispatched_objects)
+                            .unwrap_or(u64::MAX);
+                        let d_bytes = after
+                            .dispatched_bytes
+                            .checked_sub(before.dispatched_bytes)
+                            .unwrap_or(u64::MAX);
+                        if d_obj != 1 || d_bytes != *bytes {
+                            return Err(CheckFailure::new(
+                                VerdictClass::CheckerFailure,
+                                ev.ordinal,
+                                ev.branch,
+                                "parent_teardown_charge_dispatch_delta",
+                                format!(
+                                    "parent attempt {attempt_id}: expected delta (1,{bytes}), got ({d_obj},{d_bytes})"
+                                ),
+                            ));
+                        }
+                        parent_teardown_summary.admitted += 1;
+                        parent_teardown_summary.admitted_bytes += bytes;
+                        if *control {
+                            parent_teardown_summary.control_dispatched += 1;
+                            parent_teardown_summary.control_dispatched_bytes += bytes;
+                        } else {
+                            parent_teardown_summary.work_dispatched += 1;
+                            parent_teardown_summary.work_dispatched_bytes += bytes;
+                        }
+                    } else {
+                        parent_teardown_summary.budget_refused += 1;
+                    }
+                }
+                EventKind::PutForward { attempt_id, .. } => {
+                    let a = parent_attempts.get_mut(attempt_id).ok_or_else(|| {
+                        CheckFailure::new(
+                            VerdictClass::CheckerFailure,
+                            ev.ordinal,
+                            ev.branch,
+                            "parent_teardown_known_attempt",
+                            format!("parent teardown forward for unknown attempt {attempt_id}"),
+                        )
+                    })?;
+                    if a.precheck_refused || (a.charge_seen && !a.charge_accepted) {
+                        return Err(CheckFailure::new(
+                            VerdictClass::SafetyFailure,
+                            ev.ordinal,
+                            ev.branch,
+                            "parent_teardown_denied_not_forwarded",
+                            format!("denied parent attempt {attempt_id} was forwarded"),
+                        ));
+                    }
+                    a.forwarded = true;
+                    parent_teardown_summary.forwarded += 1;
+                }
+                EventKind::PutEffect {
+                    attempt_id,
+                    bytes,
+                    ok,
+                    payload_hash,
+                    ..
+                } => {
+                    if !payloads.contains_key(payload_hash) {
+                        return Err(CheckFailure::new(
+                            VerdictClass::Incomplete,
+                            ev.ordinal,
+                            ev.branch,
+                            "parent_teardown_payload_present",
+                            format!("missing payload {payload_hash} for parent teardown effect"),
+                        ));
+                    }
+                    if let Some(id) = attempt_id {
+                        let a = parent_attempts.get_mut(id).ok_or_else(|| {
+                            CheckFailure::new(
+                                VerdictClass::CheckerFailure,
+                                ev.ordinal,
+                                ev.branch,
+                                "parent_teardown_known_attempt",
+                                format!("parent teardown effect for unknown attempt {id}"),
+                            )
+                        })?;
+                        if charged && !a.forwarded {
+                            return Err(CheckFailure::new(
+                                VerdictClass::CheckerFailure,
+                                ev.ordinal,
+                                ev.branch,
+                                "parent_teardown_forward_before_effect",
+                                format!("parent attempt {id} effected without forward"),
+                            ));
+                        }
+                        a.effect_seen = true;
+                        a.effect_ok = *ok;
+                    }
+                    if *ok {
+                        parent_teardown_summary.effect_ok += 1;
+                        parent_teardown_summary.effect_ok_bytes += bytes;
+                    } else {
+                        parent_teardown_summary.effect_failed += 1;
+                        parent_teardown_summary.effect_failed_bytes += bytes;
+                    }
+                }
+                EventKind::PutConfirm {
+                    attempt_id,
+                    control,
+                    bytes,
+                    ..
+                } => {
+                    let a = parent_attempts.get_mut(attempt_id).ok_or_else(|| {
+                        CheckFailure::new(
+                            VerdictClass::CheckerFailure,
+                            ev.ordinal,
+                            ev.branch,
+                            "parent_teardown_known_attempt",
+                            format!("parent teardown confirm for unknown attempt {attempt_id}"),
+                        )
+                    })?;
+                    if !a.effect_ok {
+                        return Err(CheckFailure::new(
+                            VerdictClass::CheckerFailure,
+                            ev.ordinal,
+                            ev.branch,
+                            "parent_teardown_confirm_requires_effect_ok",
+                            format!("parent attempt {attempt_id} confirmed without ok effect"),
+                        ));
+                    }
+                    a.confirmed = true;
+                    parent_teardown_summary.confirmed += 1;
+                    parent_teardown_summary.confirmed_bytes += bytes;
+                    if *control {
+                        parent_teardown_summary.control_confirmed += 1;
+                        parent_teardown_summary.control_confirmed_bytes += bytes;
+                    } else {
+                        parent_teardown_summary.work_confirmed += 1;
+                        parent_teardown_summary.work_confirmed_bytes += bytes;
+                    }
+                }
+                EventKind::PutTerminal { attempt_id, ok, .. } => {
+                    let a = parent_attempts.get_mut(attempt_id).ok_or_else(|| {
+                        CheckFailure::new(
+                            VerdictClass::CheckerFailure,
+                            ev.ordinal,
+                            ev.branch,
+                            "parent_teardown_known_attempt",
+                            format!("parent teardown terminal for unknown attempt {attempt_id}"),
+                        )
+                    })?;
+                    if a.effect_seen && a.effect_ok != *ok {
+                        return Err(CheckFailure::new(
+                            VerdictClass::CheckerFailure,
+                            ev.ordinal,
+                            ev.branch,
+                            "parent_teardown_terminal_matches_effect",
+                            format!(
+                                "parent attempt {attempt_id}: effect_ok={} != terminal_ok={ok}",
+                                a.effect_ok
+                            ),
+                        ));
+                    }
+                    a.terminal_seen = true;
+                    a.terminal_ok = *ok;
+                }
+                _ => {}
+            }
             continue;
         }
 
@@ -1717,10 +1957,86 @@ pub(in crate::native) async fn replay_events_with_mode(
                 a.terminal_seen = true;
                 a.terminal_ok = *ok;
             }
-            EventKind::PutSuppressed { attempt_id, .. } => {
-                if let Some(a) = attempts.get_mut(attempt_id) {
-                    a.suppressed = true;
+            EventKind::PutSuppressed {
+                attempt_id, path, ..
+            } => {
+                let a = attempts.get_mut(attempt_id).ok_or_else(|| {
+                    CheckFailure::new(
+                        VerdictClass::CheckerFailure,
+                        ev.ordinal,
+                        ev.branch,
+                        "known_attempt",
+                        format!("suppression for unknown attempt {attempt_id}"),
+                    )
+                    .with_attempt(Some(*attempt_id))
+                })?;
+                if a.branch != ev.branch {
+                    return Err(CheckFailure::new(
+                        VerdictClass::SafetyFailure,
+                        ev.ordinal,
+                        ev.branch,
+                        "suppression_branch_matches",
+                        format!(
+                            "attempt {attempt_id} belongs to branch {}, suppressed on branch {}",
+                            a.branch, ev.branch
+                        ),
+                    )
+                    .with_attempt(Some(*attempt_id)));
                 }
+                if a.path != *path {
+                    return Err(CheckFailure::new(
+                        VerdictClass::SafetyFailure,
+                        ev.ordinal,
+                        ev.branch,
+                        "suppression_path_matches",
+                        format!(
+                            "attempt {attempt_id} path '{}' != suppressed path '{path}'",
+                            a.path
+                        ),
+                    )
+                    .with_attempt(Some(*attempt_id)));
+                }
+                if a.suppressed {
+                    return Err(CheckFailure::new(
+                        VerdictClass::CheckerFailure,
+                        ev.ordinal,
+                        ev.branch,
+                        "suppression_not_duplicate",
+                        format!("attempt {attempt_id} suppressed more than once"),
+                    )
+                    .with_attempt(Some(*attempt_id)));
+                }
+                if a.terminal_seen {
+                    return Err(CheckFailure::new(
+                        VerdictClass::SafetyFailure,
+                        ev.ordinal,
+                        ev.branch,
+                        "suppression_before_terminal",
+                        format!("attempt {attempt_id} suppressed after terminal event"),
+                    )
+                    .with_attempt(Some(*attempt_id)));
+                }
+                if a.effect_seen {
+                    return Err(CheckFailure::new(
+                        VerdictClass::SafetyFailure,
+                        ev.ordinal,
+                        ev.branch,
+                        "suppression_before_effect",
+                        format!("attempt {attempt_id} suppressed after physical effect"),
+                    )
+                    .with_attempt(Some(*attempt_id)));
+                }
+                if charged && (a.precheck_refused || !a.charge_accepted) {
+                    return Err(CheckFailure::new(
+                        VerdictClass::SafetyFailure,
+                        ev.ordinal,
+                        ev.branch,
+                        "suppression_requires_admitted_attempt",
+                        format!("attempt {attempt_id} suppressed without accepted admission"),
+                    )
+                    .with_attempt(Some(*attempt_id)));
+                }
+                a.suppressed = true;
                 put_summary.suppressed += 1;
                 if charged && !sealed && !is_interrupted {
                     return Err(CheckFailure::new(
@@ -2016,17 +2332,34 @@ pub(in crate::native) async fn replay_events_with_mode(
                         ),
                     ));
                 }
-                let child = parent.fork_child();
-                if is_interrupted && let Some(p_mut) = branches.get_mut(parent_branch) {
-                    p_mut.forked_parent_cleanup = true;
+                let child = parent.fork_child(*parent_branch);
+                if is_interrupted {
+                    for (id, att) in &attempts {
+                        if att.branch == *parent_branch && !att.terminal_seen {
+                            let mut inherited = att.clone();
+                            // The gate-held attempt was marked suppressed for the child fork
+                            // right before release; parent teardown continues its own lifecycle.
+                            inherited.suppressed = false;
+                            if inherited.charge_accepted && !inherited.confirmed {
+                                parent_inherited_admitted += 1;
+                            }
+                            parent_attempts.insert(*id, inherited);
+                        }
+                    }
+                    if let Some(p_mut) = branches.get_mut(parent_branch) {
+                        p_mut.forked_parent_cleanup = true;
+                    }
                 }
                 branches.insert(*child_branch, child);
             }
             EventKind::ColdReset {
+                predecessor_epoch,
+                new_epoch,
                 baseline_e0,
                 r0,
                 retired_from_a,
                 closed_unbound_b,
+                cut,
                 ..
             } => {
                 let branch = branches.get_mut(&ev.branch).ok_or_else(|| {
@@ -2046,6 +2379,88 @@ pub(in crate::native) async fn replay_events_with_mode(
                         "cold_reset_requires_interrupted_mode",
                         "ColdReset event encountered in StrictA0 mode",
                     ));
+                }
+                if branch.forked_from.is_none() {
+                    return Err(CheckFailure::new(
+                        VerdictClass::SafetyFailure,
+                        ev.ordinal,
+                        ev.branch,
+                        "cold_reset_requires_fork_provenance",
+                        "ColdReset requires isolated forked branch provenance",
+                    ));
+                }
+                if *predecessor_epoch == 0 {
+                    return Err(CheckFailure::new(
+                        VerdictClass::SafetyFailure,
+                        ev.ordinal,
+                        ev.branch,
+                        "cold_reset_valid_predecessor_epoch",
+                        "ColdReset predecessor_epoch must be >= 1",
+                    ));
+                }
+                let expected_new_epoch = predecessor_epoch.checked_add(1).ok_or_else(|| {
+                    CheckFailure::new(
+                        VerdictClass::SafetyFailure,
+                        ev.ordinal,
+                        ev.branch,
+                        "cold_reset_epoch_increments",
+                        "ColdReset predecessor_epoch overflowed",
+                    )
+                })?;
+                if *new_epoch != expected_new_epoch {
+                    return Err(CheckFailure::new(
+                        VerdictClass::SafetyFailure,
+                        ev.ordinal,
+                        ev.branch,
+                        "cold_reset_epoch_increments",
+                        format!(
+                            "claimed new_epoch={new_epoch} != predecessor_epoch+1={expected_new_epoch}"
+                        ),
+                    ));
+                }
+                if let Some(prev_epoch) = branch.current_epoch
+                    && *predecessor_epoch < prev_epoch
+                {
+                    return Err(CheckFailure::new(
+                        VerdictClass::SafetyFailure,
+                        ev.ordinal,
+                        ev.branch,
+                        "cold_reset_epoch_monotonic",
+                        format!(
+                            "predecessor_epoch={predecessor_epoch} < current_epoch={prev_epoch}"
+                        ),
+                    ));
+                }
+                if *cut != branch.observed_cuts {
+                    return Err(CheckFailure::new(
+                        VerdictClass::SafetyFailure,
+                        ev.ordinal,
+                        ev.branch,
+                        "cold_reset_cut_matches",
+                        format!(
+                            "claimed cut={cut} != observed_cuts={}",
+                            branch.observed_cuts
+                        ),
+                    ));
+                }
+                // Finality check: every pre-reset attempt must be terminal, suppressed, or
+                // an effected-but-unconfirmed lost-reply PUT (L3).
+                let parent_id = branch.forked_from;
+                for (id, a) in &attempts {
+                    if a.branch != ev.branch && Some(a.branch) != parent_id {
+                        continue;
+                    }
+                    let lost_reply_ok = a.effect_seen && a.effect_ok && !a.confirmed;
+                    if !a.terminal_seen && !a.suppressed && !lost_reply_ok {
+                        return Err(CheckFailure::new(
+                            VerdictClass::SafetyFailure,
+                            ev.ordinal,
+                            ev.branch,
+                            "cold_reset_attempt_finality",
+                            format!("attempt {id} ({}) lacked finality before ColdReset", a.path),
+                        )
+                        .with_attempt(Some(*id)));
+                    }
                 }
                 let expected_e0 = branch.selected.len();
                 if *baseline_e0 != expected_e0 {
@@ -2113,6 +2528,7 @@ pub(in crate::native) async fn replay_events_with_mode(
                 branch.pending_debit = 0;
                 branch.submitted_expected_seq = None;
                 branch.handle_seq = None;
+                branch.current_epoch = Some(*new_epoch);
                 branch.cold_resets += 1;
             }
             EventKind::MeasuredEnd {
@@ -2261,25 +2677,98 @@ pub(in crate::native) async fn replay_events_with_mode(
         )
     })?;
 
-    // Scoped PUT reconciliation for charged histories (StrictA0 reconciles all attempts globally).
-    if charged && !is_interrupted {
-        let gap = put_summary.admitted.checked_sub(
-            put_summary.confirmed + put_summary.effect_failed + put_summary.suppressed,
-        );
-        if gap != Some(0) {
-            return Err(CheckFailure::new(
-                VerdictClass::SafetyFailure,
-                expected_ordinal.saturating_sub(1),
-                0,
-                "put_dispatch_confirmation_reconciliation",
-                format!(
-                    "admitted({}) != confirmed({}) + failed({}) + suppressed({})",
-                    put_summary.admitted,
-                    put_summary.confirmed,
-                    put_summary.effect_failed,
-                    put_summary.suppressed
-                ),
-            ));
+    // Scoped PUT reconciliation for charged histories.
+    // StrictA0 reconciles all attempts globally; Interrupted reconciles focus branch
+    // (allowing an effected-but-unconfirmed lost-reply PUT resolved by ColdReset)
+    // AND parent teardown independently.
+    if charged {
+        if !is_interrupted {
+            let gap = put_summary.admitted.checked_sub(
+                put_summary.confirmed + put_summary.effect_failed + put_summary.suppressed,
+            );
+            if gap != Some(0) {
+                return Err(CheckFailure::new(
+                    VerdictClass::SafetyFailure,
+                    expected_ordinal.saturating_sub(1),
+                    0,
+                    "put_dispatch_confirmation_reconciliation",
+                    format!(
+                        "admitted({}) != confirmed({}) + failed({}) + suppressed({})",
+                        put_summary.admitted,
+                        put_summary.confirmed,
+                        put_summary.effect_failed,
+                        put_summary.suppressed
+                    ),
+                ));
+            }
+        } else {
+            let lost_reply_resolved = attempts
+                .values()
+                .filter(|a| a.charge_accepted && a.effect_seen && a.effect_ok && !a.confirmed)
+                .count() as u64;
+            let expected_accounted = put_summary.confirmed
+                + put_summary.effect_failed
+                + put_summary.suppressed
+                + lost_reply_resolved;
+            if put_summary.admitted != expected_accounted {
+                return Err(CheckFailure::new(
+                    VerdictClass::SafetyFailure,
+                    expected_ordinal.saturating_sub(1),
+                    focus_branch,
+                    "put_dispatch_confirmation_reconciliation",
+                    format!(
+                        "interrupted focus admitted({}) != confirmed({}) + failed({}) + suppressed({}) + lost_reply({})",
+                        put_summary.admitted,
+                        put_summary.confirmed,
+                        put_summary.effect_failed,
+                        put_summary.suppressed,
+                        lost_reply_resolved
+                    ),
+                ));
+            }
+            if lost_reply_resolved > 0 && focus.cold_resets == 0 {
+                return Err(CheckFailure::new(
+                    VerdictClass::SafetyFailure,
+                    expected_ordinal.saturating_sub(1),
+                    focus_branch,
+                    "lost_reply_requires_cold_reset",
+                    format!(
+                        "{lost_reply_resolved} lost-reply PUT(s) unconfirmed without ColdReset"
+                    ),
+                ));
+            }
+            // Independently reconcile parent teardown attempts.
+            for (id, a) in &parent_attempts {
+                if !a.terminal_seen {
+                    return Err(CheckFailure::new(
+                        VerdictClass::Incomplete,
+                        expected_ordinal.saturating_sub(1),
+                        a.branch,
+                        "parent_teardown_no_unresolved_attempts",
+                        format!("parent teardown attempt {id} ({}) remained open", a.path),
+                    )
+                    .with_attempt(Some(*id)));
+                }
+            }
+            let parent_expected_admitted =
+                parent_teardown_summary.admitted + parent_inherited_admitted;
+            if parent_expected_admitted
+                != parent_teardown_summary.confirmed + parent_teardown_summary.effect_failed
+            {
+                return Err(CheckFailure::new(
+                    VerdictClass::SafetyFailure,
+                    expected_ordinal.saturating_sub(1),
+                    0,
+                    "parent_teardown_put_reconciliation",
+                    format!(
+                        "parent teardown admitted({}+inherited {}) != confirmed({}) + failed({})",
+                        parent_teardown_summary.admitted,
+                        parent_inherited_admitted,
+                        parent_teardown_summary.confirmed,
+                        parent_teardown_summary.effect_failed
+                    ),
+                ));
+            }
         }
     }
     if charged && focus.pending_debit != 0 {
@@ -2317,6 +2806,7 @@ pub(in crate::native) async fn replay_events_with_mode(
         retired_count: focus.retired.len(),
         cold_resets: focus.cold_resets,
         parent_cleanup_events_isolated,
+        parent_teardown_summary: parent_teardown_seen.then_some(parent_teardown_summary),
         vanished_count: focus.vanished.len(),
         final_selected_count: focus.selected.len(),
         measured_ends,

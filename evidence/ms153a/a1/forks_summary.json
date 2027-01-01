@@ -6,8 +6,25 @@
       "cold_cut": 4,
       "correction_cut": 5,
       "final_cut": 37,
+      "final_epoch": 3,
+      "final_exposure": {
+        "bytes": 151607,
+        "objects": 108
+      },
       "final_r": 8007,
+      "oracle_bags_checked": [
+        "sales",
+        "orders",
+        "r2",
+        "r3",
+        "r4",
+        "r5"
+      ],
       "post_recovery_wal_rows": 134,
+      "pre_exposure": {
+        "bytes": 38596,
+        "objects": 37
+      },
       "r0": 8141,
       "reoffer_cut2_dup": false,
       "reoffer_cut2_fresh": false,
@@ -20,15 +37,32 @@
       "cold_cut": 4,
       "correction_cut": 5,
       "final_cut": 37,
+      "final_epoch": 3,
+      "final_exposure": {
+        "bytes": 117681,
+        "objects": 78
+      },
       "final_r": 8019,
+      "oracle_bags_checked": [
+        "sales",
+        "orders",
+        "r2",
+        "r3",
+        "r4",
+        "r5"
+      ],
       "post_recovery_wal_rows": 134,
+      "pre_exposure": {
+        "bytes": 38536,
+        "objects": 39
+      },
       "r0": 8153,
       "reoffer_cut2_dup": false,
       "reoffer_cut2_fresh": false,
       "used_specialized_verifier": true
     },
-    "c4b_disposition": "OutputAlreadySelected { job_id: [48, 49, 77, 66, 57, 65, 57, 88, 68, 67, 65, 71, 51, 71, 57, 87, 87, 78, 56, 55, 72, 89, 48, 49, 74, 78] }",
-    "c4b_job_id": "01MB9A9XDCAG3G9WWN87HY01JN",
+    "c4b_disposition": "OutputAlreadySelected { job_id: [48, 49, 77, 66, 57, 68, 78, 70, 89, 75, 66, 65, 82, 83, 53, 54, 48, 78, 82, 53, 87, 86, 82, 69, 48, 86] }",
+    "c4b_job_id": "01MB9DNFYKBARS560NR5WVRE0V",
     "c4b_post_status": "Failed",
     "r2_c4b_actual": {
       "continuation": {
@@ -37,8 +71,25 @@
         "cold_cut": 4,
         "correction_cut": 5,
         "final_cut": 37,
+        "final_epoch": 5,
+        "final_exposure": {
+          "bytes": 122268,
+          "objects": 89
+        },
         "final_r": 8019,
+        "oracle_bags_checked": [
+          "sales",
+          "orders",
+          "r2",
+          "r3",
+          "r4",
+          "r5"
+        ],
         "post_recovery_wal_rows": 134,
+        "pre_exposure": {
+          "bytes": 43154,
+          "objects": 50
+        },
         "r0": 8153,
         "reoffer_cut2_dup": false,
         "reoffer_cut2_fresh": false,
@@ -55,8 +106,25 @@
       "cold_cut": 4,
       "correction_cut": 5,
       "final_cut": 37,
+      "final_epoch": 5,
+      "final_exposure": {
+        "bytes": 138712,
+        "objects": 95
+      },
       "final_r": 8019,
+      "oracle_bags_checked": [
+        "sales",
+        "orders",
+        "r2",
+        "r3",
+        "r4",
+        "r5"
+      ],
       "post_recovery_wal_rows": 134,
+      "pre_exposure": {
+        "bytes": 46818,
+        "objects": 52
+      },
       "r0": 8153,
       "reoffer_cut2_dup": false,
       "reoffer_cut2_fresh": false,
@@ -69,15 +137,41 @@
         "cold_cut": 4,
         "correction_cut": 5,
         "final_cut": 37,
+        "final_epoch": 5,
+        "final_exposure": {
+          "bytes": 126142,
+          "objects": 90
+        },
         "final_r": 8019,
+        "oracle_bags_checked": [
+          "sales",
+          "orders",
+          "r2",
+          "r3",
+          "r4",
+          "r5"
+        ],
         "post_recovery_wal_rows": 134,
+        "pre_exposure": {
+          "bytes": 46000,
+          "objects": 51
+        },
         "r0": 8153,
         "reoffer_cut2_dup": false,
         "reoffer_cut2_fresh": false,
         "used_specialized_verifier": false
       },
+      "fork_point": "after_verify_reconciled_activation_before_collect_idle",
+      "post_gc_parent_exposure": {
+        "bytes": 9659,
+        "objects": 13
+      },
       "post_prefix_r0": 8153,
       "pre_close_verify_r": 8153,
+      "pre_gc_exposure": {
+        "bytes": 39902,
+        "objects": 42
+      },
       "recovery_path": "drain_then_open"
     },
     "status": "pass"
@@ -89,8 +183,25 @@
       "cold_cut": 1,
       "correction_cut": 3,
       "final_cut": 35,
+      "final_epoch": 2,
+      "final_exposure": {
+        "bytes": 120542,
+        "objects": 84
+      },
       "final_r": 8015,
+      "oracle_bags_checked": [
+        "sales",
+        "orders",
+        "r2",
+        "r3",
+        "r4",
+        "r5"
+      ],
       "post_recovery_wal_rows": 138,
+      "pre_exposure": {
+        "bytes": 11908,
+        "objects": 15
+      },
       "r0": 8153,
       "reoffer_cut2_dup": false,
       "reoffer_cut2_fresh": true,
@@ -102,8 +213,25 @@
       "cold_cut": 1,
       "correction_cut": 3,
       "final_cut": 35,
+      "final_epoch": 2,
+      "final_exposure": {
+        "bytes": 120605,
+        "objects": 84
+      },
       "final_r": 8015,
+      "oracle_bags_checked": [
+        "sales",
+        "orders",
+        "r2",
+        "r3",
+        "r4",
+        "r5"
+      ],
       "post_recovery_wal_rows": 138,
+      "pre_exposure": {
+        "bytes": 11910,
+        "objects": 15
+      },
       "r0": 8153,
       "reoffer_cut2_dup": false,
       "reoffer_cut2_fresh": true,
@@ -115,8 +243,25 @@
       "cold_cut": 2,
       "correction_cut": 3,
       "final_cut": 35,
+      "final_epoch": 2,
+      "final_exposure": {
+        "bytes": 123825,
+        "objects": 86
+      },
       "final_r": 8015,
+      "oracle_bags_checked": [
+        "sales",
+        "orders",
+        "r2",
+        "r3",
+        "r4",
+        "r5"
+      ],
       "post_recovery_wal_rows": 134,
+      "pre_exposure": {
+        "bytes": 13787,
+        "objects": 16
+      },
       "r0": 8149,
       "reoffer_cut2_dup": true,
       "reoffer_cut2_fresh": false,
@@ -125,12 +270,17 @@
     "status": "pass"
   },
   "r7_c4b_pending_build_and_delivery": {
-    "c4b_disposition": "OutputAlreadySelected { job_id: [48, 49, 77, 66, 57, 65, 65, 51, 57, 89, 68, 90, 68, 74, 65, 53, 71, 74, 77, 50, 80, 50, 89, 78, 49, 53] }",
+    "c4b_disposition": "OutputAlreadySelected { job_id: [48, 49, 77, 66, 57, 68, 78, 78, 82, 80, 52, 80, 78, 56, 72, 70, 74, 55, 89, 67, 69, 65, 81, 69, 54, 53] }",
     "post_pending_build_preserved": true,
+    "post_pending_snapshot_count": 32,
     "post_pending_tail_len": 1,
+    "pre_pending_snapshot_count": 32,
     "pre_pending_status": "pending",
+    "pre_pending_tail_len": 1,
     "protected_pin_preserved": true,
     "r0_preserved": 8121,
+    "raw_b_snapshot_rows_exact": 32,
+    "raw_delivery_head_rows_exact": 1,
     "status": "pass"
   }
 }

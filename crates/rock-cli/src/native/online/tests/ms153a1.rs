@@ -590,6 +590,12 @@ async fn ms153a1_replay() -> Outcome<()> {
         l1_cold_r0_err,
         l2_cold_b_err,
         l3_cold_e0_err,
+        l2_sup_missing_err,
+        l2_sup_branch_err,
+        l2_sup_path_err,
+        l1_cold_epoch_err,
+        l2_cold_cut_err,
+        l3_cold_prov_err,
     ) = {
         // 1. Read-only proven cut-prefix reconstruction on untouched original archives (NO invented fork provenance).
         let (_ol1m, ol1_ev, ol1_pay) =
@@ -777,6 +783,151 @@ async fn ms153a1_replay() -> Outcome<()> {
             "cold_reset_baseline_matches_selected"
         );
 
+        // Single-fault suppression controls on existing L2 v2 archive (NO recapture):
+        let l2_sup_idx = l2_ev
+            .iter()
+            .position(|e| {
+                e.ordinal == 73
+                    && matches!(
+                        e.event,
+                        super::ms153a0::recorder::EventKind::PutSuppressed { .. }
+                    )
+            })
+            .ok_or("missing L2 v2 PutSuppressed at ordinal 73")?;
+
+        // 1. L2 ordinal 73 with a nonexistent attempt ID
+        let mut l2_sup_missing = l2_ev.clone();
+        if let super::ms153a0::recorder::EventKind::PutSuppressed { attempt_id, .. } =
+            &mut l2_sup_missing[l2_sup_idx].event
+        {
+            *attempt_id = 999_999;
+        }
+        let l2_sup_missing_err = super::ms153a0::checker::replay_events_with_mode(
+            "l2_v2",
+            true,
+            &l2_sup_missing,
+            &l2_pay,
+            None,
+            mode,
+        )
+        .await
+        .expect_err("L2 ordinal 73 suppression with nonexistent attempt ID must fail");
+        assert_eq!(l2_sup_missing_err.ordinal, 73);
+        assert_eq!(l2_sup_missing_err.predicate, "known_attempt");
+
+        // 2. L2 ordinal 73 with wrong branch
+        let mut l2_sup_branch = l2_ev.clone();
+        l2_sup_branch[l2_sup_idx].branch = 99;
+        let l2_sup_branch_err = super::ms153a0::checker::replay_events_with_mode(
+            "l2_v2",
+            true,
+            &l2_sup_branch,
+            &l2_pay,
+            None,
+            mode,
+        )
+        .await
+        .expect_err("L2 ordinal 73 suppression with wrong branch must fail");
+        assert_eq!(l2_sup_branch_err.ordinal, 73);
+        assert_eq!(l2_sup_branch_err.predicate, "suppression_branch_matches");
+
+        // 3. L2 ordinal 73 with wrong path
+        let mut l2_sup_path = l2_ev.clone();
+        if let super::ms153a0::recorder::EventKind::PutSuppressed { path, .. } =
+            &mut l2_sup_path[l2_sup_idx].event
+        {
+            *path = "ms147-v1/test/wal/wrong.sst".to_owned();
+        }
+        let l2_sup_path_err = super::ms153a0::checker::replay_events_with_mode(
+            "l2_v2",
+            true,
+            &l2_sup_path,
+            &l2_pay,
+            None,
+            mode,
+        )
+        .await
+        .expect_err("L2 ordinal 73 suppression with wrong path must fail");
+        assert_eq!(l2_sup_path_err.ordinal, 73);
+        assert_eq!(l2_sup_path_err.predicate, "suppression_path_matches");
+
+        // 4. L1 ColdReset non-incrementing epoch
+        let mut l1_bad_epoch = l1_ev.clone();
+        if let super::ms153a0::recorder::EventKind::ColdReset {
+            predecessor_epoch,
+            new_epoch,
+            ..
+        } = &mut l1_bad_epoch[l1_reset_idx].event
+        {
+            *new_epoch = *predecessor_epoch;
+        }
+        let l1_cold_epoch_err = super::ms153a0::checker::replay_events_with_mode(
+            "l1_v2",
+            true,
+            &l1_bad_epoch,
+            &l1_pay,
+            None,
+            mode,
+        )
+        .await
+        .expect_err("L1 ColdReset with non-incrementing epoch must fail");
+        assert_eq!(l1_cold_epoch_err.predicate, "cold_reset_epoch_increments");
+
+        // 5. L2 ColdReset wrong source cut
+        let mut l2_bad_cut = l2_ev.clone();
+        if let super::ms153a0::recorder::EventKind::ColdReset { cut, .. } =
+            &mut l2_bad_cut[l2_reset_idx].event
+        {
+            *cut = 99;
+        }
+        let l2_cold_cut_err = super::ms153a0::checker::replay_events_with_mode(
+            "l2_v2",
+            true,
+            &l2_bad_cut,
+            &l2_pay,
+            None,
+            mode,
+        )
+        .await
+        .expect_err("L2 ColdReset with wrong source cut must fail");
+        assert_eq!(l2_cold_cut_err.predicate, "cold_reset_cut_matches");
+
+        // 6. L3 ColdReset on non-forked branch 0 (provenance control)
+        let mut l3_bad_prov = l3_ev.clone();
+        l3_bad_prov[l3_reset_idx].branch = 0;
+        let l3_cold_prov_err = super::ms153a0::checker::replay_events_with_mode(
+            "l3_v2",
+            true,
+            &l3_bad_prov,
+            &l3_pay,
+            None,
+            super::ms153a0::checker::ReplayMode::Interrupted { focus_branch: 0 },
+        )
+        .await;
+        // Branch 0 is already marked forked_parent_cleanup by ordinal 74; use a
+        // truncated pre-fork prefix with synthetic ColdReset on branch 0 to test
+        // missing fork provenance directly.
+        drop(l3_cold_prov_err);
+        let mut l3_no_fork = l3_ev[..72].to_vec();
+        let mut synthetic_reset = l3_ev[l3_reset_idx].clone();
+        synthetic_reset.ordinal = 73;
+        synthetic_reset.branch = 0;
+        l3_no_fork.push(synthetic_reset);
+        let l3_cold_prov_err = super::ms153a0::checker::replay_events_with_mode(
+            "l3_v2",
+            true,
+            &l3_no_fork,
+            &l3_pay,
+            None,
+            super::ms153a0::checker::ReplayMode::Interrupted { focus_branch: 0 },
+        )
+        .await
+        .expect_err("ColdReset on non-forked branch 0 must fail provenance check");
+        assert_eq!(
+            l3_cold_prov_err.predicate,
+            "cold_reset_requires_fork_provenance"
+        );
+
         (
             orig_l1_prefix,
             orig_l2_prefix,
@@ -788,6 +939,12 @@ async fn ms153a1_replay() -> Outcome<()> {
             l1_cold_r0_err.to_string(),
             l2_cold_b_err.to_string(),
             l3_cold_e0_err.to_string(),
+            l2_sup_missing_err.to_string(),
+            l2_sup_branch_err.to_string(),
+            l2_sup_path_err.to_string(),
+            l1_cold_epoch_err.to_string(),
+            l2_cold_cut_err.to_string(),
+            l3_cold_prov_err.to_string(),
         )
     };
 
@@ -853,6 +1010,12 @@ async fn ms153a1_replay() -> Outcome<()> {
             "l1_cold_reset_r0_inflated": l1_cold_r0_err,
             "l2_cold_reset_unbound_b_dropped": l2_cold_b_err,
             "l3_cold_reset_baseline_e0_shrunk": l3_cold_e0_err,
+            "l2_ord73_suppress_nonexistent_attempt": l2_sup_missing_err,
+            "l2_ord73_suppress_wrong_branch": l2_sup_branch_err,
+            "l2_ord73_suppress_wrong_path": l2_sup_path_err,
+            "l1_cold_reset_bad_epoch": l1_cold_epoch_err,
+            "l2_cold_reset_bad_cut": l2_cold_cut_err,
+            "l3_cold_reset_missing_fork_provenance": l3_cold_prov_err,
         },
     });
     std::fs::write(

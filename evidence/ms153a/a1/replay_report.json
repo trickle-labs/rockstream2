@@ -56,9 +56,15 @@
     }
   },
   "single_fault_controls": {
+    "l1_cold_reset_bad_epoch": "SafetyFailure at ordinal=105 branch=1 predicate=cold_reset_epoch_increments detail=claimed new_epoch=1 != predecessor_epoch+1=2",
     "l1_cold_reset_r0_inflated": "SafetyFailure at ordinal=105 branch=1 predicate=cold_reset_r0_matches_baseline detail=claimed R0=8154 != 8192 - E0 = 8153",
     "l1_reserve_delta_after_mismatch": "SafetyFailure at ordinal=66 branch=0 predicate=reservation_after_balance detail=expected after=8150, got 8149",
+    "l2_cold_reset_bad_cut": "SafetyFailure at ordinal=130 branch=1 predicate=cold_reset_cut_matches detail=claimed cut=99 != observed_cuts=1",
     "l2_cold_reset_unbound_b_dropped": "SafetyFailure at ordinal=130 branch=1 predicate=cold_reset_closed_b_matches detail=claimed closed_unbound_b=0 != pending_debit=4",
-    "l3_cold_reset_baseline_e0_shrunk": "SafetyFailure at ordinal=129 branch=1 predicate=cold_reset_baseline_matches_selected detail=claimed E0=42 != selected=43"
+    "l2_ord73_suppress_nonexistent_attempt": "CheckerFailure at ordinal=73 branch=0 predicate=known_attempt detail=suppression for unknown attempt 999999 attempt=999999",
+    "l2_ord73_suppress_wrong_branch": "SafetyFailure at ordinal=73 branch=99 predicate=suppression_branch_matches detail=attempt 11 belongs to branch 0, suppressed on branch 99 attempt=11",
+    "l2_ord73_suppress_wrong_path": "SafetyFailure at ordinal=73 branch=0 predicate=suppression_path_matches detail=attempt 11 path 'ms147-v1/test/wal/00000000000000000003.sst' != suppressed path 'ms147-v1/test/wal/wrong.sst' attempt=11",
+    "l3_cold_reset_baseline_e0_shrunk": "SafetyFailure at ordinal=129 branch=1 predicate=cold_reset_baseline_matches_selected detail=claimed E0=42 != selected=43",
+    "l3_cold_reset_missing_fork_provenance": "SafetyFailure at ordinal=73 branch=0 predicate=cold_reset_requires_fork_provenance detail=ColdReset requires isolated forked branch provenance"
   }
 }
