@@ -221,9 +221,62 @@ pub(super) async fn run_r_and_l4_l5_histories() -> Outcome<Value> {
         })
         .await?;
 
+    // --- R3: loss after Owner WAL durability before activate/memtable flush -> drain + cold reopen continues ---
+    let r3_raw = Arc::new(InMemory::new());
+    let r3_cut_fork = MEMORY
+        .scope(r3_raw.clone(), async {
+            let (a, mut s, mut e) = fresh(ApplicationQuery::Semi, seed_32_changes()).await?;
+            let mut turns = subscription::Turns::default();
+            turns.settle(&a, &mut s).await?;
+            assert!(turns.before_input(&a, &mut s).await?);
+            assert!(a.admit_ms147_ordinary_data()?);
+            bounded("source admission", subscription::barrier(&a)).await?;
+            let input2 = tx(2, vec![upd(changing(1), changing(2))]);
+            let batch2 = s.apply_bound(&mut e, &input2, SOURCE, 1)?;
+            a.commit_with_wal_rows(batch2, BatchKind::Data, s.batch_rows(), s.wal_rows())
+                .await?;
+            checkpoint(&a.db).await?;
+            a.close().await?;
+            drop((a, s, e, turns));
+            // Reopen cold, write Owner WAL durably WITHOUT calling activate(), then fork immediately (R3 cut).
+            let mut r3_e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+            let r3_a = open(&mut r3_e, false).await?;
+            r3_a.commit_with_wal_rows(slatedb::WriteBatch::new(), BatchKind::Owner, 0, 0)
+                .await?;
+            let forked = Arc::new(r3_raw.fork());
+            r3_a.close().await?;
+            Ok::<_, Box<dyn std::error::Error>>(forked)
+        })
+        .await?;
+
+    MEMORY
+        .scope(r3_cut_fork.clone(), async {
+            // Reopen cold from R3 owner-WAL-only fork (handles suffix directly or via drain).
+            let mut drain_e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+            if let Err(_) = open(&mut drain_e, false).await {
+                let mut d_e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+                db::drain(
+                    Supervisor::explicit(0, "test", QUERY).dispatch()?,
+                    &mut d_e,
+                    Some(5),
+                )
+                .await?;
+            }
+            let mut cold_e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+            let cold_a = open(&mut cold_e, false).await?;
+            let cold_s = State::restore_overlap_ms146(&cold_a.db, &mut cold_e, 5, FORMAT).await?;
+            assert_eq!(cold_s.cut, SourceEnd(2));
+            assert_eq!(cold_s.read("sales")["rows"], json!(sales_rows(2)));
+            assert_eq!(cold_a.ledger_remaining(), Some(8_149));
+            cold_a.close().await?;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        })
+        .await?;
+
     Ok(json!({
         "status": "pass",
         "r2_cold_cut": 5,
+        "r3_owner_wal_recovery": "pass",
         "r5_before_startup_gc_recovery": "pass",
         "r6_run_zero_replaced": r6_run_changed,
         "l4_cut2_recovered_once": true,
