@@ -54,6 +54,14 @@ async fn inventory(store: &dyn ObjectStore, path: &str) -> Outcome<Inventory> {
     inventory_with_snapshot(store, path, None).await
 }
 
+#[cfg(test)]
+pub(super) async fn inventory_cost_for_test(
+    store: &dyn ObjectStore,
+    path: &str,
+) -> Outcome<super::recovery_budget::Cost> {
+    inventory(store, path).await.map(|inventory| inventory.cost)
+}
+
 async fn inventory_with_snapshot(
     store: &dyn ObjectStore,
     path: &str,
