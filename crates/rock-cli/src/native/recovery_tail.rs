@@ -1544,12 +1544,12 @@ impl RawRestoreCapture {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
     pub(super) fn len(&self) -> usize {
         self.rows.len()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
     pub(super) fn rows(&self) -> &BTreeMap<Vec<u8>, Vec<u8>> {
         &self.rows
     }

@@ -54,7 +54,7 @@ pub(in crate::native) struct CompactedIds {
 }
 
 impl CompactedIds {
-    #[cfg(test)]
+    #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
     pub(in crate::native) fn new() -> Self {
         Self {
             ids: Vec::with_capacity(MAX_OBJECTS),
