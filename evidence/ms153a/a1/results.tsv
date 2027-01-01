@@ -5,7 +5,8 @@ a0_h1_checkpoint_audit	replay	pass	h1_checkpoint_audit.json (m=7..10)
 a0_h2_recapture	component	pass	a0_recapture/h2 (345 events, 73 attempts, 12 handles, 12 durables)
 ms153a1_unit	unit	pass	CompactedIds, RawRestoreCapture 2114/2115, C5c, synthetic release, bounds
 ms153a1_funding	unit	pass	F/Stock/Drain/ReconcileSelected (773624816) exact/one-short, 0.19.0 freeze 888555, MS-148 math
-ms153a1_histories	component	pass	H1 audit + H2a/H2b recapture + C5b real store + C3b stale J2 vs J3 + R8/R9/R10/R11/R12 unmasked + deletion-rich cold reopen + L1-L3 accounting + C2a detached checkpoint
+ms153a1_histories	component	pass	H1 audit + H2a/H2b recapture + C5b real store & 5-L0 + C4a/C4b real H2 classify + C3b stale J2 vs J3 + R8/R9/R10/R11/R12 unmasked + deletion-rich cold reopen + L1-L3 accounting + C2a detached checkpoint + C2b manifest GC boundary
 ms153a1_replay	replay	pass	#926 H0/H1 + H2 recapture + J3/J2 swap overlay
 rock_cli_unit_suite	unit	pass	371 passed, 0 failed, 6 ignored
-full_c2b_c4_c5a_r1_r7_r13_r14_l4_l5_live_interleavings	component	open	remaining qualification work in #903
+ms153a1_cold_recovery	component	pass	cold object-only loss & recovery + correction (cut 3) + 32 more changes (cuts 4..=35) with exact Sales & ledger debit
+full_c4_c5a_r1_r7_r13_r14_l4_l5_live_interleavings	component	open	remaining qualification work in #903

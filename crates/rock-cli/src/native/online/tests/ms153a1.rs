@@ -397,6 +397,9 @@ async fn ms153a1_histories() -> Outcome<()> {
     let r9 = extra::test_r9_changed_bytes_equal_population().await?;
     let c3b = extra::test_c3b_stale_j2_against_j3_manifest(&h2_dir).await?;
     let del = extra::test_deletion_rich_cold_reopen().await?;
+    let c2b = extra::test_c2b_manifest_gc_boundary().await?;
+    let c5b_5l0 = extra::test_c5b_five_l0_manifest().await?;
+    let c4_real = extra::test_c4a_c4b_classify_from_real_h2_archive(&h2_dir).await?;
 
     let summary = json!({
         "schema_version": 1,
@@ -404,12 +407,15 @@ async fn ms153a1_histories() -> Outcome<()> {
         "h2a_recapture": h2a,
         "h2b_recapture": h2b,
         "c5b_real_store": c5b_real,
+        "c5b_five_l0": c5b_5l0,
+        "c4a_c4b_real_h2_classify": c4_real,
         "r8_r12_controls": r8_r12,
         "r9_equal_pop_changed_bytes": r9,
         "c3b_stale_j2_against_j3": c3b,
         "deletion_rich_cold_reopen": del,
         "l1_l3_accounting": l1_l3,
         "c2a_detached_checkpoint": c2a,
+        "c2b_manifest_gc_boundary": c2b,
     });
     std::fs::write(
         dir.join("summary.json"),
@@ -521,4 +527,128 @@ async fn ms153a1_replay() -> Outcome<()> {
         serde_json::to_vec_pretty(&report)?,
     )?;
     Ok(())
+}
+
+/// Real cold object-only loss & recovery + correction + 32 more scheduled changes
+/// on the charged MS-147 32-image Sales fixture (MS-153A.1 v8 §5).
+#[tokio::test]
+#[ignore = "MS-153A.1 v8 end-to-end cold recovery + correction + 32 changes"]
+async fn ms153a1_cold_recovery() -> Outcome<()> {
+    if std::env::var_os("ROCKSTREAM_MS147_ENV_CHILD").is_none() {
+        return with_ms147_env(
+            concat!(module_path!(), "::ms153a1_cold_recovery")
+                .split_once("::")
+                .unwrap()
+                .1,
+            |child| {
+                let mut cmd = child("ms153a1_cold_recovery");
+                let out = cmd
+                    .arg("--ignored")
+                    .stderr(std::process::Stdio::inherit())
+                    .output()?;
+                let report = String::from_utf8_lossy(&out.stdout);
+                print!("{report}");
+                if !out.status.success() || !report.contains("1 passed") {
+                    return Err(
+                        format!("ms153a1_cold_recovery child {}: {report}", out.status).into(),
+                    );
+                }
+                Ok(())
+            },
+        );
+    }
+
+    use crate::native::recovery_dispatch::MEMORY;
+    subscription::configure(QUERY)?;
+    assert_eq!(crate::native::native_format(QUERY)?, FORMAT);
+    let raw = Arc::new(InMemory::new());
+
+    MEMORY
+        .scope(raw.clone(), async {
+            // 1. Cold seed at cut 1 (32 ordinary images, 39 non-owner identities, R = 8153)
+            let seed_changes: Vec<Change> = [Row::C(1, "North".into()), Row::C(2, "South".into())]
+                .into_iter()
+                .chain((9..9 + 32i64 - 5).map(|id| Row::C(id, format!("R{id:031}"))))
+                .chain(orders(1).map(|(id, c, x)| Row::O(id, c, x)))
+                .map(ins)
+                .collect();
+            let (a, mut s, mut e) = fresh(ApplicationQuery::Semi, seed_changes).await?;
+            assert_eq!(a.ledger_remaining(), Some(8_153));
+            assert_eq!(s.read("sales")["rows"], json!(sales_rows(1)));
+
+            // Apply cut 2 (update order 101): R = 8153 - 4 = 8149
+            let mut turns = subscription::Turns::default();
+            turns.settle(&a, &mut s).await?;
+            assert!(turns.before_input(&a, &mut s).await?);
+            assert!(a.admit_ms147_ordinary_data()?);
+            bounded("source admission", subscription::barrier(&a)).await?;
+            let input2 = tx(2, vec![upd(changing(1), changing(2))]);
+            let batch2 = s.apply_bound(&mut e, &input2, SOURCE, 1)?;
+            a.commit_with_wal_rows(batch2, BatchKind::Data, s.batch_rows(), s.wal_rows())
+                .await?;
+            checkpoint(&a.db).await?;
+            assert_eq!(a.ledger_remaining(), Some(8_149));
+            assert_eq!(s.read("sales")["rows"], json!(sales_rows(2)));
+
+            // 2. Lose the writer cleanly (discard local state, caches, ledger)
+            let last_epoch = a.epoch;
+            a.close().await?;
+            drop((a, s, e, turns));
+
+            // 3. Verify cold recovery from object store alone
+            let admin = Admin::builder(MS147_PATH, raw.clone()).build();
+            let head = admin
+                .read_manifest(None)
+                .await?
+                .ok_or("missing cold recovery manifest")?;
+            let (verified, left) =
+                recovery_tail::verify_with_versions(raw.clone(), MS147_PATH, &head, None).await?;
+            assert_eq!(verified.epoch, last_epoch);
+            assert_eq!(left, 8_149);
+
+            // 4. Reopen cold from object store only, activate, apply correction (cut 3) + 32 more changes (cuts 4..=35)
+            let mut cold_e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+            let cold_a = open(&mut cold_e, false).await?;
+            let mut cold_s =
+                State::restore_overlap_ms146(&cold_a.db, &mut cold_e, 5, FORMAT).await?;
+            assert_eq!(cold_s.cut, SourceEnd(2));
+            assert_eq!(cold_s.read("sales")["rows"], json!(sales_rows(2)));
+            assert_eq!(cold_a.ledger_remaining(), Some(8_149));
+            cold_a
+                .commit_with_wal_rows(slatedb::WriteBatch::new(), BatchKind::Owner, 0, 0)
+                .await?;
+            cold_a.activate().await?;
+            cold_s.set_owner_sequence(cold_a.db.snapshot()?.seq());
+            cold_a.startup_collect().await?;
+
+            let mut cold_turns = subscription::Turns::default();
+            let mut total_wal_rows: usize = 0;
+            for cut in 3..=35u64 {
+                cold_turns.settle(&cold_a, &mut cold_s).await?;
+                assert!(cold_turns.before_input(&cold_a, &mut cold_s).await?);
+                assert!(cold_a.admit_ms147_ordinary_data()?);
+                bounded("source admission", subscription::barrier(&cold_a)).await?;
+                let input = tx(cut, vec![upd(changing(cut - 1), changing(cut))]);
+                let batch = cold_s.apply_bound(&mut cold_e, &input, SOURCE, 1)?;
+                total_wal_rows += cold_s.wal_rows();
+                cold_a
+                    .commit_with_wal_rows(
+                        batch,
+                        BatchKind::Data,
+                        cold_s.batch_rows(),
+                        cold_s.wal_rows(),
+                    )
+                    .await?;
+                if cut % 4 == 0 || cut == 35 {
+                    checkpoint(&cold_a.db).await?;
+                }
+                assert_eq!(cold_s.cut, SourceEnd(cut));
+                assert_eq!(cold_s.read("sales")["rows"], json!(sales_rows(cut)));
+            }
+            // Verify exact ledger debit equals sum of wal_rows across all 33 post-recovery updates
+            assert_eq!(cold_a.ledger_remaining(), Some(8_149 - total_wal_rows));
+            cold_a.close().await?;
+            Ok(())
+        })
+        .await
 }
