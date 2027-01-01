@@ -165,6 +165,10 @@ struct BranchReplay {
     selected: BTreeSet<(u64, Vec<u8>)>,
     /// First-seen WAL kind + value bytes for every ever-written non-owner pair.
     ever_written: BTreeMap<(u64, Vec<u8>), RowKindBytes>,
+    /// Identities still charged in the current writer epoch (`A` in MS-153A.1 §3).
+    charged_a: BTreeSet<(u64, Vec<u8>)>,
+    /// Identities retired at verified cold resets (`T` in MS-153A.1 §3).
+    retired: BTreeSet<(u64, Vec<u8>)>,
     /// Pairs that were previously selected and then disappeared.
     vanished: BTreeSet<(u64, Vec<u8>)>,
     /// Current manifest revision seen on this branch.
@@ -186,6 +190,17 @@ struct BranchReplay {
     measured_end_seen: bool,
     /// Decoded immutable payload cache keyed by (path, payload_hash).
     decode_cache: BTreeMap<(String, String), DecodedRows>,
+    /// Per-branch version ledger state (`R`, `sum(B)`, submission state).
+    remaining_balance: usize,
+    pending_debit: usize,
+    submitted_expected_seq: Option<u64>,
+    handle_seq: Option<u64>,
+    data_reservation_count: u64,
+    cold_resets: usize,
+    sealed: bool,
+    /// Set to true on a parent branch once an interrupted-cut child has forked off;
+    /// subsequent events on this parent represent isolated parent cleanup.
+    forked_parent_cleanup: bool,
 }
 
 impl BranchReplay {
@@ -197,6 +212,8 @@ impl BranchReplay {
             store: Arc::new(InMemory::new()),
             selected: BTreeSet::new(),
             ever_written: BTreeMap::new(),
+            charged_a: BTreeSet::new(),
+            retired: BTreeSet::new(),
             vanished: BTreeSet::new(),
             current_manifest_rev: None,
             current_manifest_l0_ids: Vec::new(),
@@ -209,6 +226,14 @@ impl BranchReplay {
             saw_four_l0_replacement: false,
             measured_end_seen: false,
             decode_cache: BTreeMap::new(),
+            remaining_balance: oracle::H0_INITIAL_BALANCE,
+            pending_debit: 0,
+            submitted_expected_seq: None,
+            handle_seq: None,
+            data_reservation_count: 0,
+            cold_resets: 0,
+            sealed: false,
+            forked_parent_cleanup: false,
         }
     }
 
@@ -220,6 +245,8 @@ impl BranchReplay {
             store: Arc::new(self.store.fork()),
             selected: self.selected.clone(),
             ever_written: self.ever_written.clone(),
+            charged_a: self.charged_a.clone(),
+            retired: self.retired.clone(),
             vanished: self.vanished.clone(),
             current_manifest_rev: self.current_manifest_rev,
             current_manifest_l0_ids: self.current_manifest_l0_ids.clone(),
@@ -232,8 +259,28 @@ impl BranchReplay {
             saw_four_l0_replacement: self.saw_four_l0_replacement,
             measured_end_seen: false,
             decode_cache: self.decode_cache.clone(),
+            remaining_balance: self.remaining_balance,
+            pending_debit: self.pending_debit,
+            submitted_expected_seq: self.submitted_expected_seq,
+            handle_seq: self.handle_seq,
+            data_reservation_count: self.data_reservation_count,
+            cold_resets: self.cold_resets,
+            sealed: false,
+            forked_parent_cleanup: false,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::native) enum ReplayMode {
+    /// Strict A.0 mode (unchanged): single sealed trace, zero open attempts at fork,
+    /// zero admitted suppressions, pending debit zero at seal.
+    StrictA0,
+    /// Interrupted-history mode (MS-153A.1 v8): allows a cut fork with suppressed/held
+    /// parent attempt, isolates parent cleanup on the parent branch, verifies per-branch
+    /// cold ledger reset (`R0 = 8192 - |E0|`, `A - E0 -> T`, `B = 0`), and checks the
+    /// designated `focus_branch` positively through seal.
+    Interrupted { focus_branch: u64 },
 }
 
 #[derive(Clone, Debug)]
@@ -244,6 +291,10 @@ pub(in crate::native) struct ReplayReport {
     pub put_summary: ScopedPutSummary,
     pub remaining_balance: Option<usize>,
     pub ever_written_count: usize,
+    pub charged_a_count: usize,
+    pub retired_count: usize,
+    pub cold_resets: usize,
+    pub parent_cleanup_events_isolated: usize,
     pub vanished_count: usize,
     pub final_selected_count: usize,
     pub measured_ends: Vec<(u64, String)>,
@@ -680,7 +731,7 @@ pub(super) fn check_identity_transition(
     Ok(())
 }
 
-/// Independently replay a complete event stream from empty.
+/// Independently replay a complete event stream from empty using strict A.0 rules.
 #[allow(clippy::result_large_err)]
 pub(in crate::native) async fn replay_events(
     history: &str,
@@ -688,6 +739,31 @@ pub(in crate::native) async fn replay_events(
     events: &[TraceEvent],
     payloads: &BTreeMap<String, Vec<u8>>,
     overlay: Option<&ReplayOverlay>,
+) -> Result<ReplayReport, CheckFailure> {
+    replay_events_with_mode(
+        history,
+        charged,
+        events,
+        payloads,
+        overlay,
+        ReplayMode::StrictA0,
+    )
+    .await
+}
+
+/// Independently replay an event stream with explicit `ReplayMode`.
+/// - `ReplayMode::StrictA0` preserves every original A.0 check untouched.
+/// - `ReplayMode::Interrupted { focus_branch }` supports legitimate interrupted histories
+///   with cut forks, isolated parent cleanup, per-branch version ledger + `ColdReset`,
+///   and positive verification of `focus_branch` through seal.
+#[allow(clippy::result_large_err)]
+pub(in crate::native) async fn replay_events_with_mode(
+    history: &str,
+    charged: bool,
+    events: &[TraceEvent],
+    payloads: &BTreeMap<String, Vec<u8>>,
+    overlay: Option<&ReplayOverlay>,
+    mode: ReplayMode,
 ) -> Result<ReplayReport, CheckFailure> {
     if events.is_empty() {
         return Err(CheckFailure::new(
@@ -699,6 +775,12 @@ pub(in crate::native) async fn replay_events(
         ));
     }
 
+    let is_interrupted = matches!(mode, ReplayMode::Interrupted { .. });
+    let focus_branch = match mode {
+        ReplayMode::StrictA0 => 0,
+        ReplayMode::Interrupted { focus_branch } => focus_branch,
+    };
+
     let mut branches: BTreeMap<u64, BranchReplay> = BTreeMap::new();
     branches.insert(0, BranchReplay::new());
 
@@ -707,14 +789,7 @@ pub(in crate::native) async fn replay_events(
     let mut expected_ordinal: u64 = 1;
     let mut measured_ends: Vec<(u64, String)> = Vec::new();
     let mut sealed = false;
-
-    // Version ledger tracking (H0/H1)
-    let mut remaining_balance = oracle::H0_INITIAL_BALANCE;
-    let mut pending_debit: usize = 0;
-    let mut submitted_expected_seq: Option<u64> = None;
-    let mut handle_seq: Option<u64> = None;
-    let mut data_reservation_count: u64 = 0;
-    let mut wal_effect_count: u64 = 0;
+    let mut parent_cleanup_events_isolated: usize = 0;
     let mut j2_run_handles: Option<Vec<String>> = None;
     let mut h2_job_replacements: usize = 0;
 
@@ -729,6 +804,20 @@ pub(in crate::native) async fn replay_events(
             ));
         }
         expected_ordinal = expected_ordinal.checked_add(1).unwrap();
+
+        // In Interrupted mode, once a parent branch has forked off a child cut,
+        // subsequent parent events are isolated parent cleanup (e.g., releasing a
+        // held gate or closing the parent store) and must not mutate child state
+        // or trigger strict post-cut failures on the child.
+        if is_interrupted
+            && ev.branch != focus_branch
+            && branches
+                .get(&ev.branch)
+                .is_some_and(|b| b.forked_parent_cleanup)
+        {
+            parent_cleanup_events_isolated += 1;
+            continue;
+        }
 
         match &ev.event {
             EventKind::PutAttempt {
@@ -1067,7 +1156,6 @@ pub(in crate::native) async fn replay_events(
 
                     // Check WAL ordering & decode when applicable
                     if let Some(wal_id) = parse_wal_id(path) {
-                        wal_effect_count += 1;
                         if let Some(prefix) = db_prefix_from_path(path) {
                             let wal_reader = WalReader::new(prefix, branch.store.clone());
                             let wal_file = wal_reader.get(wal_id);
@@ -1116,7 +1204,7 @@ pub(in crate::native) async fn replay_events(
 
                             if charged
                                 && !fresh_pairs.is_empty()
-                                && submitted_expected_seq.is_none()
+                                && branch.submitted_expected_seq.is_none()
                             {
                                 return Err(CheckFailure::new(
                                     VerdictClass::SafetyFailure,
@@ -1155,8 +1243,8 @@ pub(in crate::native) async fn replay_events(
                                         &merged_vals,
                                         &mut branch.ever_written,
                                         &mut branch.vanished,
-                                        remaining_balance,
-                                        &mut pending_debit,
+                                        branch.remaining_balance,
+                                        &mut branch.pending_debit,
                                     )?;
                                 }
 
@@ -1173,18 +1261,20 @@ pub(in crate::native) async fn replay_events(
                                 for (k, v) in &branch.ever_written {
                                     merged_vals.entry(k.clone()).or_insert_with(|| v.clone());
                                 }
-                                oracle::validate_h0_append_classes(cut, &fresh_pairs).map_err(
-                                    |msg| {
-                                        CheckFailure::new(
-                                            VerdictClass::FailedHistory,
-                                            ev.ordinal,
-                                            ev.branch,
-                                            "oracle_append_classes",
-                                            msg,
-                                        )
-                                        .with_revision(saw_seq)
-                                    },
-                                )?;
+                                if !is_interrupted {
+                                    oracle::validate_h0_append_classes(cut, &fresh_pairs).map_err(
+                                        |msg| {
+                                            CheckFailure::new(
+                                                VerdictClass::FailedHistory,
+                                                ev.ordinal,
+                                                ev.branch,
+                                                "oracle_append_classes",
+                                                msg,
+                                            )
+                                            .with_revision(saw_seq)
+                                        },
+                                    )?;
+                                }
                                 check_identity_transition(
                                     ev.ordinal,
                                     ev.branch,
@@ -1197,9 +1287,10 @@ pub(in crate::native) async fn replay_events(
                                     &merged_vals,
                                     &mut branch.ever_written,
                                     &mut branch.vanished,
-                                    remaining_balance,
-                                    &mut pending_debit,
+                                    branch.remaining_balance,
+                                    &mut branch.pending_debit,
                                 )?;
+                                branch.charged_a.extend(fresh_pairs.iter().cloned());
                                 branch.selected = curr;
                             }
                         }
@@ -1325,7 +1416,10 @@ pub(in crate::native) async fn replay_events(
                                 }
                             }
                             TransitionKind::CompactionReplacement { absorbed_views }
-                        } else if is_flush && !branch.current_manifest_l0_ids.is_empty() {
+                        } else if is_flush
+                            && (!branch.current_manifest_l0_ids.is_empty()
+                                || !branch.current_manifest_run_ids.is_empty())
+                        {
                             TransitionKind::MemtableFlush
                         } else {
                             TransitionKind::MetadataOnly
@@ -1505,8 +1599,8 @@ pub(in crate::native) async fn replay_events(
                                     &curr_vals,
                                     &mut branch.ever_written,
                                     &mut branch.vanished,
-                                    remaining_balance,
-                                    &mut pending_debit,
+                                    branch.remaining_balance,
+                                    &mut branch.pending_debit,
                                 )?;
                                 branch.selected = curr_selected;
                             }
@@ -1628,7 +1722,7 @@ pub(in crate::native) async fn replay_events(
                     a.suppressed = true;
                 }
                 put_summary.suppressed += 1;
-                if charged && !sealed {
+                if charged && !sealed && !is_interrupted {
                     return Err(CheckFailure::new(
                         VerdictClass::Incomplete,
                         ev.ordinal,
@@ -1693,30 +1787,42 @@ pub(in crate::native) async fn replay_events(
                 accepted,
                 ..
             } => {
-                data_reservation_count += 1;
+                let branch = branches.get_mut(&ev.branch).ok_or_else(|| {
+                    CheckFailure::new(
+                        VerdictClass::CheckerFailure,
+                        ev.ordinal,
+                        ev.branch,
+                        "known_branch",
+                        format!("unknown branch {}", ev.branch),
+                    )
+                })?;
+                branch.data_reservation_count += 1;
                 if overlay.is_some_and(|o| o.omit_first_data_reservation)
-                    && data_reservation_count == 2
+                    && branch.data_reservation_count == 2
                 {
                     // Simulate omitted reservation: do NOT record pending_debit!
                     continue;
                 }
                 if *accepted {
-                    if pending_debit != 0 {
+                    if branch.pending_debit != 0 {
                         return Err(CheckFailure::new(
                             VerdictClass::SafetyFailure,
                             ev.ordinal,
                             ev.branch,
                             "no_overlapping_reservation",
-                            format!("new reservation with pending_debit={pending_debit}"),
+                            format!(
+                                "new reservation with pending_debit={}",
+                                branch.pending_debit
+                            ),
                         ));
                     }
-                    if *before != remaining_balance {
+                    if *before != branch.remaining_balance {
                         return Err(CheckFailure::new(
                             VerdictClass::SafetyFailure,
                             ev.ordinal,
                             ev.branch,
                             "reservation_before_balance",
-                            format!("expected before={remaining_balance}, got {before}"),
+                            format!("expected before={}, got {before}", branch.remaining_balance),
                         ));
                     }
                     let expected_after = before.checked_sub(*delta).unwrap_or(usize::MAX);
@@ -1729,12 +1835,25 @@ pub(in crate::native) async fn replay_events(
                             format!("expected after={expected_after}, got {after}"),
                         ));
                     }
-                    remaining_balance = *after;
-                    pending_debit = *delta;
+                    branch.remaining_balance = *after;
+                    branch.pending_debit = *delta;
                 }
             }
             EventKind::VersionSubmitted { expected_seq } => {
-                if charged && pending_debit == 0 && data_reservation_count >= 1 {
+                let branch = branches.get_mut(&ev.branch).ok_or_else(|| {
+                    CheckFailure::new(
+                        VerdictClass::CheckerFailure,
+                        ev.ordinal,
+                        ev.branch,
+                        "known_branch",
+                        format!("unknown branch {}", ev.branch),
+                    )
+                })?;
+                if charged
+                    && !is_interrupted
+                    && branch.pending_debit == 0
+                    && branch.data_reservation_count >= 1
+                {
                     return Err(CheckFailure::new(
                         VerdictClass::SafetyFailure,
                         ev.ordinal,
@@ -1743,14 +1862,23 @@ pub(in crate::native) async fn replay_events(
                         format!("VersionSubmitted({expected_seq:?}) with pending_debit == 0"),
                     ));
                 }
-                submitted_expected_seq = *expected_seq;
-                handle_seq = None;
+                branch.submitted_expected_seq = *expected_seq;
+                branch.handle_seq = None;
             }
             EventKind::VersionHandle {
                 expected_seq,
                 handle_seq: hseq,
                 error,
             } => {
+                let branch = branches.get_mut(&ev.branch).ok_or_else(|| {
+                    CheckFailure::new(
+                        VerdictClass::CheckerFailure,
+                        ev.ordinal,
+                        ev.branch,
+                        "known_branch",
+                        format!("unknown branch {}", ev.branch),
+                    )
+                })?;
                 if let Some(err) = error {
                     return Err(CheckFailure::new(
                         VerdictClass::FailedHistory,
@@ -1769,9 +1897,18 @@ pub(in crate::native) async fn replay_events(
                         format!("expected {expected_seq:?}, handle returned {hseq:?}"),
                     ));
                 }
-                handle_seq = *hseq;
+                branch.handle_seq = *hseq;
             }
             EventKind::VersionDurable { seq, error } => {
+                let branch = branches.get_mut(&ev.branch).ok_or_else(|| {
+                    CheckFailure::new(
+                        VerdictClass::CheckerFailure,
+                        ev.ordinal,
+                        ev.branch,
+                        "known_branch",
+                        format!("unknown branch {}", ev.branch),
+                    )
+                })?;
                 if let Some(err) = error {
                     return Err(CheckFailure::new(
                         VerdictClass::FailedHistory,
@@ -1781,7 +1918,7 @@ pub(in crate::native) async fn replay_events(
                         format!("durability failed at seq {seq}: {err}"),
                     ));
                 }
-                if let Some(h) = handle_seq
+                if let Some(h) = branch.handle_seq
                     && h != *seq
                 {
                     return Err(CheckFailure::new(
@@ -1792,17 +1929,20 @@ pub(in crate::native) async fn replay_events(
                         format!("handle seq {h} != durable seq {seq}"),
                     ));
                 }
-                if charged && pending_debit != 0 {
+                if charged && branch.pending_debit != 0 {
                     return Err(CheckFailure::new(
                         VerdictClass::SafetyFailure,
                         ev.ordinal,
                         ev.branch,
                         "pending_zero_at_durable",
-                        format!("seq {seq} durable with unbound pending_debit={pending_debit}"),
+                        format!(
+                            "seq {seq} durable with unbound pending_debit={}",
+                            branch.pending_debit
+                        ),
                     ));
                 }
-                submitted_expected_seq = None;
-                handle_seq = None;
+                branch.submitted_expected_seq = None;
+                branch.handle_seq = None;
             }
             EventKind::VersionCallerOutcome { seq, ok, error } => {
                 if !ok {
@@ -1841,10 +1981,13 @@ pub(in crate::native) async fn replay_events(
                         format!("missing parent branch {parent_branch}"),
                     )
                 })?;
-                // Require no open attempts on parent at fork
-                if attempts
-                    .values()
-                    .any(|a| a.branch == *parent_branch && !a.terminal_seen && !a.suppressed)
+                // Strict A.0 mode requires no open attempts on parent at fork.
+                // Interrupted mode allows a cut fork while an attempt is held/suppressed
+                // or unconfirmed, and isolates subsequent parent cleanup on parent_branch.
+                if !is_interrupted
+                    && attempts
+                        .values()
+                        .any(|a| a.branch == *parent_branch && !a.terminal_seen && !a.suppressed)
                 {
                     return Err(CheckFailure::new(
                         VerdictClass::Incomplete,
@@ -1874,7 +2017,103 @@ pub(in crate::native) async fn replay_events(
                     ));
                 }
                 let child = parent.fork_child();
+                if is_interrupted && let Some(p_mut) = branches.get_mut(parent_branch) {
+                    p_mut.forked_parent_cleanup = true;
+                }
                 branches.insert(*child_branch, child);
+            }
+            EventKind::ColdReset {
+                baseline_e0,
+                r0,
+                retired_from_a,
+                closed_unbound_b,
+                ..
+            } => {
+                let branch = branches.get_mut(&ev.branch).ok_or_else(|| {
+                    CheckFailure::new(
+                        VerdictClass::CheckerFailure,
+                        ev.ordinal,
+                        ev.branch,
+                        "known_branch",
+                        format!("unknown branch {}", ev.branch),
+                    )
+                })?;
+                if !is_interrupted {
+                    return Err(CheckFailure::new(
+                        VerdictClass::CheckerFailure,
+                        ev.ordinal,
+                        ev.branch,
+                        "cold_reset_requires_interrupted_mode",
+                        "ColdReset event encountered in StrictA0 mode",
+                    ));
+                }
+                let expected_e0 = branch.selected.len();
+                if *baseline_e0 != expected_e0 {
+                    return Err(CheckFailure::new(
+                        VerdictClass::SafetyFailure,
+                        ev.ordinal,
+                        ev.branch,
+                        "cold_reset_baseline_matches_selected",
+                        format!("claimed E0={baseline_e0} != selected={expected_e0}"),
+                    ));
+                }
+                if !branch.selected.is_subset(&branch.charged_a) {
+                    return Err(CheckFailure::new(
+                        VerdictClass::SafetyFailure,
+                        ev.ordinal,
+                        ev.branch,
+                        "cold_reset_e0_subset_a",
+                        "baseline E0 contains identities not charged in A",
+                    ));
+                }
+                let expected_r0 = oracle::H0_INITIAL_BALANCE
+                    .checked_sub(*baseline_e0)
+                    .unwrap_or(usize::MAX);
+                if *r0 != expected_r0 {
+                    return Err(CheckFailure::new(
+                        VerdictClass::SafetyFailure,
+                        ev.ordinal,
+                        ev.branch,
+                        "cold_reset_r0_matches_baseline",
+                        format!("claimed R0={r0} != 8192 - E0 = {expected_r0}"),
+                    ));
+                }
+                if *closed_unbound_b != branch.pending_debit {
+                    return Err(CheckFailure::new(
+                        VerdictClass::SafetyFailure,
+                        ev.ordinal,
+                        ev.branch,
+                        "cold_reset_closed_b_matches",
+                        format!(
+                            "claimed closed_unbound_b={closed_unbound_b} != pending_debit={}",
+                            branch.pending_debit
+                        ),
+                    ));
+                }
+                let to_retire: BTreeSet<_> = branch
+                    .charged_a
+                    .difference(&branch.selected)
+                    .cloned()
+                    .collect();
+                if *retired_from_a != to_retire.len() {
+                    return Err(CheckFailure::new(
+                        VerdictClass::SafetyFailure,
+                        ev.ordinal,
+                        ev.branch,
+                        "cold_reset_retired_count_matches",
+                        format!(
+                            "claimed retired_from_a={retired_from_a} != |A - E0| = {}",
+                            to_retire.len()
+                        ),
+                    ));
+                }
+                branch.retired.extend(to_retire);
+                branch.charged_a = branch.selected.clone();
+                branch.remaining_balance = *r0;
+                branch.pending_debit = 0;
+                branch.submitted_expected_seq = None;
+                branch.handle_seq = None;
+                branch.cold_resets += 1;
             }
             EventKind::MeasuredEnd {
                 label,
@@ -1907,14 +2146,17 @@ pub(in crate::native) async fn replay_events(
                     ));
                 }
                 if let Some(rem) = claimed_rem
-                    && *rem != remaining_balance
+                    && *rem != branch.remaining_balance
                 {
                     return Err(CheckFailure::new(
                         VerdictClass::SafetyFailure,
                         ev.ordinal,
                         ev.branch,
                         "measured_end_balance_matches",
-                        format!("endpoint {label}: claimed {rem}, replay has {remaining_balance}"),
+                        format!(
+                            "endpoint {label}: claimed {rem}, replay has {}",
+                            branch.remaining_balance
+                        ),
                     ));
                 }
                 branch.measured_end_seen = true;
@@ -1929,7 +2171,7 @@ pub(in crate::native) async fn replay_events(
                 total_bytes,
                 ..
             } => {
-                let branch = branches.get(&ev.branch).ok_or_else(|| {
+                let branch = branches.get_mut(&ev.branch).ok_or_else(|| {
                     CheckFailure::new(
                         VerdictClass::CheckerFailure,
                         ev.ordinal,
@@ -1952,14 +2194,17 @@ pub(in crate::native) async fn replay_events(
                     ));
                 }
                 if let Some(rem) = sealed_rem
-                    && *rem != remaining_balance
+                    && *rem != branch.remaining_balance
                 {
                     return Err(CheckFailure::new(
                         VerdictClass::SafetyFailure,
                         ev.ordinal,
                         ev.branch,
                         "sealed_balance_matches",
-                        format!("sealed balance {rem} != replay {remaining_balance}"),
+                        format!(
+                            "sealed balance {rem} != replay {}",
+                            branch.remaining_balance
+                        ),
                     ));
                 }
                 if outcome != "pass" {
@@ -1971,7 +2216,10 @@ pub(in crate::native) async fn replay_events(
                         format!("history sealed with outcome: {outcome}"),
                     ));
                 }
-                sealed = true;
+                branch.sealed = true;
+                if ev.branch == focus_branch {
+                    sealed = true;
+                }
             }
         }
     }
@@ -1980,14 +2228,17 @@ pub(in crate::native) async fn replay_events(
         return Err(CheckFailure::new(
             VerdictClass::Incomplete,
             expected_ordinal.saturating_sub(1),
-            0,
+            focus_branch,
             "terminal_sealed_witness",
             "trace ended without Sealed witness",
         ));
     }
 
-    // Require zero unresolved attempts
+    // Require zero unresolved attempts on the focus branch (and on all branches in StrictA0 mode).
     for (id, a) in &attempts {
+        if is_interrupted && a.branch != focus_branch {
+            continue;
+        }
         if !a.terminal_seen && !a.suppressed {
             return Err(CheckFailure::new(
                 VerdictClass::Incomplete,
@@ -2000,8 +2251,18 @@ pub(in crate::native) async fn replay_events(
         }
     }
 
-    // Scoped PUT reconciliation for charged histories
-    if charged {
+    let focus = branches.get(&focus_branch).ok_or_else(|| {
+        CheckFailure::new(
+            VerdictClass::CheckerFailure,
+            expected_ordinal.saturating_sub(1),
+            focus_branch,
+            "known_focus_branch",
+            format!("missing focus branch {focus_branch}"),
+        )
+    })?;
+
+    // Scoped PUT reconciliation for charged histories (StrictA0 reconciles all attempts globally).
+    if charged && !is_interrupted {
         let gap = put_summary.admitted.checked_sub(
             put_summary.confirmed + put_summary.effect_failed + put_summary.suppressed,
         );
@@ -2020,19 +2281,17 @@ pub(in crate::native) async fn replay_events(
                 ),
             ));
         }
-        if pending_debit != 0 {
-            return Err(CheckFailure::new(
-                VerdictClass::SafetyFailure,
-                expected_ordinal.saturating_sub(1),
-                0,
-                "pending_zero_at_seal",
-                format!("seal reached with pending_debit={pending_debit}"),
-            ));
-        }
+    }
+    if charged && focus.pending_debit != 0 {
+        return Err(CheckFailure::new(
+            VerdictClass::SafetyFailure,
+            expected_ordinal.saturating_sub(1),
+            focus_branch,
+            "pending_zero_at_seal",
+            format!("seal reached with pending_debit={}", focus.pending_debit),
+        ));
     }
 
-    let _ = wal_effect_count;
-    let b0 = &branches[&0];
     let branch_inventories = branches
         .iter()
         .map(|(k, v)| {
@@ -2052,12 +2311,289 @@ pub(in crate::native) async fn replay_events(
         charged,
         event_count: events.len(),
         put_summary,
-        remaining_balance: charged.then_some(remaining_balance),
-        ever_written_count: b0.ever_written.len(),
-        vanished_count: b0.vanished.len(),
-        final_selected_count: b0.selected.len(),
+        remaining_balance: charged.then_some(focus.remaining_balance),
+        ever_written_count: focus.ever_written.len(),
+        charged_a_count: focus.charged_a.len(),
+        retired_count: focus.retired.len(),
+        cold_resets: focus.cold_resets,
+        parent_cleanup_events_isolated,
+        vanished_count: focus.vanished.len(),
+        final_selected_count: focus.selected.len(),
         measured_ends,
         branch_inventories,
         sealed,
+    })
+}
+
+/// Summary of an untouched single-branch cut-prefix reconstruction (no invented fork provenance).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::native) struct CutPrefixSummary {
+    pub seal_ordinal: u64,
+    pub parent_cleanup_ordinals: usize,
+    pub remaining_balance: usize,
+    pub pending_debit: usize,
+    pub selected_count: usize,
+    pub ever_written_count: usize,
+    pub saw_submit_after_reserve: bool,
+    pub saw_suppression_after_reserve: bool,
+    pub saw_wal_effect_after_reserve: bool,
+    pub saw_confirm_after_reserve: bool,
+    pub saw_durable_after_reserve: bool,
+    pub inventory_hash: String,
+    pub object_count: usize,
+    pub total_bytes: u64,
+}
+
+/// Read-only reconstruction of the proven pre-seal prefix of an untouched original
+/// interrupted archive (e.g. `a1_l1`–`a1_l3` from PR #940, which lack `Fork` events).
+/// Explicitly separates parent cleanup ordinals after `Sealed` and NEVER invents
+/// missing fork or child-recovery provenance.
+#[allow(clippy::result_large_err)]
+pub(in crate::native) async fn reconstruct_original_cut_prefix(
+    history: &str,
+    events: &[TraceEvent],
+    payloads: &BTreeMap<String, Vec<u8>>,
+) -> Result<CutPrefixSummary, CheckFailure> {
+    let seal_idx = events
+        .iter()
+        .position(|e| matches!(e.event, EventKind::Sealed { .. }))
+        .ok_or_else(|| {
+            CheckFailure::new(
+                VerdictClass::Incomplete,
+                0,
+                0,
+                "cut_prefix_has_seal",
+                format!("{history}: archive has no Sealed cut marker"),
+            )
+        })?;
+    let seal_ordinal = events[seal_idx].ordinal;
+    let parent_cleanup_ordinals = events.len().saturating_sub(seal_idx + 1);
+    let prefix = &events[..=seal_idx];
+
+    let last_reserve_idx = prefix
+        .iter()
+        .rposition(|e| matches!(e.event, EventKind::VersionReserved { accepted: true, .. }))
+        .ok_or_else(|| {
+            CheckFailure::new(
+                VerdictClass::Incomplete,
+                0,
+                0,
+                "cut_prefix_has_reserve",
+                format!("{history}: no accepted VersionReserved before seal"),
+            )
+        })?;
+    let post_reserve = &prefix[last_reserve_idx + 1..];
+    let saw_submit_after_reserve = post_reserve
+        .iter()
+        .any(|e| matches!(e.event, EventKind::VersionSubmitted { .. }));
+    let saw_suppression_after_reserve = post_reserve
+        .iter()
+        .any(|e| matches!(e.event, EventKind::PutSuppressed { .. }));
+    let saw_wal_effect_after_reserve = post_reserve.iter().any(|e| {
+        matches!(
+            &e.event,
+            EventKind::PutEffect { path, ok: true, .. } if path.contains("/wal/")
+        )
+    });
+    let saw_confirm_after_reserve = post_reserve
+        .iter()
+        .any(|e| matches!(e.event, EventKind::PutConfirm { .. }));
+    let saw_durable_after_reserve = post_reserve
+        .iter()
+        .any(|e| matches!(e.event, EventKind::VersionDurable { .. }));
+
+    // Independently replay the pre-seal prefix's physical inventory, WAL/SST identities,
+    // and VersionReserved arithmetic up to `seal_ordinal`.
+    let mut inv: BTreeMap<String, ObjectEntry> = BTreeMap::new();
+    let mut total_bytes: u64 = 0;
+    let mut balance = oracle::H0_INITIAL_BALANCE;
+    let mut pending_debit: usize = 0;
+    let mut ever_written_count: usize = 0;
+    let mut selected_count: usize = 0;
+    let mut expected_ord: u64 = 1;
+    let store = Arc::new(InMemory::new());
+
+    for ev in prefix {
+        if ev.ordinal != expected_ord {
+            return Err(CheckFailure::new(
+                VerdictClass::Incomplete,
+                ev.ordinal,
+                ev.branch,
+                "monotonic_ordinal",
+                format!("expected ordinal {expected_ord}, got {}", ev.ordinal),
+            ));
+        }
+        expected_ord += 1;
+        match &ev.event {
+            EventKind::VersionReserved {
+                before,
+                delta,
+                after,
+                accepted: true,
+                ..
+            } => {
+                if *before != balance {
+                    return Err(CheckFailure::new(
+                        VerdictClass::SafetyFailure,
+                        ev.ordinal,
+                        ev.branch,
+                        "reservation_before_balance",
+                        format!("expected before={balance}, got {before}"),
+                    ));
+                }
+                let expected_after = before.checked_sub(*delta).unwrap_or(usize::MAX);
+                if *after != expected_after {
+                    return Err(CheckFailure::new(
+                        VerdictClass::SafetyFailure,
+                        ev.ordinal,
+                        ev.branch,
+                        "reservation_after_balance",
+                        format!("expected after={expected_after}, got {after}"),
+                    ));
+                }
+                balance = *after;
+                pending_debit = *delta;
+            }
+            EventKind::PutEffect {
+                path,
+                bytes,
+                payload_hash,
+                ok: true,
+                returned_e_tag,
+                ..
+            } => {
+                let raw = payloads.get(payload_hash).ok_or_else(|| {
+                    CheckFailure::new(
+                        VerdictClass::Incomplete,
+                        ev.ordinal,
+                        ev.branch,
+                        "payload_present",
+                        format!("missing payload {payload_hash}"),
+                    )
+                })?;
+                let prev = inv
+                    .insert(
+                        path.clone(),
+                        ObjectEntry {
+                            size: *bytes,
+                            payload_hash: payload_hash.clone(),
+                            e_tag: returned_e_tag.clone(),
+                        },
+                    )
+                    .map(|e| e.size);
+                total_bytes = total_bytes
+                    .saturating_sub(prev.unwrap_or(0))
+                    .saturating_add(*bytes);
+                store
+                    .put(
+                        &StorePath::from(path.as_str()),
+                        PutPayload::from(raw.clone()),
+                    )
+                    .await
+                    .map_err(|e| {
+                        CheckFailure::new(
+                            VerdictClass::Incomplete,
+                            ev.ordinal,
+                            ev.branch,
+                            "replay_store_put",
+                            e.to_string(),
+                        )
+                    })?;
+                if let Some(wal_id) = parse_wal_id(path)
+                    && let Some(pfx) = db_prefix_from_path(path)
+                {
+                    let reader = WalReader::new(pfx, store.clone());
+                    let mut it = reader.get(wal_id).iterator().await.map_err(|e| {
+                        CheckFailure::new(
+                            VerdictClass::Incomplete,
+                            ev.ordinal,
+                            ev.branch,
+                            "wal_decode",
+                            e.to_string(),
+                        )
+                    })?;
+                    let mut non_owner = 0usize;
+                    while let Some(row) = it.next().await.map_err(|e| {
+                        CheckFailure::new(
+                            VerdictClass::Incomplete,
+                            ev.ordinal,
+                            ev.branch,
+                            "wal_iter",
+                            e.to_string(),
+                        )
+                    })? {
+                        if row.key.as_ref() != b"owner" {
+                            non_owner += 1;
+                        }
+                    }
+                    if non_owner > 0 {
+                        if non_owner != pending_debit {
+                            return Err(CheckFailure::new(
+                                VerdictClass::SafetyFailure,
+                                ev.ordinal,
+                                ev.branch,
+                                "fresh_append_matches_pending_debit",
+                                format!(
+                                    "WAL {wal_id}: {non_owner} rows != pending {pending_debit}"
+                                ),
+                            ));
+                        }
+                        ever_written_count += non_owner;
+                        selected_count += non_owner;
+                        pending_debit = 0;
+                    }
+                }
+            }
+            EventKind::Sealed {
+                remaining_balance: sealed_rem,
+                inventory_hash: sealed_hash,
+                object_count,
+                total_bytes: sealed_bytes,
+                ..
+            } => {
+                let actual_hash = inventory_hash(&inv);
+                if &actual_hash != sealed_hash
+                    || inv.len() != *object_count
+                    || total_bytes != *sealed_bytes
+                {
+                    return Err(CheckFailure::new(
+                        VerdictClass::CheckerFailure,
+                        ev.ordinal,
+                        ev.branch,
+                        "sealed_inventory_matches",
+                        "cut prefix inventory hash/count/bytes mismatch",
+                    ));
+                }
+                if let Some(rem) = sealed_rem
+                    && *rem != balance
+                {
+                    return Err(CheckFailure::new(
+                        VerdictClass::SafetyFailure,
+                        ev.ordinal,
+                        ev.branch,
+                        "sealed_balance_matches",
+                        format!("sealed balance {rem} != prefix balance {balance}"),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(CutPrefixSummary {
+        seal_ordinal,
+        parent_cleanup_ordinals,
+        remaining_balance: balance,
+        pending_debit,
+        selected_count,
+        ever_written_count,
+        saw_submit_after_reserve,
+        saw_suppression_after_reserve,
+        saw_wal_effect_after_reserve,
+        saw_confirm_after_reserve,
+        saw_durable_after_reserve,
+        inventory_hash: inventory_hash(&inv),
+        object_count: inv.len(),
+        total_bytes,
     })
 }

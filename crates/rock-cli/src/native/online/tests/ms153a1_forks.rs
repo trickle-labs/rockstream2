@@ -33,13 +33,14 @@ pub(super) async fn recover_and_continue_32(
     reoffer_cut2_fresh: bool,
     correction_cut: u64,
 ) -> Outcome<Value> {
-    recover_and_continue_32_with_post_verify(
+    recover_and_continue_32_inner(
         child,
         expected_cut,
         expected_r0,
         reoffer_cut2_as_dup,
         reoffer_cut2_fresh,
         correction_cut,
+        None,
         None,
     )
     .await
@@ -54,6 +55,57 @@ pub(super) async fn recover_and_continue_32_with_post_verify(
     correction_cut: u64,
     assert_absorbed_job_failed: Option<&str>,
 ) -> Outcome<Value> {
+    recover_and_continue_32_inner(
+        child,
+        expected_cut,
+        expected_r0,
+        reoffer_cut2_as_dup,
+        reoffer_cut2_fresh,
+        correction_cut,
+        assert_absorbed_job_failed,
+        None,
+    )
+    .await
+}
+
+/// Variant that records child cold recovery, `ColdReset`, duplicate/reoffer, correction,
+/// and 32 subsequent changes on a dedicated `child_branch` inside `rec`.
+pub(super) async fn recover_and_continue_32_recorded(
+    child_raw: Arc<InMemory>,
+    rec: Arc<super::ms153a0::recorder::Recorder>,
+    child_branch: u64,
+    predecessor_epoch: u64,
+    closed_unbound_b: usize,
+    expected_cut: u64,
+    expected_r0: usize,
+    reoffer_cut2_as_dup: bool,
+    reoffer_cut2_fresh: bool,
+    correction_cut: u64,
+) -> Outcome<Value> {
+    recover_and_continue_32_inner(
+        child_raw,
+        expected_cut,
+        expected_r0,
+        reoffer_cut2_as_dup,
+        reoffer_cut2_fresh,
+        correction_cut,
+        None,
+        Some((rec, child_branch, predecessor_epoch, closed_unbound_b)),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn recover_and_continue_32_inner(
+    child: Arc<InMemory>,
+    expected_cut: u64,
+    expected_r0: usize,
+    reoffer_cut2_as_dup: bool,
+    reoffer_cut2_fresh: bool,
+    correction_cut: u64,
+    assert_absorbed_job_failed: Option<&str>,
+    recording: Option<(Arc<super::ms153a0::recorder::Recorder>, u64, u64, usize)>,
+) -> Outcome<Value> {
     let admin = Admin::builder(MS147_PATH, child.clone()).build();
     let head = admin
         .read_manifest(None)
@@ -63,126 +115,161 @@ pub(super) async fn recover_and_continue_32_with_post_verify(
         recovery_tail::verify_with_versions(child.clone(), MS147_PATH, &head, None).await?;
     assert_eq!(left, expected_r0, "cold pre-open R0 mismatch");
 
-    let (used_specialized, absorbed_post_status, final_cut, final_r, total_wal_rows) = MEMORY
-        .scope(child.clone(), async {
-            let mut cold_e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
-            let cold_a = open(&mut cold_e, false).await?;
-            let mut cap = cold_a
-                .c4b_requirement()
-                .map(|_| recovery_tail::RawRestoreCapture::new());
-            let mut cold_s = State::restore_overlap_ms146_with_capture(
-                &cold_a.db,
-                &mut cold_e,
-                Some(5),
-                FORMAT,
-                cap.as_mut(),
-            )
-            .await?;
+    let run_store: Arc<dyn object_store::ObjectStore> = match &recording {
+        Some((rec, br, _, _)) => Arc::new(Store::with_recorder(child.clone(), *br, rec.clone())),
+        None => child.clone(),
+    };
 
-            // Pre-input verification against independent oracle expectations.
+    let work = async {
+        let mut cold_e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+        let cold_a = open(&mut cold_e, false).await?;
+        let mut cap = cold_a
+            .c4b_requirement()
+            .map(|_| recovery_tail::RawRestoreCapture::new());
+        let mut cold_s = State::restore_overlap_ms146_with_capture(
+            &cold_a.db,
+            &mut cold_e,
+            Some(5),
+            FORMAT,
+            cap.as_mut(),
+        )
+        .await?;
+
+        // Pre-input verification against independent oracle expectations.
+        assert_eq!(cold_s.cut, SourceEnd(expected_cut));
+        assert_eq!(
+            cold_s.read("sales")["rows"],
+            json!(sales_rows(expected_cut))
+        );
+        assert_eq!(cold_a.ledger_remaining(), Some(expected_r0));
+
+        if let Some((rec, br, pred_epoch, closed_b)) = &recording {
+            let baseline_e0 = 8_192usize
+                .checked_sub(expected_r0)
+                .ok_or("expected_r0 exceeds 8192")?;
+            rec.record_cold_reset(
+                *br,
+                *pred_epoch,
+                cold_a.epoch,
+                baseline_e0,
+                expected_r0,
+                0,
+                *closed_b,
+                expected_cut,
+            )
+            .ok_or("failed recording ColdReset")?;
+        }
+
+        cold_a
+            .commit_with_wal_rows(slatedb::WriteBatch::new(), BatchKind::Owner, 0, 0)
+            .await?;
+        cold_a.activate().await?;
+        cold_s.set_owner_sequence(cold_a.db.snapshot()?.seq());
+        let specialized = if let Some(capture) = cap {
+            cold_a
+                .verify_c4b_and_startup_collect(&capture, &mut cold_e.counters)
+                .await?;
+            true
+        } else {
+            cold_a.startup_collect().await?;
+            false
+        };
+        assert_eq!(
+            cold_a.ledger_remaining(),
+            Some(expected_r0),
+            "cold recovery/reconciliation must preserve R0"
+        );
+
+        let absorbed_status = if let Some(job_id) = assert_absorbed_job_failed {
+            let jobs = Admin::builder(MS147_PATH, child.clone())
+                .build()
+                .read_compactions(None)
+                .await?
+                .ok_or("missing post-C4b jobs immediately after verify")?;
+            let st = jobs
+                .recent_compactions()
+                .find(|j| j.id().to_string() == job_id)
+                .map(|j| format!("{:?}", j.status()));
+            assert_eq!(
+                st.as_deref(),
+                Some("Failed"),
+                "R1 absorbed C4b job {job_id} must be terminal Failed immediately after verify, got {st:?}"
+            );
+            st
+        } else {
+            None
+        };
+
+        let mut turns = subscription::Turns::default();
+        let mut total_wal: usize = 0;
+
+        if reoffer_cut2_as_dup {
+            let dup = tx(2, vec![upd(changing(1), changing(2))]);
+            let _dup_b = cold_s.apply_bound(&mut cold_e, &dup, SOURCE, 1)?;
+            assert_eq!(cold_s.batch_rows(), 0, "duplicate cut 2 must be zero-row");
+            assert_eq!(cold_s.wal_rows(), 0, "duplicate cut 2 must be zero-WAL");
             assert_eq!(cold_s.cut, SourceEnd(expected_cut));
             assert_eq!(
                 cold_s.read("sales")["rows"],
                 json!(sales_rows(expected_cut))
             );
             assert_eq!(cold_a.ledger_remaining(), Some(expected_r0));
+        }
 
+        let first_cut = if reoffer_cut2_fresh {
+            2
+        } else {
+            correction_cut
+        };
+        let end_cut = correction_cut + 32; // correction + 32 subsequent changes
+        for cut in first_cut..=end_cut {
+            turns.settle(&cold_a, &mut cold_s).await?;
+            assert!(turns.before_input(&cold_a, &mut cold_s).await?);
+            assert!(cold_a.admit_ms147_ordinary_data()?);
+            bounded("source admission", subscription::barrier(&cold_a)).await?;
+            let input = tx(cut, vec![upd(changing(cut - 1), changing(cut))]);
+            let batch = cold_s.apply_bound(&mut cold_e, &input, SOURCE, 1)?;
+            let wal = cold_s.wal_rows();
+            total_wal += wal;
             cold_a
-                .commit_with_wal_rows(slatedb::WriteBatch::new(), BatchKind::Owner, 0, 0)
+                .commit_with_wal_rows(batch, BatchKind::Data, cold_s.batch_rows(), wal)
                 .await?;
-            cold_a.activate().await?;
-            cold_s.set_owner_sequence(cold_a.db.snapshot()?.seq());
-            let specialized = if let Some(capture) = cap {
-                cold_a
-                    .verify_c4b_and_startup_collect(&capture, &mut cold_e.counters)
-                    .await?;
-                true
-            } else {
-                cold_a.startup_collect().await?;
-                false
-            };
-            assert_eq!(
-                cold_a.ledger_remaining(),
-                Some(expected_r0),
-                "cold recovery/reconciliation must preserve R0"
-            );
+            if cut % 4 == 0 || cut == end_cut {
+                checkpoint(&cold_a.db).await?;
+            }
+            assert_eq!(cold_s.cut, SourceEnd(cut));
+            assert_eq!(cold_s.read("sales")["rows"], json!(sales_rows(cut)));
+        }
+        let final_r = cold_a.ledger_remaining();
+        assert_eq!(
+            final_r,
+            Some(expected_r0 - total_wal),
+            "final ledger R must equal R0 minus sum of post-recovery WAL debits"
+        );
+        cold_a.close().await?;
+        if let Some((rec, br, _, _)) = &recording {
+            rec.seal(*br, "pass", final_r)
+                .ok_or("failed sealing child branch")?;
+        }
+        Ok::<_, Box<dyn std::error::Error>>((
+            specialized,
+            absorbed_status,
+            end_cut,
+            final_r,
+            total_wal,
+        ))
+    };
 
-            let absorbed_status = if let Some(job_id) = assert_absorbed_job_failed {
-                let jobs = Admin::builder(MS147_PATH, child.clone())
-                    .build()
-                    .read_compactions(None)
+    let (used_specialized, absorbed_post_status, final_cut, final_r, total_wal_rows) =
+        match &recording {
+            Some((rec, br, _, _)) => {
+                let child_rec = Arc::new(rec.for_branch(*br));
+                MEMORY
+                    .scope(run_store, WITNESS.scope(child_rec, work))
                     .await?
-                    .ok_or("missing post-C4b jobs immediately after verify")?;
-                let st = jobs
-                    .recent_compactions()
-                    .find(|j| j.id().to_string() == job_id)
-                    .map(|j| format!("{:?}", j.status()));
-                assert_eq!(
-                    st.as_deref(),
-                    Some("Failed"),
-                    "R1 absorbed C4b job {job_id} must be terminal Failed immediately after verify, got {st:?}"
-                );
-                st
-            } else {
-                None
-            };
-
-            let mut turns = subscription::Turns::default();
-            let mut total_wal: usize = 0;
-
-            if reoffer_cut2_as_dup {
-                let dup = tx(2, vec![upd(changing(1), changing(2))]);
-                let _dup_b = cold_s.apply_bound(&mut cold_e, &dup, SOURCE, 1)?;
-                assert_eq!(cold_s.batch_rows(), 0, "duplicate cut 2 must be zero-row");
-                assert_eq!(cold_s.wal_rows(), 0, "duplicate cut 2 must be zero-WAL");
-                assert_eq!(cold_s.cut, SourceEnd(expected_cut));
-                assert_eq!(
-                    cold_s.read("sales")["rows"],
-                    json!(sales_rows(expected_cut))
-                );
-                assert_eq!(cold_a.ledger_remaining(), Some(expected_r0));
             }
-
-            let first_cut = if reoffer_cut2_fresh {
-                2
-            } else {
-                correction_cut
-            };
-            let end_cut = correction_cut + 32; // correction + 32 subsequent changes
-            for cut in first_cut..=end_cut {
-                turns.settle(&cold_a, &mut cold_s).await?;
-                assert!(turns.before_input(&cold_a, &mut cold_s).await?);
-                assert!(cold_a.admit_ms147_ordinary_data()?);
-                bounded("source admission", subscription::barrier(&cold_a)).await?;
-                let input = tx(cut, vec![upd(changing(cut - 1), changing(cut))]);
-                let batch = cold_s.apply_bound(&mut cold_e, &input, SOURCE, 1)?;
-                let wal = cold_s.wal_rows();
-                total_wal += wal;
-                cold_a
-                    .commit_with_wal_rows(batch, BatchKind::Data, cold_s.batch_rows(), wal)
-                    .await?;
-                if cut % 4 == 0 || cut == end_cut {
-                    checkpoint(&cold_a.db).await?;
-                }
-                assert_eq!(cold_s.cut, SourceEnd(cut));
-                assert_eq!(cold_s.read("sales")["rows"], json!(sales_rows(cut)));
-            }
-            let final_r = cold_a.ledger_remaining();
-            assert_eq!(
-                final_r,
-                Some(expected_r0 - total_wal),
-                "final ledger R must equal R0 minus sum of post-recovery WAL debits"
-            );
-            cold_a.close().await?;
-            Ok::<_, Box<dyn std::error::Error>>((
-                specialized,
-                absorbed_status,
-                end_cut,
-                final_r,
-                total_wal,
-            ))
-        })
-        .await?;
+            None => MEMORY.scope(run_store, work).await?,
+        };
 
     Ok(json!({
         "cold_cut": expected_cut,
@@ -208,15 +295,16 @@ pub(super) async fn run_l1_l2_l3_forks() -> Outcome<Value> {
     let trace_base = std::env::var_os("MS153A1_TRACE_DIR").map(std::path::PathBuf::from);
 
     // --- L1: actual reservation debits R=8153->8149, aborts BEFORE VersionSubmitted/db.write ---
-    let l1_rec = Arc::new(super::ms153a0::recorder::Recorder::new("l1"));
+    let l1_rec = Arc::new(super::ms153a0::recorder::Recorder::new("l1_v2"));
     let l1_raw = Arc::new(InMemory::new());
     let l1_store = Arc::new(Store::with_recorder(l1_raw.clone(), 0, l1_rec.clone()));
-    let l1_child = MEMORY
+    let (l1_child, l1_pred_epoch) = MEMORY
         .scope(
             l1_store.clone(),
             WITNESS.scope(l1_rec.clone(), async {
                 let (a, mut s, mut e) = fresh(ApplicationQuery::Semi, seed_32_changes()).await?;
                 assert_eq!(a.ledger_remaining(), Some(8_153));
+                let pred_epoch = a.epoch;
                 let mut turns = subscription::Turns::default();
                 turns.settle(&a, &mut s).await?;
                 assert!(turns.before_input(&a, &mut s).await?);
@@ -260,35 +348,48 @@ pub(super) async fn run_l1_l2_l3_forks() -> Outcome<Value> {
                 assert!(saw_reserve, "L1 must record VersionReserved 8153->8149");
                 assert!(!saw_submit, "L1 must NOT submit after debit abort");
 
-                let forked = Arc::new(l1_raw.fork());
+                let (forked, _fork_ord) = l1_rec.fork_branch_at_cut(&l1_raw, 0, 1)?;
                 l1_rec.seal(0, "pass", Some(8_149));
                 a.close().await?;
                 drop((a, s, e, turns));
-                Ok::<_, Box<dyn std::error::Error>>(forked)
+                Ok::<_, Box<dyn std::error::Error>>((forked, pred_epoch))
             }),
         )
         .await?;
+    let l1_cold = recover_and_continue_32_recorded(
+        l1_child,
+        l1_rec.clone(),
+        1,
+        l1_pred_epoch,
+        4,
+        1,
+        8_153,
+        false,
+        true,
+        3,
+    )
+    .await?;
     if let Some(base) = &trace_base {
-        let l1_dir = base.join("a1_l1");
+        let l1_dir = base.join("a1_l1_v2");
         if !l1_dir.join("manifest.json").exists() {
             l1_rec.export_archive(
                 &l1_dir,
-                json!({"case": "l1", "cut": "after_debit_before_submit"}),
+                json!({"case": "l1_v2", "cut": "after_debit_before_submit", "focus_branch": 1}),
             )?;
         }
     }
-    let l1_cold = recover_and_continue_32(l1_child, 1, 8_153, false, true, 3).await?;
 
     // --- L2: actual charged WAL dispatch held at before_put_gate BEFORE forwarding (suppressed) ---
-    let l2_rec = Arc::new(super::ms153a0::recorder::Recorder::new("l2"));
+    let l2_rec = Arc::new(super::ms153a0::recorder::Recorder::new("l2_v2"));
     let l2_raw = Arc::new(InMemory::new());
     let l2_store = Arc::new(Store::with_recorder(l2_raw.clone(), 0, l2_rec.clone()));
-    let l2_child = MEMORY
+    let (l2_child, l2_pred_epoch) = MEMORY
         .scope(
             l2_store.clone(),
             WITNESS.scope(l2_rec.clone(), async {
                 let (a, mut s, mut e) = fresh(ApplicationQuery::Semi, seed_32_changes()).await?;
                 assert_eq!(a.ledger_remaining(), Some(8_153));
+                let pred_epoch = a.epoch;
                 let mut turns = subscription::Turns::default();
                 turns.settle(&a, &mut s).await?;
                 assert!(turns.before_input(&a, &mut s).await?);
@@ -360,8 +461,8 @@ pub(super) async fn run_l1_l2_l3_forks() -> Outcome<Value> {
                 assert!(!saw_effect, "L2 must NOT have PutEffect before forwarding");
 
                 // Fork child while WAL is suppressed (definitively excluded on child).
-                let suppressed_fork = Arc::new(l2_raw.fork());
                 l2_rec.record_put_suppressed(0, attempt_id, &wal_path, "l2_fork_before_forward");
+                let (suppressed_fork, _fork_ord) = l2_rec.fork_branch_at_cut(&l2_raw, 0, 1)?;
                 l2_rec.seal(0, "pass", Some(8_149));
                 // Cleanly release parent task and close parent store (child is completely isolated).
                 g_wal.release();
@@ -371,31 +472,44 @@ pub(super) async fn run_l1_l2_l3_forks() -> Outcome<Value> {
                     .map_err(|_| "L2 writer task still holds Authority")?
                     .close()
                     .await?;
-                Ok::<_, Box<dyn std::error::Error>>(suppressed_fork)
+                Ok::<_, Box<dyn std::error::Error>>((suppressed_fork, pred_epoch))
             }),
         )
         .await?;
+    let l2_cold = recover_and_continue_32_recorded(
+        l2_child,
+        l2_rec.clone(),
+        1,
+        l2_pred_epoch,
+        4,
+        1,
+        8_153,
+        false,
+        true,
+        3,
+    )
+    .await?;
     if let Some(base) = &trace_base {
-        let l2_dir = base.join("a1_l2");
+        let l2_dir = base.join("a1_l2_v2");
         if !l2_dir.join("manifest.json").exists() {
             l2_rec.export_archive(
                 &l2_dir,
-                json!({"case": "l2", "cut": "after_dispatch_before_forward"}),
+                json!({"case": "l2_v2", "cut": "after_dispatch_before_forward", "focus_branch": 1}),
             )?;
         }
     }
-    let l2_cold = recover_and_continue_32(l2_child, 1, 8_153, false, true, 3).await?;
 
     // --- L3: actual charged WAL effect LANDS, reply held at after_put_gate BEFORE PutConfirm ---
-    let l3_rec = Arc::new(super::ms153a0::recorder::Recorder::new("l3"));
+    let l3_rec = Arc::new(super::ms153a0::recorder::Recorder::new("l3_v2"));
     let l3_raw = Arc::new(InMemory::new());
     let l3_store = Arc::new(Store::with_recorder(l3_raw.clone(), 0, l3_rec.clone()));
-    let l3_child = MEMORY
+    let (l3_child, l3_pred_epoch) = MEMORY
         .scope(
             l3_store.clone(),
             WITNESS.scope(l3_rec.clone(), async {
                 let (a, mut s, mut e) = fresh(ApplicationQuery::Semi, seed_32_changes()).await?;
                 assert_eq!(a.ledger_remaining(), Some(8_153));
+                let pred_epoch = a.epoch;
                 let mut turns = subscription::Turns::default();
                 turns.settle(&a, &mut s).await?;
                 assert!(turns.before_input(&a, &mut s).await?);
@@ -460,7 +574,7 @@ pub(super) async fn run_l1_l2_l3_forks() -> Outcome<Value> {
                 assert!(!saw_durable, "L3 must NOT have VersionDurable before reply");
 
                 // Fork child with physical WAL effect present and lost caller reply.
-                let committed_fork = Arc::new(l3_raw.fork());
+                let (committed_fork, _fork_ord) = l3_rec.fork_branch_at_cut(&l3_raw, 0, 1)?;
                 l3_rec.seal(0, "pass", Some(8_149));
                 g_after.release();
                 l3_rec.release_all_gates();
@@ -469,20 +583,32 @@ pub(super) async fn run_l1_l2_l3_forks() -> Outcome<Value> {
                     .map_err(|_| "L3 writer task still holds Authority")?
                     .close()
                     .await?;
-                Ok::<_, Box<dyn std::error::Error>>(committed_fork)
+                Ok::<_, Box<dyn std::error::Error>>((committed_fork, pred_epoch))
             }),
         )
         .await?;
+    let l3_cold = recover_and_continue_32_recorded(
+        l3_child,
+        l3_rec.clone(),
+        1,
+        l3_pred_epoch,
+        0,
+        2,
+        8_149,
+        true,
+        false,
+        3,
+    )
+    .await?;
     if let Some(base) = &trace_base {
-        let l3_dir = base.join("a1_l3");
+        let l3_dir = base.join("a1_l3_v2");
         if !l3_dir.join("manifest.json").exists() {
             l3_rec.export_archive(
                 &l3_dir,
-                json!({"case": "l3", "cut": "after_effect_before_confirm"}),
+                json!({"case": "l3_v2", "cut": "after_effect_before_confirm", "focus_branch": 1}),
             )?;
         }
     }
-    let l3_cold = recover_and_continue_32(l3_child, 2, 8_149, true, false, 3).await?;
 
     Ok(json!({
         "status": "pass",
@@ -772,6 +898,156 @@ pub(super) async fn run_c4a_c4b_real_forks() -> Outcome<Value> {
                 .await?;
         left
     };
+
+    // R2 (ACTUAL C4b): fork c4b_child, run stock open so the absorbed C4b job transitions
+    // to terminal `Failed` in compactions, capture the prefix BEFORE `verify_c4b_and_startup_collect`
+    // or readiness, discard worker, and run a FULL fresh cold verification + recovery + correction + 32 changes!
+    let r2_c4b_fork = Arc::new(c4b_child.fork());
+    let r2_c4b_cut = {
+        let r2_job_id_target = c4b_job_id_str.clone();
+        let (r2_prefix_store, r2_post_status) = MEMORY
+            .scope(r2_c4b_fork.clone(), async {
+                let mut r2_e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+                let r2_a = open(&mut r2_e, false).await?;
+                let admin_r2 = Admin::builder(MS147_PATH, r2_c4b_fork.clone()).build();
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                let post_status = loop {
+                    if let Some(j) = admin_r2.read_compactions(None).await?
+                        && let Some(st) = j
+                            .recent_compactions()
+                            .find(|c| c.id().to_string() == r2_job_id_target)
+                            .map(|c| format!("{:?}", c.status()))
+                        && st == "Failed"
+                    {
+                        break st;
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err("R2 absorbed C4b job did not transition to Failed".into());
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                };
+                // Capture prefix AFTER terminal `Failed` jobs update and BEFORE verify_c4b / readiness.
+                let prefix = Arc::new(r2_c4b_fork.fork());
+                r2_a.close().await?;
+                Ok::<_, Box<dyn std::error::Error>>((prefix, post_status))
+            })
+            .await?;
+        let r2_recovery_path = MEMORY
+            .scope(r2_prefix_store.clone(), async {
+                let mut e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+                match open(&mut e, false).await {
+                    Ok(a) => {
+                        a.close().await?;
+                        Ok::<_, Box<dyn std::error::Error>>("direct_open")
+                    }
+                    Err(_) => {
+                        let mut d_e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+                        db::drain(
+                            Supervisor::explicit(0, "test", QUERY).dispatch()?,
+                            &mut d_e,
+                            Some(5),
+                        )
+                        .await?;
+                        Ok::<_, Box<dyn std::error::Error>>("drain_then_open")
+                    }
+                }
+            })
+            .await?;
+        let r2_m_final = Admin::builder(MS147_PATH, r2_prefix_store.clone())
+            .build()
+            .read_manifest(None)
+            .await?
+            .ok_or("missing R2 C4b final manifest")?;
+        let (_v, r2_next_r0) = recovery_tail::verify_with_versions(
+            r2_prefix_store.clone(),
+            MS147_PATH,
+            &r2_m_final,
+            None,
+        )
+        .await?;
+        let r2_cont =
+            recover_and_continue_32(r2_prefix_store, 4, r2_next_r0, false, false, 5).await?;
+        json!({
+            "post_terminal_job_status": r2_post_status,
+            "recovery_path": r2_recovery_path,
+            "next_r0": r2_next_r0,
+            "continuation": r2_cont,
+        })
+    };
+
+    // R5 (ACTUAL C4b): fork c4b_child, run full C4b verification (`verify_c4b_and_startup_collect`)
+    // then discard worker and recover cleanly from the post-verification prefix before GC deletes
+    // anything, consuming NO old verification result, through correction + 32 changes!
+    let r5_c4b_fork = Arc::new(c4b_child.fork());
+    let r5_c4b_cut = MEMORY
+        .scope(r5_c4b_fork.clone(), async {
+            let mut r5_e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+            let r5_a = open(&mut r5_e, false).await?;
+            let mut cap = r5_a
+                .c4b_requirement()
+                .map(|_| recovery_tail::RawRestoreCapture::new());
+            let mut r5_s = State::restore_overlap_ms146_with_capture(
+                &r5_a.db,
+                &mut r5_e,
+                Some(5),
+                FORMAT,
+                cap.as_mut(),
+            )
+            .await?;
+            r5_a.commit_with_wal_rows(slatedb::WriteBatch::new(), BatchKind::Owner, 0, 0)
+                .await?;
+            r5_a.activate().await?;
+            r5_s.set_owner_sequence(r5_a.db.snapshot()?.seq());
+            let capture = cap.ok_or("R5 C4b missing capture")?;
+            r5_a.verify_c4b_and_startup_collect(&capture, &mut r5_e.counters)
+                .await?;
+            let post_verify_prefix = Arc::new(r5_c4b_fork.fork());
+            let r5_verify_r = r5_a.ledger_remaining();
+            r5_a.close().await?;
+            let r5_recovery_path = MEMORY
+                .scope(post_verify_prefix.clone(), async {
+                    let mut e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+                    match open(&mut e, false).await {
+                        Ok(a) => {
+                            a.close().await?;
+                            Ok::<_, Box<dyn std::error::Error>>("direct_open")
+                        }
+                        Err(_) => {
+                            let mut d_e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+                            db::drain(
+                                Supervisor::explicit(0, "test", QUERY).dispatch()?,
+                                &mut d_e,
+                                Some(5),
+                            )
+                            .await?;
+                            Ok::<_, Box<dyn std::error::Error>>("drain_then_open")
+                        }
+                    }
+                })
+                .await?;
+            let r5_m = Admin::builder(MS147_PATH, post_verify_prefix.clone())
+                .build()
+                .read_manifest(None)
+                .await?
+                .ok_or("missing R5 post-verify manifest")?;
+            let (_v, r5_r0) = recovery_tail::verify_with_versions(
+                post_verify_prefix.clone(),
+                MS147_PATH,
+                &r5_m,
+                None,
+            )
+            .await?;
+            let r5_cont =
+                recover_and_continue_32(post_verify_prefix, 4, r5_r0, false, false, 5).await?;
+            Ok::<_, Box<dyn std::error::Error>>(json!({
+                "pre_close_verify_r": r5_verify_r,
+                "recovery_path": r5_recovery_path,
+                "post_prefix_r0": r5_r0,
+                "continuation": r5_cont,
+            }))
+        })
+        .await?;
+
     let c4b_cont = recover_and_continue_32_with_post_verify(
         c4b_child.clone(),
         4,
@@ -793,7 +1069,252 @@ pub(super) async fn run_c4a_c4b_real_forks() -> Outcome<Value> {
         "c4b_job_id": c4b_job_id_str,
         "c4b_post_status": absorbed_status,
         "c4b_continuation": c4b_cont,
+        "r2_c4b_actual": r2_c4b_cut,
         "r4_pre_r": r4_pre_r,
         "r4_recovered_from_resulting_prefix": r4_cont,
+        "r5_c4b_actual": r5_c4b_cut,
     }))
+}
+
+/// R7 (ACTUAL C4b): pending Build snapshot + active protected delivery pin survive a real
+/// `OutputAlreadySelected` C4b takeover and `verify_c4b_and_startup_collect`, verified BEFORE
+/// any cancellation or extension, and preserved across the next update.
+pub(super) async fn run_r7_c4b_pending_build_and_delivery() -> Outcome<Value> {
+    let raw = Arc::new(InMemory::new());
+    let rec = Arc::new(super::ms153a0::recorder::Recorder::new("c4b-r7"));
+    let admin = Admin::builder(MS147_PATH, raw.clone()).build();
+
+    let (c4b_child, pre_pin, pre_pending_status, expected_cut) = MEMORY
+        .scope(raw.clone(), async {
+            let (a, mut s, mut e) = fresh(ApplicationQuery::Semi, seed_32_changes()).await?;
+            // 1. Apply cut 2 with memtable flush (plus fresh + Build/sub/protect close = 3 L0s, 0 runs).
+            let mut turns = subscription::Turns::default();
+            for cut in 2..=2u64 {
+                turns.settle(&a, &mut s).await?;
+                assert!(turns.before_input(&a, &mut s).await?);
+                assert!(a.admit_ms147_ordinary_data()?);
+                bounded("R7 source admission", subscription::barrier(&a)).await?;
+                let input = tx(cut, vec![upd(changing(cut - 1), changing(cut))]);
+                let batch = s.apply_bound(&mut e, &input, SOURCE, 1)?;
+                a.commit_with_wal_rows(batch, BatchKind::Data, s.batch_rows(), s.wal_rows())
+                    .await?;
+                a.db.flush_with_options(slatedb::config::FlushOptions {
+                    flush_type: slatedb::config::FlushType::MemTable,
+                })
+                .await?;
+            }
+            // 2. Register delivery subscription, protect pin 1, and start pending Build
+            //    WITHOUT flushing an extra L0 so we stay at exactly 3 L0s, 0 runs.
+            subscription::request(&a, &mut s, "grant 0 1 1").await?;
+            subscription::request(&a, &mut s, "sub 0 0 1 register").await?;
+            let pin = subscription::request(&a, &mut s, "protect 1").await?;
+            assert_eq!(pin["status"], "protected");
+            let build_reply = command(&a, &mut s, Control::Build(1, 0, SourceEnd(2))).await?;
+            assert_eq!(build_reply["status"], "pending");
+            a.close().await?;
+            drop((a, s, e, turns));
+
+            // 3. Reopen with gated compactor and cut right at C4b (exact same sequence as C4a/C4b).
+            let metered_store = Arc::new(Store::with_recorder(raw.clone(), 0, rec.clone()));
+            let mut settings = db::writer_settings(true, MS147_PATH);
+            let opts = settings
+                .compactor_options
+                .take()
+                .ok_or("missing R7 compactor options")?;
+            let compactor_builder =
+                slatedb::CompactorBuilder::new(MS147_PATH, metered_store.clone())
+                    .with_options(opts)
+                    .with_scheduler_supplier(Arc::new(db::OnlineSupplier));
+            let db = slatedb::Db::builder(MS147_PATH, metered_store.clone())
+                .with_settings(settings)
+                .with_compactor_builder(compactor_builder)
+                .build()
+                .await?;
+            let epoch2 = db.manifest().writer_epoch();
+            let owner_val = recovery_tail::owner_value(
+                MS147_PATH,
+                epoch2,
+                recovery_tail::Continuation::Normal,
+                0,
+            );
+            let mut owner_b = slatedb::WriteBatch::new();
+            owner_b.put(b"owner", owner_val.as_bytes());
+            let ho = db.write(owner_b).await?;
+            db.flush().await?;
+            ho.await_durable().await?;
+
+            let mut e2 = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+            let mut s2 = State::restore_overlap_ms146(&db, &mut e2, 5, FORMAT).await?;
+            s2.set_owner_sequence(db.snapshot()?.seq());
+            let input3 = tx(3, vec![upd(changing(2), changing(3))]);
+            let cut3_batch = s2.apply_bound(&mut e2, &input3, SOURCE, 1)?;
+
+            let before_4th = admin
+                .read_manifest(None)
+                .await?
+                .ok_or("missing R7 manifest before 4th L0")?;
+            assert_eq!(
+                before_4th.l0().len(),
+                3,
+                "R7 expected 3 L0s before trigger cut, got {} (runs={})",
+                before_4th.l0().len(),
+                before_4th.compacted().len()
+            );
+            let p_manifest = format!("{MS147_PATH}/manifest/");
+            let min_replace = before_4th.id() + 2;
+            let g_replace = rec.arm_gate("r7_before_replace", move |p, _b, mode| {
+                if !matches!(mode, PutMode::Create) {
+                    return false;
+                }
+                if let Some(rest) = p.strip_prefix(&p_manifest)
+                    && let Some(id_s) = rest.strip_suffix(".manifest")
+                    && let Ok(id) = id_s.parse::<u64>()
+                {
+                    return id > min_replace;
+                }
+                false
+            });
+            let h4 = db.write(cut3_batch).await?;
+            db.flush().await?;
+            h4.await_durable().await?;
+            db.flush_with_options(slatedb::config::FlushOptions {
+                flush_type: slatedb::config::FlushType::MemTable,
+            })
+            .await?;
+
+            g_replace
+                .wait_arrival(Duration::from_secs(10))
+                .await
+                .ok_or("R7 C4a gate did not fire")?;
+            let cur_jobs = admin
+                .read_compactions(None)
+                .await?
+                .ok_or("missing R7 jobs at C4a cut")?;
+            let p_jobs = format!("{MS147_PATH}/compactions/");
+            let min_term = cur_jobs.id() + 1;
+            let g_term = rec.arm_gate("r7_before_terminal_jobs", move |p, _b, mode| {
+                if !matches!(mode, PutMode::Create) {
+                    return false;
+                }
+                if let Some(rest) = p.strip_prefix(&p_jobs)
+                    && let Some(id_s) = rest.strip_suffix(".compactions")
+                    && let Ok(id) = id_s.parse::<u64>()
+                {
+                    return id >= min_term;
+                }
+                false
+            });
+            g_replace.release();
+            g_term
+                .wait_arrival(Duration::from_secs(5))
+                .await
+                .ok_or("R7 C4b terminal-jobs gate did not fire")?;
+            let c4b_fork = Arc::new(raw.fork());
+            g_term.release();
+            rec.release_all_gates();
+            db.close().await?;
+            Ok::<_, Box<dyn std::error::Error>>((
+                c4b_fork,
+                pin,
+                build_reply["status"].clone(),
+                3u64,
+            ))
+        })
+        .await?;
+
+    // Verify classification is OutputAlreadySelected.
+    let c4b_admin = Admin::builder(MS147_PATH, c4b_child.clone()).build();
+    let c4b_m = c4b_admin
+        .read_manifest(None)
+        .await?
+        .ok_or("missing R7 C4b manifest")?;
+    let c4b_j = c4b_admin
+        .read_compactions(None)
+        .await?
+        .ok_or("missing R7 C4b jobs")?;
+    let mut ids = inherited::CompactedIds::new();
+    let mut list = c4b_child.list(None);
+    while let Some(meta) = list.try_next().await? {
+        if let Some(rest) = meta
+            .location
+            .as_ref()
+            .strip_prefix(&format!("{MS147_PATH}/compacted/"))
+            && let Some(id_str) = rest.strip_suffix(".sst")
+        {
+            ids.record_compacted(inherited::parse_ulid_key(id_str)?)?;
+        }
+    }
+    let disp = inherited::classify_inherited(&c4b_m, &c4b_j, &ids)?;
+    assert!(
+        matches!(
+            disp,
+            inherited::InheritedDisposition::OutputAlreadySelected { .. }
+        ),
+        "R7 must classify OutputAlreadySelected, got {disp:?}"
+    );
+    let (_v, r0) =
+        recovery_tail::verify_with_versions(c4b_child.clone(), MS147_PATH, &c4b_m, None).await?;
+
+    // Cold recover through specialized C4b verifier and verify pending Build + protected delivery pin
+    // BEFORE any cancellation or extension!
+    let result = MEMORY
+        .scope(c4b_child.clone(), async {
+            let mut cold_e = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+            let cold_a = open(&mut cold_e, false).await?;
+            let mut cap = cold_a
+                .c4b_requirement()
+                .map(|_| recovery_tail::RawRestoreCapture::new());
+            let mut cold_s = State::restore_overlap_ms146_with_capture(
+                &cold_a.db,
+                &mut cold_e,
+                Some(5),
+                FORMAT,
+                cap.as_mut(),
+            )
+            .await?;
+            assert_eq!(cold_s.cut, SourceEnd(expected_cut));
+            assert_eq!(
+                cold_s.read("sales")["rows"],
+                json!(sales_rows(expected_cut))
+            );
+            assert_eq!(cold_a.ledger_remaining(), Some(r0));
+            cold_a
+                .commit_with_wal_rows(slatedb::WriteBatch::new(), BatchKind::Owner, 0, 0)
+                .await?;
+            cold_a.activate().await?;
+            cold_s.set_owner_sequence(cold_a.db.snapshot()?.seq());
+            let capture = cap.ok_or("R7 missing C4b capture")?;
+            cold_a
+                .verify_c4b_and_startup_collect(&capture, &mut cold_e.counters)
+                .await?;
+            assert_eq!(cold_a.ledger_remaining(), Some(r0));
+
+            // Verify protected delivery pin matches pre-crash pin BEFORE any cancellation/extension.
+            let post_pin = subscription::request(&cold_a, &mut cold_s, "protected 1").await?;
+            assert_eq!(
+                post_pin, pre_pin,
+                "R7 protected delivery pin must survive C4b"
+            );
+
+            // Pending Build is still preserved prior to cancellation/extension.
+            let pending_tail_len = cold_s.pending_tail_len();
+            let has_pending_build = pending_tail_len.is_some();
+            assert!(
+                has_pending_build,
+                "R7 pending Build must remain preserved after C4b verification"
+            );
+
+            cold_a.close().await?;
+            Ok::<_, Box<dyn std::error::Error>>(json!({
+                "status": "pass",
+                "c4b_disposition": format!("{disp:?}"),
+                "pre_pending_status": pre_pending_status,
+                "post_pending_build_preserved": has_pending_build,
+                "post_pending_tail_len": pending_tail_len,
+                "protected_pin_preserved": post_pin == pre_pin,
+                "r0_preserved": r0,
+            }))
+        })
+        .await?;
+    Ok(result)
 }

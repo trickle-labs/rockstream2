@@ -195,6 +195,15 @@ pub(in crate::native) enum EventKind {
         total_bytes: u64,
         inventory_hash: String,
     },
+    ColdReset {
+        predecessor_epoch: u64,
+        new_epoch: u64,
+        baseline_e0: usize,
+        r0: usize,
+        retired_from_a: usize,
+        closed_unbound_b: usize,
+        cut: u64,
+    },
     MeasuredEnd {
         label: String,
         revision: Option<u64>,
@@ -483,6 +492,13 @@ impl Recorder {
         }
     }
 
+    pub(in crate::native) fn for_branch(&self, branch: u64) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            witness_branch: branch,
+        }
+    }
+
     pub(super) fn set_turn(&self, turn: Option<u64>) {
         self.inner.lock().unwrap().current_turn = turn;
     }
@@ -625,6 +641,79 @@ impl Recorder {
                 reason: reason.to_owned(),
             },
         );
+    }
+
+    pub(in crate::native) fn record_cold_reset(
+        &self,
+        branch: u64,
+        predecessor_epoch: u64,
+        new_epoch: u64,
+        baseline_e0: usize,
+        r0: usize,
+        retired_from_a: usize,
+        closed_unbound_b: usize,
+        cut: u64,
+    ) -> Option<u64> {
+        self.inner.lock().unwrap().push_event(
+            branch,
+            EventKind::ColdReset {
+                predecessor_epoch,
+                new_epoch,
+                baseline_e0,
+                r0,
+                retired_from_a,
+                closed_unbound_b,
+                cut,
+            },
+        )
+    }
+
+    /// Atomic `InMemory::fork()` under the recorder lock for interrupted cuts (L1-L3, C4a/C4b)
+    /// where the parent branch may have a held/suppressed/unconfirmed attempt at the fork point.
+    ///
+    /// Copies the parent's `InMemory` storage and initializes a distinct child `BranchState`
+    /// with no inherited open attempts and no shared mutable maps.
+    pub(in crate::native) fn fork_branch_at_cut(
+        &self,
+        parent: &InMemory,
+        parent_branch: u64,
+        child_branch: u64,
+    ) -> Result<(Arc<InMemory>, u64), String> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.branches.contains_key(&child_branch) {
+            return Err(format!("child branch {child_branch} already exists"));
+        }
+        let parent_state = inner
+            .branches
+            .get(&parent_branch)
+            .ok_or_else(|| format!("missing parent branch {parent_branch}"))?
+            .clone();
+        let child_store = Arc::new(parent.fork());
+        let inv_hash = inventory_hash(&parent_state.inventory);
+        let child_state = BranchState {
+            inventory: parent_state.inventory.clone(),
+            total_bytes: parent_state.total_bytes,
+            mutation_gen: 0,
+            peak_objects: parent_state.inventory.len(),
+            peak_bytes: parent_state.total_bytes,
+            open_attempts: Vec::new(),
+        };
+        inner.branches.insert(child_branch, child_state);
+        let prefix_ordinal = inner.next_ordinal.saturating_sub(1);
+        let prefix_ordinal = inner
+            .push_event(
+                parent_branch,
+                EventKind::Fork {
+                    parent_branch,
+                    child_branch,
+                    prefix_ordinal,
+                    object_count: parent_state.inventory.len(),
+                    total_bytes: parent_state.total_bytes,
+                    inventory_hash: inv_hash,
+                },
+            )
+            .ok_or_else(|| "failed recording interrupted Fork event".to_owned())?;
+        Ok((child_store, prefix_ordinal))
     }
 
     pub(in crate::native) fn seal(
