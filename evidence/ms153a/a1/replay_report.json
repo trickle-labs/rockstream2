@@ -3,7 +3,7 @@
   "a0_h1_balance": 8105,
   "h2_recapture_events": 345,
   "h2_recapture_put_attempts": 73,
-  "h2_recapture_swap_overlay": "SafetyFailure at ordinal=311 branch=0 predicate=wrong_run_handles_at_equal_cardinality detail=J3 run handles mismatch: expected [\"01MB920QN62EGJXGAJK6WY2TT5\"], overlay substituted [\"01MB920Q3FH3VHWWH6QX89GE7A\"] revision=21",
+  "h2_recapture_swap_overlay": "SafetyFailure at ordinal=311 branch=0 predicate=wrong_run_handles_at_equal_cardinality detail=J3 run handles mismatch: expected [\"01MB924A8K5DDR90QMMS62PHA5\"], overlay substituted [\"01MB9249J8YKRW65EF4F39HWS6\"] revision=21",
   "h2_recapture_version_durables": 12,
   "h2_recapture_version_handles": 12
 }

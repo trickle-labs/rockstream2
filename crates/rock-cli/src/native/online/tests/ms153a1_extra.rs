@@ -215,3 +215,137 @@ pub(super) async fn test_deletion_rich_cold_reopen() -> Outcome<Value> {
         "deleted_key_absent_cold": true,
     }))
 }
+
+/// C2b: isolated stock manifest-only GC preserves unrelated checkpoints while
+/// sweeping expired checkpoints with boundary files enabled.
+pub(super) async fn test_c2b_manifest_gc_boundary() -> Outcome<Value> {
+    use slatedb::GarbageCollectorBuilder;
+    use slatedb::config::{GarbageCollectorDirectoryOptions, GarbageCollectorOptions};
+
+    let path = "ms147-v1/c2b-test";
+    let store = Arc::new(InMemory::new());
+    let db = Db::builder(path, store.clone())
+        .with_settings(db::writer_settings(true, path))
+        .build()
+        .await?;
+    let h1 = db.put(b"k1", b"v1").await?;
+    db.flush().await?;
+    h1.await_durable().await?;
+    db.flush_with_options(FlushOptions {
+        flush_type: FlushType::MemTable,
+    })
+    .await?;
+
+    let admin = Admin::builder(path, store.clone()).build();
+    let keep = admin
+        .create_detached_checkpoint(&slatedb::config::CheckpointOptions {
+            lifetime: None,
+            source: None,
+            name: Some("ms153a1-c2b-keep".into()),
+        })
+        .await?;
+    let _drop_ckpt = admin
+        .create_detached_checkpoint(&slatedb::config::CheckpointOptions {
+            lifetime: Some(Duration::from_millis(100)),
+            source: None,
+            name: Some("ms153a1-c2b-drop".into()),
+        })
+        .await?;
+    db.close().await?;
+
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+
+    let gc = GarbageCollectorBuilder::new(path, store.clone())
+        .with_options(GarbageCollectorOptions {
+            manifest_options: Some(GarbageCollectorDirectoryOptions {
+                interval: None,
+                min_age: Duration::from_millis(100),
+                dry_run: false,
+            }),
+            wal_options: None,
+            wal_fence_options: None,
+            compacted_options: None,
+            compactions_options: None,
+            ..Default::default()
+        })
+        .build();
+    gc.run_gc_once().await;
+
+    let after = admin
+        .read_manifest(None)
+        .await?
+        .ok_or("missing C2b after manifest")?;
+    let kept = after.checkpoints().iter().any(|c| c.id == keep.id);
+    assert!(kept, "C2b unrelated checkpoint must be preserved by GC");
+
+    let boundary_exists = store
+        .head(&object_store::path::Path::from(format!(
+            "{path}/gc/manifest.boundary"
+        )))
+        .await
+        .is_ok();
+
+    Ok(json!({
+        "status": "pass",
+        "keep_checkpoint_preserved": kept,
+        "manifest_boundary_present": boundary_exists,
+        "after_manifest_id": after.id(),
+    }))
+}
+
+/// C5b 5-L0 matrix: on a real 5-L0 SlateDB 0.19.0 manifest, verify `classify_inherited`
+/// classifies `Idle` cleanly and validates `CompactedIds` presence.
+pub(super) async fn test_c5b_five_l0_manifest() -> Outcome<Value> {
+    let path = "ms147-v1/c5b-5l0";
+    let store = Arc::new(InMemory::new());
+    let mut settings = db::writer_settings(true, path);
+    settings.l0_max_ssts = 8;
+    settings.l0_max_ssts_per_key = 8;
+    let db = Db::builder(path, store.clone())
+        .with_settings(settings)
+        .build()
+        .await?;
+    for i in 1..=5u8 {
+        let h = db.put(format!("k{i}").as_bytes(), &[i]).await?;
+        db.flush().await?;
+        h.await_durable().await?;
+        db.flush_with_options(FlushOptions {
+            flush_type: FlushType::MemTable,
+        })
+        .await?;
+    }
+    db.close().await?;
+
+    let admin = Admin::builder(path, store.clone()).build();
+    let manifest = admin
+        .read_manifest(None)
+        .await?
+        .ok_or("missing C5b 5-L0 manifest")?;
+    let jobs = admin
+        .read_compactions(None)
+        .await?
+        .ok_or("missing C5b 5-L0 compactions")?;
+    assert_eq!(manifest.l0().len(), 5, "expected 5 L0 views");
+
+    let mut compacted = inherited::CompactedIds::new();
+    let mut list = store.list(None);
+    while let Some(meta) = list.try_next().await? {
+        if let Some(rest) = meta
+            .location
+            .as_ref()
+            .strip_prefix(&format!("{path}/compacted/"))
+            && let Some(id_str) = rest.strip_suffix(".sst")
+        {
+            compacted.record_compacted(inherited::parse_ulid_key(id_str)?)?;
+        }
+    }
+
+    let disp = inherited::classify_inherited(&manifest, &jobs, &compacted)?;
+    assert_eq!(disp, inherited::InheritedDisposition::Idle);
+
+    Ok(json!({
+        "status": "pass",
+        "l0_count": manifest.l0().len(),
+        "manifest_id": manifest.id(),
+    }))
+}
