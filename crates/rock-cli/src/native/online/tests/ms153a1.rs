@@ -9,14 +9,15 @@
 //! - `ms153a1_replay`: offline independent replay of #926 archive + H2 recapture (`--ignored`).
 #[path = "ms153a1_c4b.rs"]
 mod c4b;
+#[path = "ms153a1_extra.rs"]
+mod extra;
 
 use super::*;
 use crate::native::counters::{Counters, Ms147Route};
-use crate::native::db::{C4bRequirement, inherited};
+use crate::native::db::inherited;
 use crate::native::recovery_tail::{MS147_MAX_CAPTURE_ROWS, ONLINE_VERSIONS, RawRestoreCapture};
 use object_store::memory::InMemory;
 use slatedb::admin::Admin;
-use slatedb::compactor::CompactionStatus;
 
 fn trace_dir() -> Outcome<std::path::PathBuf> {
     let dir = std::env::var_os("MS153A1_TRACE_DIR")
@@ -393,6 +394,9 @@ async fn ms153a1_histories() -> Outcome<()> {
     let r8_r12 = c4b::test_c4b_verifier_r8_r12_controls().await?;
     let l1_l3 = c4b::test_l1_l2_l3_accounting_cuts()?;
     let c2a = c4b::test_c2a_detached_checkpoint().await?;
+    let r9 = extra::test_r9_changed_bytes_equal_population().await?;
+    let c3b = extra::test_c3b_stale_j2_against_j3_manifest(&h2_dir).await?;
+    let del = extra::test_deletion_rich_cold_reopen().await?;
 
     let summary = json!({
         "schema_version": 1,
@@ -401,6 +405,9 @@ async fn ms153a1_histories() -> Outcome<()> {
         "h2b_recapture": h2b,
         "c5b_real_store": c5b_real,
         "r8_r12_controls": r8_r12,
+        "r9_equal_pop_changed_bytes": r9,
+        "c3b_stale_j2_against_j3": c3b,
+        "deletion_rich_cold_reopen": del,
         "l1_l3_accounting": l1_l3,
         "c2a_detached_checkpoint": c2a,
     });
