@@ -416,6 +416,7 @@ pub(super) struct Authority {
     store: Arc<dyn ObjectStore>,
     path: String,
     format: super::NativeFormat,
+    sales128: bool,
     budget: Option<Budget>,
     c4b: Option<C4bRequirement>,
     #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
@@ -436,6 +437,7 @@ struct Prepared {
     inherited: Option<inherited::Worker>,
     path: String,
     format: super::NativeFormat,
+    sales128: bool,
     store: Arc<dyn ObjectStore>,
     writer: Arc<dyn ObjectStore>,
     budget: Option<Budget>,
@@ -555,6 +557,7 @@ async fn prepare(
     let mut checkpoint_prune_id_needed = false;
     let mut versions_left =
         (format == super::NativeFormat::Ms147).then_some(recovery_tail::ONLINE_VERSIONS);
+    let mut sales128 = fresh && format == super::NativeFormat::Ms147 && super::sales128_profile();
     let mut c4b: Option<C4bRequirement> = None;
     let remaining = u64::MAX;
     let mut id_highwater = IdHighwater::new(0, 0, 0, 0, 0, 0, 0);
@@ -670,6 +673,7 @@ async fn prepare(
                     .ok_or("missing recovery meter")?
                     .check_ms147_route(route)?;
                 versions_left = Some(verified_versions_left);
+                sales128 = verified.sales128;
                 #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
                 {
                     startup_compacted = manifest
@@ -1007,6 +1011,7 @@ async fn prepare(
         inherited,
         path,
         format,
+        sales128,
         store,
         writer,
         budget,
@@ -1733,13 +1738,28 @@ impl Authority {
     }
 
     #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+    pub(super) fn set_test_sales128(&mut self, sales128: bool) -> Outcome<()> {
+        let remaining = self.ledger_remaining().ok_or("missing version ledger")?;
+        self.sales128 = sales128;
+        let mut guard = self
+            .version_ledger
+            .as_ref()
+            .ok_or("missing version ledger")?
+            .lock()
+            .map_err(|_| "version ledger")?;
+        *guard = recovery_tail::ProfileVersionLedger::from_verified_profile(remaining, sales128)?;
+        Ok(())
+    }
+
+    #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
     pub(super) fn set_test_version_ledger(&self, remaining: usize) -> Outcome<()> {
         let ledger = self
             .version_ledger
             .as_ref()
             .ok_or("missing version ledger")?;
         let mut guard = ledger.lock().map_err(|_| "version ledger")?;
-        *guard = recovery_tail::ProfileVersionLedger::from_verified(remaining)?;
+        *guard =
+            recovery_tail::ProfileVersionLedger::from_verified_profile(remaining, self.sales128)?;
         Ok(())
     }
 
@@ -2530,6 +2550,7 @@ impl Authority {
             inherited,
             path,
             format,
+            sales128,
             store,
             writer,
             budget,
@@ -2545,7 +2566,7 @@ impl Authority {
             ..
         } = prepare(launch, fresh, overlap, false, evaluation).await?;
         let version_ledger = versions_left
-            .map(recovery_tail::ProfileVersionLedger::from_verified)
+            .map(|n| recovery_tail::ProfileVersionLedger::from_verified_profile(n, sales128))
             .transpose()?
             .map(std::sync::Mutex::new);
         let epoch = expected.checked_add(1).ok_or("writer epoch exhausted")?;
@@ -2568,6 +2589,7 @@ impl Authority {
             store,
             path,
             format,
+            sales128,
             budget,
             c4b,
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
@@ -2705,11 +2727,19 @@ impl Authority {
         Ok(())
     }
 
+    pub(super) fn ordinary_data_rows(&self) -> usize {
+        if self.sales128 {
+            recovery_tail::sales128_data_rows()
+        } else {
+            recovery_tail::ms147_data_rows()
+        }
+    }
+
     pub(super) fn admit_ms147_ordinary_data(&self) -> Outcome<bool> {
         let Some(ledger) = &self.version_ledger else {
             return Ok(true);
         };
-        self.check_ms147_sequence(recovery_tail::ms147_data_rows())?;
+        self.check_ms147_sequence(self.ordinary_data_rows())?;
         Ok(ledger
             .lock()
             .map_err(|_| "version ledger")?
@@ -3247,6 +3277,9 @@ impl Authority {
 
     pub async fn admit_pending(&self, state: &State) -> Outcome<bool> {
         let rows = if self.format == super::NativeFormat::Ms147 {
+            if state.sales128() != self.sales128 {
+                return Err("sales128 profile mismatch".into());
+            }
             let snapshot = if state.pending() {
                 Some(
                     state
@@ -3256,7 +3289,11 @@ impl Authority {
             } else {
                 None
             };
-            recovery_tail::ms147_pending_rows(state.source_rows(), snapshot)?
+            if self.sales128 {
+                recovery_tail::sales128_pending_rows(state.source_rows(), snapshot)?
+            } else {
+                recovery_tail::ms147_pending_rows(state.source_rows(), snapshot)?
+            }
         } else {
             0
         };
@@ -3549,6 +3586,7 @@ impl Authority {
             store,
             path: path.into(),
             format,
+            sales128: false,
             budget: Some(budget),
             c4b: None,
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
@@ -3859,6 +3897,7 @@ mod tests {
             for g in 0..=3 {
                 let v = recovery_tail::Verified {
                     query: None,
+                    sales128: false,
                     files: 1 + k as usize,
                     seq: 3,
                     epoch: 1 + k,

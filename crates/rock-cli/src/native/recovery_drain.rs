@@ -990,6 +990,7 @@ pub(super) mod tests {
             for n in [69, 70] {
                 let wrong = recovery_tail::Verified {
                     query: None,
+                    sales128: false,
                     files: n,
                     seq: verified.seq,
                     epoch: verified.epoch,
@@ -1004,6 +1005,7 @@ pub(super) mod tests {
             }
             let wrong = recovery_tail::Verified {
                 query: None,
+                sales128: false,
                 files: if count == 67 { 68 } else { 67 },
                 seq: verified.seq,
                 epoch: verified.epoch,

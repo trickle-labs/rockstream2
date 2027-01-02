@@ -1068,7 +1068,7 @@ async fn expire_before_ready(authority: &Authority, state: &mut State) -> Outcom
     let pending = state.ms147() && state.pending();
     online::expire(authority, state).await?;
     if pending && !state.pending() {
-        authority.check_ms147_sequence(recovery_tail::ms147_data_rows())?;
+        authority.check_ms147_sequence(authority.ordinary_data_rows())?;
         bounded("post-expiry WAL admission", authority.admit()).await?;
     }
     Ok(())
@@ -1138,7 +1138,7 @@ async fn serve(
         // Do not acknowledge a source cut or emit READY unless the next
         // ordinary WAL batch can retain its full recovery reserve.
         if !state.pending() {
-            authority.check_ms147_sequence(recovery_tail::ms147_data_rows())?;
+            authority.check_ms147_sequence(authority.ordinary_data_rows())?;
             bounded("initial WAL admission", authority.admit()).await?;
         }
     }

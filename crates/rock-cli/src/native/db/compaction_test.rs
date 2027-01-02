@@ -268,6 +268,7 @@ async fn legacy_writer(store: Arc<CountPuts>) -> Outcome<Authority> {
         store,
         path: path.into(),
         format: super::super::NativeFormat::Legacy,
+        sales128: false,
         budget: None,
         c4b: None,
         #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
