@@ -1336,7 +1336,7 @@ pub(super) enum VersionBarrierMode {
     Observe,
 }
 
-/// Immutable held offer captured before ordinary refusal and revalidated across observation.
+/// Immutable held offer captured before ordinary admission and revalidated across refusal and observation.
 #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct HeldOffer {
@@ -1344,6 +1344,7 @@ pub(super) struct HeldOffer {
     pub incarnation: u64,
     pub tx: super::Tx,
     pub payload_digest: [u8; 32],
+    pub offer_time: tokio::time::Instant,
     pub original_deadline: tokio::time::Instant,
 }
 
@@ -1380,10 +1381,14 @@ impl HeldOffer {
         source: String,
         incarnation: u64,
         tx: super::Tx,
+        offer_time: tokio::time::Instant,
         original_deadline: tokio::time::Instant,
     ) -> Result<Self, &'static str> {
         if source.is_empty() || incarnation == 0 || tx.lsn.0 == 0 || tx.changes.is_empty() {
             return Err("invalid held offer identity or payload");
+        }
+        if original_deadline < offer_time {
+            return Err("held offer deadline precedes offer time");
         }
         let payload_digest = Self::canonical_digest(&source, incarnation, &tx)?;
         Ok(Self {
@@ -1391,6 +1396,7 @@ impl HeldOffer {
             incarnation,
             tx,
             payload_digest,
+            offer_time,
             original_deadline,
         })
     }
@@ -1532,7 +1538,7 @@ pub(super) struct VersionBarrierReport {
 ///   - optional flush / retries / background exposure / overhead = 16
 ///   - subsequent held ordinary change reserve (111 work + 1 WAL) = 112
 ///   -> total **128** work calls.
-/// - `work.puts`: optional flush (1 L0 SST + 1 manifest PUT) = 2 objects, (1 MiB + 524,248 B).
+/// - `work.puts`: optional flush (1 L0 SST + 1 manifest PUT) = 2 objects, (1 MiB + 524,248 B = 1,572,824 B).
 #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
 pub(super) const MS153A2_OBSERVE_CONTROL_CALLS: usize =
     3 * (16 + 1 + 16 + 1 + 16) + (16 + 128) + 16;
@@ -1752,6 +1758,35 @@ impl Authority {
     }
 
     #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+    pub(super) fn set_test_exposure_raw(
+        &self,
+        dispatched_objects: usize,
+        dispatched_bytes: u64,
+        confirmed_objects: usize,
+        confirmed_bytes: u64,
+    ) -> Outcome<()> {
+        self.budget
+            .as_ref()
+            .ok_or("missing budget")?
+            .set_test_exposure_raw(
+                dispatched_objects,
+                dispatched_bytes,
+                confirmed_objects,
+                confirmed_bytes,
+            )
+    }
+
+    #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+    pub(super) fn test_observe_pool_headroom(
+        &self,
+    ) -> Outcome<super::recovery_budget::ObservePoolHeadroom> {
+        self.budget
+            .as_ref()
+            .ok_or("missing budget")?
+            .observe_pool_headroom()
+    }
+
+    #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
     pub(super) fn test_store(&self) -> Arc<dyn ObjectStore> {
         self.store.clone()
     }
@@ -1864,10 +1899,13 @@ impl Authority {
     ) -> VersionBarrierReport {
         let started = tokio::time::Instant::now();
         let ledger_before = self.ledger_snapshot();
-        let pool_before = self
-            .budget
-            .as_ref()
-            .and_then(|b| b.observe_pool_headroom().ok());
+        let (pool_before, pool_before_err) = match self.budget.as_ref() {
+            Some(b) => match b.observe_pool_headroom() {
+                Ok(h) => (Some(h), None),
+                Err(_) => (None, Some("physical accounting invalid")),
+            },
+            None => (None, None),
+        };
         let calls_before = pool_before.map(|h| (h.work_calls, h.control_calls));
         let exposure_before = pool_before.map(|h| (h.exposure_objects, h.exposure_bytes));
         let mut report = VersionBarrierReport {
@@ -1902,6 +1940,12 @@ impl Authority {
             held_offer_digest: Some(binding.held_offer.digest_hex()),
         };
         if matches!(mode, VersionBarrierMode::Disabled) {
+            return report;
+        }
+        if let Some(reason) = pool_before_err {
+            report.outcome = VersionBarrierOutcome::InvalidEvidence { reason };
+            report.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            report.ledger_after = self.ledger_snapshot();
             return report;
         }
         let offer_remaining = binding
@@ -1940,11 +1984,22 @@ impl Authority {
         report.work_spent = spent;
         report.work_margin = work_budget.saturating_sub(spent);
         report.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        if let Some(budget) = &self.budget
-            && let Ok(h) = budget.observe_pool_headroom()
-        {
-            report.calls_after = Some((h.work_calls, h.control_calls));
-            report.exposure_after = Some((h.exposure_objects, h.exposure_bytes));
+        if let Some(budget) = &self.budget {
+            match budget.observe_pool_headroom() {
+                Ok(h) => {
+                    report.calls_after = Some((h.work_calls, h.control_calls));
+                    report.exposure_after = Some((h.exposure_objects, h.exposure_bytes));
+                }
+                Err(_) => {
+                    report.calls_after = None;
+                    report.exposure_after = None;
+                    if matches!(report.outcome, VersionBarrierOutcome::Observed { .. }) {
+                        report.outcome = VersionBarrierOutcome::InvalidEvidence {
+                            reason: "physical accounting invalid after observation",
+                        };
+                    }
+                }
+            }
         }
         report.ledger_after = self.ledger_snapshot();
         report
@@ -1971,6 +2026,7 @@ impl Authority {
         if binding.held_offer.verify_integrity().is_err()
             || binding.held_offer.fingerprint() != binding.held_offer_fingerprint
             || !matches!(binding.source_cut, Some(cut) if cut > 0 && cut.checked_add(1) == Some(binding.held_offer.tx.lsn.0))
+            || binding.held_offer.offer_time > tokio::time::Instant::now()
             || binding.canonical_head.is_empty()
         {
             report.outcome = VersionBarrierOutcome::InvalidEvidence {
