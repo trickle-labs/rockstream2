@@ -5,9 +5,18 @@ use crate::native::{
     recovery_dispatch::MEMORY,
     supervision::{Settlement, Step, Supervisor},
 };
-use futures_util::TryStreamExt;
-use object_store::{ObjectStore, ObjectStoreExt};
+use async_trait::async_trait;
+use futures_util::{StreamExt, TryStreamExt, stream::BoxStream};
+use object_store::{
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+    Result as StoreResult, path::Path,
+};
 use slatedb::{VersionedManifest, admin::Admin};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 #[path = "seven.rs"]
 mod seven;
@@ -67,6 +76,518 @@ pub(super) async fn reconcile() -> Outcome<()> {
             .scope(store.clone(), Box::pin(low_retry(store, end)))
             .await?;
     }
+    Box::pin(wal_boundary_agreement()).await?;
+    Ok(())
+}
+
+// Disposable adversarial views; LIST/HEAD disagreement is outside the provider contract.
+#[derive(Debug)]
+struct BoundaryFault {
+    inner: Arc<InMemory>,
+    key: String,
+    omit_list: bool,
+    prefix_only: bool,
+    fail_head: bool,
+    advance_manifest: bool,
+    advanced: Arc<AtomicBool>,
+    puts: Arc<Mutex<Vec<String>>>,
+}
+
+impl std::fmt::Display for BoundaryFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WAL-boundary in-memory fault")
+    }
+}
+
+impl BoundaryFault {
+    async fn advance_manifest_revision(&self) -> StoreResult<()> {
+        let prefix = Path::from(format!("{MS147_PATH}/manifest"));
+        let mut manifests = self
+            .inner
+            .list(Some(&prefix))
+            .try_collect::<Vec<_>>()
+            .await?;
+        manifests.sort_by_key(|meta| meta.location.clone());
+        let latest = manifests
+            .pop()
+            .ok_or_else(|| object_store::Error::Generic {
+                store: "WAL-boundary test",
+                source: Box::new(std::io::Error::other("missing manifest for revision test")),
+            })?;
+        let id = latest
+            .location
+            .filename()
+            .and_then(|name| name.strip_suffix(".manifest"))
+            .and_then(|name| name.parse::<u64>().ok())
+            .ok_or_else(|| object_store::Error::Generic {
+                store: "WAL-boundary test",
+                source: Box::new(std::io::Error::other("invalid manifest revision")),
+            })?;
+        let next = id
+            .checked_add(1)
+            .ok_or_else(|| object_store::Error::Generic {
+                store: "WAL-boundary test",
+                source: Box::new(std::io::Error::other("manifest revision overflow")),
+            })?;
+        let bytes = self.inner.get(&latest.location).await?.bytes().await?;
+        self.inner
+            .put_opts(
+                &Path::from(format!("{MS147_PATH}/manifest/{next:020}.manifest")),
+                bytes.into(),
+                PutOptions::from(object_store::PutMode::Create),
+            )
+            .await?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ObjectStore for BoundaryFault {
+    async fn put_opts(
+        &self,
+        path: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> StoreResult<PutResult> {
+        self.puts.lock().unwrap().push(path.to_string());
+        self.inner.put_opts(path, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        path: &Path,
+        opts: PutMultipartOptions,
+    ) -> StoreResult<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(path, opts).await
+    }
+
+    async fn get_opts(&self, path: &Path, opts: GetOptions) -> StoreResult<GetResult> {
+        if self.advance_manifest
+            && opts.head
+            && path.as_ref() == self.key
+            && !self.advanced.load(Ordering::SeqCst)
+        {
+            self.advance_manifest_revision().await?;
+            self.advanced.store(true, Ordering::SeqCst);
+        }
+        if self.fail_head && opts.head && path.as_ref() == self.key {
+            return Err(object_store::Error::Generic {
+                store: "WAL-boundary test",
+                source: Box::new(std::io::Error::other("deliberately missing HEAD evidence")),
+            });
+        }
+        self.inner.get_opts(path, opts).await
+    }
+
+    fn delete_stream(
+        &self,
+        paths: BoxStream<'static, StoreResult<Path>>,
+    ) -> BoxStream<'static, StoreResult<Path>> {
+        self.inner.delete_stream(paths)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StoreResult<ObjectMeta>> {
+        let list = self.inner.list(prefix);
+        if !self.omit_list
+            || self.prefix_only
+                && prefix.is_none_or(|prefix| prefix.as_ref() != format!("{MS147_PATH}/wal"))
+        {
+            return list;
+        }
+        let key = self.key.clone();
+        list.filter(move |item| {
+            std::future::ready(match item {
+                Ok(meta) => meta.location.as_ref() != key.as_str(),
+                Err(_) => true,
+            })
+        })
+        .boxed()
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StoreResult<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> StoreResult<()> {
+        self.inner.copy_opts(from, to, opts).await
+    }
+
+    async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> StoreResult<()> {
+        self.inner.rename_opts(from, to, opts).await
+    }
+}
+
+async fn wal_boundary_agreement() -> Outcome<()> {
+    let store = Arc::new(InMemory::new());
+    MEMORY.scope(store.clone(), Box::pin(seed(false))).await?;
+    let admin = Admin::builder(MS147_PATH.to_owned(), store.clone()).build();
+    let empty = admin
+        .read_manifest(None)
+        .await?
+        .ok_or("missing WAL-boundary test manifest")?;
+    let empty_tail = recovery_tail::verify(store.clone(), MS147_PATH, &empty).await?;
+    assert_eq!(
+        empty_tail.files, 0,
+        "test requires an empty healthy WAL suffix"
+    );
+
+    let mut engine = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+    let authority = MEMORY
+        .scope(store.clone(), Box::pin(open(&mut engine, false)))
+        .await?;
+    assert_eq!(authority.epoch, empty.writer_epoch() + 1);
+    authority
+        .db
+        .close_with_options(slatedb::config::CloseOptions { flush_type: None })
+        .await?;
+
+    let before = admin
+        .read_manifest(None)
+        .await?
+        .ok_or("missing interrupted-recovery manifest")?;
+    let verified = recovery_tail::verify(store.clone(), MS147_PATH, &before).await?;
+    assert!(
+        verified.files > 0,
+        "ordinary open must leave a zero-byte fence"
+    );
+    let through = before
+        .replay_after_wal_id()
+        .checked_add(u64::try_from(verified.files)?)
+        .ok_or("test WAL boundary overflow")?;
+    let key = format!("{MS147_PATH}/wal/{through:020}.sst");
+    assert_eq!(store.head(&Path::from(key.clone())).await?.size, 0);
+    let baseline: std::collections::BTreeMap<_, _> = store
+        .list(None)
+        .map_ok(|meta| (meta.location, meta.size))
+        .try_collect()
+        .await?;
+
+    for (omit_list, prefix_only, fail_head, name) in [
+        (
+            true,
+            true,
+            false,
+            "WAL-prefix LIST omits a valid zero-byte fence",
+        ),
+        (false, false, true, "WAL HEAD evidence is unavailable"),
+    ] {
+        let fault = Arc::new(BoundaryFault {
+            inner: store.clone(),
+            key: key.clone(),
+            omit_list,
+            prefix_only,
+            fail_head,
+            advance_manifest: false,
+            advanced: Arc::new(AtomicBool::new(false)),
+            puts: Arc::default(),
+        });
+        let puts = fault.puts.clone();
+        let error = MEMORY
+            .scope(
+                fault,
+                Box::pin(async {
+                    let mut engine = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+                    Box::pin(open(&mut engine, false)).await
+                }),
+            )
+            .await
+            .err()
+            .ok_or(name)?;
+        let after = admin
+            .read_manifest(None)
+            .await?
+            .ok_or("missing manifest after WAL-boundary refusal")?;
+        eprintln!(
+            "WAL boundary negative={name:?} error={error} manifest={} epoch={} -> {} epoch={} puts={:?}",
+            before.id(),
+            before.writer_epoch(),
+            after.id(),
+            after.writer_epoch(),
+            *puts.lock().unwrap()
+        );
+        assert!(
+            error.to_string().contains("changed WAL end")
+                || error.to_string().contains("missing WAL")
+                || fail_head,
+            "{name}: {error}"
+        );
+        assert_eq!(
+            (after.id(), after.writer_epoch()),
+            (before.id(), before.writer_epoch())
+        );
+        assert_eq!(
+            store
+                .list(None)
+                .map_ok(|meta| (meta.location, meta.size))
+                .try_collect::<std::collections::BTreeMap<_, _>>()
+                .await?,
+            baseline,
+            "{name} changed durable objects"
+        );
+        assert!(
+            puts.lock().unwrap().is_empty(),
+            "{name} attempted a durable write"
+        );
+    }
+
+    let mut engine = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+    let recovered = MEMORY
+        .scope(store.clone(), Box::pin(open(&mut engine, false)))
+        .await?;
+    assert_eq!(recovered.epoch, before.writer_epoch() + 1);
+    recovered
+        .db
+        .close_with_options(slatedb::config::CloseOptions { flush_type: None })
+        .await?;
+
+    let nonempty_store = Arc::new(InMemory::new());
+    MEMORY
+        .scope(nonempty_store.clone(), Box::pin(seed(false)))
+        .await?;
+    let nonempty_admin = Admin::builder(MS147_PATH.to_owned(), nonempty_store.clone()).build();
+    let seed_manifest = nonempty_admin
+        .read_manifest(None)
+        .await?
+        .ok_or("missing nonempty seed manifest")?;
+    seed_overlap(nonempty_store.clone(), &seed_manifest, 7_118).await?;
+    let nonempty = nonempty_admin
+        .read_manifest(None)
+        .await?
+        .ok_or("missing nonempty manifest")?;
+    let nonempty_tail =
+        recovery_tail::verify(nonempty_store.clone(), MS147_PATH, &nonempty).await?;
+    assert_eq!(
+        nonempty_tail.files, 1,
+        "test requires one nonempty replay file"
+    );
+    assert_eq!(nonempty_tail.epoch, nonempty.writer_epoch());
+    let nonempty_through = nonempty
+        .replay_after_wal_id()
+        .checked_add(u64::try_from(nonempty_tail.files)?)
+        .ok_or("test WAL boundary overflow")?;
+    let nonempty_key = format!("{MS147_PATH}/wal/{nonempty_through:020}.sst");
+    assert!(
+        nonempty_store
+            .head(&Path::from(nonempty_key.clone()))
+            .await?
+            .size
+            > 0
+    );
+    let conflicting_id = nonempty_through
+        .checked_add(1)
+        .ok_or("test WAL boundary overflow")?;
+    let conflicting_key = format!("{MS147_PATH}/wal/{conflicting_id:020}.sst");
+    let payload = nonempty_store
+        .get(&Path::from(nonempty_key.clone()))
+        .await?
+        .bytes()
+        .await?;
+    nonempty_store
+        .put_opts(
+            &Path::from(conflicting_key.clone()),
+            payload.clone().into(),
+            PutOptions::from(PutMode::Create),
+        )
+        .await?;
+    let nonempty_before = nonempty_store
+        .list(None)
+        .map_ok(|meta| (meta.location, meta.size))
+        .try_collect::<std::collections::BTreeMap<_, _>>()
+        .await?;
+    let nonempty_fault = Arc::new(BoundaryFault {
+        inner: nonempty_store.clone(),
+        key: conflicting_key.clone(),
+        omit_list: true,
+        prefix_only: false,
+        fail_head: false,
+        advance_manifest: false,
+        advanced: Arc::new(AtomicBool::new(false)),
+        puts: Arc::default(),
+    });
+    let nonempty_puts = nonempty_fault.puts.clone();
+    let attempt = MEMORY
+        .scope(
+            nonempty_fault,
+            Box::pin(async {
+                let mut engine = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+                Box::pin(open(&mut engine, false)).await
+            }),
+        )
+        .await;
+    let after = nonempty_admin
+        .read_manifest(None)
+        .await?
+        .ok_or("missing manifest after nonempty WAL refusal")?;
+    if let Ok(authority) = attempt {
+        eprintln!(
+            "WAL boundary nonempty pre-fix opened epoch={} manifest={} -> {} fence_puts={:?}",
+            authority.epoch,
+            nonempty.id(),
+            after.id(),
+            *nonempty_puts.lock().unwrap()
+        );
+        authority
+            .db
+            .close_with_options(slatedb::config::CloseOptions { flush_type: None })
+            .await?;
+        return Err("LIST/HEAD WAL-end disagreement reached ordinary writer publication".into());
+    }
+    let error = match attempt {
+        Ok(_) => return Err("unexpected successful WAL-boundary open".into()),
+        Err(error) => error,
+    };
+    eprintln!(
+        "WAL boundary nonempty error={error} manifest={} epoch={} -> {} epoch={} puts={:?}",
+        nonempty.id(),
+        nonempty.writer_epoch(),
+        after.id(),
+        after.writer_epoch(),
+        *nonempty_puts.lock().unwrap()
+    );
+    assert!(error.to_string().contains("changed WAL end"), "{error}");
+    assert_eq!(
+        (after.id(), after.writer_epoch()),
+        (nonempty.id(), nonempty.writer_epoch())
+    );
+    assert_eq!(
+        nonempty_store
+            .list(None)
+            .map_ok(|meta| (meta.location, meta.size))
+            .try_collect::<std::collections::BTreeMap<_, _>>()
+            .await?,
+        nonempty_before,
+        "WAL-boundary refusal changed durable objects"
+    );
+    assert!(nonempty_puts.lock().unwrap().is_empty());
+    nonempty_store.delete(&Path::from(conflicting_key)).await?;
+
+    let sparse_id = nonempty_through
+        .checked_add(129)
+        .ok_or("test WAL boundary overflow")?;
+    let sparse_key = format!("{MS147_PATH}/wal/{sparse_id:020}.sst");
+    nonempty_store
+        .put_opts(
+            &Path::from(sparse_key.clone()),
+            payload.into(),
+            PutOptions::from(PutMode::Create),
+        )
+        .await?;
+    let sparse_before = nonempty_store
+        .list(None)
+        .map_ok(|meta| (meta.location, meta.size))
+        .try_collect::<std::collections::BTreeMap<_, _>>()
+        .await?;
+    let sparse_fault = Arc::new(BoundaryFault {
+        inner: nonempty_store.clone(),
+        key: sparse_key.clone(),
+        omit_list: true,
+        prefix_only: true,
+        fail_head: false,
+        advance_manifest: false,
+        advanced: Arc::new(AtomicBool::new(false)),
+        puts: Arc::default(),
+    });
+    let sparse_puts = sparse_fault.puts.clone();
+    let sparse_attempt = MEMORY
+        .scope(
+            sparse_fault,
+            Box::pin(async {
+                let mut engine = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+                Box::pin(open(&mut engine, false)).await
+            }),
+        )
+        .await;
+    let sparse_error = match sparse_attempt {
+        Ok(authority) => {
+            authority
+                .db
+                .close_with_options(slatedb::config::CloseOptions { flush_type: None })
+                .await?;
+            return Err("sparse higher WAL inventory unexpectedly opened".into());
+        }
+        Err(error) => error,
+    };
+    let sparse_after = nonempty_admin
+        .read_manifest(None)
+        .await?
+        .ok_or("missing manifest after sparse WAL refusal")?;
+    assert_eq!(sparse_error.to_string(), "changed WAL end");
+    assert_eq!(
+        (sparse_after.id(), sparse_after.writer_epoch()),
+        (nonempty.id(), nonempty.writer_epoch())
+    );
+    assert_eq!(
+        nonempty_store
+            .list(None)
+            .map_ok(|meta| (meta.location, meta.size))
+            .try_collect::<std::collections::BTreeMap<_, _>>()
+            .await?,
+        sparse_before,
+        "sparse WAL refusal changed durable objects"
+    );
+    assert!(sparse_puts.lock().unwrap().is_empty());
+    nonempty_store.delete(&Path::from(sparse_key)).await?;
+
+    let stale_fault = Arc::new(BoundaryFault {
+        inner: nonempty_store.clone(),
+        key: nonempty_key,
+        omit_list: false,
+        prefix_only: false,
+        fail_head: false,
+        advance_manifest: true,
+        advanced: Arc::new(AtomicBool::new(false)),
+        puts: Arc::default(),
+    });
+    let stale_advanced = stale_fault.advanced.clone();
+    let stale_puts = stale_fault.puts.clone();
+    let stale_before = nonempty_admin
+        .read_manifest(None)
+        .await?
+        .ok_or("missing stale-basis manifest")?;
+    let wal_before = nonempty_store
+        .list(Some(&Path::from(format!("{MS147_PATH}/wal"))))
+        .map_ok(|meta| (meta.location, meta.size))
+        .try_collect::<std::collections::BTreeMap<_, _>>()
+        .await?;
+    let error = MEMORY
+        .scope(
+            stale_fault,
+            Box::pin(async {
+                let mut engine = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+                Box::pin(open(&mut engine, false)).await
+            }),
+        )
+        .await
+        .err()
+        .ok_or("changed manifest basis unexpectedly opened")?;
+    let stale_after = nonempty_admin
+        .read_manifest(None)
+        .await?
+        .ok_or("missing manifest after stale-basis refusal")?;
+    assert_eq!(error.to_string(), "changed recovery manifest");
+    assert!(stale_advanced.load(Ordering::SeqCst));
+    assert_eq!(stale_after.id(), stale_before.id() + 1);
+    assert_eq!(stale_after.writer_epoch(), stale_before.writer_epoch());
+    assert_eq!(
+        nonempty_store
+            .list(Some(&Path::from(format!("{MS147_PATH}/wal"))))
+            .map_ok(|meta| (meta.location, meta.size))
+            .try_collect::<std::collections::BTreeMap<_, _>>()
+            .await?,
+        wal_before,
+        "stale manifest refusal created a WAL fence"
+    );
+    assert!(stale_puts.lock().unwrap().is_empty());
+
+    let mut engine = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+    let healthy = MEMORY
+        .scope(nonempty_store.clone(), Box::pin(open(&mut engine, false)))
+        .await?;
+    assert_eq!(healthy.epoch, stale_after.writer_epoch() + 1);
+    healthy
+        .db
+        .close_with_options(slatedb::config::CloseOptions { flush_type: None })
+        .await?;
     Ok(())
 }
 
