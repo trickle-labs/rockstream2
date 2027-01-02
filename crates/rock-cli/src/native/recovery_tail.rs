@@ -30,6 +30,8 @@ pub(super) const MS147_MAX_BATCH_ROWS: usize = 1_185;
 pub(super) const MS147_MAX_CAPTURE_ROWS: usize = 2_114;
 pub(super) const MS147_MAX_SURVIVING_HEADS: usize = 128;
 pub(super) const MS147_MAX_ORDINARY_DATA_VERSIONS: usize = 129;
+pub(super) const SALES128_MAX_ORDINARY_DATA_VERSIONS: usize = 97;
+const _: () = assert!(SALES128_MAX_ORDINARY_DATA_VERSIONS == 2 * MAX_TX_CHANGES + 2 * 16 + 1);
 pub(super) const MS147_ACKS: usize = 3 * 2;
 
 // Sequence debits count both sides of replacements, even for one distinct WAL key.
@@ -42,12 +44,11 @@ pub(super) fn ms147_data_rows() -> usize {
     2 * MAX_TX_CHANGES + 2 * groups + super::state::MS147_MAX_ORDERS + 1
 }
 
-#[cfg(test)]
-pub(super) fn sales128_data_rows() -> usize {
-    2 * MAX_TX_CHANGES + 2 * 16 + 1
+// Aggregate-only `sales128` omits per-order `b'P'` rows (enforced in State/decode_head/classify).
+pub(super) const fn sales128_data_rows() -> usize {
+    SALES128_MAX_ORDINARY_DATA_VERSIONS
 }
 
-#[cfg(test)]
 pub(super) fn sales128_pending_rows(current: usize, snapshot: Option<usize>) -> Outcome<usize> {
     let terminal = snapshot
         .unwrap_or(current)
@@ -1790,6 +1791,7 @@ pub(in crate::native) async fn verify_reconciled_activation(
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Verified {
     pub query: Option<rock_sql::ApplicationQuery>,
+    pub sales128: bool,
     pub files: usize,
     pub seq: u64,
     pub epoch: u64,
@@ -1813,16 +1815,30 @@ impl Verified {
 pub(in crate::native) struct ProfileVersionLedger {
     remaining: usize,
     generation: u64,
+    data_rows: usize,
 }
 
 impl ProfileVersionLedger {
+    #[cfg(test)]
     pub(in crate::native) fn from_verified(remaining: usize) -> Outcome<Self> {
+        Self::from_verified_profile(remaining, false)
+    }
+
+    pub(in crate::native) fn from_verified_profile(
+        remaining: usize,
+        sales128: bool,
+    ) -> Outcome<Self> {
         if remaining > ONLINE_VERSIONS {
             return Err("MS-147 verified version reserve".into());
         }
         Ok(Self {
             remaining,
             generation: 0,
+            data_rows: if sales128 {
+                SALES128_MAX_ORDINARY_DATA_VERSIONS
+            } else {
+                MS147_MAX_ORDINARY_DATA_VERSIONS
+            },
         })
     }
 
@@ -1850,35 +1866,60 @@ impl ProfileVersionLedger {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(in crate::native) fn build_cycle_versions(source_rows: usize) -> Outcome<usize> {
+        Self::build_cycle_versions_for_data(source_rows, MS147_MAX_ORDINARY_DATA_VERSIONS)
+    }
+
+    pub(in crate::native) fn build_cycle_versions_for_data(
+        source_rows: usize,
+        data_rows: usize,
+    ) -> Outcome<usize> {
         let b_puts = source_rows
             .checked_add(1)
             .ok_or("MS-147 build version overflow")?;
         b_puts
-            .checked_add(Self::pending_extension_versions(0, source_rows)?)
+            .checked_add(Self::pending_extension_versions_for_data(
+                0,
+                source_rows,
+                data_rows,
+            )?)
             .ok_or_else(|| "MS-147 build version overflow".into())
     }
 
+    #[cfg(test)]
     pub(in crate::native) fn pending_extension_versions(
         tail_len: usize,
         snapshot_rows: usize,
     ) -> Outcome<usize> {
+        Self::pending_extension_versions_for_data(
+            tail_len,
+            snapshot_rows,
+            MS147_MAX_ORDINARY_DATA_VERSIONS,
+        )
+    }
+
+    pub(in crate::native) fn pending_extension_versions_for_data(
+        tail_len: usize,
+        snapshot_rows: usize,
+        data_rows: usize,
+    ) -> Outcome<usize> {
         let remaining_tails = 4usize.checked_sub(tail_len).ok_or("MS-147 pending tail")?;
         let tail_versions = remaining_tails
-            .checked_mul(MS147_MAX_ORDINARY_DATA_VERSIONS)
+            .checked_mul(data_rows)
             .ok_or("MS-147 pending version overflow")?;
         let inline_cancel = snapshot_rows
-            .checked_add(MS147_MAX_ORDINARY_DATA_VERSIONS)
+            .checked_add(data_rows)
             .ok_or("MS-147 pending version overflow")?;
         // INV-07: even an inline cancellation must leave six changed Acks and the first data grant.
         tail_versions
             .checked_add(inline_cancel)
-            .and_then(|n| n.checked_add(MS147_ACKS + MS147_MAX_ORDINARY_DATA_VERSIONS))
+            .and_then(|n| n.checked_add(MS147_ACKS + data_rows))
             .ok_or_else(|| "MS-147 pending version overflow".into())
     }
 
     pub(in crate::native) fn admits_build(&self, source_rows: usize) -> Outcome<bool> {
-        Ok(self.remaining >= Self::build_cycle_versions(source_rows)?)
+        Ok(self.remaining >= Self::build_cycle_versions_for_data(source_rows, self.data_rows)?)
     }
 
     pub(in crate::native) fn admits_pending_extension(
@@ -1886,11 +1927,12 @@ impl ProfileVersionLedger {
         tail_len: usize,
         snapshot_rows: usize,
     ) -> Outcome<bool> {
-        Ok(self.remaining >= Self::pending_extension_versions(tail_len, snapshot_rows)?)
+        Ok(self.remaining
+            >= Self::pending_extension_versions_for_data(tail_len, snapshot_rows, self.data_rows)?)
     }
 
     pub(in crate::native) fn admits_ordinary_data(&self) -> bool {
-        self.remaining >= MS147_MAX_ORDINARY_DATA_VERSIONS
+        self.remaining >= self.data_rows
     }
 
     pub(in crate::native) fn admits_control(&self) -> bool {
@@ -2262,6 +2304,7 @@ async fn verify_inner_with_head(
     Ok((
         Verified {
             query: previous.as_ref().and_then(|head| head.application_query()),
+            sales128: previous.as_ref().is_some_and(|head| head.sales128()),
             files: files.len(),
             seq,
             epoch: epoch.0,
@@ -3269,6 +3312,7 @@ pub(super) mod tests {
                         result?,
                         Verified {
                             query: None,
+                            sales128: false,
                             files: 1,
                             seq: physical,
                             epoch: if owner { 2 } else { 1 },
@@ -3410,6 +3454,7 @@ pub(super) mod tests {
                 verify(store.clone(), PATH, &bumped).await?,
                 Verified {
                     query: None,
+                    sales128: false,
                     files: 2,
                     seq: ordinary + 2,
                     epoch: bumped.writer_epoch(),
@@ -3428,6 +3473,7 @@ pub(super) mod tests {
                 verify(store.clone(), PATH, &bumped).await?,
                 Verified {
                     query: None,
+                    sales128: false,
                     files: 3,
                     seq: ordinary + 3,
                     epoch: bumped.writer_epoch(),
@@ -3627,6 +3673,7 @@ pub(super) mod tests {
             verify(store.clone(), PATH, &manifest).await?,
             Verified {
                 query: None,
+                sales128: false,
                 files: 1,
                 seq: 3,
                 epoch: manifest.writer_epoch(),

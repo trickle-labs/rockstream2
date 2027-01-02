@@ -865,3 +865,170 @@ async fn sales128_gate_a_scaling_probe() -> Outcome<()> {
     }
     Ok(())
 }
+
+#[test]
+fn sales128_version_ledger_and_canonical_bytes_boundaries() -> Outcome<()> {
+    use recovery_tail::ProfileVersionLedger;
+
+    // 1. Ordinary data reservation: sales128 = 97 (96 refuses); legacy ms147 = 129 (128 refuses).
+    assert_eq!(recovery_tail::MS147_MAX_ORDINARY_DATA_VERSIONS, 129);
+    assert_eq!(recovery_tail::SALES128_MAX_ORDINARY_DATA_VERSIONS, 97);
+    assert_eq!(recovery_tail::sales128_data_rows(), 97);
+    assert!(ProfileVersionLedger::from_verified_profile(97, true)?.admits_ordinary_data());
+    assert!(!ProfileVersionLedger::from_verified_profile(96, true)?.admits_ordinary_data());
+    assert!(ProfileVersionLedger::from_verified_profile(129, false)?.admits_ordinary_data());
+    assert!(!ProfileVersionLedger::from_verified_profile(128, false)?.admits_ordinary_data());
+
+    // 2. Build cycle exact formula: 2*N + 1 + 6*d + 6 (not 2*(N+1) + 5*d + 6).
+    let d_ms147 = 129usize;
+    let d_other = 161usize;
+    let d_s128 = 97usize;
+    assert_eq!(
+        ProfileVersionLedger::build_cycle_versions(1_024)?,
+        2 * 1_024 + 1 + 6 * d_ms147 + 6
+    );
+    assert_eq!(ProfileVersionLedger::build_cycle_versions(1_024)?, 2_829);
+    assert_eq!(
+        ProfileVersionLedger::build_cycle_versions_for_data(1_024, d_other)?,
+        3_021
+    );
+    assert_eq!(
+        ProfileVersionLedger::build_cycle_versions_for_data(1_024, d_s128)?,
+        2_637
+    );
+    assert_eq!(
+        ProfileVersionLedger::build_cycle_versions_for_data(256, d_s128)?,
+        1_101
+    );
+    // Exact / one-under build admission thresholds.
+    assert!(ProfileVersionLedger::from_verified_profile(2_637, true)?.admits_build(1_024)?);
+    assert!(!ProfileVersionLedger::from_verified_profile(2_636, true)?.admits_build(1_024)?);
+    assert!(ProfileVersionLedger::from_verified_profile(2_829, false)?.admits_build(1_024)?);
+    assert!(!ProfileVersionLedger::from_verified_profile(2_828, false)?.admits_build(1_024)?);
+
+    // 3. Pending extension exact / one-under for tail = 0..=4; tail = 5 errors.
+    for (tail, expected_s128, expected_ms147) in [
+        (0usize, 1_612usize, 1_804usize),
+        (1, 1_515, 1_675),
+        (2, 1_418, 1_546),
+        (3, 1_321, 1_417),
+        (4, 1_224, 1_288),
+    ] {
+        assert_eq!(
+            ProfileVersionLedger::pending_extension_versions_for_data(tail, 1_024, d_s128)?,
+            expected_s128
+        );
+        assert_eq!(
+            ProfileVersionLedger::pending_extension_versions(tail, 1_024)?,
+            expected_ms147
+        );
+        assert!(
+            ProfileVersionLedger::from_verified_profile(expected_s128, true)?
+                .admits_pending_extension(tail, 1_024)?
+        );
+        assert!(
+            !ProfileVersionLedger::from_verified_profile(expected_s128 - 1, true)?
+                .admits_pending_extension(tail, 1_024)?
+        );
+        assert!(
+            ProfileVersionLedger::from_verified_profile(expected_ms147, false)?
+                .admits_pending_extension(tail, 1_024)?
+        );
+        assert!(
+            !ProfileVersionLedger::from_verified_profile(expected_ms147 - 1, false)?
+                .admits_pending_extension(tail, 1_024)?
+        );
+    }
+    assert!(ProfileVersionLedger::pending_extension_versions_for_data(5, 1_024, d_s128).is_err());
+
+    // 4. Pending rows (with and without existing snapshot) and checked overflow controls.
+    assert_eq!(recovery_tail::sales128_pending_rows(1_024, None)?, 2_153);
+    assert_eq!(
+        recovery_tail::sales128_pending_rows(1_024, Some(1_024))?,
+        1_225
+    );
+    assert_eq!(recovery_tail::sales128_pending_rows(256, None)?, 617);
+    assert_eq!(recovery_tail::sales128_pending_rows(256, Some(256))?, 457);
+    assert!(ProfileVersionLedger::build_cycle_versions_for_data(usize::MAX, d_s128).is_err());
+    assert!(
+        ProfileVersionLedger::pending_extension_versions_for_data(4, usize::MAX - d_s128, d_s128)
+            .is_err()
+    );
+
+    // 5. Canonical JSON + 9-byte key encoded byte lengths for Row::C and Row::O.
+    let enc = |row: Row| -> usize { 9 + serde_json::to_vec(&row).unwrap().len() };
+    assert_eq!(enc(Row::C(1, "r0".into())), 23);
+    assert_eq!(enc(Row::C(1, "a".repeat(32))), 53);
+    assert_eq!(enc(Row::C(i64::MIN, "a".repeat(32))), 72);
+    assert_eq!(enc(Row::C(i64::MIN, "\"".repeat(32))), 104);
+    assert_eq!(enc(Row::C(i64::MIN, "\x01".repeat(32))), 232);
+    assert_eq!(enc(Row::O(1, 1, 100)), 24);
+    assert_eq!(enc(Row::O(i64::MIN, i64::MIN, 999_999_999_999_999_999)), 77);
+    assert_eq!(
+        enc(Row::O(i64::MIN, i64::MIN, -999_999_999_999_999_999)),
+        78
+    );
+    assert_eq!(enc(Row::O(i64::MIN, i64::MIN, i64::MAX)), 78);
+    assert_eq!(enc(Row::O(i64::MIN, i64::MIN, i64::MIN)), 79);
+    // Extreme 896C (32B ASCII, i64::MIN) + 128O (78B) exceeds MS147_SOURCE_BYTES (65,536).
+    const {
+        assert!(896 * 72 + 128 * 78 > crate::native::state::MS147_SOURCE_BYTES);
+    }
+
+    // 6. Real data-row funding: a single sales128 reservation at 97 covers the
+    //    worst-case ordinary data WAL (64 source + 32 Sales + 0 P + 1 0head) and
+    //    still leaves 6 Acks + next 97 after pending extension.
+    let mut after_build = ProfileVersionLedger::from_verified_profile(2_637, true)?;
+    after_build.reserve(1_025)?; // b_puts = N + 1
+    assert!(after_build.admits_pending_extension(0, 1_024)?);
+    for _ in 0..4 {
+        assert!(after_build.admits_ordinary_data());
+        after_build.reserve(97)?;
+    }
+    after_build.reserve(1_024 + 97)?; // inline cancellation
+    for _ in 0..6 {
+        assert!(after_build.admits_control());
+        after_build.reserve(1)?;
+    }
+    assert!(after_build.admits_ordinary_data());
+    after_build.reserve(97)?;
+    assert_eq!(after_build.remaining(), 0);
+    Ok(())
+}
+
+#[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+#[tokio::test]
+async fn sales128_authority_admits_97_refuses_96_and_rejects_mismatch() -> Outcome<()> {
+    subscription::test_key();
+    let store = Arc::new(InMemory::new());
+    let mut a = Authority::ms148_fixture(MS147_PATH, store.clone(), false).await?;
+    // Non-sales128 Authority MUST stay conservative (129 admits, 128 refuses).
+    a.set_test_version_ledger(129)?;
+    assert_eq!(a.ordinary_data_rows(), 129);
+    assert!(a.admit_ms147_ordinary_data()?);
+    a.set_test_version_ledger(128)?;
+    assert!(!a.admit_ms147_ordinary_data()?);
+
+    // Switching to a trusted sales128 Authority enforces 97 / 96 and rejects non-sales128 State.
+    let mut s = State::new_overlap(SOURCE.into(), 5);
+    s.init_application(ApplicationQuery::Semi);
+    s.init_delivery("sales128-test")?;
+    s.init_ms147()?;
+    let mut s_s128 = State::new_overlap(SOURCE.into(), 5);
+    s_s128.init_application(ApplicationQuery::Semi);
+    s_s128.init_delivery("sales128-test")?;
+    s_s128.init_ms147()?;
+    s_s128.init_sales128()?;
+    assert!(a.admit_pending(&s_s128).await.is_err());
+
+    a.set_test_sales128(true)?;
+    assert_eq!(a.ordinary_data_rows(), 97);
+    a.set_test_version_ledger(97)?;
+    assert!(a.admit_ms147_ordinary_data()?);
+    a.set_test_version_ledger(96)?;
+    assert!(!a.admit_ms147_ordinary_data()?);
+    assert!(a.admit_pending(&s).await.is_err());
+    assert!(a.admit_pending(&s_s128).await.is_ok());
+    a.db.close().await?;
+    Ok(())
+}
