@@ -128,6 +128,21 @@ pub(super) struct PreventiveHeadroom {
     pub control_denied: bool,
 }
 
+#[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ObservePoolHeadroom {
+    pub work_calls: usize,
+    pub control_calls: usize,
+    pub work_put_objects: usize,
+    pub work_put_bytes: u64,
+    pub control_put_objects: usize,
+    pub control_put_bytes: u64,
+    pub exposure_objects: usize,
+    pub exposure_bytes: u64,
+    pub work_denied: bool,
+    pub control_denied: bool,
+}
+
 #[derive(Debug)]
 struct Limits {
     stop: Cost,
@@ -1518,20 +1533,51 @@ impl Budget {
         }))
     }
 
-    /// Read-only pool headroom snapshot for MS-153A.2 observation funding precheck.
-    /// Does not mutate pools, grant capacity, or refresh inventory.
+    /// Detailed read-only pool headroom and in-flight exposure snapshot for MS-153A.2.
+    /// Exposure is `dispatched - confirmed` (checked, never underflowing).
     #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
-    pub(super) fn observe_headroom(&self) -> Outcome<(usize, usize, usize, u64, bool, bool)> {
+    pub(super) fn observe_pool_headroom(&self) -> Outcome<ObservePoolHeadroom> {
         self.check()?;
         let ledger = self.ledger.lock().map_err(|_| "storage accounting")?;
-        Ok((
-            ledger.work.calls,
-            ledger.control.calls,
-            ledger.work.puts.objects,
-            ledger.work.puts.bytes,
-            ledger.work_denied,
-            ledger.control_denied,
-        ))
+        let exposure_objects = ledger
+            .dispatched
+            .objects
+            .checked_sub(ledger.confirmed.objects)
+            .unwrap_or(0);
+        let exposure_bytes = ledger
+            .dispatched
+            .bytes
+            .checked_sub(ledger.confirmed.bytes)
+            .unwrap_or(0);
+        Ok(ObservePoolHeadroom {
+            work_calls: ledger.work.calls,
+            control_calls: ledger.control.calls,
+            work_put_objects: ledger.work.puts.objects,
+            work_put_bytes: ledger.work.puts.bytes,
+            control_put_objects: ledger.control.puts.objects,
+            control_put_bytes: ledger.control.puts.bytes,
+            exposure_objects,
+            exposure_bytes,
+            work_denied: ledger.work_denied,
+            control_denied: ledger.control_denied,
+        })
+    }
+
+    /// Test-only helper to set pool headroom for exact and one-short boundary verification.
+    #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+    pub(super) fn set_test_observe_headroom(
+        &self,
+        work_calls: usize,
+        control_calls: usize,
+        work_put_objects: usize,
+        work_put_bytes: u64,
+    ) -> Outcome<()> {
+        let mut ledger = self.ledger.lock().map_err(|_| "storage accounting")?;
+        ledger.work.calls = work_calls;
+        ledger.control.calls = control_calls;
+        ledger.work.puts.objects = work_put_objects;
+        ledger.work.puts.bytes = work_put_bytes;
+        Ok(())
     }
 
     pub(super) fn reserve_builder(&self) -> Outcome<()> {

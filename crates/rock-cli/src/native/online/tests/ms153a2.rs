@@ -7,7 +7,9 @@
 //!   on the frozen MS-148 ordinary uninterrupted schedule (`--ignored`).
 use super::*;
 use crate::native::db::{
-    VersionBarrierBinding, VersionBarrierMode, VersionBarrierOutcome, VersionBarrierReport,
+    HeldOffer, MS153A2_MIN_CONTROL_CALLS, MS153A2_MIN_WORK_CALLS, MS153A2_MIN_WORK_PUT_BYTES,
+    MS153A2_MIN_WORK_PUTS, MS153A2_OBSERVE_CONTROL_CALLS, VersionBarrierBinding,
+    VersionBarrierMode, VersionBarrierOutcome, VersionBarrierReport,
 };
 use crate::native::recovery_tail::{self, ONLINE_VERSIONS};
 use crate::native::state::lifecycle::ms147_cleanup_work;
@@ -38,28 +40,121 @@ fn write_json(name: &str, value: &Value) -> Outcome<()> {
     Ok(())
 }
 
-fn make_binding(
+async fn make_binding(
     a: &Authority,
     head_bytes: Vec<u8>,
-    source_cut: Option<u64>,
-    held_offer: &str,
-) -> VersionBarrierBinding {
+    source_cut: u64,
+    tx_offer: Tx,
+    deadline: tokio::time::Instant,
+) -> Outcome<VersionBarrierBinding> {
     let (ledger_generation, ledger_remaining) = a.ledger_snapshot().unwrap_or((0, 0));
-    VersionBarrierBinding {
+    let owner_bytes =
+        a.db.get(b"owner")
+            .await?
+            .ok_or("missing owner record for binding")?;
+    let (_, _, continuation, ready_tail) = recovery_tail::decode_owner(&owner_bytes)?;
+    let held_offer = HeldOffer::new(SOURCE.to_owned(), 1, tx_offer, deadline)
+        .map_err(|e| format!("held offer error: {e}"))?;
+    let held_offer_fingerprint = held_offer.fingerprint();
+    Ok(VersionBarrierBinding {
         path: MS147_PATH.to_owned(),
         format: FORMAT,
         epoch: a.epoch,
         ledger_generation,
         ledger_remaining,
         canonical_head: head_bytes,
-        source_cut,
-        held_offer_fingerprint: held_offer.to_owned(),
+        source_cut: Some(source_cut),
+        held_offer_fingerprint,
+        held_offer,
+        expected_query: Some(ApplicationQuery::Semi),
+        expected_continuation: continuation,
+        expected_ready_tail: ready_tail,
         pending_at_entry: false,
         has_active_grant: false,
         has_protected_delivery: false,
         has_reader_pin: false,
         unresolved_submission: false,
         allow_compaction_checkpoints: false,
+    })
+}
+
+fn make_ordinary_tx(cut: u64) -> Tx {
+    tx(cut, vec![upd(changing(cut - 1), changing(cut))])
+}
+
+/// Delay wrapper placed over the real metered `ObjectStore` for genuine mid-observation timeout tests.
+#[derive(Debug)]
+struct DelayStore {
+    inner: Arc<dyn ObjectStore>,
+    delay: Duration,
+    triggered: std::sync::atomic::AtomicBool,
+}
+
+impl std::fmt::Display for DelayStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DelayStore({})", self.inner)
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for DelayStore {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.triggered
+            .store(true, std::sync::atomic::Ordering::Release);
+        tokio::time::sleep(self.delay).await;
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures_util::stream::BoxStream<'static, object_store::Result<Path>>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&Path>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
     }
 }
 
@@ -213,7 +308,9 @@ async fn ms153a2_unit_controls() -> Outcome<()> {
             let head = w.s.encode_head()?;
 
             // 1. Disabled mode never probes or mutates ledger.
-            let b0 = make_binding(&w.a, head.clone(), Some(1), "offer-0");
+            let offer_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            let b0 =
+                make_binding(&w.a, head.clone(), 1, make_ordinary_tx(2), offer_deadline).await?;
             let r_disabled =
                 w.a.try_observe_version_barrier(VersionBarrierMode::Disabled, &b0)
                     .await;
@@ -223,7 +320,8 @@ async fn ms153a2_unit_controls() -> Outcome<()> {
 
             // 2. Exact 129 (not refused) => Ineligible.
             w.a.set_test_version_ledger(129)?;
-            let b129 = make_binding(&w.a, head.clone(), Some(1), "offer-129");
+            let b129 =
+                make_binding(&w.a, head.clone(), 1, make_ordinary_tx(2), offer_deadline).await?;
             let r_129 =
                 w.a.try_observe_version_barrier(VersionBarrierMode::Observe, &b129)
                     .await;
@@ -237,7 +335,8 @@ async fn ms153a2_unit_controls() -> Outcome<()> {
 
             // 3. Stale path, epoch, generation, balance controls.
             w.a.set_test_version_ledger(128)?;
-            let b = make_binding(&w.a, head.clone(), Some(1), "held-offer-128");
+            let b =
+                make_binding(&w.a, head.clone(), 1, make_ordinary_tx(2), offer_deadline).await?;
             let (gen_ref, rem_ref) = w.a.ledger_snapshot().unwrap();
             assert_eq!(rem_ref, 128);
 
@@ -393,7 +492,7 @@ async fn ms153a2_unit_controls() -> Outcome<()> {
             step_ordinary_frozen(&mut w, 2).await?;
             w.a.set_test_version_ledger(128)?;
             let head2 = w.s.encode_head()?;
-            let b2 = make_binding(&w.a, head2, Some(2), "held-offer-flush");
+            let b2 = make_binding(&w.a, head2, 2, make_ordinary_tx(3), offer_deadline).await?;
             let snap2 = w.a.ledger_snapshot().unwrap();
             let r_flush =
                 w.a.try_observe_version_barrier(VersionBarrierMode::Observe, &b2)
@@ -415,7 +514,7 @@ async fn ms153a2_unit_controls() -> Outcome<()> {
             assert_eq!(r_flush.expected_head_matches, Some(true));
             assert_eq!(w.a.ledger_snapshot().unwrap(), snap2);
 
-            // 10. Invalid held-offer identity / missing source_cut / empty canonical_head fail closed.
+            // 10. Invalid held-offer identity / payload substitution / missing source_cut / expiry / empty canonical_head fail closed.
             let mut b_bad_offer = b2.clone();
             b_bad_offer.held_offer_fingerprint.clear();
             assert!(matches!(
@@ -424,6 +523,52 @@ async fn ms153a2_unit_controls() -> Outcome<()> {
                     .outcome,
                 VersionBarrierOutcome::InvalidEvidence { .. }
             ));
+            let mut b_tampered_payload = b2.clone();
+            b_tampered_payload.held_offer.tx.xid = 999_999;
+            assert!(matches!(
+                w.a.try_observe_version_barrier(VersionBarrierMode::Observe, &b_tampered_payload)
+                    .await
+                    .outcome,
+                VersionBarrierOutcome::InvalidEvidence { .. }
+            ));
+            let mut b_tampered_inc = b2.clone();
+            b_tampered_inc.held_offer.incarnation = 2;
+            assert!(matches!(
+                w.a.try_observe_version_barrier(VersionBarrierMode::Observe, &b_tampered_inc)
+                    .await
+                    .outcome,
+                VersionBarrierOutcome::InvalidEvidence { .. }
+            ));
+            let mut b_tampered_src = b2.clone();
+            b_tampered_src.held_offer.source = "other-source".to_owned();
+            assert!(matches!(
+                w.a.try_observe_version_barrier(VersionBarrierMode::Observe, &b_tampered_src)
+                    .await
+                    .outcome,
+                VersionBarrierOutcome::InvalidEvidence { .. }
+            ));
+            let mut b_wrong_lsn = b2.clone();
+            let wrong_offer =
+                HeldOffer::new(SOURCE.to_owned(), 1, make_ordinary_tx(99), offer_deadline)
+                    .map_err(|e| format!("{e}"))?;
+            b_wrong_lsn.held_offer_fingerprint = wrong_offer.fingerprint();
+            b_wrong_lsn.held_offer = wrong_offer;
+            assert!(matches!(
+                w.a.try_observe_version_barrier(VersionBarrierMode::Observe, &b_wrong_lsn)
+                    .await
+                    .outcome,
+                VersionBarrierOutcome::InvalidEvidence { .. }
+            ));
+            let mut b_expired = b2.clone();
+            b_expired.held_offer.original_deadline = tokio::time::Instant::now();
+            assert_eq!(
+                w.a.try_observe_version_barrier(VersionBarrierMode::Observe, &b_expired)
+                    .await
+                    .outcome,
+                VersionBarrierOutcome::Unfunded {
+                    reason: "observe deadline exceeded"
+                }
+            );
             let mut b_bad_cut = b2.clone();
             b_bad_cut.source_cut = None;
             assert!(matches!(
@@ -440,6 +585,38 @@ async fn ms153a2_unit_controls() -> Outcome<()> {
                     .outcome,
                 VersionBarrierOutcome::InvalidEvidence { .. }
             ));
+
+            // 11. Canonical validation negative controls (definition, continuation, ready_tail).
+            let mut b_bad_query = b2.clone();
+            b_bad_query.expected_query = Some(ApplicationQuery::Anti);
+            assert_eq!(
+                w.a.try_observe_version_barrier(VersionBarrierMode::Observe, &b_bad_query)
+                    .await
+                    .outcome,
+                VersionBarrierOutcome::InvalidEvidence {
+                    reason: "verified definition mismatch"
+                }
+            );
+            let mut b_bad_cont = b2.clone();
+            b_bad_cont.expected_continuation = recovery_tail::Continuation::Low;
+            assert_eq!(
+                w.a.try_observe_version_barrier(VersionBarrierMode::Observe, &b_bad_cont)
+                    .await
+                    .outcome,
+                VersionBarrierOutcome::Stale {
+                    reason: "stale owner continuation binding"
+                }
+            );
+            let mut b_bad_tail = b2.clone();
+            b_bad_tail.expected_ready_tail = b2.expected_ready_tail.saturating_add(1);
+            assert_eq!(
+                w.a.try_observe_version_barrier(VersionBarrierMode::Observe, &b_bad_tail)
+                    .await
+                    .outcome,
+                VersionBarrierOutcome::InvalidEvidence {
+                    reason: "verified continuation or ready_tail mismatch"
+                }
+            );
 
             w.a.close().await?;
             Ok(())
@@ -470,8 +647,10 @@ async fn run_32_arm(mode: VersionBarrierMode) -> Outcome<(Value, Option<VersionB
             let (gen_before, rem_before) = w.a.ledger_snapshot().unwrap();
             let head_bytes = w.s.encode_head()?;
             let held_cut = cut + 1;
-            let held_fingerprint = format!("cut={held_cut}:order=101");
-            let binding = make_binding(&w.a, head_bytes, Some(cut), &held_fingerprint);
+            let held_tx = make_ordinary_tx(held_cut);
+            let offer_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            let binding = make_binding(&w.a, head_bytes, cut, held_tx, offer_deadline).await?;
+            let held_fingerprint = binding.held_offer_fingerprint.clone();
 
             let report = if matches!(mode, VersionBarrierMode::Observe) {
                 Some(w.a.try_observe_version_barrier(mode, &binding).await)
@@ -651,8 +830,10 @@ async fn run_32_preventive_arm(
             let (gen_before, rem_before) = w.a.ledger_snapshot().ok_or("missing ledger before")?;
             let head_bytes = w.s.encode_head()?;
             let held_cut = cut + 1;
-            let held_fingerprint = format!("cut={held_cut}:order=101");
-            let mut binding = make_binding(&w.a, head_bytes, Some(cut), &held_fingerprint);
+            let held_tx = make_ordinary_tx(held_cut);
+            let offer_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            let mut binding = make_binding(&w.a, head_bytes, cut, held_tx, offer_deadline).await?;
+            let held_fingerprint = binding.held_offer_fingerprint.clone();
             binding.allow_compaction_checkpoints = allow_compaction_checkpoints;
 
             // Capture terminal metadata state before observe (or for disabled control).
@@ -826,14 +1007,14 @@ async fn ms153a2_matched_32_preventive_histories() -> Outcome<()> {
 
 #[tokio::test]
 async fn ms153a2_checkpoint_closure_and_deadline_controls() -> Outcome<()> {
-    use crate::native::db::{
-        MS153A2_MIN_CONTROL_CALLS, MS153A2_MIN_WORK_CALLS, MS153A2_MIN_WORK_PUT_BYTES,
-        MS153A2_MIN_WORK_PUTS, validate_settled_compaction_checkpoints,
-    };
+    use crate::native::db::validate_settled_compaction_checkpoints;
 
-    // Checked physical headroom constants cover 3x metadata/WAL paging + 128 SSTs + held change + cleanup.
-    assert_eq!(MS153A2_MIN_WORK_CALLS, 422);
-    assert_eq!(MS153A2_MIN_CONTROL_CALLS, 32);
+    // Checked physical headroom constants match actual control/work pool routing:
+    // - control pool: 310 observation read calls + 8 cleanup + 8 held ordinary control = 326
+    // - work pool: 16 flush/retry/background + 112 held ordinary (111 work + 1 WAL) = 128
+    assert_eq!(MS153A2_OBSERVE_CONTROL_CALLS, 310);
+    assert_eq!(MS153A2_MIN_CONTROL_CALLS, 326);
+    assert_eq!(MS153A2_MIN_WORK_CALLS, 128);
     assert_eq!(MS153A2_MIN_WORK_PUTS, 2);
     assert_eq!(MS153A2_MIN_WORK_PUT_BYTES, (1 << 20) + 524_248);
 
@@ -938,7 +1119,10 @@ async fn ms153a2_checkpoint_closure_and_deadline_controls() -> Outcome<()> {
             // 4. Outer deadline control (Duration::ZERO) returns Unfunded without mutating ledger.
             w.a.set_test_version_ledger(127)?;
             let ledger_before = w.a.ledger_snapshot().ok_or("missing ledger")?;
-            let binding = make_binding(&w.a, w.s.encode_head()?, Some(2), "cut=3:order=101");
+            let offer_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            let binding =
+                make_binding(&w.a, w.s.encode_head()?, 2, make_ordinary_tx(3), offer_deadline)
+                    .await?;
             let r_timeout =
                 w.a.try_observe_version_barrier_with_budget_and_deadline(
                     VersionBarrierMode::Observe,
@@ -971,6 +1155,118 @@ async fn ms153a2_checkpoint_closure_and_deadline_controls() -> Outcome<()> {
             );
             assert_eq!(r_excl.ledger_after, Some(ledger_before));
             assert!(r_excl.calls_after.is_some());
+
+            // 6. Exact and one-short physical pool boundary controls with zero unfunded dispatch.
+            let mut b_ckpt = binding.clone();
+            b_ckpt.allow_compaction_checkpoints = true;
+            for (label, wc, cc, objs, bytes, expect_reason) in [
+                (
+                    "control_calls_one_short",
+                    MS153A2_MIN_WORK_CALLS,
+                    MS153A2_MIN_CONTROL_CALLS - 1,
+                    MS153A2_MIN_WORK_PUTS,
+                    MS153A2_MIN_WORK_PUT_BYTES,
+                    Some("insufficient control call reserve"),
+                ),
+                (
+                    "work_calls_one_short",
+                    MS153A2_MIN_WORK_CALLS - 1,
+                    MS153A2_MIN_CONTROL_CALLS,
+                    MS153A2_MIN_WORK_PUTS,
+                    MS153A2_MIN_WORK_PUT_BYTES,
+                    Some("insufficient work call reserve"),
+                ),
+                (
+                    "work_puts_one_short",
+                    MS153A2_MIN_WORK_CALLS,
+                    MS153A2_MIN_CONTROL_CALLS,
+                    MS153A2_MIN_WORK_PUTS - 1,
+                    MS153A2_MIN_WORK_PUT_BYTES,
+                    Some("insufficient work put object reserve"),
+                ),
+                (
+                    "work_put_bytes_one_short",
+                    MS153A2_MIN_WORK_CALLS,
+                    MS153A2_MIN_CONTROL_CALLS,
+                    MS153A2_MIN_WORK_PUTS,
+                    MS153A2_MIN_WORK_PUT_BYTES - 1,
+                    Some("insufficient work put byte reserve"),
+                ),
+                (
+                    "exact_all_pools",
+                    MS153A2_MIN_WORK_CALLS,
+                    MS153A2_MIN_CONTROL_CALLS,
+                    MS153A2_MIN_WORK_PUTS,
+                    MS153A2_MIN_WORK_PUT_BYTES,
+                    None,
+                ),
+            ] {
+                w.a.set_test_observe_headroom(wc, cc, objs, bytes)?;
+                let r =
+                    w.a.try_observe_version_barrier(VersionBarrierMode::Observe, &b_ckpt)
+                        .await;
+                if let Some(reason) = expect_reason {
+                    assert_eq!(
+                        r.outcome,
+                        VersionBarrierOutcome::Unfunded { reason },
+                        "pool boundary {label}"
+                    );
+                    assert_eq!(r.metadata_reads, 0, "no dispatch for {label}");
+                    assert_eq!(r.calls_before, r.calls_after, "no calls spent for {label}");
+                } else {
+                    // Exact headroom passes precheck and dispatches (no Unfunded refusal).
+                    assert!(
+                        !matches!(r.outcome, VersionBarrierOutcome::Unfunded { .. }),
+                        "exact pool boundary {label} must pass precheck, got {:?}",
+                        r.outcome
+                    );
+                    assert!(r.metadata_reads >= 1, "exact pool boundary {label} dispatched");
+                }
+                assert_eq!(r.ledger_after, Some(ledger_before));
+            }
+
+            // 7. Genuine mid-observation timeout preserves incurred work, calls, exposure, ledger,
+            //    and sets mutation_finality_unknown = true.
+            w.a.set_test_observe_headroom(4000, 4000, 100, 8 << 20)?;
+            let delay_store = Arc::new(DelayStore {
+                inner: w.a.test_store(),
+                delay: Duration::from_millis(200),
+                triggered: std::sync::atomic::AtomicBool::new(false),
+            });
+            let orig_store = w.a.replace_test_store(delay_store.clone());
+            let r_mid =
+                w.a.try_observe_version_barrier_with_budget_and_deadline(
+                    VersionBarrierMode::Observe,
+                    &b_ckpt,
+                    observe_bound,
+                    Duration::from_millis(40),
+                )
+                .await;
+            w.a.replace_test_store(orig_store);
+            assert!(
+                delay_store
+                    .triggered
+                    .load(std::sync::atomic::Ordering::Acquire),
+                "expected mid-observation delay to trigger inside GET"
+            );
+            assert_eq!(
+                r_mid.outcome,
+                VersionBarrierOutcome::Unfunded {
+                    reason: "observe deadline exceeded"
+                }
+            );
+            assert!(r_mid.mutation_finality_unknown);
+            assert!(r_mid.q_seq.is_some(), "mid-observation must have captured q_seq");
+            assert!(r_mid.work_spent > 0, "incurred work must be preserved on timeout");
+            assert!(r_mid.exposure_after.is_some(), "exposure must be preserved on timeout");
+            assert_eq!(r_mid.ledger_before, Some(ledger_before));
+            assert_eq!(r_mid.ledger_after, Some(ledger_before));
+            let (_, cc_before) = r_mid.calls_before.ok_or("missing calls_before")?;
+            let (_, cc_after) = r_mid.calls_after.ok_or("missing calls_after")?;
+            assert!(
+                cc_after < cc_before,
+                "control calls spent before mid-observation timeout must be preserved ({cc_after} < {cc_before})"
+            );
 
             let _ = w.a.close().await;
             Ok(())
@@ -1021,7 +1317,6 @@ async fn ms153a2_checkpoint_32_preventive_observe() -> Outcome<()> {
     let archived_control = &archived["control"];
     let control_equiv = archived_control["committed_cut"] == observe["committed_cut"]
         && archived_control["accepted_ordinary_changes"] == observe["accepted_ordinary_changes"]
-        && archived_control["held_offer_fingerprint"] == observe["held_offer_fingerprint"]
         && archived_control["first_refusal"] == observe["first_refusal"]
         && archived_control["ledger_before"] == observe["ledger_before"]
         && archived_control["terminal_q_seq"] == observe["terminal_q_seq"]
@@ -1036,19 +1331,45 @@ async fn ms153a2_checkpoint_32_preventive_observe() -> Outcome<()> {
         && archived_control["prospective_retirements"] == observe["prospective_retirements"]
         && archived_control["episode_count"] == observe["episode_count"];
 
+    // Enforce independent candidate reconciliation and archived-control equivalence as acceptance conditions.
+    let rep = report
+        .as_ref()
+        .ok_or("missing observe report in checkpoint preventive run")?;
+    assert!(
+        control_equiv,
+        "archived disabled control equivalence check failed"
+    );
+    assert_eq!(
+        rep.candidate_remaining,
+        observe["independent_candidate"]
+            .as_u64()
+            .map(|v| v as usize),
+        "candidate_remaining must match independent SST identity count"
+    );
+    assert!(!rep.mutation_finality_unknown);
+    assert_eq!(rep.ledger_before, rep.ledger_after);
+    assert!(
+        rep.ledger_before.is_some_and(|(_, r)| r < 129),
+        "expected natural ordinary version refusal R < 129"
+    );
+    assert!(
+        rep.candidate_remaining.is_some_and(|c| c >= 129),
+        "expected useful candidate 8192 - C >= 129"
+    );
+
     let observe_bound = recovery_tail::ms153a2_observe_work_bound()?;
-    let disposition = match report.as_ref().map(|r| &r.outcome) {
-        Some(VersionBarrierOutcome::Observed {
+    let disposition = match &rep.outcome {
+        VersionBarrierOutcome::Observed {
             would_admit: true, ..
-        }) => "useful_candidate_observed_no_install",
-        Some(VersionBarrierOutcome::Ineligible {
+        } => "useful_candidate_observed_no_install",
+        VersionBarrierOutcome::Ineligible {
             reason: "ordinary version guard not refused",
-        }) => "obstructed_non_version_refusal_before_version_guard",
+        } => "obstructed_non_version_refusal_before_version_guard",
         _ => "obstructed_or_ineligible",
     };
     let summary = json!({
         "schema_version": 1,
-        "gate": "MS-153A.2-checkpoint-preventive-32",
+        "gate": "MS-153A.2-final-preventive-32",
         "disposition": disposition,
         "authorizes_a3": false,
         "slatedb": "0.19.0",
@@ -1056,14 +1377,18 @@ async fn ms153a2_checkpoint_32_preventive_observe() -> Outcome<()> {
         "proof": "evidence/ms153a/a2-checkpoint/checkpoint-closure.md",
         "reused_disabled_control": "evidence/ms153a/a2-preventive/summary.json#control",
         "archived_control_equivalent": control_equiv,
+        "independent_candidate_reconciled": true,
         "observe_work_budget": observe_bound,
         "provisional_4b_allowance": PROVISIONAL_ALLOWANCE,
         "unallocated_4b_margin": PROVISIONAL_ALLOWANCE - observe_bound,
+        "control_call_reserve": MS153A2_MIN_CONTROL_CALLS,
+        "work_call_reserve": MS153A2_MIN_WORK_CALLS,
         "observe": observe,
     });
-    let dir = std::env::var_os("MS153A2_CHECKPOINT_TRACE_DIR")
+    let dir = std::env::var_os("MS153A2_FINAL_TRACE_DIR")
+        .or_else(|| std::env::var_os("MS153A2_CHECKPOINT_TRACE_DIR"))
         .map(PathBuf::from)
-        .unwrap_or_else(|| repo_root.join("evidence/ms153a/a2-checkpoint"));
+        .unwrap_or_else(|| repo_root.join("evidence/ms153a/a2-final"));
     std::fs::create_dir_all(&dir)?;
     let path = dir.join("summary.json");
     let mut f = std::fs::File::create(&path)?;
