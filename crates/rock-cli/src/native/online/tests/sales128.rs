@@ -617,3 +617,251 @@ async fn sales128_cold_restore_decode_head_classify_and_next_update() -> Outcome
     cold_db.close().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn sales128_cold_restore_uses_bounded_same_table_hydration_chunks() -> Outcome<()> {
+    subscription::test_key();
+    let live_rows = matched_fixture(16);
+    let store = Arc::new(InMemory::new());
+    let db = open_mem(MS147_PATH, store.clone()).await?;
+
+    let mut state = State::new_overlap(SOURCE.into(), 5);
+    state.init_application(ApplicationQuery::Semi);
+    state.init_delivery("sales128-test")?;
+    state.init_ms147()?;
+    state.init_sales128()?;
+    let mut engine = make_engine(4_000_000_000)?;
+    let mut seed_batch = state.apply(
+        &mut engine,
+        &tx(1, live_rows.iter().cloned().map(ins).collect()),
+    )?;
+    seed_batch.put(
+        b"owner",
+        recovery_tail::owner_value(MS147_PATH, 1, recovery_tail::Continuation::Normal, 1080),
+    );
+    append(&db, seed_batch).await?;
+    db.close().await?;
+
+    let cold_db = open_mem(MS147_PATH, store).await?;
+    let mut restore_engine = make_engine(MS147_RECOVERY_WORK)?;
+    restore_engine
+        .counters
+        .begin_profile_work(MS147_RECOVERY_WORK);
+    let recovered = State::restore_sales128_for_test(&cold_db, &mut restore_engine, true).await?;
+    let work_spent = restore_engine.counters.work_spent();
+    assert_eq!(state_sales(&recovered), oracle_sales(&live_rows));
+    // Baseline 1-row-at-a-time hydration spent 253.7M work on o128_x0;
+    // bounded same-table HYDRATION_BATCH=8 chunks spend ~173.5M (<200M).
+    assert!(
+        work_spent < 200_000_000,
+        "expected bounded chunked cold restore work < 200M, got {work_spent}"
+    );
+    cold_db.close().await?;
+    Ok(())
+}
+
+fn matched_fixture_with_extra_customers(
+    orders_per_region: usize,
+    extra_customers: usize,
+) -> Vec<Row> {
+    let mut rows = matched_fixture(orders_per_region);
+    for i in 0..extra_customers {
+        let cid = 1_000 + i as i64;
+        rows.push(Row::C(cid, format!("unused-{}", i % 8)));
+    }
+    rows
+}
+
+fn phase_record(
+    cell: &str,
+    phase: &str,
+    state: &State,
+    engine: &Engine<'_>,
+    elapsed_us: u128,
+    work_spent: usize,
+) -> serde_json::Value {
+    let mut j = engine.counters.json();
+    j["cell"] = serde_json::json!(cell);
+    j["phase"] = serde_json::json!(phase);
+    j["batch_rows"] = serde_json::json!(state.batch_rows());
+    j["wal_rows"] = serde_json::json!(state.wal_rows());
+    j["live_source_bytes"] = serde_json::json!(state.live_source_bytes_for_test());
+    j["counts"] = serde_json::json!(state.counts_for_test());
+    j["work_spent"] = serde_json::json!(work_spent);
+    j["elapsed_us"] = serde_json::json!(elapsed_us);
+    j
+}
+
+#[tokio::test]
+#[ignore = "Gate A deterministic scaling probe (#962)"]
+async fn sales128_gate_a_scaling_probe() -> Outcome<()> {
+    subscription::test_key();
+    let cells = [
+        ("o32_x0", 4usize, 0usize),
+        ("o64_x0", 8usize, 0usize),
+        ("o128_x0", 16usize, 0usize),
+        ("o32_x256", 4usize, 256usize),
+        ("o128_x256", 16usize, 256usize),
+        ("o32_x512", 4usize, 512usize),
+        ("o128_x512", 16usize, 512usize),
+    ];
+    for (cell, orders_per_region, extra_customers) in cells {
+        let mut live_rows =
+            matched_fixture_with_extra_customers(orders_per_region, extra_customers);
+        let store = Arc::new(InMemory::new());
+        let db = open_mem(MS147_PATH, store.clone()).await?;
+
+        let mut state = State::new_overlap(SOURCE.into(), 5);
+        state.init_application(ApplicationQuery::Semi);
+        state.init_delivery("sales128-test")?;
+        state.init_ms147()?;
+        state.init_sales128()?;
+        let mut engine = make_engine(4_000_000_000)?;
+        engine.counters.begin_profile_work(4_000_000_000);
+        let t0 = std::time::Instant::now();
+        let mut seed_batch = state.apply(
+            &mut engine,
+            &tx(1, live_rows.iter().cloned().map(ins).collect()),
+        )?;
+        seed_batch.put(
+            b"owner",
+            recovery_tail::owner_value(MS147_PATH, 1, recovery_tail::Continuation::Normal, 1080),
+        );
+        let seed_elapsed = t0.elapsed().as_micros();
+        let seed_work = engine.counters.work_spent();
+        assert_eq!(state_sales(&state), oracle_sales(&live_rows));
+        println!(
+            "{}",
+            phase_record(cell, "seed", &state, &engine, seed_elapsed, seed_work)
+        );
+        append(&db, seed_batch).await?;
+
+        // u1: single-order amount change (1 order, 1 group)
+        let old_o = live_rows
+            .iter()
+            .find(|r| matches!(r, Row::O(10_000, _, _)))
+            .unwrap()
+            .clone();
+        let new_o = Row::O(10_000, 1, 777);
+        engine.counters = Counters::with_work_budget(4_000_000_000);
+        engine.counters.begin_profile_work(4_000_000_000);
+        let t1 = std::time::Instant::now();
+        let b2 = state.apply_bound(
+            &mut engine,
+            &tx(2, vec![upd(old_o.clone(), new_o.clone())]),
+            SOURCE,
+            1,
+        )?;
+        let u1_elapsed = t1.elapsed().as_micros();
+        let u1_work = engine.counters.work_spent();
+        *live_rows.iter_mut().find(|r| **r == old_o).unwrap() = new_o.clone();
+        assert_eq!(state_sales(&state), oracle_sales(&live_rows));
+        println!(
+            "{}",
+            phase_record(cell, "u1_amount", &state, &engine, u1_elapsed, u1_work)
+        );
+        append(&db, b2).await?;
+
+        // u2: single-order owner move across regions (1 order, 2 groups)
+        let moved_o = Row::O(10_000, 5, 777);
+        engine.counters = Counters::with_work_budget(4_000_000_000);
+        engine.counters.begin_profile_work(4_000_000_000);
+        let t2 = std::time::Instant::now();
+        let b3 = state.apply_bound(
+            &mut engine,
+            &tx(3, vec![upd(new_o.clone(), moved_o.clone())]),
+            SOURCE,
+            1,
+        )?;
+        let u2_elapsed = t2.elapsed().as_micros();
+        let u2_work = engine.counters.work_spent();
+        *live_rows.iter_mut().find(|r| **r == new_o).unwrap() = moved_o.clone();
+        assert_eq!(state_sales(&state), oracle_sales(&live_rows));
+        println!(
+            "{}",
+            phase_record(cell, "u2_owner", &state, &engine, u2_elapsed, u2_work)
+        );
+        append(&db, b3).await?;
+
+        // u3: real customer-region fanout (customer 2 moves region-0 -> region-1)
+        let old_c = live_rows
+            .iter()
+            .find(|r| matches!(r, Row::C(2, _)))
+            .unwrap()
+            .clone();
+        let new_c = Row::C(2, "region-1".into());
+        engine.counters = Counters::with_work_budget(4_000_000_000);
+        engine.counters.begin_profile_work(4_000_000_000);
+        let t3 = std::time::Instant::now();
+        let b4 = state.apply_bound(
+            &mut engine,
+            &tx(4, vec![upd(old_c.clone(), new_c.clone())]),
+            SOURCE,
+            1,
+        )?;
+        let u3_elapsed = t3.elapsed().as_micros();
+        let u3_work = engine.counters.work_spent();
+        *live_rows.iter_mut().find(|r| **r == old_c).unwrap() = new_c;
+        assert_eq!(state_sales(&state), oracle_sales(&live_rows));
+        println!(
+            "{}",
+            phase_record(cell, "u3_fanout", &state, &engine, u3_elapsed, u3_work)
+        );
+        append(&db, b4).await?;
+        db.close().await?;
+
+        // Cold object-only recovery
+        let cold_db = open_mem(MS147_PATH, store).await?;
+        let mut restore_engine = make_engine(MS147_RECOVERY_WORK)?;
+        restore_engine
+            .counters
+            .begin_profile_work(MS147_RECOVERY_WORK);
+        let t4 = std::time::Instant::now();
+        let mut recovered =
+            State::restore_sales128_for_test(&cold_db, &mut restore_engine, true).await?;
+        let r_elapsed = t4.elapsed().as_micros();
+        let r_work = restore_engine.counters.work_spent();
+        assert_eq!(state_sales(&recovered), oracle_sales(&live_rows));
+        println!(
+            "{}",
+            phase_record(
+                cell,
+                "cold_restore",
+                &recovered,
+                &restore_engine,
+                r_elapsed,
+                r_work
+            )
+        );
+
+        // u4: post-recovery first update (single-order amount change)
+        let u4_new = Row::O(10_000, 5, 888);
+        restore_engine.counters = Counters::with_work_budget(4_000_000_000);
+        restore_engine.counters.begin_profile_work(4_000_000_000);
+        let t5 = std::time::Instant::now();
+        let b5 = recovered.apply_bound(
+            &mut restore_engine,
+            &tx(5, vec![upd(moved_o.clone(), u4_new.clone())]),
+            SOURCE,
+            1,
+        )?;
+        let u4_elapsed = t5.elapsed().as_micros();
+        let u4_work = restore_engine.counters.work_spent();
+        *live_rows.iter_mut().find(|r| **r == moved_o).unwrap() = u4_new;
+        assert_eq!(state_sales(&recovered), oracle_sales(&live_rows));
+        println!(
+            "{}",
+            phase_record(
+                cell,
+                "u4_post_recovery",
+                &recovered,
+                &restore_engine,
+                u4_elapsed,
+                u4_work
+            )
+        );
+        append(&cold_db, b5).await?;
+        cold_db.close().await?;
+    }
+    Ok(())
+}
