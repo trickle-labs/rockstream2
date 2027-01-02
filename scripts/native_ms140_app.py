@@ -137,7 +137,15 @@ class Client:
                         self.db.execute('DELETE FROM bag WHERE member=? AND cells=?', (member, cells))
                 if self.db.execute('SELECT COUNT(*) FROM bag').fetchone()[0] > 32:
                     raise ValueError('too many result rows')
+                self._commit_new_unit(identity)
             self.db.execute('UPDATE metadata SET sequence=?, cut=?, xid=?, snapshot=?, transcript=?, cursor=? WHERE id=1',
                             (*identity, transcript, value['token']))
         self.pending = None
         return value['token']
+
+    def _commit_new_unit(self, identity):
+        """Optional application state update inside the bag/cursor transaction.
+
+        Only distinct complete units reach this boundary. Implementations must
+        use this connection, not commit independently, and raise on failure.
+        """
