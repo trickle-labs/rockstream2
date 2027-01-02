@@ -629,6 +629,9 @@ async fn prepare(
                 let through = after
                     .checked_add(u64::try_from(verified.files)?)
                     .ok_or("WAL overflow")?;
+                if total.last_wal > through {
+                    return Err("changed WAL end".into());
+                }
                 let reader = super::recovery_drain::wal_reader(store.clone(), &path)?;
                 super::recovery_drain::check_wal_end(&reader, after, through).await?;
                 let current = Admin::builder(path.clone(), store.clone())

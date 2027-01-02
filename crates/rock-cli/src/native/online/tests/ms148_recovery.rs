@@ -385,7 +385,7 @@ async fn wal_boundary_agreement() -> Outcome<()> {
     nonempty_store
         .put_opts(
             &Path::from(conflicting_key.clone()),
-            payload.into(),
+            payload.clone().into(),
             PutOptions::from(PutMode::Create),
         )
         .await?;
@@ -398,7 +398,7 @@ async fn wal_boundary_agreement() -> Outcome<()> {
         inner: nonempty_store.clone(),
         key: conflicting_key.clone(),
         omit_list: true,
-        prefix_only: true,
+        prefix_only: false,
         fail_head: false,
         advance_manifest: false,
         advanced: Arc::new(AtomicBool::new(false)),
@@ -460,6 +460,73 @@ async fn wal_boundary_agreement() -> Outcome<()> {
     );
     assert!(nonempty_puts.lock().unwrap().is_empty());
     nonempty_store.delete(&Path::from(conflicting_key)).await?;
+
+    let sparse_id = nonempty_through
+        .checked_add(129)
+        .ok_or("test WAL boundary overflow")?;
+    let sparse_key = format!("{MS147_PATH}/wal/{sparse_id:020}.sst");
+    nonempty_store
+        .put_opts(
+            &Path::from(sparse_key.clone()),
+            payload.into(),
+            PutOptions::from(PutMode::Create),
+        )
+        .await?;
+    let sparse_before = nonempty_store
+        .list(None)
+        .map_ok(|meta| (meta.location, meta.size))
+        .try_collect::<std::collections::BTreeMap<_, _>>()
+        .await?;
+    let sparse_fault = Arc::new(BoundaryFault {
+        inner: nonempty_store.clone(),
+        key: sparse_key.clone(),
+        omit_list: true,
+        prefix_only: true,
+        fail_head: false,
+        advance_manifest: false,
+        advanced: Arc::new(AtomicBool::new(false)),
+        puts: Arc::default(),
+    });
+    let sparse_puts = sparse_fault.puts.clone();
+    let sparse_attempt = MEMORY
+        .scope(
+            sparse_fault,
+            Box::pin(async {
+                let mut engine = cold(Counters::with_work_budget(MS147_RECOVERY_WORK))?;
+                Box::pin(open(&mut engine, false)).await
+            }),
+        )
+        .await;
+    let sparse_error = match sparse_attempt {
+        Ok(authority) => {
+            authority
+                .db
+                .close_with_options(slatedb::config::CloseOptions { flush_type: None })
+                .await?;
+            return Err("sparse higher WAL inventory unexpectedly opened".into());
+        }
+        Err(error) => error,
+    };
+    let sparse_after = nonempty_admin
+        .read_manifest(None)
+        .await?
+        .ok_or("missing manifest after sparse WAL refusal")?;
+    assert_eq!(sparse_error.to_string(), "changed WAL end");
+    assert_eq!(
+        (sparse_after.id(), sparse_after.writer_epoch()),
+        (nonempty.id(), nonempty.writer_epoch())
+    );
+    assert_eq!(
+        nonempty_store
+            .list(None)
+            .map_ok(|meta| (meta.location, meta.size))
+            .try_collect::<std::collections::BTreeMap<_, _>>()
+            .await?,
+        sparse_before,
+        "sparse WAL refusal changed durable objects"
+    );
+    assert!(sparse_puts.lock().unwrap().is_empty());
+    nonempty_store.delete(&Path::from(sparse_key)).await?;
 
     let stale_fault = Arc::new(BoundaryFault {
         inner: nonempty_store.clone(),
