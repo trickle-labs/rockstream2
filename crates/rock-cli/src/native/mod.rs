@@ -449,6 +449,38 @@ pub(super) fn parse_ms147_profile(
     }
 }
 
+pub(in crate::native) fn parse_sales128_profile(
+    value: std::result::Result<String, env::VarError>,
+    format: NativeFormat,
+    target: state::Target,
+    query: Option<rock_sql::ApplicationQuery>,
+    direct: bool,
+) -> Outcome<bool> {
+    match value {
+        Err(env::VarError::NotPresent) => Ok(false),
+        Ok(value) if value == "1" => {
+            if format != NativeFormat::Ms147
+                || target != state::Target::Sales
+                || direct
+                || matches!(
+                    query,
+                    None | Some(
+                        rock_sql::ApplicationQuery::Anti | rock_sql::ApplicationQuery::NotIn
+                    )
+                )
+            {
+                return Err("invalid sales128 profile".into());
+            }
+            Ok(true)
+        }
+        _ => Err("invalid sales128 profile".into()),
+    }
+}
+
+pub(super) fn sales128_profile() -> bool {
+    env::var("ROCKSTREAM_NATIVE_SALES128").as_deref() == Ok("1")
+}
+
 pub(super) fn native_format(query: Option<rock_sql::ApplicationQuery>) -> Outcome<NativeFormat> {
     let ms147 = parse_ms147_profile(
         env::var("ROCKSTREAM_NATIVE_MS147"),
@@ -636,6 +668,13 @@ async fn start(
     let format = native_format(query)?;
     let keyed = format.keyed();
     let direct = direct::configured(query)?;
+    let sales128 = parse_sales128_profile(
+        env::var("ROCKSTREAM_NATIVE_SALES128"),
+        format,
+        subscription::target(),
+        query,
+        direct,
+    )?;
     if direct && (overlap != Some(5) || replacement.is_some()) {
         return Err("invalid direct profile".into());
     }
@@ -739,6 +778,9 @@ async fn start(
             state.init_ms146()?;
         } else if format == NativeFormat::Ms147 {
             state.init_ms147()?;
+            if sales128 {
+                state.init_sales128()?;
+            }
         }
         if direct {
             state.init_direct(bucket)?;

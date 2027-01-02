@@ -42,6 +42,25 @@ pub(super) fn ms147_data_rows() -> usize {
     2 * MAX_TX_CHANGES + 2 * groups + super::state::MS147_MAX_ORDERS + 1
 }
 
+#[cfg(test)]
+pub(super) fn sales128_data_rows() -> usize {
+    2 * MAX_TX_CHANGES + 2 * 16 + 1
+}
+
+#[cfg(test)]
+pub(super) fn sales128_pending_rows(current: usize, snapshot: Option<usize>) -> Outcome<usize> {
+    let terminal = snapshot
+        .unwrap_or(current)
+        .checked_add(1)
+        .ok_or("snapshot rows")?;
+    let data = sales128_data_rows();
+    let proposed = if snapshot.is_some() { data } else { terminal };
+    proposed
+        .checked_add(terminal)
+        .and_then(|n| n.checked_add(MS147_ACKS + data))
+        .ok_or_else(|| "pending sequence reserve".into())
+}
+
 pub(super) fn ms147_pending_rows(current: usize, snapshot: Option<usize>) -> Outcome<usize> {
     let terminal = snapshot
         .unwrap_or(current)
@@ -1164,6 +1183,23 @@ fn check_head_map_count(path: &str, entries: usize) -> Outcome<()> {
 }
 
 fn decode_head(path: &str, row: &RowEntry) -> Outcome<([usize; 3], Box<State>)> {
+    decode_head_for_mode(path, row, super::sales128_profile())
+}
+
+#[cfg(test)]
+pub(super) fn decode_head_for_test(
+    path: &str,
+    row: &RowEntry,
+    sales128: bool,
+) -> Outcome<([usize; 3], Box<State>)> {
+    decode_head_for_mode(path, row, sales128)
+}
+
+fn decode_head_for_mode(
+    path: &str,
+    row: &RowEntry,
+    sales128: bool,
+) -> Outcome<([usize; 3], Box<State>)> {
     let ValueDeletable::Value(value) = &row.value else {
         return Err("missing WAL head".into());
     };
@@ -1182,6 +1218,19 @@ fn decode_head(path: &str, row: &RowEntry) -> Outcome<([usize; 3], Box<State>)> 
         || path.starts_with("ms147-v1/direct-");
     if state.online() != online_path
         || state.format()? != format
+        || state.sales128() != sales128
+        || (state.sales128()
+            && (sizes[2] != 0
+                || !state.orders_cut_zero()
+                || state.failed.is_some()
+                || super::subscription::target() != super::state::Target::Sales
+                || state.direct_mode()
+                || matches!(
+                    state.application_query(),
+                    None | Some(
+                        rock_sql::ApplicationQuery::Anti | rock_sql::ApplicationQuery::NotIn
+                    )
+                )))
         || state.application_query().is_some() != application_path
         || state.delivering() != delivering_path
         || path.starts_with("ms130-v1/")
@@ -1325,7 +1374,8 @@ fn check_receipt_images(head: &State, rows: &[RowEntry]) -> Outcome<()> {
             }
             images.push(image);
         }
-        let actual = super::state::seed_receipt_from_rows(&images)?;
+        let actual =
+            super::state::seed_receipt_from_rows_with_order_limit(&images, head.order_limit())?;
         if head.seed_receipt() != Some(&actual) || !head.receipt_changes().is_empty() {
             return Err("WAL receipt images".into());
         }
@@ -1367,6 +1417,15 @@ fn check_receipt_images(head: &State, rows: &[RowEntry]) -> Outcome<()> {
 // contain owner, catalog and source data together; an online control is a
 // single canonical head record. State::restore owns data semantics.
 fn classify(path: &str, rows: &[RowEntry]) -> Outcome<Body> {
+    classify_for_mode(path, rows, super::sales128_profile())
+}
+
+#[cfg(test)]
+pub(super) fn classify_for_test(path: &str, rows: &[RowEntry], sales128: bool) -> Outcome<()> {
+    classify_for_mode(path, rows, sales128).map(|_| ())
+}
+
+fn classify_for_mode(path: &str, rows: &[RowEntry], sales128: bool) -> Outcome<Body> {
     let is_online = online_path(path)?;
     let format = path_format(path)?;
     let ms146 = format.keyed();
@@ -1396,7 +1455,7 @@ fn classify(path: &str, rows: &[RowEntry]) -> Outcome<Body> {
             b"owner" => epoch = Some(owner(path, row)?),
             b"0head" => {
                 head_bytes = row.value.len();
-                head = Some(decode_head(path, row)?);
+                head = Some(decode_head_for_mode(path, row, sales128)?);
             }
             b"catalog" => {
                 let ValueDeletable::Value(value) = &row.value else {
@@ -1407,6 +1466,9 @@ fn classify(path: &str, rows: &[RowEntry]) -> Outcome<Body> {
             }
             _ => {
                 let col = data_column(row, ms146)?;
+                if col == 2 && sales128 {
+                    return Err("unexpected paired record in sales128".into());
+                }
                 if col == 3 {
                     record_snapshot_op(&mut snap_op, row, max_snapshot_rows)?;
                 }

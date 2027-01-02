@@ -514,7 +514,7 @@ impl State {
             .lifecycle
             .as_ref()
             .ok_or("missing previous lifecycle")?;
-        if (self.ms146, self.ms147) != (prior.ms146, prior.ms147)
+        if (self.ms146, self.ms147, self.sales128) != (prior.ms146, prior.ms147, prior.sales128)
             || l.query() != prev.query()
             || l.before.revision < prev.revision
             || l.source_revision < prev.source_revision
@@ -777,15 +777,16 @@ impl State {
         l.snapshot.clear();
         Ok(())
     }
-    pub(super) fn restore_ms146_snapshot(&mut self, actual: Vec<Row>) -> Outcome<()> {
+    pub(in crate::native) fn restore_ms146_snapshot(&mut self, actual: Vec<Row>) -> Outcome<()> {
         let source_limit = self.source_limit();
         let ms147 = self.ms147;
+        let order_limit = self.order_limit();
         if ms147
             && actual
                 .iter()
                 .filter(|row| matches!(row, Row::O(..)))
                 .count()
-                > super::MS147_MAX_ORDERS
+                > order_limit
         {
             return Err("MS-147 order capacity".into());
         }
@@ -1165,7 +1166,11 @@ impl State {
                     .delivering()
                     .then_some(self.delivery_revision())
                     .filter(|r| *r > 0))
-            || self.failed.is_none() && self.orders_cut != self.cut
+            || (if self.sales128 {
+                self.failed.is_some() || self.orders_cut.0 != 0 || sizes[2] != 0
+            } else {
+                self.failed.is_none() && self.orders_cut != self.cut
+            })
             || self
                 .overlap
                 .as_ref()
@@ -1285,7 +1290,7 @@ impl State {
                 && b.coverage.is_some()
                 && b.coverage == a.coverage
         };
-        (self.ms146, self.ms147) == (prior.ms146, prior.ms147)
+        (self.ms146, self.ms147, self.sales128) == (prior.ms146, prior.ms147, prior.sales128)
             && a.query() == b.query()
             && b.source_revision == a.source_revision
             && same_coverage
@@ -1301,7 +1306,7 @@ impl State {
     }
 
     fn follows_source(&self, prior: &Self, a: &Lifecycle, b: &Lifecycle) -> bool {
-        if (self.ms146, self.ms147) != (prior.ms146, prior.ms147) {
+        if (self.ms146, self.ms147, self.sales128) != (prior.ms146, prior.ms147, prior.sales128) {
             return false;
         }
         let Some(advance) = self.sequence.0.checked_sub(prior.sequence.0) else {
@@ -1380,7 +1385,7 @@ impl State {
         let (Some(a), Some(b)) = (&prior.lifecycle, &self.lifecycle) else {
             return false;
         };
-        if (self.ms146, self.ms147) != (prior.ms146, prior.ms147)
+        if (self.ms146, self.ms147, self.sales128) != (prior.ms146, prior.ms147, prior.sales128)
             || b.before != a.parent()
             || b.delivery_revision != a.delivery_revision
             || a.active() == b.active() && a.replaced_plan != b.replaced_plan
@@ -1424,7 +1429,7 @@ impl State {
         let (Some(a), Some(b)) = (&prior.lifecycle, &self.lifecycle) else {
             return false;
         };
-        (self.ms146, self.ms147) == (prior.ms146, prior.ms147)
+        (self.ms146, self.ms147, self.sales128) == (prior.ms146, prior.ms147, prior.sales128)
             && b.before == a.parent()
             && b.revision > a.revision
             && b.source_revision == a.source_revision
@@ -1442,7 +1447,8 @@ impl State {
     pub(super) fn matches_extension(&self, prior: &Self) -> bool {
         let (Some(a), Some(b)) = (&prior.lifecycle, &self.lifecycle) else {
             return self.online() == prior.online()
-                && (self.ms146, self.ms147) == (prior.ms146, prior.ms147);
+                && (self.ms146, self.ms147, self.sales128)
+                    == (prior.ms146, prior.ms147, prior.sales128);
         };
         let coverage_step = if self.ms146() {
             matches!(
@@ -1457,7 +1463,7 @@ impl State {
                     if replay(prev, std::iter::once(self.receipt.2.as_slice()), next)
             )
         };
-        if (self.ms146, self.ms147) != (prior.ms146, prior.ms147)
+        if (self.ms146, self.ms147, self.sales128) != (prior.ms146, prior.ms147, prior.sales128)
             || a.query() != b.query()
             || a.replaced_plan != b.replaced_plan
             || b.before != a.parent()

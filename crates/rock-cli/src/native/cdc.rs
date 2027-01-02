@@ -18,6 +18,7 @@ use std::{
 const ROWS: usize = 32;
 const MS147_ROWS: usize = 1_024;
 const MS147_ORDER_ROWS: usize = 32;
+const SALES128_ORDER_ROWS: usize = 128;
 const MS147_CANONICAL_BYTES: usize = 64 << 10;
 const MS147_WIRE_BYTES: usize = MS147_CANONICAL_BYTES + 1024;
 const PENDING: usize = 2;
@@ -859,7 +860,13 @@ fn append_snapshot_for_format(
     format: super::NativeFormat,
 ) -> Result<()> {
     let ms147 = format == super::NativeFormat::Ms147;
+    let sales128 = ms147 && super::sales128_profile();
     let max_rows = if ms147 { MS147_ROWS } else { ROWS };
+    let max_orders = if sales128 {
+        SALES128_ORDER_ROWS
+    } else {
+        MS147_ORDER_ROWS
+    };
     let max_bytes = if ms147 { MS147_CANONICAL_BYTES } else { BYTES };
     let mut orders = if ms147 && i == 1 {
         tx.changes
@@ -872,7 +879,7 @@ fn append_snapshot_for_format(
     for fields in rows {
         require(tx.changes.len() < max_rows, "snapshot count")?;
         if ms147 && i == 1 {
-            require(orders < MS147_ORDER_ROWS, "snapshot order count")?;
+            require(orders < max_orders, "snapshot order count")?;
             orders += 1;
         }
         let image = row(i, &fields.iter().map(String::as_str).collect::<Vec<_>>())?;
@@ -993,6 +1000,7 @@ impl Source {
                 .sql
                 .query(&format!("SET TRANSACTION SNAPSHOT '{snapshot}'"))?;
             let ms147 = format == super::NativeFormat::Ms147;
+            let sales128 = ms147 && super::sales128_profile();
             let mut tx = Tx {
                 xid: 0,
                 lsn: SourceEnd(base),
@@ -1001,7 +1009,14 @@ impl Source {
             };
             // Read one too many so a full source cannot silently become a prefix.
             let customer_limit = (if ms147 { MS147_ROWS } else { ROWS }) + 1;
-            let order_limit = (if ms147 { MS147_ORDER_ROWS } else { ROWS }) + 1;
+            let order_max = if sales128 {
+                SALES128_ORDER_ROWS
+            } else if ms147 {
+                MS147_ORDER_ROWS
+            } else {
+                ROWS
+            };
+            let order_limit = order_max + 1;
             let customers_sql = format!(
                 "SELECT customer_id, CASE WHEN octet_length(region)<=32 THEN region END
                  FROM public.customers ORDER BY customer_id LIMIT {customer_limit}"
@@ -1022,7 +1037,16 @@ impl Source {
                 "SELECT order_id, customer_id, amount::text
                  FROM public.orders ORDER BY order_id LIMIT {order_limit}"
             );
-            let orders = setup.sql.query(&orders_sql)?;
+            let orders = if sales128 {
+                setup.sql.query_bounded(
+                    &orders_sql,
+                    SALES128_ORDER_ROWS,
+                    MS147_WIRE_BYTES,
+                    SALES128_ORDER_ROWS + 32,
+                )?
+            } else {
+                setup.sql.query(&orders_sql)?
+            };
             append_snapshot_for_format(&mut tx, 1, orders, format)?;
             setup.sql.query("COMMIT")?;
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
