@@ -47,6 +47,8 @@ struct StateHead {
     #[serde(default)]
     ms147: Option<bool>,
     #[serde(default)]
+    sales128: Option<bool>,
+    #[serde(default)]
     sequence: Option<u64>,
     #[serde(default)]
     receipt: Option<ReceiptHead>,
@@ -156,6 +158,11 @@ pub(in crate::native) fn preflight(
     let source_rows = format.online_source_rows();
     if counts[0] > source_rows || counts[1..].iter().any(|&n| n > ROWS) {
         return Err("WAL head state capacity".into());
+    }
+    if let Some(flag) = state.sales128
+        && (!flag || state.ms147 != Some(true) || counts[2] != 0)
+    {
+        return Err("invalid sales128 format".into());
     }
     if format == crate::native::NativeFormat::Ms147 {
         if state.ms147 != Some(true) || state.ms146.is_some() {

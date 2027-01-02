@@ -34,6 +34,7 @@ pub(super) const MAX_ROWS: usize = 256;
 pub(super) const MAX_TX_CHANGES: usize = 32;
 pub(super) const MS147_SOURCE_ROWS: usize = 1_024;
 pub(super) const MS147_MAX_ORDERS: usize = lifecycle::ROWS;
+pub(super) const SALES128_MAX_ORDERS: usize = 128;
 // A valid transaction can add each changed key before removing its old rows.
 const MAX_TRANSIENT_ROWS: usize = MAX_ROWS + MAX_TX_CHANGES;
 const MS147_TRANSIENT_ROWS: usize = MS147_SOURCE_ROWS + MAX_TX_CHANGES;
@@ -416,6 +417,8 @@ pub(super) struct State {
     ms146: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     ms147: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    sales128: bool,
     pub cut: SourceEnd,
     pub sequence: Sequence,
     #[serde(deserialize_with = "bounded_receipt")]
@@ -447,6 +450,8 @@ pub(super) struct State {
     images: BTreeMap<[u8; 9], Row>,
     #[serde(skip)]
     live_source_bytes: usize,
+    #[serde(skip)]
+    live_order_count: usize,
     #[serde(skip)]
     batch_rows: usize,
     #[serde(skip)]
@@ -507,8 +512,16 @@ impl Row {
     }
 }
 
+#[cfg(test)]
 pub(super) fn seed_receipt_from_rows<'a>(
     rows: impl IntoIterator<Item = &'a Row>,
+) -> Outcome<SeedReceipt> {
+    seed_receipt_from_rows_with_order_limit(rows, MS147_MAX_ORDERS)
+}
+
+pub(super) fn seed_receipt_from_rows_with_order_limit<'a>(
+    rows: impl IntoIterator<Item = &'a Row>,
+    max_orders: usize,
 ) -> Outcome<SeedReceipt> {
     let mut images: Vec<_> = rows.into_iter().collect();
     images.sort_unstable_by_key(|row| row.key());
@@ -528,7 +541,7 @@ pub(super) fn seed_receipt_from_rows<'a>(
         image.validate()?;
         if matches!(image, Row::O(..)) {
             orders = orders.checked_add(1).ok_or("MS-147 order count overflow")?;
-            if orders > MS147_MAX_ORDERS {
+            if orders > max_orders {
                 return Err("MS-147 order capacity".into());
             }
         }
@@ -555,7 +568,7 @@ pub(super) fn seed_receipt_from_rows<'a>(
     })
 }
 
-fn seed_receipt(changes: &[Change]) -> Outcome<SeedReceipt> {
+fn seed_receipt(changes: &[Change], max_orders: usize) -> Outcome<SeedReceipt> {
     let rows = changes
         .iter()
         .map(|change| {
@@ -565,7 +578,7 @@ fn seed_receipt(changes: &[Change]) -> Outcome<SeedReceipt> {
             change.new.as_ref().ok_or("MS-147 empty mutation".into())
         })
         .collect::<Outcome<Vec<_>>>()?;
-    seed_receipt_from_rows(rows)
+    seed_receipt_from_rows_with_order_limit(rows, max_orders)
 }
 
 impl State {
@@ -584,6 +597,39 @@ impl State {
 
     pub(in crate::native) fn ms147(&self) -> bool {
         self.ms147
+    }
+
+    pub(in crate::native) fn sales128(&self) -> bool {
+        self.sales128
+    }
+
+    pub(super) fn order_limit(&self) -> usize {
+        if self.sales128 {
+            SALES128_MAX_ORDERS
+        } else {
+            MS147_MAX_ORDERS
+        }
+    }
+
+    pub(super) fn orders_cut_zero(&self) -> bool {
+        self.orders_cut == SourceEnd(0)
+    }
+
+    pub(in crate::native) fn init_sales128(&mut self) -> Outcome<()> {
+        if !self.ms147
+            || self.sequence.0 != 0
+            || !self.delivering()
+            || self.direct.is_some()
+            || crate::native::subscription::target() != Target::Sales
+            || matches!(
+                self.application_query(),
+                None | Some(rock_sql::ApplicationQuery::Anti | rock_sql::ApplicationQuery::NotIn)
+            )
+        {
+            return Err("invalid sales128 initialization".into());
+        }
+        self.sales128 = true;
+        Ok(())
     }
 
     pub(in crate::native) fn init_ms146(&mut self) -> Outcome<()> {
@@ -659,12 +705,14 @@ impl State {
             })
     }
 
-    pub(super) fn order_count(&self) -> usize {
-        self.order_images().count()
-    }
-
     fn catalog_name(&self, name: &str) -> String {
-        if self.ms147 {
+        if self.sales128 {
+            format!(
+                "{name}/ms147-v1/{}/{:?}/agg128-v1",
+                self.application_query().map_or(0, |q| q.id()),
+                crate::native::subscription::target()
+            )
+        } else if self.ms147 {
             format!(
                 "{name}/ms147-v1/{}/{:?}",
                 self.application_query().map_or(0, |q| q.id()),
@@ -889,7 +937,8 @@ impl State {
         )?;
         if self.sequence.0 != 0 && tx.lsn == self.cut {
             let same = if self.ms147 && self.sequence.0 == 1 {
-                seed_receipt(&tx.changes).is_ok_and(|seed| Some(seed) == self.seed)
+                seed_receipt(&tx.changes, self.order_limit())
+                    .is_ok_and(|seed| Some(seed) == self.seed)
             } else {
                 tx.changes == self.receipt.2
             };
@@ -909,7 +958,7 @@ impl State {
             tx.lsn,
             tx.xid,
             if self.ms147 && self.sequence.0 == 1 {
-                self.seed = Some(seed_receipt(&tx.changes)?);
+                self.seed = Some(seed_receipt(&tx.changes, self.order_limit())?);
                 Vec::new()
             } else {
                 if self.ms147 {
@@ -944,6 +993,12 @@ impl State {
                 if self.images.remove(&old_key).as_ref() != Some(old) {
                     return Err("wrong old image".into());
                 }
+                if matches!(old, Row::O(..)) {
+                    self.live_order_count = self
+                        .live_order_count
+                        .checked_sub(1)
+                        .ok_or("order count underflow")?;
+                }
                 let old_bytes = old_key
                     .len()
                     .checked_add(to_vec(old)?.len())
@@ -962,6 +1017,12 @@ impl State {
                 engine.counters.source(1)?;
                 let new_key = new.key();
                 insert_source_image(&mut self.images, new.clone(), transient_limit)?;
+                if matches!(new, Row::O(..)) {
+                    self.live_order_count = self
+                        .live_order_count
+                        .checked_add(1)
+                        .ok_or("order count overflow")?;
+                }
                 let encoded = to_vec(new)?;
                 let new_bytes = new_key
                     .len()
@@ -986,7 +1047,7 @@ impl State {
             return Err("source capacity".into());
         }
         if self.ms147 {
-            if self.order_count() > MS147_MAX_ORDERS {
+            if self.live_order_count > self.order_limit() {
                 return Err("MS-147 order capacity".into());
             }
             if self.live_source_bytes > MS147_SOURCE_BYTES {
@@ -1033,7 +1094,7 @@ impl State {
         if self.overlap.is_some() {
             self.update_overlap(engine, tx, &delta)?;
         }
-        if self.failed.is_none() {
+        if !self.sales128 && self.failed.is_none() {
             let paired_written = self.project(
                 &mut batch,
                 &mut batch_rows,
@@ -1236,6 +1297,21 @@ impl State {
         Ok(written)
     }
 
+    #[cfg(test)]
+    pub(in crate::native) fn result_for_test(&self, cmd: &str) -> serde_json::Value {
+        self.result(cmd)
+    }
+
+    #[cfg(test)]
+    pub(in crate::native) fn counts_for_test(&self) -> [usize; 3] {
+        self.counts()
+    }
+
+    #[cfg(test)]
+    pub(in crate::native) fn verify_for_test(&self, engine: &mut Engine<'_>) -> Outcome<()> {
+        self.verify(engine)
+    }
+
     fn result(&self, cmd: &str) -> serde_json::Value {
         if let Some(o) = &self.overlap {
             let active = |rows: serde_json::Value| json!({"cut":self.cut,"definition":1,"status":"active","rows":rows});
@@ -1265,6 +1341,7 @@ impl State {
                 let rows: Vec<_> = self.sales.iter().map(|(r, (n, c))| (r, n, c)).collect();
                 json!({"cut":self.cut,"definition":1,"status":"active","rows":rows})
             }
+            "orders" | "orders stale" if self.sales128 => json!({"error":"unsupported command"}),
             "orders" if self.failed.is_some() => json!({"error":"quarantined"}),
             "orders" | "orders stale" => {
                 let rows: Vec<_> = self.paired.iter().map(|(id, (n, v))| (id, n, v)).collect();
@@ -1414,6 +1491,8 @@ impl State {
         if to_vec(&(&state, counts))?.as_slice() != head.value.as_ref()
             || counts[0] > state.source_limit()
             || counts[1..].iter().any(|&n| n > MAX_ROWS)
+            || state.sales128 != super::sales128_profile()
+            || (state.sales128 && counts[2] != 0)
         {
             return Err("invalid head encoding or counts".into());
         }
@@ -1520,6 +1599,12 @@ impl State {
                     if state.ms147 && state.live_source_bytes > MS147_SOURCE_BYTES {
                         return Err("MS-147 source byte capacity".into());
                     }
+                    if matches!(row, Row::O(..)) {
+                        state.live_order_count = state
+                            .live_order_count
+                            .checked_add(1)
+                            .ok_or("order count overflow")?;
+                    }
                     state.images.insert(row.key(), row);
                 }
                 [b'S', region @ ..] if region.len() <= 32 && state.sales.len() < counts[1] => {
@@ -1592,7 +1677,8 @@ impl State {
     // Reverse the complete receipt over touched keys without cloning self.images.
     fn verify_receipt_overlay(&self) -> Outcome<()> {
         if self.ms147 && self.sequence.0 == 1 {
-            let actual = seed_receipt_from_rows(self.images.values())?;
+            let actual =
+                seed_receipt_from_rows_with_order_limit(self.images.values(), self.order_limit())?;
             if self.seed.as_ref() != Some(&actual) || !self.receipt.2.is_empty() {
                 return Err("MS-147 seed receipt".into());
             }
@@ -1727,23 +1813,30 @@ impl State {
                     .ok_or("order overflow count")?;
             }
             orders = orders.checked_add(1).ok_or("order count overflow")?;
-            if self.ms147 && orders > MS147_MAX_ORDERS {
+            if self.ms147 && orders > self.order_limit() {
                 return Err("MS-147 order capacity".into());
             }
-            if self.failed.is_none() {
+            if !self.sales128 && self.failed.is_none() {
                 engine.counters.recovery(0, 1)?;
             }
-            if self.failed.is_none() && self.paired.get(&id) != Some(&(n, n)) {
+            if !self.sales128 && self.failed.is_none() && self.paired.get(&id) != Some(&(n, n)) {
                 return Err("inconsistent order projection".into());
             }
         }
-        let valid = match self.failed {
-            None => self.orders_cut == self.cut && orders == self.paired.len(),
-            Some(lsn) => {
-                self.orders_cut.0 > 0
-                    && self.valid_failure(false, self.orders_cut, lsn)
-                    && (!check_orders
-                        || (order_overflows > 0 && order_overflows == added_overflows))
+        if self.ms147 && orders != self.live_order_count {
+            return Err("inconsistent live order count".into());
+        }
+        let valid = if self.sales128 {
+            self.orders_cut == SourceEnd(0) && self.failed.is_none() && self.paired.is_empty()
+        } else {
+            match self.failed {
+                None => self.orders_cut == self.cut && orders == self.paired.len(),
+                Some(lsn) => {
+                    self.orders_cut.0 > 0
+                        && self.valid_failure(false, self.orders_cut, lsn)
+                        && (!check_orders
+                            || (order_overflows > 0 && order_overflows == added_overflows))
+                }
             }
         };
         if !valid {
