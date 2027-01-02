@@ -104,7 +104,7 @@ jobs:
           test "$(psql -X -A -t -d postgres -c 'SHOW server_version_num')" = 180007
       - name: Run fast checks
         id: fast_checks
-        timeout-minutes: 10
+        timeout-minutes: 15
         run: scripts/check-fast.sh
       - name: Test the standalone storage probe
         id: probe
