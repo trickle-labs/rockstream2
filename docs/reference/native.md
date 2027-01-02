@@ -480,19 +480,59 @@ the continuation changes in the same durable owner flush as the verified drain.
 [Replacement](../design/consistency-and-storage.md#explicit-source-replacement-ms-110-proposal)
 remains disabled.
 
-**MS-147 installations under MS-148.** Use the [revised allocations and
+**MS-147 installations under MS-148 (supervised operational baseline).** Use the [revised allocations and
 recovery procedure](../planning/ms148.md#ms-148-resource-contract) for
 `ms147-v1/`. The earlier numerical grants below describe the older profiles.
-An operator must establish exclusive control, exclude all prior senders and
-confirm completion or suppression of their mutations before each new command.
-A stopped process and a clean listing cannot establish this. Pause while
-finality or time continuity is uncertain. Under restored service use the
-existing verified open and eligible drain paths. Never remove objects by hand.
-Budget supervised service at 1,024 remaining versions, 384 objects or 80 MiB,
-and earlier for a pending Build. Settlement and timely intervention require
-supervision. An uninterrupted writer can refuse further work. See the [measured service
-intervals and exclusions](../../evidence/ms148/sustained.md). Keep the separate
-hold on Renew selected at or after expiry.
+Following the [MS-153 architectural closeout](https://github.com/trickle-labs/rockstream2/issues/924#issuecomment-8299228458)
+reconciled at `a1941f06944d97b90c8c4625223434646ddd6eeb`, **supervised writer replacement**
+remains the operational baseline: width one, zero new version credits, no
+automated restart, no same-writer replenishment, and preventive maintenance
+explicitly disabled by default.
+
+* **Exclusive custody and finality.** Before every launch, inspection, drain,
+  or replacement, the operator must establish exclusive control of the bucket,
+  source, slot, publication and launch rights, exclude all prior senders
+  (including paused workers), and confirm completion or irrevocable suppression
+  of their mutations. A stopped process, timeout, free port, credential rotation
+  or clean listing alone cannot establish finality. Pause while finality,
+  provider consistency, or time continuity is uncertain.
+* **Admission thresholds and fail-closed behavior.** Under restored service use
+  the existing verified open and eligible drain paths; never remove objects by
+  hand. Budget supervised service at **1,024 remaining versions**, **384 objects**
+  or **80 MiB** (and earlier for a pending Build, which projects `2N + 646 + 135`
+  versions — `2,829` at `N=1,024`; ordinary data requires `129`, control `1`).
+  Ordinary grants stop at effective inventory `E >= 1,536` objects or
+  `>= 160 MiB`, and hard stops remain strictly below `2,560` objects and
+  `256 MiB` including dispatched exposure. Missing, conflicting or stale
+  evidence fails closed before affected cleanup, epoch claim, fence, `ready`, or
+  source feedback.
+* **Accepted recovery guarantees vs. historical endurance evidence.**
+  Distinguish the historical **SlateDB 0.18.1** MS-148 three-window assisted
+  endurance evidence ([sustained report](../../evidence/ms148/sustained.md):
+  6,084 changes in each of six assisted live histories; uninterrupted runs
+  stopped before one window) from the scoped **SlateDB 0.19.0** recovery
+  acceptance (`#900` detectable contradictory `LIST` pagination refusal and one
+  bounded object-only recovery history, [accepted](https://github.com/trickle-labs/rockstream2/issues/924#issuecomment-8292156832);
+  `#901` pre-epoch WAL-end agreement on ordinary reopen including sparse
+  visibility controls, [accepted](https://github.com/trickle-labs/rockstream2/issues/924#issuecomment-8299163913);
+  parent `#727` closed as completed). Neither `#900` nor `#901` requalifies
+  long `0.18.1` endurance runs on `0.19.0` or establishes unrestricted provider
+  fault tolerance or production readiness. Internally consistent unwitnessed
+  `LIST` omissions remain governed by the qualified provider strong-consistency
+  assumption.
+* **Subscription reacquisition.** A replacement writer starts with zero active
+  subscription grants. Clients follow
+  [immutable subscription access](#ms-147-immutable-subscription-access):
+  `renew` returns `{"error":"renew unsupported"}`; reacquisition uses
+  authenticated `register` with the last selected generation and next request
+  ID (subject to the 5-second per-slot throttle) and applies the new snapshot
+  atomically before signed edits. Previously issued signed end receipts may
+  settle protected units before replacement or retirement.
+* **Preserved limitations.** Keep the hold on historical `Renew` selected at or
+  after expiry, retain all historical failures and the MS-153A.2 observe-only
+  result (no credit installation, `#897` deferred), and keep the historical
+  protected key directory untouched with unresolved custody. See
+  [MS-153 closeout and roadmap disposition](../planning/implementation-plan.md#ms-153--architectural-closeout-and-roadmap-disposition).
 
 The [admission ledger](../../crates/rock-cli/src/native/recovery_budget.rs)
 counts every outgoing HTTP attempt through close, including background
