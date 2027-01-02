@@ -451,6 +451,17 @@ struct Prepared {
     maintenance: Option<(slatedb::VersionedManifest, recovery_tail::Verified)>,
 }
 
+fn recovery_basis_matches(
+    current: &slatedb::VersionedManifest,
+    selected_id: u64,
+    replay_after: u64,
+    writer_epoch: u64,
+) -> bool {
+    current.id() == selected_id
+        && current.replay_after_wal_id() == replay_after
+        && current.writer_epoch() == writer_epoch
+}
+
 async fn prepare(
     launch: Launch<'_>,
     fresh: bool,
@@ -613,6 +624,22 @@ async fn prepare(
             .await?;
             // A valid but different SQL definition must not spend a writer fence.
             verified.check_definition(query)?;
+            if !drain && format == super::NativeFormat::Ms147 {
+                let after = manifest.replay_after_wal_id();
+                let through = after
+                    .checked_add(u64::try_from(verified.files)?)
+                    .ok_or("WAL overflow")?;
+                let reader = super::recovery_drain::wal_reader(store.clone(), &path)?;
+                super::recovery_drain::check_wal_end(&reader, after, through).await?;
+                let current = Admin::builder(path.clone(), store.clone())
+                    .build()
+                    .read_manifest(None)
+                    .await?
+                    .ok_or("missing manifest")?;
+                if !recovery_basis_matches(&current, manifest.id(), after, epoch) {
+                    return Err("changed recovery manifest".into());
+                }
+            }
             if let Some(disposition) = ms147_disposition {
                 let route = if drain {
                     super::counters::Ms147Route::Drain
@@ -3479,6 +3506,49 @@ mod tests {
     use super::*;
     use object_store::memory::InMemory;
     use slatedb::config::CloseOptions;
+
+    #[tokio::test]
+    async fn ordinary_recovery_basis_requires_the_same_manifest_floor_and_epoch() -> Outcome<()> {
+        let store = Arc::new(InMemory::new());
+        let db = Db::builder("ms153/recovery-basis", store)
+            .with_db_cache_disabled()
+            .build()
+            .await?;
+        let current = db.manifest().clone();
+        assert!(super::recovery_basis_matches(
+            &current,
+            current.id(),
+            current.replay_after_wal_id(),
+            current.writer_epoch(),
+        ));
+        assert!(!super::recovery_basis_matches(
+            &current,
+            current.id().checked_add(1).ok_or("manifest id overflow")?,
+            current.replay_after_wal_id(),
+            current.writer_epoch(),
+        ));
+        assert!(!super::recovery_basis_matches(
+            &current,
+            current.id(),
+            current
+                .replay_after_wal_id()
+                .checked_add(1)
+                .ok_or("replay floor overflow")?,
+            current.writer_epoch(),
+        ));
+        assert!(!super::recovery_basis_matches(
+            &current,
+            current.id(),
+            current.replay_after_wal_id(),
+            current
+                .writer_epoch()
+                .checked_add(1)
+                .ok_or("epoch overflow")?,
+        ));
+        db.close_with_options(CloseOptions { flush_type: None })
+            .await?;
+        Ok(())
+    }
 
     #[test]
     fn terminal_reserve_is_available_only_to_explicit_maintenance() {

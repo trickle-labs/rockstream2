@@ -137,18 +137,8 @@ pub(super) async fn drain(
     {
         return Err("invalid drain range".into());
     }
-    let reader = SlateDbWalReaderBuilder::new()
-        .with_path(path.into())
-        .with_object_store(store.clone())
-        .with_options(SlateDbWalReaderOptions {
-            max_buffered_bytes: 1 << 20,
-            max_fetch_tasks: 1,
-            read_ahead_bytes: 1 << 20,
-        })
-        .build()?;
-    if reader.last_wal_file_id(after).await? != through {
-        return Err("changed WAL end".into());
-    }
+    let reader = wal_reader(store.clone(), path)?;
+    check_wal_end(&reader, after, through).await?;
     #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
     eprintln!(
         "DRAIN VERIFIED files={} after={} through={} seq={} manifest_epoch={} verified_epoch={} continuation={:?} ready_tail={} checkpoints={}",
@@ -241,6 +231,29 @@ pub(super) async fn drain(
         ready_tail,
         checkpoint_state(&manifest)
     );
+    Ok(())
+}
+
+pub(super) fn wal_reader(store: Arc<dyn ObjectStore>, path: &str) -> Outcome<SlateDbWalReader> {
+    Ok(SlateDbWalReaderBuilder::new()
+        .with_path(path.into())
+        .with_object_store(store)
+        .with_options(SlateDbWalReaderOptions {
+            max_buffered_bytes: 1 << 20,
+            max_fetch_tasks: 1,
+            read_ahead_bytes: 1 << 20,
+        })
+        .build()?)
+}
+
+pub(super) async fn check_wal_end(
+    reader: &SlateDbWalReader,
+    after: u64,
+    through: u64,
+) -> Outcome<()> {
+    if reader.last_wal_file_id(after).await? != through {
+        return Err("changed WAL end".into());
+    }
     Ok(())
 }
 
