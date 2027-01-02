@@ -1183,6 +1183,23 @@ fn check_head_map_count(path: &str, entries: usize) -> Outcome<()> {
 }
 
 fn decode_head(path: &str, row: &RowEntry) -> Outcome<([usize; 3], Box<State>)> {
+    decode_head_for_mode(path, row, super::sales128_profile())
+}
+
+#[cfg(test)]
+pub(super) fn decode_head_for_test(
+    path: &str,
+    row: &RowEntry,
+    sales128: bool,
+) -> Outcome<([usize; 3], Box<State>)> {
+    decode_head_for_mode(path, row, sales128)
+}
+
+fn decode_head_for_mode(
+    path: &str,
+    row: &RowEntry,
+    sales128: bool,
+) -> Outcome<([usize; 3], Box<State>)> {
     let ValueDeletable::Value(value) = &row.value else {
         return Err("missing WAL head".into());
     };
@@ -1201,7 +1218,7 @@ fn decode_head(path: &str, row: &RowEntry) -> Outcome<([usize; 3], Box<State>)> 
         || path.starts_with("ms147-v1/direct-");
     if state.online() != online_path
         || state.format()? != format
-        || state.sales128() != super::sales128_profile()
+        || state.sales128() != sales128
         || (state.sales128()
             && (sizes[2] != 0
                 || !state.orders_cut_zero()
@@ -1400,6 +1417,15 @@ fn check_receipt_images(head: &State, rows: &[RowEntry]) -> Outcome<()> {
 // contain owner, catalog and source data together; an online control is a
 // single canonical head record. State::restore owns data semantics.
 fn classify(path: &str, rows: &[RowEntry]) -> Outcome<Body> {
+    classify_for_mode(path, rows, super::sales128_profile())
+}
+
+#[cfg(test)]
+pub(super) fn classify_for_test(path: &str, rows: &[RowEntry], sales128: bool) -> Outcome<()> {
+    classify_for_mode(path, rows, sales128).map(|_| ())
+}
+
+fn classify_for_mode(path: &str, rows: &[RowEntry], sales128: bool) -> Outcome<Body> {
     let is_online = online_path(path)?;
     let format = path_format(path)?;
     let ms146 = format.keyed();
@@ -1429,7 +1455,7 @@ fn classify(path: &str, rows: &[RowEntry]) -> Outcome<Body> {
             b"owner" => epoch = Some(owner(path, row)?),
             b"0head" => {
                 head_bytes = row.value.len();
-                head = Some(decode_head(path, row)?);
+                head = Some(decode_head_for_mode(path, row, sales128)?);
             }
             b"catalog" => {
                 let ValueDeletable::Value(value) = &row.value else {
@@ -1440,7 +1466,7 @@ fn classify(path: &str, rows: &[RowEntry]) -> Outcome<Body> {
             }
             _ => {
                 let col = data_column(row, ms146)?;
-                if col == 2 && super::sales128_profile() {
+                if col == 2 && sales128 {
                     return Err("unexpected paired record in sales128".into());
                 }
                 if col == 3 {

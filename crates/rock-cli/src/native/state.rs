@@ -1430,6 +1430,25 @@ impl State {
             .await
     }
 
+    #[cfg(test)]
+    pub(in crate::native) async fn restore_sales128_for_test(
+        db: &Db,
+        engine: &mut Engine<'_>,
+        sales128: bool,
+    ) -> Outcome<Self> {
+        Self::restore_mode_for_request_with_sales128(
+            db,
+            engine,
+            Some(5),
+            None,
+            false,
+            super::NativeFormat::Ms147,
+            None,
+            sales128,
+        )
+        .await
+    }
+
     async fn restore_mode_for_request_inner(
         db: &Db,
         engine: &mut Engine<'_>,
@@ -1437,7 +1456,31 @@ impl State {
         request: Option<&Request>,
         init_precharged: bool,
         format: super::NativeFormat,
+        raw_capture: Option<&mut super::recovery_tail::RawRestoreCapture>,
+    ) -> Outcome<Self> {
+        Self::restore_mode_for_request_with_sales128(
+            db,
+            engine,
+            mode,
+            request,
+            init_precharged,
+            format,
+            raw_capture,
+            super::sales128_profile(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn restore_mode_for_request_with_sales128(
+        db: &Db,
+        engine: &mut Engine<'_>,
+        mode: Option<u8>,
+        request: Option<&Request>,
+        init_precharged: bool,
+        format: super::NativeFormat,
         mut raw_capture: Option<&mut super::recovery_tail::RawRestoreCapture>,
+        expected_sales128: bool,
     ) -> Outcome<Self> {
         let precharged_work = if request.is_some() {
             if !init_precharged {
@@ -1491,7 +1534,7 @@ impl State {
         if to_vec(&(&state, counts))?.as_slice() != head.value.as_ref()
             || counts[0] > state.source_limit()
             || counts[1..].iter().any(|&n| n > MAX_ROWS)
-            || state.sales128 != super::sales128_profile()
+            || state.sales128 != expected_sales128
             || (state.sales128 && counts[2] != 0)
         {
             return Err("invalid head encoding or counts".into());

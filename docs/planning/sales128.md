@@ -24,18 +24,18 @@ Matched 32- vs 128-order fixture shape (same group count and active-key structur
 
 ## 2. First Binding Reason 33 Orders Are Refused in `ms147-v1/`
 
-In `ms147-v1/`, `state::MS147_MAX_ORDERS` is aliased to `lifecycle::ROWS` (`32`) in [state.rs:36](../../crates/rock-cli/src/native/state.rs#L36). The 33rd order is refused at:
+In `ms147-v1/`, `state::MS147_MAX_ORDERS` is aliased to `lifecycle::ROWS` (`32`) in [state.rs:36](../../crates/rock-cli/src/native/state.rs). The 33rd order is refused at:
 
-1. **Seed receipt construction:** `seed_receipt_from_rows` ([state.rs:531](../../crates/rock-cli/src/native/state.rs#L531)) returns `Err("MS-147 order capacity")`.
-2. **Ordinary transaction apply:** `State::apply_bound` ([state.rs:989](../../crates/rock-cli/src/native/state.rs#L989)) returns `Err("MS-147 order capacity")`.
-3. **Cold verification:** `State::verify` ([state.rs:1730](../../crates/rock-cli/src/native/state.rs#L1730)) returns `Err("MS-147 order capacity")`.
-4. **Pending lifecycle snapshot restore:** `State::restore_ms146_snapshot` ([lifecycle.rs:788](../../crates/rock-cli/src/native/state/lifecycle.rs#L788)) returns `Err("MS-147 order capacity")`.
-5. **Lifecycle backward-scan invariant:** [lifecycle.rs:13](../../crates/rock-cli/src/native/state/lifecycle.rs#L13) has `const _: () = assert!(MS147_TURN >= super::MS147_MAX_ORDERS);` and [lifecycle.rs:1660](../../crates/rock-cli/src/native/state/lifecycle.rs#L1660) checks `turn < super::MS147_MAX_ORDERS` for `orders_first` (`ApplicationQuery::Anti | ApplicationQuery::NotIn`).
+1. **Seed receipt construction:** `seed_receipt_from_rows` ([state.rs:531](../../crates/rock-cli/src/native/state.rs)) returns `Err("MS-147 order capacity")`.
+2. **Ordinary transaction apply:** `State::apply_bound` ([state.rs:989](../../crates/rock-cli/src/native/state.rs)) returns `Err("MS-147 order capacity")`.
+3. **Cold verification:** `State::verify` ([state.rs:1730](../../crates/rock-cli/src/native/state.rs)) returns `Err("MS-147 order capacity")`.
+4. **Pending lifecycle snapshot restore:** `State::restore_ms146_snapshot` ([lifecycle.rs:788](../../crates/rock-cli/src/native/state/lifecycle.rs)) returns `Err("MS-147 order capacity")`.
+5. **Lifecycle backward-scan invariant:** [lifecycle.rs:13](../../crates/rock-cli/src/native/state/lifecycle.rs) has `const _: () = assert!(MS147_TURN >= super::MS147_MAX_ORDERS);` and [lifecycle.rs:1660](../../crates/rock-cli/src/native/state/lifecycle.rs) checks `turn < super::MS147_MAX_ORDERS` for `orders_first` (`ApplicationQuery::Anti | ApplicationQuery::NotIn`).
 
 Why `ms147-v1/` caps orders at 32:
 
-- `ms147-v1/` **unconditionally maintains per-order `b'P'` rows** (`State.paired: BTreeMap<i64, (i64, i64)>`) via `State::project` even when `Target::Sales` is selected. `State::verify` requires `orders == self.paired.len()` when unfailed ([state.rs:1741](../../crates/rock-cli/src/native/state.rs#L1741)), and `lifecycle.rs:1168` requires `orders_cut == cut` when unfailed.
-- `recovery_tail::ms147_data_rows()` ([recovery_tail.rs:36-43](../../crates/rock-cli/src/native/recovery_tail.rs#L36-L43)) computes `2 * MAX_TX_CHANGES + 2 * groups + MS147_MAX_ORDERS + 1` (`129` for `Target::Sales` with `groups = 16`).
+- `ms147-v1/` **unconditionally maintains per-order `b'P'` rows** (`State.paired: BTreeMap<i64, (i64, i64)>`) via `State::project` even when `Target::Sales` is selected. `State::verify` requires `orders == self.paired.len()` when unfailed ([state.rs:1741](../../crates/rock-cli/src/native/state.rs)), and `lifecycle.rs:1168` requires `orders_cut == cut` when unfailed.
+- `recovery_tail::ms147_data_rows()` ([recovery_tail.rs:36-43](../../crates/rock-cli/src/native/recovery_tail.rs)) computes `2 * MAX_TX_CHANGES + 2 * groups + MS147_MAX_ORDERS + 1` (`129` for `Target::Sales` with `groups = 16`).
 - `recovery_tail::MS147_MAX_CAPTURE_ROWS` (`2,114`) assumes `1,024 (C/O) + 1,024 (B) + 32 (S) + 32 (P) + 1 (0head) + 1 (catalog)`.
 - `Target::Group` delivery caps `Rows::Group` at `MAX_POSITION_ROWS = 32`.
 
@@ -70,9 +70,9 @@ Why `ms147-v1/` caps orders at 32:
   - `State` adds `#[serde(default, skip_serializing_if = "is_false")] sales128: bool` (covered by the existing HMAC seal over serialized `State` and counts).
   - `catalog_name` appends `/agg128-v1` when `self.sales128` is true (`"{name}/ms147-v1/{query_id}/Sales/agg128-v1"`).
   - `preflight.rs` accepts optional `sales128: Option<bool>`, rejects `Some(false)`, and when `Some(true)` requires `ms147 == Some(true)` and `counts[2] == 0`.
-  - `recovery_tail::decode_head` ([recovery_tail.rs:1166](../../crates/rock-cli/src/native/recovery_tail.rs#L1166)) rejects any mismatch between `state.sales128()` and the configured `sales128` mode (`Err("store/head format mismatch")`), and rejects `orders_cut != 0 || failed.is_some() || sizes[2] != 0`, non-`Target::Sales`, `direct_mode()`, or `Anti | NotIn` when `sales128` is true.
-  - `recovery_tail::data_column` ([recovery_tail.rs:1297](../../crates/rock-cli/src/native/recovery_tail.rs#L1297)) rejects any `[b'P', ..]` WAL record (put or tombstone) when `sales128` is active.
-  - `cdc.rs` ([cdc.rs:20,875,1004,1019](../../crates/rock-cli/src/native/cdc.rs#L1004)) uses `SALES128_ORDER_ROWS = 128` and `query_bounded` for `orders` when `sales128` is active, keeping `MS147_ORDER_ROWS = 32` and the existing `query` path unchanged for `ms147-v1/`.
+  - `recovery_tail::decode_head` ([recovery_tail.rs:1166](../../crates/rock-cli/src/native/recovery_tail.rs)) rejects any mismatch between `state.sales128()` and the configured `sales128` mode (`Err("store/head format mismatch")`), and rejects `orders_cut != 0 || failed.is_some() || sizes[2] != 0`, non-`Target::Sales`, `direct_mode()`, or `Anti | NotIn` when `sales128` is true.
+  - `recovery_tail::classify` ([recovery_tail.rs:1443](../../crates/rock-cli/src/native/recovery_tail.rs)) rejects any `[b'P', ..]` WAL record (put or tombstone) when `sales128` is active.
+  - `cdc.rs` ([cdc.rs:20,875,1004,1019](../../crates/rock-cli/src/native/cdc.rs)) uses `SALES128_ORDER_ROWS = 128` and `query_bounded` for `orders` when `sales128` is active, keeping `MS147_ORDER_ROWS = 32` and the existing `query` path unchanged for `ms147-v1/`.
   - All format-equality checks in `lifecycle.rs` (`:517,1288,1304,1383,1427,1445,1460`) include `self.sales128 == prior.sales128`.
   - Plain `ms147-v1/` stores (without `sales128: true`) cannot be opened with `ROCKSTREAM_NATIVE_SALES128=1`, and `sales128` stores cannot be opened without `ROCKSTREAM_NATIVE_SALES128=1`. No migration, no new default.
 

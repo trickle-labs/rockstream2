@@ -777,7 +777,7 @@ impl State {
         l.snapshot.clear();
         Ok(())
     }
-    pub(super) fn restore_ms146_snapshot(&mut self, actual: Vec<Row>) -> Outcome<()> {
+    pub(in crate::native) fn restore_ms146_snapshot(&mut self, actual: Vec<Row>) -> Outcome<()> {
         let source_limit = self.source_limit();
         let ms147 = self.ms147;
         let order_limit = self.order_limit();

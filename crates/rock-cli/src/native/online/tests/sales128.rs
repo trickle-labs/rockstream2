@@ -438,34 +438,39 @@ async fn sales128_oracle_updates_fanout_empty_group_and_refusals() -> Outcome<()
         assert_eq!(err.to_string(), "MS-147 order capacity");
     }
 
-    // 7. Delete all orders in region-7 (16 orders) so region-7 disappears (no empty group).
+    // 7. Live-delete all 16 orders in region-7 on the 128-order state so region-7 disappears
+    //    (zero false empty groups) and live_order_count decrements from 128 to 112.
     let mut del_changes = Vec::new();
     let mut kept = Vec::new();
-    for r in live_rows {
+    for r in &live_rows {
         if let Row::O(_, cid, _) = r
-            && (29..=32).contains(&cid)
+            && (29..=32).contains(cid)
         {
-            del_changes.push(del(r));
+            del_changes.push(del(r.clone()));
         } else {
-            kept.push(r);
+            kept.push(r.clone());
         }
     }
     assert_eq!(del_changes.len(), 16);
-    let mut del_state = State::new_overlap(SOURCE.into(), 5);
-    del_state.init_application(ApplicationQuery::Semi);
-    del_state.init_delivery("sales128-test")?;
-    del_state.init_ms147()?;
-    del_state.init_sales128()?;
-    let mut del_engine = make_engine(4_000_000_000)?;
-    let _ = del_state.apply(
-        &mut del_engine,
-        &tx(1, kept.iter().cloned().map(ins).collect()),
-    )?;
-    assert_eq!(state_sales(&del_state).len(), 7);
-    assert!(!state_sales(&del_state).contains_key("region-7"));
-    assert_eq!(state_sales(&del_state), oracle_sales(&kept));
+    let b5 = state.apply_bound(&mut engine, &tx(5, del_changes), SOURCE, 1)?;
+    append(&db, b5).await?;
+    assert_eq!(state_sales(&state).len(), 7);
+    assert!(!state_sales(&state).contains_key("region-7"));
+    assert_eq!(state_sales(&state), oracle_sales(&kept));
+    assert_eq!(count_paired_keys(&db).await?, 0);
 
-    // 8. State::verify passes with 128 orders and empty paired map.
+    // 7b. restore_ms146_snapshot refuses 129 orders on sales128.
+    let mut rows_129 = matched_fixture(16);
+    rows_129.push(Row::O(20_000, 1, 50));
+    assert_eq!(
+        state
+            .restore_ms146_snapshot(rows_129)
+            .unwrap_err()
+            .to_string(),
+        "MS-147 order capacity"
+    );
+
+    // 8. State::verify passes with 112 orders (after live region-7 deletion) and empty paired map.
     let mut verify_engine = make_engine(MS147_RECOVERY_WORK)?;
     state.verify_for_test(&mut verify_engine)?;
 
@@ -507,7 +512,108 @@ async fn sales128_matched_32_vs_128_point_update_locality() -> Outcome<()> {
         assert_eq!(state.wal_rows(), 3, "O + S + 0head only (no b'P')");
         report.push((total_orders, state.batch_rows(), state.wal_rows()));
     }
-    assert_eq!(report[0], (32, report[0].1, 3));
-    assert_eq!(report[1], (128, report[1].1, 3));
+    assert_eq!(report[0].2, 3);
+    assert_eq!(report[1].2, 3);
+    assert_eq!(
+        report[0].1, report[1].1,
+        "matched point update batch_rows must not grow from 32 to 128 orders"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn sales128_cold_restore_decode_head_classify_and_next_update() -> Outcome<()> {
+    subscription::test_key();
+    let mut live_rows = matched_fixture(16);
+    let store = Arc::new(InMemory::new());
+    let db = open_mem(MS147_PATH, store.clone()).await?;
+
+    let mut state = State::new_overlap(SOURCE.into(), 5);
+    state.init_application(ApplicationQuery::Semi);
+    state.init_delivery("sales128-test")?;
+    state.init_ms147()?;
+    state.init_sales128()?;
+    let mut engine = make_engine(4_000_000_000)?;
+    let mut seed_batch = state.apply(
+        &mut engine,
+        &tx(1, live_rows.iter().cloned().map(ins).collect()),
+    )?;
+    seed_batch.put(
+        b"owner",
+        recovery_tail::owner_value(MS147_PATH, 1, recovery_tail::Continuation::Normal, 1080),
+    );
+    let head_bytes = state.encode_head()?;
+    append(&db, seed_batch).await?;
+    db.close().await?;
+
+    // 1. decode_head accepts sales128=true and rejects sales128=false.
+    let head_entry = slatedb::RowEntry {
+        key: b"0head".as_slice().into(),
+        value: slatedb::ValueDeletable::Value(head_bytes.into()),
+        seq: 1,
+        create_ts: Some(1),
+        expire_ts: None,
+    };
+    assert!(recovery_tail::decode_head_for_test(MS147_PATH, &head_entry, true).is_ok());
+    assert!(recovery_tail::decode_head_for_test(MS147_PATH, &head_entry, false).is_err());
+
+    // 2. classify rejects a [b'P', ..] WAL record when sales128=true.
+    let mut p_key = [b'P'; 9];
+    p_key[1..].copy_from_slice(&10_000i64.to_be_bytes());
+    let p_entry = slatedb::RowEntry {
+        key: p_key.to_vec().into(),
+        value: slatedb::ValueDeletable::Value(b"[10,10]".as_slice().into()),
+        seq: 1,
+        create_ts: Some(1),
+        expire_ts: None,
+    };
+    let bad_batch = if head_entry.key < p_entry.key {
+        vec![head_entry.clone(), p_entry]
+    } else {
+        vec![p_entry, head_entry]
+    };
+    assert_eq!(
+        recovery_tail::classify_for_test(MS147_PATH, &bad_batch, true)
+            .expect_err("classify must reject b'P' in sales128")
+            .to_string(),
+        "unexpected paired record in sales128"
+    );
+
+    // 3. Cold object-only restore rejects sales128=false, succeeds with sales128=true.
+    let cold_db = open_mem(MS147_PATH, store).await?;
+    let mut bad_engine = make_engine(MS147_RECOVERY_WORK)?;
+    assert!(
+        State::restore_sales128_for_test(&cold_db, &mut bad_engine, false)
+            .await
+            .is_err()
+    );
+
+    let mut restore_engine = make_engine(MS147_RECOVERY_WORK)?;
+    let mut recovered =
+        State::restore_sales128_for_test(&cold_db, &mut restore_engine, true).await?;
+    assert_eq!(recovered.counts_for_test(), [160, 8, 0]);
+    assert!(recovered.orders_cut_zero());
+    assert_eq!(state_sales(&recovered), oracle_sales(&live_rows));
+
+    // 4. First subsequent update after cold object-only restore.
+    let old_o = live_rows
+        .iter()
+        .find(|r| matches!(r, Row::O(10_000, _, _)))
+        .unwrap()
+        .clone();
+    let new_o = Row::O(10_000, 1, 888);
+    let next_batch = recovered.apply_bound(
+        &mut restore_engine,
+        &tx(2, vec![upd(old_o.clone(), new_o.clone())]),
+        SOURCE,
+        1,
+    )?;
+    assert_eq!(recovered.wal_rows(), 3);
+    append(&cold_db, next_batch).await?;
+    *live_rows.iter_mut().find(|r| **r == old_o).unwrap() = new_o;
+    assert_eq!(state_sales(&recovered), oracle_sales(&live_rows));
+    assert_eq!(count_paired_keys(&cold_db).await?, 0);
+
+    cold_db.close().await?;
     Ok(())
 }
