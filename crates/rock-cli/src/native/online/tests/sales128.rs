@@ -1032,3 +1032,63 @@ async fn sales128_authority_admits_97_refuses_96_and_rejects_mismatch() -> Outco
     a.db.close().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn sales128_worst_case_32_changes_16_regions_batch_and_wal_bounds() -> Outcome<()> {
+    subscription::test_key();
+    let store = Arc::new(InMemory::new());
+    let db = open_mem(MS147_PATH, store).await?;
+
+    // Seed 16 customers (one per region r0..r15) and 32 orders (2 per region).
+    let mut live_rows = Vec::with_capacity(48);
+    for r in 0..16i64 {
+        live_rows.push(Row::C(r + 1, format!("r{r}")));
+    }
+    let mut oid = 1_000i64;
+    for r in 0..16i64 {
+        for _ in 0..2 {
+            live_rows.push(Row::O(oid, r + 1, 100));
+            oid += 1;
+        }
+    }
+
+    let mut state = State::new_overlap(SOURCE.into(), 5);
+    state.init_application(ApplicationQuery::Semi);
+    state.init_delivery("sales128-test")?;
+    state.init_ms147()?;
+    state.init_sales128()?;
+    let mut engine = make_engine(4_000_000_000)?;
+    let seed_batch = state.apply(
+        &mut engine,
+        &tx(1, live_rows.iter().cloned().map(ins).collect()),
+    )?;
+    append(&db, seed_batch).await?;
+    assert_eq!(state_sales(&state), oracle_sales(&live_rows));
+    assert_eq!(count_paired_keys(&db).await?, 0);
+
+    // Legal 32-change transaction touching all 16 regions simultaneously:
+    // update all 32 orders in place (preserving PK) with new amounts.
+    let mut changes = Vec::with_capacity(32);
+    let mut next_rows = live_rows[..16].to_vec();
+    for i in 0..32usize {
+        let old = live_rows[16 + i].clone();
+        let Row::O(order_id, cid, _) = old else {
+            unreachable!("order row")
+        };
+        let new = Row::O(order_id, cid, 250 + i as i64);
+        next_rows.push(new.clone());
+        changes.push(upd(old, new));
+    }
+    let b2 = state.apply_bound(&mut engine, &tx(2, changes), SOURCE, 1)?;
+    let batch_rows = state.batch_rows();
+    let wal_rows = state.wal_rows();
+    println!("sales128_32ch_16reg: batch_rows={batch_rows}, wal_rows={wal_rows}");
+    assert!(batch_rows <= recovery_tail::SALES128_MAX_ORDINARY_DATA_VERSIONS);
+    assert!(wal_rows <= recovery_tail::SALES128_MAX_ORDINARY_DATA_VERSIONS);
+    assert_eq!(state_sales(&state), oracle_sales(&next_rows));
+    append(&db, b2).await?;
+    assert_eq!(count_paired_keys(&db).await?, 0);
+    state.verify_for_test(&mut make_engine(4_000_000_000)?)?;
+    db.close().await?;
+    Ok(())
+}

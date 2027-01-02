@@ -128,11 +128,13 @@ All canonical row sizes below include the 9-byte key (`b'C'` or `b'O'` + 8-byte 
 All formulas below match [`ProfileVersionLedger`](../../crates/rock-cli/src/native/recovery_tail.rs) exactly (`#964` reconciliation):
 
 - `build_cycle_versions_for_data(N, d) = (N + 1) + pending_extension_versions_for_data(0, N, d) = 2 * N + 1 + 6 * d + 6` (`2 * N + 6 * d + 7`).
-  - Earlier version of this table misstated the formula as `2*(N+1) + 5*d + 6`, undercounting `d = 129` by `128` (`2,701` vs `2,829`), `d = 161` by `160` (`2,861` vs `3,021`), and `d = 97` by `96` (`2,541` vs `2,637`).
+  - **Actual legacy production ledger reservation (`ProfileVersionLedger::from_verified` / `build_cycle_versions`):** uses `MS147_MAX_ORDINARY_DATA_VERSIONS = 129`, giving **`2,829`** at `N = 1,024` (earlier table misstated `2,701` using `2*(N+1) + 5*d + 6`, undercounting by `128`).
+  - **Actual `sales128` production ledger reservation (`ProfileVersionLedger::from_verified_profile(..., true)`):** uses `SALES128_MAX_ORDINARY_DATA_VERSIONS = 97`, giving **`2,637`** at `N = 1,024` (earlier table misstated `2,541`, undercounting by `96`).
+  - **Hypothetical `d = 161` calculation (not used by `ProfileVersionLedger`):** `ms147_data_rows()` returns `161` only for non-`Target::Sales` `ms147-v1/` sequence/pending-row sizing (`db.rs`), whereas `ProfileVersionLedger` always uses `129` (non-`sales128`) or `97` (`sales128`). At hypothetical `d = 161`, `2*N + 1 + 6*d + 6 = 3,021` (earlier table misstated `2,861`, undercounting by `160`).
 - `pending_extension_versions_for_data(tail_len, N, d) = (4 - tail_len) * d + (N + d) + 6 + d`:
-  - `N = 1,024, d = 129` (`ms147-v1/` Sales): `tail 0..=4` -> `1,804 / 1,675 / 1,546 / 1,417 / 1,288`.
-  - `N = 1,024, d = 161` (`ms147-v1/` other): `tail 0..=4` -> `1,996 / 1,835 / 1,674 / 1,513 / 1,352`.
-  - `N = 1,024, d = 97` (`sales128`): `tail 0..=4` -> `1,612 / 1,515 / 1,418 / 1,321 / 1,224`.
+  - `N = 1,024, d = 129` (actual legacy production `ProfileVersionLedger`): `tail 0..=4` -> `1,804 / 1,675 / 1,546 / 1,417 / 1,288`.
+  - `N = 1,024, d = 161` (hypothetical calculation only, not used by `ProfileVersionLedger`): `tail 0..=4` -> `1,996 / 1,835 / 1,674 / 1,513 / 1,352`.
+  - `N = 1,024, d = 97` (actual `sales128` production `ProfileVersionLedger`): `tail 0..=4` -> `1,612 / 1,515 / 1,418 / 1,321 / 1,224`.
 - Tightening `sales128` prospective reservation from `129` to `97` (`#964`) lowers **admission thresholds only** (`-32` ordinary data, `-64..-192` pending extension, `-192` build cycle). It creates **zero** new version credits, does not change `ONLINE_VERSIONS = 8,192`, and does not change any actual `wal_rows` debit.
 
 | Metric | Worst-case `ms147-v1/` (`N=1,024`, `O=32`) | Worst-case `sales128` (`N=1,024`, `O=128`) | Matched `sales128` (`128 C + 128 O`, 8 regions) | Ceiling |
@@ -164,4 +166,7 @@ All formulas below match [`ProfileVersionLedger`](../../crates/rock-cli/src/nati
 
 ### Conclusion
 
-**Gate A result: GO (Candidate A1).** Raising the verified active-order capacity from 32 to 128 genuinely contributing orders fits inside **every** unchanged MS-147/MS-148/MS-153 physical, recovery, version-debt, batch, capture, head, kernel, and aggregate bound when scoped to an opt-in aggregate-only `sales128` profile that omits `b'P'` per-order output and explicitly refuses incompatible targets, queries, commands, and reopens.
+**Gate A result: GO (Candidate A1), scoped to the admitted `sales128` subset — not a full `1,024`-row envelope fit.** Raising active-order capacity from 32 to 128 genuinely contributing orders requires no increases to shared MS-147/MS-148/MS-153 physical, recovery, version-debt, batch, capture, head, kernel, or aggregate limits when scoped to the opt-in aggregate-only `sales128` profile (omitting `b'P'` per-order output and refusing incompatible targets, queries, commands, and reopens). However, full `896C + 128O` (`1,024`-row) coverage is **not** claimed:
+- Extreme canonical encodings (`896 * 72 + 128 * 78 = 74,496 B`) exceed `MS147_SOURCE_BYTES = 65,536 B` and fail closed at runtime.
+- Retained `#962` component cold-restore witnesses at `896C + 128O` (`463,799,671` short / `505,959,415` 32-byte) exceed the pre-open `Ms147Route::RESTORE = 425,588,092` minimum remaining-work threshold, even though both fit inside the `1,449,957,144` spendable balance (`MS147_CONSTRUCTION - FIXED`).
+- Full-route `896C + 128O` recovery completion remains unproved.
