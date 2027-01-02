@@ -545,8 +545,9 @@ remains disabled.
 **MS-147 installations under MS-148 (supervised operational baseline).** Use the [revised allocations and
 recovery procedure](../planning/ms148.md#ms-148-resource-contract) for
 `ms147-v1/`. The earlier numerical grants below describe the older profiles.
-Following the [MS-153 architectural closeout](https://github.com/trickle-labs/rockstream2/issues/924#issuecomment-8299228458)
-reconciled at `a1941f06944d97b90c8c4625223434646ddd6eeb`, **supervised writer replacement**
+Following the [formally accepted MS-153 architectural closeout](https://github.com/trickle-labs/rockstream2/issues/924#issuecomment-8303430823)
+(documentation integrated at `c189c434abfbba167c209d01d4a2874768a1bb4d`),
+**supervised writer replacement**
 remains the operational baseline: width one, zero new version credits, no
 automated restart, no same-writer replenishment, and preventive maintenance
 explicitly disabled by default.
@@ -591,9 +592,13 @@ explicitly disabled by default.
   atomically before signed edits. Previously issued signed end receipts may
   settle protected units before replacement or retirement.
 * **Preserved limitations.** Keep the hold on historical `Renew` selected at or
-  after expiry, retain all historical failures and the MS-153A.2 observe-only
-  result (no credit installation, `#897` deferred), and keep the historical
-  protected key directory untouched with unresolved custody. See
+  after expiry, retain all historical failures and the MS-153A.2 32-image
+  observe-only evidence ([#953 archive](../../evidence/ms153a/a2-final/README.md),
+  [#954 corrected archive](../../evidence/ms153a/a2-verified/README.md)); the
+  funding preflight correction is not credit installation, live qualification
+  or authority to resume warm replenishment (`authorizes_a3: false`, `#897`
+  deferred). Keep the historical protected key directory untouched with
+  unresolved custody. See
   [MS-153 closeout and roadmap disposition](../planning/implementation-plan.md#ms-153--architectural-closeout-and-roadmap-disposition).
 
 The [admission ledger](../../crates/rock-cli/src/native/recovery_budget.rs)
