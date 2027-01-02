@@ -425,6 +425,96 @@ preserve its redacted output and follow the fixture reconciliation instructions;
 do not reuse or manually clear that fixture. This example is not a deployment
 or production qualification.
 
+## PostgreSQL condition monitor (#873)
+
+The [scoped implementation](https://github.com/trickle-labs/rockstream2/issues/873)
+adds a disposable application-side monitor on the existing opt-in
+`ms147-v1/` Sales subscription. The offline terminal example needs only
+Python 3 and SQLite from its standard library; it starts no service or
+live fixture:
+
+```sh
+python3 -B scripts/native_condition_monitor.py --offline-demo
+python3 -B -m unittest discover -s scripts -p 'native_ms140_condition*_tests.py'
+```
+
+The demonstration supplies synthetic complete delivery units for the
+five illustrative Sales cuts from #873. It shows the committed bag,
+source sequence/cut, OPEN/CLEAR for West revenue strictly above 2,900
+cents, and counts since the snapshot baseline. Sampling seed, step 2
+and step 4 sees no openings; the complete synthetic history records one
+opening and one resolution. These are offline expectations, not new
+PostgreSQL workload, throughput, availability or prepared-host evidence.
+
+The application entry point is [ConditionClient and observe_unit](../../scripts/native_condition_monitor.py).
+For the separately authorized prepared-host demonstration, a trusted
+authenticated supervisor may construct one ConditionClient in a fresh private
+0700 directory with its immutable Sales registration binding. Only one owner
+and connection may use the application image; concurrent image writers are
+unsupported. Supply `observe_unit(client, pull, start_token)`, where
+`pull(token, remaining_seconds, max_response_bytes)` makes one actual
+authenticated request on that grant. The supervisor must enforce the passed
+remaining timeout and 8 KiB serialized response bound before JSON decoding.
+The application bounds an episode to six frames and 20 seconds and discards
+a late response rather than committing it. Do not connect an application
+directly to the administrative pipe, export signing keys, pass PostgreSQL
+oracle rows into this adapter, or use cached responses as authorization.
+The returned observation exposes a report and, only after a complete
+unit commits, an opaque receipt for the supervisor to acknowledge.
+Resolve ambiguous Ack using the existing exact request/receipt protocol;
+replay from the last acknowledged boundary with the same local image.
+The app neither issues grants nor changes retention or permissions.
+The live recovery demonstration requires separate authorization. Offline
+checks of the transport and client do not qualify the prepared-host run.
+
+### Prepared-host live runner
+
+The [live fixture runner](../../scripts/native_condition_live.py) reuses the
+[MS-149 prepared-host prerequisites](../../evidence/ms149/README.md#reproduction),
+exclusive fixture custody, source pinning, request and deadline bounds, and
+normal drain/replacement/cleanup paths. Run only within the separately
+authorized scope, on the verified PostgreSQL 18.7 and pinned local Silo
+host with a fresh disposable fixture and no protected historical key access.
+From a clean checkout of the reviewed candidate:
+
+```sh
+cargo build --package rock-cli --locked --offline --features test-publication-gate
+python3 -Bu scripts/native_condition_live.py target/debug/rockstream
+```
+
+The runner independently checks the complete PostgreSQL bag and exact cut
+after the monitor processes each authenticated signed delivery unit. It
+simulates a client disconnect between complete partial-unit replies and a
+lost Ack response, then checks same-grant reopen and exact replay. After
+one supervised, finalized writer replacement it requires old-grant refusal,
+observes two distinguishing source cuts without a valid grant, and checks
+UNKNOWN across that interval. Reacquisition starts a separate baseline;
+the next committed update must advance its count correctly. It records
+elapsed time and fixture resource counters. A failed real transport request
+stops the fixture; no automatic retry is attempted. The script remains a
+prepared-host candidate until live evidence and review are recorded in #873.
+No production or historical event-retention claim follows.
+
+The SQLite application transaction advances the complete signed bag,
+condition state, counters and cursor together before Ack. Unchanged
+complete successors count as covered without creating transitions.
+A snapshot is a baseline (even when already OPEN), exact replay counts
+nothing, and interrupted pages are discarded. An authenticated current
+response can confirm the exact local cursor but does not prove subsequent
+freshness. Reports describe only the observed committed cut. A disconnect
+hides the current result until a successful same-grant observation.
+A refused, expired, replaced, incompatible or missing-history grant
+invalidates the image; never bridge the gap. Reacquire explicitly with a
+new binding/private image and start a snapshot baseline with unknown
+pre-baseline coverage, even if both endpoint values match. If local
+state is lost, do not infer historical counts from a fresh bag.
+
+This is a single-consumer reference for the fixed rule, not Rockstream
+durable incident history, an alert service, independent client-side token
+authentication, or a supported production contract. It uses the existing
+trusted transport and signed opaque cursor format; no engine changes or
+new version credits. All MS-153 safeguards remain in force.
+
 ## Experimental MS-140 sales retention
 
 This earlier sales-only experiment is historical; the application profile above supersedes its scope.

@@ -84,7 +84,8 @@ def _advance(run, proof, ask, prior, statement):
 class Subscription:
     """A real app slot and its durable, local SQLite application state."""
 
-    def __init__(self, slot, credential, directory, proof):
+    def __init__(self, slot, credential, directory, proof, *, client_factory=Client):
+        self.client_factory = client_factory
         self.slot, self.credential, self.directory, self.proof = slot, credential, directory, proof
         self.generation = self.request = 0
         self.binding = self.client = self.client_directory = None
@@ -99,7 +100,7 @@ class Subscription:
     def reopen(self):
         if self.binding is not None:
             self.close()
-            self.client = Client(self.client_directory, self.binding, ('sales',))
+            self.client = self.client_factory(self.client_directory, self.binding, ('sales',))
 
     def command(self, operation, *, token=None, request=None, generation=None):
         generation = self.generation if generation is None else generation
@@ -124,7 +125,7 @@ class Subscription:
         self.applied_token = None
         self.acked_bag = {}
         self.close()
-        self.client = Client(self.client_directory, self.binding, ('sales',))
+        self.client = self.client_factory(self.client_directory, self.binding, ('sales',))
         _record(self.proof, 'ms140_fault_control', slot=self.slot, operation='register',
                 request=self.request, generation=self.generation, outcome='registered')
         return value
