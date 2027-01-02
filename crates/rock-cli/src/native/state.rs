@@ -1818,11 +1818,14 @@ impl State {
             )?;
         }
         self.verify_receipt_overlay()?;
-        // Rebuild in bounded same-table chunks using one reusable buffer so
-        // MS-147/sales128 and non-online recovery avoid per-row kernel overhead,
-        // full-images cloning, and cross-input |C|x|O| join work. Keep tighter
-        // non-MS-147 online profiles (e.g. DELIVERY_LIMITS.work = 40M) at 1.
+        // Rebuild in bounded chunks. On MS-147/sales128 online recovery, flush
+        // at the C->O table boundary so each reusable HYDRATION_BATCH=8 chunk
+        // stays single-table (avoiding per-row kernel overhead, full-images
+        // cloning, and cross-input |C|x|O| join work). Non-MS-147 online
+        // profiles (e.g. DELIVERY_LIMITS.work = 40M) stay at batch size 1;
+        // non-online recovery retains its existing HYDRATION_BATCH=8 chunks.
         engine.counters.recovery(self.images.len(), 0)?;
+        let same_table = self.online() && self.ms147;
         let batch_size = if !self.online() || self.ms147 {
             HYDRATION_BATCH
         } else {
@@ -1844,7 +1847,7 @@ impl State {
         };
         for row in self.images.values() {
             let is_order = matches!(row, Row::O(..));
-            if !chunk.is_empty() && is_order != prev_is_order {
+            if same_table && !chunk.is_empty() && is_order != prev_is_order {
                 flush(engine, &mut chunk)?;
             }
             prev_is_order = is_order;
