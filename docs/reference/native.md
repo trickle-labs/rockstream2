@@ -425,7 +425,7 @@ preserve its redacted output and follow the fixture reconciliation instructions;
 do not reuse or manually clear that fixture. This example is not a deployment
 or production qualification.
 
-## PostgreSQL condition monitor (#873, offline reference)
+## PostgreSQL condition monitor (#873)
 
 The [scoped implementation](https://github.com/trickle-labs/rockstream2/issues/873)
 adds a disposable application-side monitor on the existing opt-in
@@ -435,7 +435,7 @@ live fixture:
 
 ```sh
 python3 -B scripts/native_condition_monitor.py --offline-demo
-python3 -B -m unittest discover -s scripts -p 'native_ms140_condition_tests.py'
+python3 -B -m unittest discover -s scripts -p 'native_ms140_condition*_tests.py'
 ```
 
 The demonstration supplies synthetic complete delivery units for the
@@ -447,7 +447,7 @@ opening and one resolution. These are offline expectations, not new
 PostgreSQL workload, throughput, availability or prepared-host evidence.
 
 The application entry point is [ConditionClient and observe_unit](../../scripts/native_condition_monitor.py).
-For a future separately authorized prepared-host demonstration, a trusted
+For the separately authorized prepared-host demonstration, a trusted
 authenticated supervisor may construct one ConditionClient in a fresh private
 0700 directory with its immutable Sales registration binding. Only one owner
 and connection may use the application image; concurrent image writers are
@@ -464,8 +464,36 @@ unit commits, an opaque receipt for the supervisor to acknowledge.
 Resolve ambiguous Ack using the existing exact request/receipt protocol;
 replay from the last acknowledged boundary with the same local image.
 The app neither issues grants nor changes retention or permissions.
-The prepared-host wiring and live recovery demonstration are not
-qualified by this offline example and require separate authorization.
+The live recovery demonstration requires separate authorization. Offline
+checks of the transport and client do not qualify the prepared-host run.
+
+### Prepared-host live runner
+
+The [live fixture runner](../../scripts/native_condition_live.py) reuses the
+[MS-149 prepared-host prerequisites](../../evidence/ms149/README.md#reproduction),
+exclusive fixture custody, source pinning, request and deadline bounds, and
+normal drain/replacement/cleanup paths. Run only within the separately
+authorized scope, on the verified PostgreSQL 18.7 and pinned local Silo
+host with a fresh disposable fixture and no protected historical key access.
+From a clean checkout of the reviewed candidate:
+
+```sh
+cargo build --package rock-cli --locked --offline --features test-publication-gate
+python3 -Bu scripts/native_condition_live.py target/debug/rockstream
+```
+
+The runner independently checks the complete PostgreSQL bag and exact cut
+after the monitor processes each authenticated signed delivery unit. It
+simulates a client disconnect between complete partial-unit replies and a
+lost Ack response, then checks same-grant reopen and exact replay. After
+one supervised, finalized writer replacement it requires old-grant refusal,
+observes two distinguishing source cuts without a valid grant, and checks
+UNKNOWN across that interval. Reacquisition starts a separate baseline;
+the next committed update must advance its count correctly. It records
+elapsed time and fixture resource counters. A failed real transport request
+stops the fixture; no automatic retry is attempted. The script remains a
+prepared-host candidate until live evidence and review are recorded in #873.
+No production or historical event-retention claim follows.
 
 The SQLite application transaction advances the complete signed bag,
 condition state, counters and cursor together before Ack. Unchanged

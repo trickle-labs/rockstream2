@@ -5,6 +5,8 @@ Opaque cursor and binding tags are checked structurally, not independently
 HMAC-verified here (the signing key belongs to the writer). The supervisor
 must not supply cached or fabricated responses to the live application path.
 """
+from __future__ import annotations
+
 import argparse
 from dataclasses import dataclass, field
 import hashlib
