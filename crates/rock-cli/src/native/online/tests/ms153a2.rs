@@ -40,12 +40,11 @@ fn write_json(name: &str, value: &Value) -> Outcome<()> {
     Ok(())
 }
 
-async fn make_binding(
+async fn make_binding_from_offer(
     a: &Authority,
     head_bytes: Vec<u8>,
     source_cut: u64,
-    tx_offer: Tx,
-    deadline: tokio::time::Instant,
+    held_offer: HeldOffer,
 ) -> Outcome<VersionBarrierBinding> {
     let (ledger_generation, ledger_remaining) = a.ledger_snapshot().unwrap_or((0, 0));
     let owner_bytes =
@@ -53,8 +52,6 @@ async fn make_binding(
             .await?
             .ok_or("missing owner record for binding")?;
     let (_, _, continuation, ready_tail) = recovery_tail::decode_owner(&owner_bytes)?;
-    let held_offer = HeldOffer::new(SOURCE.to_owned(), 1, tx_offer, deadline)
-        .map_err(|e| format!("held offer error: {e}"))?;
     let held_offer_fingerprint = held_offer.fingerprint();
     Ok(VersionBarrierBinding {
         path: MS147_PATH.to_owned(),
@@ -76,6 +73,19 @@ async fn make_binding(
         unresolved_submission: false,
         allow_compaction_checkpoints: false,
     })
+}
+
+async fn make_binding(
+    a: &Authority,
+    head_bytes: Vec<u8>,
+    source_cut: u64,
+    tx_offer: Tx,
+    deadline: tokio::time::Instant,
+) -> Outcome<VersionBarrierBinding> {
+    let offer_time = tokio::time::Instant::now();
+    let held_offer = HeldOffer::new(SOURCE.to_owned(), 1, tx_offer, offer_time, deadline)
+        .map_err(|e| format!("held offer error: {e}"))?;
+    make_binding_from_offer(a, head_bytes, source_cut, held_offer).await
 }
 
 fn make_ordinary_tx(cut: u64) -> Tx {
@@ -548,9 +558,14 @@ async fn ms153a2_unit_controls() -> Outcome<()> {
                 VersionBarrierOutcome::InvalidEvidence { .. }
             ));
             let mut b_wrong_lsn = b2.clone();
-            let wrong_offer =
-                HeldOffer::new(SOURCE.to_owned(), 1, make_ordinary_tx(99), offer_deadline)
-                    .map_err(|e| format!("{e}"))?;
+            let wrong_offer = HeldOffer::new(
+                SOURCE.to_owned(),
+                1,
+                make_ordinary_tx(99),
+                tokio::time::Instant::now(),
+                offer_deadline,
+            )
+            .map_err(|e| format!("{e}"))?;
             b_wrong_lsn.held_offer_fingerprint = wrong_offer.fingerprint();
             b_wrong_lsn.held_offer = wrong_offer;
             assert!(matches!(
@@ -775,6 +790,7 @@ async fn run_32_preventive_arm(
             let mut accepted = 0usize;
             let mut episodes: Vec<PreventiveReport> = Vec::new();
             let refusal_error: String;
+            let held_after_refusal: (HeldOffer, tokio::time::Instant);
             loop {
                 match w
                     .a
@@ -796,23 +812,48 @@ async fn run_32_preventive_arm(
                     }
                     Ok(None) => {}
                     Err(err) => {
+                        let offer_time = tokio::time::Instant::now();
+                        let offer_deadline = offer_time + Duration::from_secs(30);
+                        let held_offer = HeldOffer::new(
+                            SOURCE.to_owned(),
+                            1,
+                            make_ordinary_tx(cut + 1),
+                            offer_time,
+                            offer_deadline,
+                        )
+                        .map_err(|e| format!("held offer error: {e}"))?;
                         refusal_error = format!("preventive: {err}");
+                        held_after_refusal = (held_offer, offer_time);
                         break;
                     }
                 }
                 w.turns.settle(&w.a, &mut w.s).await?;
                 assert!(w.turns.before_input(&w.a, &mut w.s).await?);
+                // Construct the actual immutable transaction BEFORE the ordinary admission decision.
+                let next = cut + 1;
+                let offer_time = tokio::time::Instant::now();
+                let offer_deadline = offer_time + Duration::from_secs(30);
+                let held_offer = HeldOffer::new(
+                    SOURCE.to_owned(),
+                    1,
+                    make_ordinary_tx(next),
+                    offer_time,
+                    offer_deadline,
+                )
+                .map_err(|e| format!("held offer error: {e}"))?;
+                let decision_time = tokio::time::Instant::now();
                 if !w.a.admit_ms147_ordinary_data()? {
                     refusal_error = "MS-147 recovery version reserve".into();
+                    held_after_refusal = (held_offer, decision_time);
                     break;
                 }
                 if let Err(err) = bounded("source admission", subscription::barrier(&w.a)).await {
                     refusal_error = err.to_string();
+                    held_after_refusal = (held_offer, decision_time);
                     break;
                 }
-                let next = cut + 1;
-                let input = tx(next, vec![upd(changing(cut), changing(next))]);
-                let batch = w.s.apply_bound(&mut w.e, &input, SOURCE, 1)?;
+                // Accepted path uses the exact same pre-constructed transaction.
+                let batch = w.s.apply_bound(&mut w.e, &held_offer.tx, SOURCE, 1)?;
                 bounded(
                     "authority.commit",
                     w.a.commit_with_wal_rows(batch, BatchKind::Data, w.s.batch_rows(), w.s.wal_rows()),
@@ -829,11 +870,29 @@ async fn run_32_preventive_arm(
             }
             let (gen_before, rem_before) = w.a.ledger_snapshot().ok_or("missing ledger before")?;
             let head_bytes = w.s.encode_head()?;
-            let held_cut = cut + 1;
-            let held_tx = make_ordinary_tx(held_cut);
-            let offer_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-            let mut binding = make_binding(&w.a, head_bytes, cut, held_tx, offer_deadline).await?;
+            let (held_offer, admission_decision_time) = held_after_refusal;
+            let expected_offer = held_offer.clone();
+            let held_cut = expected_offer.tx.lsn.0;
+            let pre_admission_elapsed_ms = u64::try_from(
+                admission_decision_time
+                    .saturating_duration_since(expected_offer.offer_time)
+                    .as_millis(),
+            )
+            .unwrap_or(u64::MAX);
+            assert!(expected_offer.offer_time <= admission_decision_time);
+            assert_eq!(held_cut, cut + 1);
+            let mut binding = make_binding_from_offer(&w.a, head_bytes, cut, held_offer).await?;
             let held_fingerprint = binding.held_offer_fingerprint.clone();
+            assert_eq!(binding.held_offer, expected_offer);
+            assert_eq!(binding.held_offer.offer_time, expected_offer.offer_time);
+            assert_eq!(
+                binding.held_offer.original_deadline,
+                expected_offer.original_deadline
+            );
+            assert_eq!(
+                binding.held_offer.payload_digest,
+                expected_offer.payload_digest
+            );
             binding.allow_compaction_checkpoints = allow_compaction_checkpoints;
 
             // Capture terminal metadata state before observe (or for disabled control).
@@ -860,6 +919,14 @@ async fn run_32_preventive_arm(
             } else {
                 None
             };
+            // Exact held offer identity, timing, payload, and digest survive refusal and observation unchanged.
+            assert_eq!(binding.held_offer, expected_offer);
+            if let Some(ref r) = report {
+                assert_eq!(
+                    r.held_offer_digest.as_deref(),
+                    Some(expected_offer.digest_hex().as_str())
+                );
+            }
 
             let (gen_after, rem_after) = w.a.ledger_snapshot().ok_or("missing ledger after")?;
             assert_eq!((gen_after, rem_after), (gen_before, rem_before));
@@ -887,7 +954,7 @@ async fn run_32_preventive_arm(
             let headroom_after = w.a.budget_observe_headroom();
             let close_result = w.a.close().await.map_err(|e| e.to_string());
 
-            let summary = json!({
+            let mut summary = json!({
                 "mode": if matches!(mode, VersionBarrierMode::Observe) { "observe_preventive" } else { "control_preventive" },
                 "n": 32,
                 "accepted_ordinary_changes": accepted,
@@ -926,6 +993,29 @@ async fn run_32_preventive_arm(
                 "close_result": close_result,
                 "report": report,
             });
+            if let Some(obj) = summary.as_object_mut() {
+                obj.insert(
+                    "held_offer_digest".into(),
+                    Value::String(expected_offer.digest_hex()),
+                );
+                obj.insert(
+                    "held_offer_source".into(),
+                    Value::String(expected_offer.source.clone()),
+                );
+                obj.insert(
+                    "held_offer_incarnation".into(),
+                    json!(expected_offer.incarnation),
+                );
+                obj.insert("held_offer_xid".into(), json!(expected_offer.tx.xid));
+                obj.insert(
+                    "held_offer_constructed_before_admission".into(),
+                    Value::Bool(true),
+                );
+                obj.insert(
+                    "held_offer_pre_admission_elapsed_ms".into(),
+                    json!(pre_admission_elapsed_ms),
+                );
+            }
             Ok((summary, report))
         })
         .await
@@ -1017,6 +1107,7 @@ async fn ms153a2_checkpoint_closure_and_deadline_controls() -> Outcome<()> {
     assert_eq!(MS153A2_MIN_WORK_CALLS, 128);
     assert_eq!(MS153A2_MIN_WORK_PUTS, 2);
     assert_eq!(MS153A2_MIN_WORK_PUT_BYTES, (1 << 20) + 524_248);
+    assert_eq!(MS153A2_MIN_WORK_PUT_BYTES, 1_572_824);
 
     // Outer work bound fits inside 4B allowance with 4 WAL listings and boundary reads included.
     let observe_bound = recovery_tail::ms153a2_observe_work_bound()?;
@@ -1396,4 +1487,223 @@ async fn ms153a2_checkpoint_32_preventive_observe() -> Outcome<()> {
     f.write_all(b"\n")?;
     eprintln!("MS153A2_CHECKPOINT_DISPOSITION={disposition} CONTROL_EQUIV={control_equiv}");
     Ok(())
+}
+
+#[tokio::test]
+async fn ms153a2_held_offer_ordering_and_identity_preservation() -> Outcome<()> {
+    if std::env::var_os("ROCKSTREAM_MS147_ENV_CHILD").is_none() {
+        return with_ms147_env(
+            concat!(
+                module_path!(),
+                "::ms153a2_held_offer_ordering_and_identity_preservation"
+            )
+            .split_once("::")
+            .unwrap()
+            .1,
+            |child| {
+                let out = child("ms153a2_offer_order")
+                    .stderr(std::process::Stdio::inherit())
+                    .output()?;
+                let report = String::from_utf8_lossy(&out.stdout);
+                if !out.status.success() || !report.contains("1 passed") {
+                    return Err(
+                        format!("ms153a2 offer ordering child {}: {report}", out.status).into(),
+                    );
+                }
+                Ok(())
+            },
+        );
+    }
+
+    subscription::configure(Some(ApplicationQuery::Semi))?;
+    let store = Arc::new(Store::default());
+    MEMORY
+        .scope(store.clone(), async {
+            let mut w = seed_writer_32().await?;
+            // 1. Accepted path: construct immutable offer BEFORE ordinary admission, then apply that exact tx.
+            let offer_time_acc = tokio::time::Instant::now();
+            let deadline_acc = offer_time_acc + Duration::from_secs(30);
+            let offered_acc = HeldOffer::new(
+                SOURCE.to_owned(),
+                1,
+                make_ordinary_tx(2),
+                offer_time_acc,
+                deadline_acc,
+            )
+            .map_err(|e| format!("{e}"))?;
+            let decision_time_acc = tokio::time::Instant::now();
+            assert!(offered_acc.offer_time <= decision_time_acc);
+            assert!(w.a.admit_ms147_ordinary_data()?);
+            let batch = w.s.apply_bound(&mut w.e, &offered_acc.tx, SOURCE, 1)?;
+            w.a.commit_with_wal_rows(batch, BatchKind::Data, w.s.batch_rows(), w.s.wal_rows())
+                .await?;
+            checkpoint(&w.a.db).await?;
+            w.a.flush().await?;
+            check_sales_state(&w.s, 2)?;
+
+            // 2. Rejected path: construct immutable offer BEFORE admission refusal; preserve exact identity & timing.
+            w.a.set_test_version_ledger(127)?;
+            let offer_time_rej = tokio::time::Instant::now();
+            let deadline_rej = offer_time_rej + Duration::from_secs(30);
+            let offered_rej = HeldOffer::new(
+                SOURCE.to_owned(),
+                1,
+                make_ordinary_tx(3),
+                offer_time_rej,
+                deadline_rej,
+            )
+            .map_err(|e| format!("{e}"))?;
+            let expected_rej = offered_rej.clone();
+            let decision_time_rej = tokio::time::Instant::now();
+            assert!(expected_rej.offer_time <= decision_time_rej);
+            assert!(!w.a.admit_ms147_ordinary_data()?);
+
+            let binding = make_binding_from_offer(&w.a, w.s.encode_head()?, 2, offered_rej).await?;
+            assert_eq!(binding.held_offer, expected_rej);
+            assert_eq!(binding.held_offer.offer_time, offer_time_rej);
+            assert_eq!(binding.held_offer.original_deadline, deadline_rej);
+
+            let report =
+                w.a.try_observe_version_barrier(VersionBarrierMode::Observe, &binding)
+                    .await;
+            assert_eq!(
+                report.held_offer_digest.as_deref(),
+                Some(expected_rej.digest_hex().as_str())
+            );
+            assert_eq!(binding.held_offer, expected_rej);
+            assert_eq!(binding.held_offer.offer_time, offer_time_rej);
+            assert_eq!(binding.held_offer.original_deadline, deadline_rej);
+            assert_eq!(binding.held_offer.source, SOURCE);
+            assert_eq!(binding.held_offer.incarnation, 1);
+            assert_eq!(binding.held_offer.tx, expected_rej.tx);
+            assert!(matches!(
+                report.outcome,
+                VersionBarrierOutcome::Observed {
+                    would_admit: true,
+                    ..
+                }
+            ));
+
+            // 3. Deadline before offer_time rejected at construction.
+            let t_now = tokio::time::Instant::now();
+            assert_eq!(
+                HeldOffer::new(
+                    SOURCE.to_owned(),
+                    1,
+                    make_ordinary_tx(3),
+                    t_now + Duration::from_secs(5),
+                    t_now,
+                ),
+                Err("held offer deadline precedes offer time")
+            );
+
+            // 4. Tampered future offer_time fails closed as InvalidEvidence.
+            let mut b_future = binding.clone();
+            b_future.held_offer.offer_time = tokio::time::Instant::now() + Duration::from_secs(60);
+            assert_eq!(
+                w.a.try_observe_version_barrier(VersionBarrierMode::Observe, &b_future)
+                    .await
+                    .outcome,
+                VersionBarrierOutcome::InvalidEvidence {
+                    reason: "invalid held offer or source cut binding"
+                }
+            );
+
+            let _ = w.a.close().await;
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn ms153a2_exposure_underflow_fails_closed() -> Outcome<()> {
+    if std::env::var_os("ROCKSTREAM_MS147_ENV_CHILD").is_none() {
+        return with_ms147_env(
+            concat!(module_path!(), "::ms153a2_exposure_underflow_fails_closed")
+                .split_once("::")
+                .unwrap()
+                .1,
+            |child| {
+                let out = child("ms153a2_exposure_underflow")
+                    .stderr(std::process::Stdio::inherit())
+                    .output()?;
+                let report = String::from_utf8_lossy(&out.stdout);
+                if !out.status.success() || !report.contains("1 passed") {
+                    return Err(format!(
+                        "ms153a2 exposure underflow child {}: {report}",
+                        out.status
+                    )
+                    .into());
+                }
+                Ok(())
+            },
+        );
+    }
+
+    subscription::configure(Some(ApplicationQuery::Semi))?;
+    let store = Arc::new(Store::default());
+    MEMORY
+        .scope(store.clone(), async {
+            let w = seed_writer_32().await?;
+            w.a.set_test_version_ledger(127)?;
+            let offer_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            let binding = make_binding(
+                &w.a,
+                w.s.encode_head()?,
+                1,
+                make_ordinary_tx(2),
+                offer_deadline,
+            )
+            .await?;
+
+            // 1. Exposure objects underflow (dispatched.objects < confirmed.objects).
+            w.a.set_test_exposure_raw(1, 100, 2, 50)?;
+            let err_obj =
+                w.a.test_observe_pool_headroom()
+                    .expect_err("objects underflow must fail closed");
+            assert!(
+                err_obj.to_string().contains("exposure objects underflow"),
+                "unexpected error: {err_obj}"
+            );
+            let r_obj =
+                w.a.try_observe_version_barrier(VersionBarrierMode::Observe, &binding)
+                    .await;
+            assert_eq!(
+                r_obj.outcome,
+                VersionBarrierOutcome::InvalidEvidence {
+                    reason: "physical accounting invalid"
+                }
+            );
+            assert_eq!(r_obj.metadata_reads, 0);
+
+            // 2. Exposure bytes underflow (dispatched.bytes < confirmed.bytes).
+            w.a.set_test_exposure_raw(2, 50, 1, 100)?;
+            let err_bytes =
+                w.a.test_observe_pool_headroom()
+                    .expect_err("bytes underflow must fail closed");
+            assert!(
+                err_bytes.to_string().contains("exposure bytes underflow"),
+                "unexpected error: {err_bytes}"
+            );
+            let r_bytes =
+                w.a.try_observe_version_barrier(VersionBarrierMode::Observe, &binding)
+                    .await;
+            assert_eq!(
+                r_bytes.outcome,
+                VersionBarrierOutcome::InvalidEvidence {
+                    reason: "physical accounting invalid"
+                }
+            );
+            assert_eq!(r_bytes.metadata_reads, 0);
+
+            // 3. Exact equality (zero exposure) still succeeds.
+            w.a.set_test_exposure_raw(2, 100, 2, 100)?;
+            let ok_zero = w.a.test_observe_pool_headroom()?;
+            assert_eq!(ok_zero.exposure_objects, 0);
+            assert_eq!(ok_zero.exposure_bytes, 0);
+
+            let _ = w.a.close().await;
+            Ok(())
+        })
+        .await
 }

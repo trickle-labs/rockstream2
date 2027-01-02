@@ -1534,7 +1534,7 @@ impl Budget {
     }
 
     /// Detailed read-only pool headroom and in-flight exposure snapshot for MS-153A.2.
-    /// Exposure is `dispatched - confirmed` (checked, never underflowing).
+    /// Exposure is `dispatched - confirmed` (checked, fails closed on underflow).
     #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
     pub(super) fn observe_pool_headroom(&self) -> Outcome<ObservePoolHeadroom> {
         self.check()?;
@@ -1543,12 +1543,12 @@ impl Budget {
             .dispatched
             .objects
             .checked_sub(ledger.confirmed.objects)
-            .unwrap_or(0);
+            .ok_or("exposure objects underflow")?;
         let exposure_bytes = ledger
             .dispatched
             .bytes
             .checked_sub(ledger.confirmed.bytes)
-            .unwrap_or(0);
+            .ok_or("exposure bytes underflow")?;
         Ok(ObservePoolHeadroom {
             work_calls: ledger.work.calls,
             control_calls: ledger.control.calls,
@@ -1561,6 +1561,23 @@ impl Budget {
             work_denied: ledger.work_denied,
             control_denied: ledger.control_denied,
         })
+    }
+
+    /// Test-only helper to inject raw dispatched/confirmed counters for underflow controls.
+    #[cfg(all(test, debug_assertions, feature = "test-publication-gate"))]
+    pub(super) fn set_test_exposure_raw(
+        &self,
+        dispatched_objects: usize,
+        dispatched_bytes: u64,
+        confirmed_objects: usize,
+        confirmed_bytes: u64,
+    ) -> Outcome<()> {
+        let mut ledger = self.ledger.lock().map_err(|_| "storage accounting")?;
+        ledger.dispatched.objects = dispatched_objects;
+        ledger.dispatched.bytes = dispatched_bytes;
+        ledger.confirmed.objects = confirmed_objects;
+        ledger.confirmed.bytes = confirmed_bytes;
+        Ok(())
     }
 
     /// Test-only helper to set pool headroom for exact and one-short boundary verification.
