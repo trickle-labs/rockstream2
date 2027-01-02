@@ -1308,6 +1308,11 @@ impl State {
     }
 
     #[cfg(test)]
+    pub(in crate::native) fn live_source_bytes_for_test(&self) -> usize {
+        self.live_source_bytes
+    }
+
+    #[cfg(test)]
     pub(in crate::native) fn verify_for_test(&self, engine: &mut Engine<'_>) -> Outcome<()> {
         self.verify(engine)
     }
@@ -1813,40 +1818,49 @@ impl State {
             )?;
         }
         self.verify_receipt_overlay()?;
-        // Rebuild in bounded chunks. Replaying one row at a time repeatedly
-        // probes a growing arrangement, while one full batch has quadratic
-        // cross-input work and can exceed the per-kernel reserve.
+        // Rebuild in bounded chunks. On MS-147/sales128 online recovery, flush
+        // at the C->O table boundary so each reusable HYDRATION_BATCH=8 chunk
+        // stays single-table (avoiding per-row kernel overhead, full-images
+        // cloning, and cross-input |C|x|O| join work). Non-MS-147 online
+        // profiles (e.g. DELIVERY_LIMITS.work = 40M) stay at batch size 1;
+        // non-online recovery retains its existing HYDRATION_BATCH=8 chunks.
         engine.counters.recovery(self.images.len(), 0)?;
-        if self.online() {
-            // Hydrate one row at a time without cloning all images into a Vec.
-            for row in self.images.values() {
-                let single = [Change {
-                    note: None,
-                    old: None,
-                    new: Some(row.clone()),
-                }];
-                engine.advance(&single)?;
-                if self.overlap.as_ref().is_some_and(|o| o.mode == 5) {
-                    engine.advance_filtered(&single)?;
-                }
-            }
+        let same_table = self.online() && self.ms147;
+        let batch_size = if !self.online() || self.ms147 {
+            HYDRATION_BATCH
         } else {
-            let changes: Vec<_> = self
-                .images
-                .values()
-                .map(|row| Change {
-                    note: None,
-                    old: None,
-                    new: Some(row.clone()),
-                })
-                .collect();
-            for batch in changes.chunks(HYDRATION_BATCH) {
-                engine.advance(batch)?;
-                if self.overlap.as_ref().is_some_and(|o| o.mode == 5) {
-                    engine.advance_filtered(batch)?;
-                }
+            1
+        };
+        let filtered_mode = self.overlap.as_ref().is_some_and(|o| o.mode == 5);
+        let mut chunk = Vec::with_capacity(batch_size);
+        let mut prev_is_order = false;
+        let flush = |engine: &mut Engine<'_>, chunk: &mut Vec<Change>| -> Outcome<()> {
+            if chunk.is_empty() {
+                return Ok(());
+            }
+            engine.advance(chunk)?;
+            if filtered_mode {
+                engine.advance_filtered(chunk)?;
+            }
+            chunk.clear();
+            Ok(())
+        };
+        for row in self.images.values() {
+            let is_order = matches!(row, Row::O(..));
+            if same_table && !chunk.is_empty() && is_order != prev_is_order {
+                flush(engine, &mut chunk)?;
+            }
+            prev_is_order = is_order;
+            chunk.push(Change {
+                note: None,
+                old: None,
+                new: Some(row.clone()),
+            });
+            if chunk.len() == batch_size {
+                flush(engine, &mut chunk)?;
             }
         }
+        flush(engine, &mut chunk)?;
         let mut orders = 0usize;
         let mut order_overflows = 0i64;
         for (id, _, n) in self.order_images() {
